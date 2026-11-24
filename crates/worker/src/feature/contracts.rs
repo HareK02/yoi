@@ -39,6 +39,9 @@ pub(crate) fn validate_launch_selection(
     server_api::launch_policy::validate_canonical_profile(profile)
 }
 
+mod management_continuity;
+pub use management_continuity::*;
+
 pub const WORKER_CONTROL_SERVICE_ID: &str = "worker.control";
 pub const WORKER_CONTROL_SERVICE_VERSION: &str = "2";
 pub const WORKER_LIFECYCLE_SERVICE_ID: &str = "worker.lifecycle";

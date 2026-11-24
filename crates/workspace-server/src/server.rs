@@ -42,6 +42,7 @@ mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 mod worker_lifecycle_notifications;
+mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;

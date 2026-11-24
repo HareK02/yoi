@@ -176,11 +176,13 @@ pub(crate) use subject_release_input_handoff_store::{
 
 #[path = "launch_policy_identity_migration.rs"]
 mod launch_policy_identity_migration;
-const LATEST_SCHEMA_VERSION: i64 = 141;
+const LATEST_SCHEMA_VERSION: i64 = 142;
 #[path = "store/core_worker_launch.rs"]
 mod core_worker_launch;
 #[path = "store/launch_policy.rs"]
 mod launch_policy;
+#[path = "store/worker_management.rs"]
+mod worker_management;
 const TICKET_PLAN_RETIREMENT_MIGRATION_NAME: &str =
     "Retire Ticket orchestration plans into historical comments";
 pub(crate) const DOMAIN_FAILURE_OBSERVATIONS_MIGRATION_NAME: &str =
@@ -660,6 +662,11 @@ const MIGRATIONS: &[Migration] = &[
         name: EXTERNAL_WORKDIR_SESSION_MIGRATION_NAME,
         apply: migrate_external_workdir_sessions_v140_to_v141,
     },
+    Migration {
+        version: 142,
+        name: worker_management::MIGRATION_NAME,
+        apply: worker_management::migrate,
+    },
 ];
 
 // Both schema-103 identities shipped. Keep the alternate implementation and accept
@@ -1103,7 +1110,9 @@ pub struct WorkerRemovalCommit {
 
 /// Durable authority describing which Runtime Worker another Runtime Worker may
 /// discover and control. Revoked grants remain as audit evidence but are never
-/// returned by active-grant queries.
+/// returned by active-grant queries. Identity/operation lookups return immutable
+/// issuance endpoints; active queries project an explicitly connected current
+/// management owner without modifying those stored endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerControlGrantRecord {
     pub workspace_id: String,
@@ -10353,29 +10362,11 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         subject: &RuntimeWorkerRef,
     ) -> Result<Option<WorkerControlGrantRecord>> {
         self.with_conn(|conn| {
-            conn.query_row(
-                r#"SELECT workspace_id, grant_id,
-                          controller_runtime_id, controller_worker_id,
-                          subject_runtime_id, subject_worker_id,
-                          relation, origin, permissions_json, operation_id, created_at, revoked_at
-                   FROM worker_control_grants
-                   WHERE workspace_id = ?1
-                     AND controller_runtime_id = ?2 AND controller_worker_id = ?3
-                     AND subject_runtime_id = ?4 AND subject_worker_id = ?5
-                     AND revoked_at IS NULL
-                   ORDER BY created_at DESC
-                   LIMIT 1"#,
-                params![
-                    workspace_id,
-                    controller.runtime_id,
-                    controller.worker_id,
-                    subject.runtime_id,
-                    subject.worker_id,
-                ],
-                read_worker_control_grant_record,
+            Ok(
+                worker_management::active(conn, workspace_id, controller, Some(subject), 1)?
+                    .into_iter()
+                    .next(),
             )
-            .optional()
-            .map_err(Error::from)
         })
     }
 
@@ -10386,29 +10377,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         limit: usize,
     ) -> Result<Vec<WorkerControlGrantRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"SELECT workspace_id, grant_id,
-                          controller_runtime_id, controller_worker_id,
-                          subject_runtime_id, subject_worker_id,
-                          relation, origin, permissions_json, operation_id, created_at, revoked_at
-                   FROM worker_control_grants
-                   WHERE workspace_id = ?1
-                     AND controller_runtime_id = ?2 AND controller_worker_id = ?3
-                     AND revoked_at IS NULL
-                   ORDER BY created_at ASC, grant_id ASC
-                   LIMIT ?4"#,
-            )?;
-            let rows = stmt.query_map(
-                params![
-                    workspace_id,
-                    controller.runtime_id,
-                    controller.worker_id,
-                    limit as i64,
-                ],
-                read_worker_control_grant_record,
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::from)
+            worker_management::active(conn, workspace_id, controller, None, limit)
         })
     }
 
