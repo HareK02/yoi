@@ -81,7 +81,11 @@ pub(crate) struct UnixAdapter {
 }
 
 impl UnixAdapter {
-    pub(crate) fn start(endpoint: UnixEndpoint, handle: worker::WorkerHandle) -> Self {
+    pub(crate) fn start(
+        endpoint: UnixEndpoint,
+        handle: worker::WorkerHandle,
+        protocol_tasks: std::sync::Arc<std::sync::Mutex<JoinSet<()>>>,
+    ) -> Self {
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -98,7 +102,7 @@ impl UnixAdapter {
                                     cred.uid() == unsafe { libc::geteuid() }
                                 });
                                 if allowed {
-                                    let socket = crate::host::connect_protocol(handle.clone());
+                                    let socket = crate::host::connect_protocol(handle.clone(), &protocol_tasks);
                                     connections.spawn(bridge(stream, socket));
                                 }
                             }

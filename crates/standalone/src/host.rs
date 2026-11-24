@@ -56,6 +56,7 @@ pub struct StandaloneHost {
     result_recovery: Option<tokio::task::JoinHandle<Result<(), crate::jobs::JobServiceError>>>,
     subject: Option<crate::subjektiv::SubjectConnection>,
     subject_release: Option<worker::SubjectReleaseReservation>,
+    protocol_tasks: std::sync::Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -120,7 +121,8 @@ pub enum StandaloneShutdownError {
 
 impl StandaloneHost {
     pub async fn start(launch: ResolvedStandaloneLaunch) -> Result<Self, StandaloneStartupError> {
-        Self::start_with_optional_model_client(launch, None).await
+        // Keep the composed Feature/restore future off the caller stack.
+        Box::pin(Self::start_with_optional_model_client(launch, None)).await
     }
 
     pub async fn start_with_model_client<C>(
@@ -130,7 +132,11 @@ impl StandaloneHost {
     where
         C: LlmClient + 'static,
     {
-        Self::start_with_optional_model_client(launch, Some(Box::new(model_client))).await
+        Box::pin(Self::start_with_optional_model_client(
+            launch,
+            Some(Box::new(model_client)),
+        ))
+        .await
     }
 
     async fn start_with_optional_model_client(
@@ -360,7 +366,10 @@ impl StandaloneHost {
         state_dir: PathBuf,
         worker_id: WorkerId,
     ) -> Result<Self, StandaloneStartupError> {
-        Self::restore_with_optional_model_client(state_dir, worker_id, None).await
+        Box::pin(Self::restore_with_optional_model_client(
+            state_dir, worker_id, None,
+        ))
+        .await
     }
 
     pub async fn restore_with_model_client<C>(
@@ -371,8 +380,12 @@ impl StandaloneHost {
     where
         C: LlmClient + 'static,
     {
-        Self::restore_with_optional_model_client(state_dir, worker_id, Some(Box::new(model_client)))
-            .await
+        Box::pin(Self::restore_with_optional_model_client(
+            state_dir,
+            worker_id,
+            Some(Box::new(model_client)),
+        ))
+        .await
     }
 
     async fn restore_with_optional_model_client(
@@ -535,6 +548,7 @@ impl StandaloneHost {
             result_recovery: Some(result_recovery),
             subject,
             subject_release: None,
+            protocol_tasks: Default::default(),
         }
     }
 
@@ -559,7 +573,7 @@ impl StandaloneHost {
     /// Working events, committed session entries, alert snapshots, and the
     /// initial history snapshot are merged behind the client boundary.
     pub fn connect(&self) -> Client<InProcessSocket> {
-        Client::new(connect_protocol(self.handle.clone()))
+        Client::new(connect_protocol(self.handle.clone(), &self.protocol_tasks))
     }
 
     /// Logical Subject disconnection, not Worker shutdown or completion of its represented work.
@@ -608,7 +622,11 @@ impl StandaloneHost {
         self,
         endpoint: crate::unix::UnixEndpoint,
     ) -> Result<(), crate::HeadlessError> {
-        let mut adapter = crate::unix::UnixAdapter::start(endpoint, self.handle.clone());
+        let mut adapter = crate::unix::UnixAdapter::start(
+            endpoint,
+            self.handle.clone(),
+            self.protocol_tasks.clone(),
+        );
         let signal = async {
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -647,6 +665,16 @@ impl StandaloneHost {
         if let Err(error) = confirm_controller_shutdown(shutdown, self.shutdown_timeout).await {
             self.retain_lease();
             return Err(error);
+        }
+        // Closed clients can retain a WorkerHandle and its Feature writer. Join
+        // every Host-owned transport before releasing the execution lease.
+        let mut protocol_tasks = std::mem::take(&mut *self.protocol_tasks.lock().unwrap());
+        if tokio::time::timeout(self.shutdown_timeout, protocol_tasks.shutdown())
+            .await
+            .is_err()
+        {
+            self.retain_lease();
+            return Err(StandaloneShutdownError::DeadlineExceeded);
         }
         if jobs_result.is_err() || recovery_result.is_err() {
             self.retain_lease();
@@ -782,10 +810,15 @@ fn authorize_local_input(method: protocol::Method) -> protocol::Method {
     }
 }
 
-pub(crate) fn connect_protocol(handle: worker::WorkerHandle) -> InProcessSocket {
+pub(crate) fn connect_protocol(
+    handle: worker::WorkerHandle,
+    tasks: &std::sync::Mutex<tokio::task::JoinSet<()>>,
+) -> InProcessSocket {
     let streams = subscribe_worker_protocol_session(&handle);
     let (socket, peer) = InProcessSocket::pair();
-    tokio::spawn(run_protocol_session(handle, streams, peer));
+    let mut tasks = tasks.lock().unwrap();
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(run_protocol_session(handle, streams, peer));
     socket
 }
 

@@ -352,7 +352,9 @@ async fn standalone_restore_preserves_history_tasks_notifications_and_cwd_scope(
         })
         .await?;
     wait_for_run_end(&mut protocol_client).await?;
-    host.shutdown().await?;
+    host.shutdown()
+        .await
+        .map_err(|error| format!("shutdown initial Host: {error}"))?;
 
     let store = StandaloneWorkerStore::open(&state_dir)?;
     let current = store.list(&cwd, StandaloneListScope::CurrentCwd, 100)?;
@@ -379,7 +381,8 @@ async fn standalone_restore_preserves_history_tasks_notifications_and_cwd_scope(
     let second_inspection = second_client.clone();
     let host =
         StandaloneHost::restore_with_model_client(state_dir.clone(), worker_id, second_client)
-            .await?;
+            .await
+            .map_err(|error| format!("restore Host after notification: {error}"))?;
     assert_eq!(
         host.record().worker_name,
         "display-name-is-not-session-identity"
@@ -415,9 +418,13 @@ async fn standalone_restore_preserves_history_tasks_notifications_and_cwd_scope(
     assert!(projected.contains("first answer"), "{projected}");
     assert!(projected.contains("persisted notification"), "{projected}");
     assert!(projected.contains("persisted task"), "{projected}");
-    host.shutdown().await?;
+    host.shutdown()
+        .await
+        .map_err(|error| format!("shutdown restored Host: {error}"))?;
 
-    store.delete(worker_id)?;
+    store
+        .delete(worker_id)
+        .map_err(|error| format!("delete stopped Worker: {error}"))?;
     assert!(cwd.exists(), "deleting session state must not mutate cwd");
     assert!(matches!(
         store.load(worker_id),
