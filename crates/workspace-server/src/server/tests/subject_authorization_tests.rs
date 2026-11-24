@@ -698,15 +698,41 @@ impl Fixture {
         summary.profile = Some("builtin:coder".into());
         summary.singleton_key = None;
         self.runtime.workers.lock().unwrap().push(summary);
-        core_worker_creation::persist_spawn_control(
+        // Retained relations predate the current creation connection. Use their
+        // owner Store, not spawn completion (which requires core provenance).
+        subject_authorization::persist_reply_grant(
             &self.api,
             &self.source,
             &child,
-            &format!("fixture-retained:{operation}"),
             &child.worker_id,
-            false,
         )
         .unwrap();
+        self.api
+            .store
+            .create_worker_control_grant(&WorkerControlGrantRecord {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                grant_id: new_id("wcg"),
+                controller: self.source.clone(),
+                subject: child.clone(),
+                relation: "spawned".into(),
+                origin: "worker_spawn".into(),
+                permissions: [
+                    "send_input",
+                    "notify",
+                    "cancel",
+                    "stop",
+                    "restore",
+                    "remove",
+                    "observe",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                operation_id: format!("fixture-retained:{operation}"),
+                created_at: now_registry_timestamp(),
+                revoked_at: None,
+            })
+            .unwrap();
         assert!(
             self.api
                 .config_store
@@ -992,6 +1018,53 @@ async fn fixture_retained_child_preserves_exact_scope_without_current_api_issuan
     assert!(saved.redelegation.is_empty());
     assert_eq!(saved.source_change_id, policy.change_id);
     assert_eq!(store.subject_permissions(&f.subject).unwrap(), Some(policy));
+
+    // Historical control is usable under its exact ceilings, but is not proof
+    // of a current spawn. Exercise the admission that the old fixture called.
+    let owner = f
+        .api
+        .config_store
+        .management_owner_connection(
+            TEST_WORKSPACE_ID,
+            &format!(
+                "{}{}",
+                subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX,
+                f.subject
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    let forward = f
+        .api
+        .store
+        .get_active_worker_control_grant(TEST_WORKSPACE_ID, &f.source, &child)
+        .unwrap()
+        .unwrap();
+    let registry = subject_authorization::management_permission_registry(&f.api).unwrap();
+    let admission = f.api.config_store.with_conn(|connection| {
+        subject_authorization::authorize_management_connection(
+            &f.api,
+            &f.subject,
+            connection,
+            &worker::feature::contracts::WorkerManagementConnection {
+                allocation_key: owner.allocation_key,
+                owner_key: owner.owner_key,
+                owner_generation: owner.owner_generation,
+                controller: owner.controller,
+                spawn_grant_id: forward.grant_id,
+            },
+            &registry,
+            "worker.create",
+        )
+    });
+    assert!(matches!(
+        admission,
+        Err(Error::WorkspacePermissionDenied(ref reason))
+            if reason == "Management spawn provenance is unavailable"
+    ));
+    eprintln!(
+        "RETAINED_FIXTURE_FACTS current admission denied at missing core spawn provenance; historical exact scope and control remain separate"
+    );
     assert_eq!(f.check(&child, &permission).await.0, StatusCode::OK);
     assert_eq!(
         f.check(&child, &ticket_read_permission(&other[0])).await.0,
