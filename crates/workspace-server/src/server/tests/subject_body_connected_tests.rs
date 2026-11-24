@@ -1601,3 +1601,6 @@ async fn exercise_subject_child_management(replace: bool) {
     f.stop(&other, "management-other-stop").await;
     assert!(stop_management_body(&f, &subject, stale_stop_observation).await >= 1);
 }
+
+#[path = "subject_management_revocation_tests.rs"]
+mod management_revocation;
