@@ -1137,17 +1137,27 @@ impl Runtime {
                 ) {
                     match std::fs::symlink_metadata(&original) {
                         Ok(_) => {
-                            let live =
+                            let live_path = if intent
+                                == session_store::retention::SessionDeletionIntent::ErasePermanently
+                            {
+                                crate::retention::live_additional_erase_path(
+                                    &root,
+                                    &scope.workspace_id,
+                                    worker,
+                                    session,
+                                )
+                                .map_err(|error| ownership_unknown(error.to_string()))?
+                            } else {
                                 crate::worker_backend::live_additional_session_material_binding(
                                     &root,
                                     &scope.workspace_id,
                                     &WorkerRef::new(worker),
                                     session,
                                 )
-                                .map_err(|error| ownership_unknown(error.to_string()))?;
-                            if live.as_ref().map(|binding| binding.source_path(session))
-                                != Some(original.clone())
-                            {
+                                .map_err(|error| ownership_unknown(error.to_string()))?
+                                .map(|binding| binding.source_path(session))
+                            };
+                            if live_path != Some(original.clone()) {
                                 return Err(ownership_unknown(
                                     "External Session original identity changed",
                                 ));
@@ -1782,7 +1792,6 @@ mod external_source_tests {
         let manifest = provider.publish_frozen_archive(&request, &freeze).unwrap();
         assert!(manifest.retained_sessions.is_empty());
         drop(fixture.child);
-        std::fs::remove_dir_all(fixture.owner.worker_root()).unwrap();
         let (_, archive_root) = provider
             .session_archive_identity("external-archive")
             .unwrap();
@@ -1863,6 +1872,28 @@ mod external_source_tests {
             .iter()
             .find(|binding| binding.session_id == Some(fixture.pending))
             .unwrap();
+        // Reproduce an interrupted erase after ownership publication and its
+        // durable tombstone, but before all surviving live payload is removed.
+        let original = crate::retention::live_additional_erase_path(
+            fixture.root.path(),
+            "workspace",
+            fixture.worker,
+            fixture.session,
+        )
+        .unwrap()
+        .unwrap();
+        let interrupted: Result<(), session_store::StoreError> = retention.delete(
+            fixture.session,
+            SessionDeletionIntent::ErasePermanently,
+            || {
+                std::fs::remove_file(original.join("metadata.json"))?;
+                Err(session_store::StoreError::Io(std::io::Error::other(
+                    "injected partial erase",
+                )))
+            },
+        );
+        assert!(interrupted.is_err());
+        assert!(original.join("session").exists());
         fixture
             .runtime
             .delete_session_public_source_scoped(
@@ -1872,6 +1903,8 @@ mod external_source_tests {
                 SessionDeletionIntent::ErasePermanently,
             )
             .unwrap();
+        assert!(!original.exists());
+        assert!(sibling.aggregate(&fixture.owner.worker_root()).exists());
         assert!(!child.aggregate(&archive_root).exists());
         assert!(sibling.aggregate(&archive_root).exists());
         assert!(matches!(retention.ensure_live(fixture.session),
