@@ -348,6 +348,249 @@ async fn spawn_shutdown_reopen_restores_same_session_without_replaying_first_inp
     .expect("spawn/reopen/continuation must finish without polling");
 }
 
+async fn creation_checkpoint_reopens_as_same_operation(checkpoint: CreationCheckpoint) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fixture = PersistenceFixture::new();
+        let (identity, input_id, materialized_session) = {
+            let parent = fixture.open();
+            *parent.tool.creation_fault.lock().unwrap() = Some(checkpoint);
+            let error = parent.spawn("checkpoint-spawn", true).await.unwrap_err();
+            assert!(error.to_string().contains("injected creation checkpoint"));
+            let row = parent.persistence.get("child").unwrap().unwrap();
+            assert_eq!(row.registered, checkpoint == CreationCheckpoint::Registered);
+            assert_eq!(
+                row.creation_started,
+                checkpoint != CreationCheckpoint::Reserved
+            );
+            assert_eq!(
+                fixture.calls(),
+                0,
+                "no initial input admitted at the checkpoint"
+            );
+            let session = if checkpoint == CreationCheckpoint::Reserved {
+                assert!(parent.persistence.child_store(row.id, false).is_err());
+                None
+            } else {
+                let store = parent.persistence.child_store(row.id, false).unwrap();
+                Some(
+                    store
+                        .read_by_name("child")
+                        .unwrap()
+                        .unwrap()
+                        .active
+                        .unwrap()
+                        .session_id,
+                )
+            };
+            parent.shutdown().await;
+            (row.id, row.initial_input_id, session)
+        };
+
+        // Reconstruct twice before replay. Merely observing/restoring a child
+        // must not admit the saved task, even after registration reconciliation.
+        for _ in 0..2 {
+            let parent = fixture.open();
+            parent.tool.restore_children().await.unwrap();
+            parent.tool.restore_children().await.unwrap();
+            let row = parent.persistence.get("child").unwrap().unwrap();
+            assert_eq!((row.id, row.initial_input_id), (identity, input_id.clone()));
+            assert_eq!(fixture.calls(), 0);
+            if let Some(session_id) = materialized_session {
+                let record = parent.registry.get_internal("child").unwrap();
+                assert_eq!(record.session.session_id_string(), session_id.to_string());
+                assert_eq!(record.session.status(), InternalWorkerSessionStatus::Idle);
+            } else {
+                assert!(parent.registry.get_internal("child").is_none());
+            }
+            parent.shutdown().await;
+        }
+        let parent = fixture.open();
+        parent.spawn("checkpoint-spawn", true).await.unwrap();
+        idle(&parent).await;
+        let saved = committed(&parent);
+        assert_eq!(saved.child_id, identity);
+        if let Some(session_id) = materialized_session {
+            assert_eq!(saved.session_id, session_id.to_string());
+        }
+        assert_eq!(
+            (saved.inputs, saved.answers, saved.runs, fixture.calls()),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            parent
+                .persistence
+                .get("child")
+                .unwrap()
+                .unwrap()
+                .initial_input_id,
+            input_id
+        );
+        parent.spawn("checkpoint-spawn", true).await.unwrap();
+        idle(&parent).await;
+        assert_eq!(committed(&parent), saved);
+        assert_eq!(fixture.calls(), 1);
+        assert_eq!(fixture.child_directories(), vec![identity.to_string()]);
+        parent.shutdown().await;
+
+        let parent = fixture.open();
+        parent.spawn("checkpoint-spawn", true).await.unwrap();
+        idle(&parent).await;
+        assert_eq!(committed(&parent), saved);
+        assert_eq!(
+            fixture.calls(),
+            1,
+            "reopen/replay must reuse the admission receipt"
+        );
+        assert_eq!(parent.persistence.rows().unwrap().len(), 1);
+        parent.shutdown().await;
+    })
+    .await
+    .expect("creation checkpoint reconciliation must finish without polling");
+}
+
+#[tokio::test]
+async fn reservation_only_exact_replay_creates_original_child_and_input_once() {
+    creation_checkpoint_reopens_as_same_operation(CreationCheckpoint::Reserved).await;
+}
+
+#[tokio::test]
+async fn materialized_unregistered_exact_replay_adopts_original_session_and_input_once() {
+    creation_checkpoint_reopens_as_same_operation(CreationCheckpoint::Materialized).await;
+}
+
+#[tokio::test]
+async fn registered_before_admission_exact_replay_uses_original_session_and_input_once() {
+    creation_checkpoint_reopens_as_same_operation(CreationCheckpoint::Registered).await;
+}
+
+#[tokio::test]
+async fn unregistered_materialized_child_missing_or_corrupt_is_never_recreated() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for missing in [false, true] {
+            let fixture = PersistenceFixture::new();
+            let row = {
+                let parent = fixture.open();
+                *parent.tool.creation_fault.lock().unwrap() =
+                    Some(CreationCheckpoint::Materialized);
+                assert!(parent.spawn("damaged-checkpoint", false).await.is_err());
+                let row = parent.persistence.get("child").unwrap().unwrap();
+                assert!(row.creation_started && !row.registered);
+                parent.shutdown().await;
+                row
+            };
+            let child_root = fixture
+                .namespace()
+                .join("children")
+                .join(row.id.to_string());
+            if missing {
+                std::fs::remove_dir_all(&child_root).unwrap();
+            } else {
+                std::fs::write(child_root.join("session/session.json"), b"corrupt Session")
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                let parent = fixture.open();
+                parent.tool.restore_children().await.unwrap();
+                assert!(parent.spawn("damaged-checkpoint", false).await.is_err());
+                assert!(parent.registry.get_internal("child").is_none());
+                let retained = parent.persistence.get("child").unwrap().unwrap();
+                assert_eq!(retained.id, row.id);
+                assert_eq!(retained.initial_input_id, row.initial_input_id);
+                assert!(retained.last_error.is_some() && !retained.registered);
+                assert_eq!(parent.persistence.rows().unwrap().len(), 1);
+                assert_eq!(fixture.calls(), 0);
+                if missing {
+                    assert!(!child_root.exists());
+                } else {
+                    assert_eq!(
+                        std::fs::read(child_root.join("session/session.json")).unwrap(),
+                        b"corrupt Session"
+                    );
+                }
+                parent.shutdown().await;
+            }
+        }
+    })
+    .await
+    .expect("damaged checkpoint must remain diagnostic without replacement");
+}
+
+#[tokio::test]
+async fn unregistered_checkpoint_revalidates_attachment_and_command_before_admission() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for changed_attachment in [false, true] {
+            let fixture = PersistenceFixture::new();
+            let (identity, session) = {
+                let parent = fixture.open();
+                *parent.tool.creation_fault.lock().unwrap() =
+                    Some(CreationCheckpoint::Materialized);
+                assert!(parent.spawn("reauthorized-checkpoint", true).await.is_err());
+                let row = parent.persistence.get("child").unwrap().unwrap();
+                let store = parent.persistence.child_store(row.id, false).unwrap();
+                let session = store
+                    .read_by_name("child")
+                    .unwrap()
+                    .unwrap()
+                    .active
+                    .unwrap()
+                    .session_id;
+                drop(store);
+                parent.shutdown().await;
+                (row.id, session)
+            };
+            let alias = workdir::WorkdirAttachmentAlias::new("checkout").unwrap();
+            fixture.sessions.detach(&alias).await.unwrap();
+            fixture.attach(
+                if changed_attachment {
+                    "replacement-checkout"
+                } else {
+                    "original-checkout"
+                },
+                if changed_attachment {
+                    WorkdirSessionCapabilities::ALL
+                } else {
+                    WorkdirSessionCapabilities::READ_WRITE
+                },
+            );
+            let parent = fixture.open();
+            parent.tool.restore_children().await.unwrap();
+            let row = parent.persistence.get("child").unwrap().unwrap();
+            assert!(!row.registered && row.creation_started);
+            assert!(row.last_error.is_some());
+            assert!(parent.spawn("reauthorized-checkpoint", true).await.is_err());
+            assert!(parent.registry.get_internal("child").is_none());
+            assert_eq!(fixture.calls(), 0);
+
+            // A failed restore is not a stopped actor occupying the active name.
+            // Rechecking current authority can recover in this same generation.
+            fixture.sessions.detach(&alias).await.unwrap();
+            fixture.attach("original-checkout", WorkdirSessionCapabilities::ALL);
+            parent.spawn("reauthorized-checkpoint", true).await.unwrap();
+            idle(&parent).await;
+            let saved = committed(&parent);
+            assert_eq!(saved.child_id, identity);
+            assert_eq!(saved.session_id, session.to_string());
+            assert_eq!(
+                (saved.inputs, saved.answers, saved.runs, fixture.calls()),
+                (1, 1, 1, 1)
+            );
+            assert!(
+                parent
+                    .persistence
+                    .get("child")
+                    .unwrap()
+                    .unwrap()
+                    .last_error
+                    .is_none()
+            );
+            assert_eq!(fixture.child_directories(), vec![identity.to_string()]);
+            parent.shutdown().await;
+        }
+    })
+    .await
+    .expect("checkpoint recovery must revalidate present authority");
+}
+
 type ObservationTools = std::collections::BTreeMap<String, Arc<dyn agen::tool::Tool>>;
 
 fn observation_tools(parent: &ParentGeneration) -> ObservationTools {

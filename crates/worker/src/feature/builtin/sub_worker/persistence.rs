@@ -36,6 +36,11 @@ pub(crate) struct ChildRecord {
     pub(crate) operation_id: String,
     pub(crate) config: Value,
     pub(crate) registered: bool,
+    /// Allocation may have published child data. Missing/corrupt data after this
+    /// fence is never an unused reservation. Older rows lack that evidence, so
+    /// conservatively treat them as already allocated, not safe to recreate.
+    #[serde(default = "creation_may_have_started")]
+    pub(crate) creation_started: bool,
     pub(crate) stop_requested: bool,
     #[serde(deserialize_with = "required_option")]
     pub(crate) last_error: Option<String>,
@@ -117,6 +122,10 @@ impl SubWorkerPersistence {
             name: name.to_owned(),
             config: spawn_config,
         })
+    }
+
+    pub(crate) fn mark_creation_started(&self, id: Uuid) -> io::Result<()> {
+        self.mutate(Mutation::MarkCreationStarted(id)).map(|_| ())
     }
 
     pub(crate) fn mark_registered(&self, id: Uuid) -> io::Result<()> {
@@ -209,6 +218,7 @@ enum Mutation {
         name: String,
         config: Value,
     },
+    MarkCreationStarted(Uuid),
     MarkRegistered(Uuid),
     RequestStop(Uuid),
     RecordError {
@@ -441,6 +451,7 @@ impl Registry {
                 operation_id: operation_id.clone(),
                 config: config.clone(),
                 registered: false,
+                creation_started: false,
                 stop_requested: false,
                 last_error: None,
                 initial_input_id: Uuid::now_v7().to_string(),
@@ -450,7 +461,8 @@ impl Registry {
             return Ok((row, true));
         }
         let id = match mutation {
-            Mutation::MarkRegistered(id)
+            Mutation::MarkCreationStarted(id)
+            | Mutation::MarkRegistered(id)
             | Mutation::RequestStop(id)
             | Mutation::RecordError { id, .. }
             | Mutation::MarkNotified { id, .. } => *id,
@@ -466,14 +478,17 @@ impl Registry {
             .expect("direct child exists");
         let before = row.clone();
         match mutation {
-            Mutation::MarkRegistered(_) => {
+            Mutation::MarkCreationStarted(_) | Mutation::MarkRegistered(_) => {
                 if row.stop_requested {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "cannot register a stopped SubWorker identity",
                     ));
                 }
-                row.registered = true;
+                row.creation_started = true;
+                if matches!(mutation, Mutation::MarkRegistered(_)) {
+                    row.registered = true;
+                }
             }
             Mutation::RequestStop(_) => row.stop_requested = true,
             Mutation::RecordError { error, .. } => row.last_error = error.clone(),
@@ -563,6 +578,10 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer)
+}
+
+fn creation_may_have_started() -> bool {
+    true
 }
 
 fn decode(bytes: &[u8]) -> io::Result<Registry> {
@@ -973,6 +992,24 @@ mod tests {
         );
         assert_eq!(state.pending.as_ref().unwrap().bytes, pending);
         assert_eq!(disk.bytes(), b"broken");
+    }
+
+    #[test]
+    fn legacy_rows_without_allocation_evidence_cannot_be_treated_as_unused_reservations() {
+        let disk = DiskStorage::new();
+        let mut state = RegistryState::open(&disk).unwrap();
+        let row = reserve(&mut state, &disk, None, "old-operation", "child");
+        assert!(!row.creation_started);
+        let mut old: Value = serde_json::from_slice(&disk.bytes()).unwrap();
+        old["rows"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("creation_started");
+        let decoded = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut expected = row;
+        expected.creation_started = true;
+        assert_eq!(decoded.rows, vec![expected]);
+        assert!(decode(&encode(&decoded).unwrap()).unwrap().rows[0].creation_started);
     }
 
     #[test]

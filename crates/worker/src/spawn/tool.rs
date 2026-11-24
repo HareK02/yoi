@@ -391,6 +391,14 @@ fn lifecycle_notification_message(
     )
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreationCheckpoint {
+    Reserved,
+    Materialized,
+    Registered,
+}
+
 /// Runtime dependencies the `SubWorkerSpawn` tool needs in order to launch a
 /// child SubWorker and record the handoff locally. Constructed by the Worker
 /// controller once per Worker lifetime.
@@ -422,11 +430,25 @@ pub(crate) struct SubWorkerSpawnTool {
     internal_client_override: Option<Box<dyn agen::llm_client::LlmClient>>,
     restore_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
+    creation_fault: std::sync::Mutex<Option<CreationCheckpoint>>,
+    #[cfg(test)]
     installed_child_workspace_client:
         std::sync::Mutex<Option<Arc<dyn crate::worker::WorkspaceClient>>>,
 }
 
 impl SubWorkerSpawnTool {
+    #[cfg(test)]
+    fn fail_creation_at(&self, checkpoint: CreationCheckpoint) -> Result<(), ToolError> {
+        let mut fault = self.creation_fault.lock().unwrap();
+        if *fault == Some(checkpoint) {
+            *fault = None;
+            return Err(ToolError::ExecutionFailed(format!(
+                "injected creation checkpoint {checkpoint:?}"
+            )));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn with_internal_client(mut self, client: Box<dyn agen::llm_client::LlmClient>) -> Self {
         self.internal_client_override = Some(client);
@@ -461,6 +483,8 @@ impl SubWorkerSpawnTool {
             available_profiles,
             internal_client_override,
             restore_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            creation_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             installed_child_workspace_client: std::sync::Mutex::new(None),
         }
@@ -847,13 +871,18 @@ impl SubWorkerSpawnTool {
                         ToolError::ExecutionFailed(format!("save child restore diagnostic: {save}"))
                     })?;
                 // Retained history remains observable without an execution or filesystem grant.
-                if let Ok(record) = self.retained_child(&persistence, &row, Some(error.to_string()))
-                {
-                    if let Ok(reservation) = self.registry.reserve_internal_name(row.name.clone()) {
-                        reservation
-                            .commit(record)
-                            .await
-                            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                if row.registered {
+                    if let Ok(record) =
+                        self.retained_child(&persistence, &row, Some(error.to_string()))
+                    {
+                        if let Ok(reservation) =
+                            self.registry.reserve_internal_name(row.name.clone())
+                        {
+                            reservation
+                                .commit(record)
+                                .await
+                                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                        }
                     }
                 }
             }
@@ -870,11 +899,10 @@ impl SubWorkerSpawnTool {
             // Name reuse belongs to a later identity; never register old stopped rows over it.
             return Ok(());
         }
-        if !row.registered {
-            return Err(ToolError::ExecutionFailed(format!(
-                "SubWorker {} creation was not confirmed; retained child {} requires reconciliation",
-                row.name, row.id
-            )));
+        if !row.registered && !row.creation_started {
+            // An unused reservation has no canonical manifest/Session to restore.
+            // Only exact spawn replay can resolve its original profile and create it.
+            return Ok(());
         }
         let saved: SavedSpawnConfig =
             serde_json::from_value(row.config.clone()).map_err(|error| {
@@ -932,6 +960,11 @@ impl SubWorkerSpawnTool {
                 return Err(error);
             }
         };
+        if let Err(error) = persistence.mark_registered(row.id) {
+            let _ = record.session.stop().await;
+            let _ = lease.close().await;
+            return Err(ToolError::ExecutionFailed(error.to_string()));
+        }
         reservation
             .commit(record)
             .await
@@ -1071,9 +1104,7 @@ impl Tool for SubWorkerSpawnTool {
                     row.name, row.id
                 )));
             }
-            if row.registered {
-                self.restore_children().await?;
-            }
+            self.restore_children().await?;
             if let Some(existing) = self.registry.get_internal(&input.name) {
                 if existing.durable_id != Some(row.id) {
                     return Err(ToolError::ExecutionFailed(
@@ -1093,7 +1124,7 @@ impl Tool for SubWorkerSpawnTool {
                     input.name, row.id
                 )));
             }
-            if row.registered {
+            if row.registered || row.creation_started {
                 return Err(ToolError::ExecutionFailed(format!(
                     "saved child {} is unavailable; inspect restore diagnostic rather than respawn it",
                     row.id
@@ -1103,6 +1134,8 @@ impl Tool for SubWorkerSpawnTool {
         } else {
             None
         };
+        #[cfg(test)]
+        self.fail_creation_at(CreationCheckpoint::Reserved)?;
         let name_reservation = self
             .registry
             .reserve_internal_name(input.name.clone())
@@ -1218,11 +1251,15 @@ impl Tool for SubWorkerSpawnTool {
                 Some(child_workspace_context.client_handle());
         }
         let record = if let (Some(persistence), Some(row)) = (&persistence, &durable) {
-            let store = persistence
-                .child_store(row.id, !row.registered)
-                .map_err(|error| {
-                    ToolError::ExecutionFailed(format!("open reserved child: {error}"))
-                })?;
+            let store = persistence.child_store(row.id, true).map_err(|error| {
+                ToolError::ExecutionFailed(format!("open reserved child: {error}"))
+            })?;
+            // Fence publication before the Worker can write metadata or a Session.
+            // Allocation alone only makes an empty store. Once this is saved,
+            // exact replay must validate its canonical data, never recreate it.
+            persistence
+                .mark_creation_started(row.id)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
             self.build_child_record(
                 input.name.clone(),
                 child_manifest,
@@ -1246,6 +1283,16 @@ impl Tool for SubWorkerSpawnTool {
             .await?
         };
         let session = record.session.clone();
+        #[cfg(test)]
+        if let Err(error) = self.fail_creation_at(CreationCheckpoint::Materialized) {
+            session.stop().await.map_err(|stop| {
+                ToolError::ExecutionFailed(format!("{error}; stop checkpoint child: {stop}"))
+            })?;
+            workdir_scope.close().await.map_err(|close| {
+                ToolError::ExecutionFailed(format!("{error}; close checkpoint scope: {close}"))
+            })?;
+            return Err(error);
+        }
 
         if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability {
             let workspace_id = self.workspace_context.workspace_id().ok_or_else(|| {
@@ -1320,6 +1367,8 @@ impl Tool for SubWorkerSpawnTool {
                 "register Internal Worker session: {error}"
             )));
         }
+        #[cfg(test)]
+        self.fail_creation_at(CreationCheckpoint::Registered)?;
         let task = reviewer_initial_task(input.task, input.review.as_ref());
         let input_id = durable
             .map(|row| row.initial_input_id)
