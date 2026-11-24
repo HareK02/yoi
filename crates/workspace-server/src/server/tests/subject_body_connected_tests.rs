@@ -66,37 +66,49 @@ impl ConnectedBody {
     async fn with_model<M: agen::llm_client::LlmClient + Clone + 'static>(
         model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
     ) -> Self {
+        Self::with_model_and_runtime_layer(model, |r| r).await
+    }
+
+    async fn with_model_and_runtime_layer<M: agen::llm_client::LlmClient + Clone + 'static>(
+        model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
+        runtime_layer: impl FnOnce(Router) -> Router,
+    ) -> Self {
         // Fail before starting either server or touching restore allocation paths.
         crate::restore_test_environment::require_restore_test_environment();
         let (tx, inputs) = tokio::sync::mpsc::channel(8);
         let lose_stop_ack = Arc::new(AtomicBool::new(false));
         let fault = lose_stop_ack.clone();
-        let connected = ConnectedWorkerHarness::start_with_layer(model(tx), move |router| {
-            router.layer(axum::middleware::from_fn(
-                move |request: axum::extract::Request, next: axum::middleware::Next| {
-                    let fault = fault.clone();
-                    async move {
-                        let discard = request.uri().path().ends_with("/body/stop")
-                            && fault.swap(false, Ordering::SeqCst);
-                        let result = next.run(request).await;
-                        if discard {
-                            assert!(
-                                result.status().is_success(),
-                                "stop must execute before ACK loss"
-                            );
-                            return Response::builder()
-                                .status(StatusCode::BAD_GATEWAY)
-                                .header(CONTENT_TYPE, "application/json")
-                                .body(Body::from(
-                                    json!({"message":"injected lost stop response"}).to_string(),
-                                ))
-                                .unwrap();
+        let connected = ConnectedWorkerHarness::start_with_runtime_layer(
+            model(tx),
+            move |router| {
+                router.layer(axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let fault = fault.clone();
+                        async move {
+                            let discard = request.uri().path().ends_with("/body/stop")
+                                && fault.swap(false, Ordering::SeqCst);
+                            let result = next.run(request).await;
+                            if discard {
+                                assert!(
+                                    result.status().is_success(),
+                                    "stop must execute before ACK loss"
+                                );
+                                return Response::builder()
+                                    .status(StatusCode::BAD_GATEWAY)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Body::from(
+                                        json!({"message":"injected lost stop response"})
+                                            .to_string(),
+                                    ))
+                                    .unwrap();
+                            }
+                            result
                         }
-                        result
-                    }
-                },
-            ))
-        })
+                    },
+                ))
+            },
+            runtime_layer,
+        )
         .await;
         connected
             .runtime
@@ -1604,3 +1616,6 @@ async fn exercise_subject_child_management(replace: bool) {
 
 #[path = "subject_management_revocation_tests.rs"]
 mod management_revocation;
+
+#[path = "subject_lifecycle_notification_tests.rs"]
+mod lifecycle_notification;

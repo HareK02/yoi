@@ -4212,6 +4212,24 @@ impl ConnectedWorkerHarness {
         app_layer: impl FnOnce(Router) -> Router,
         prepare: impl FnOnce(&ServerConfig),
     ) -> Self {
+        Self::start_prepared_layers(model, plugin_https_transport, app_layer, prepare, |r| r).await
+    }
+
+    async fn start_with_runtime_layer<M: agen::llm_client::LlmClient + Clone + 'static>(
+        model: M,
+        app_layer: impl FnOnce(Router) -> Router,
+        runtime_layer: impl FnOnce(Router) -> Router,
+    ) -> Self {
+        Self::start_prepared_layers(model, None, app_layer, |_| {}, runtime_layer).await
+    }
+
+    async fn start_prepared_layers<M: agen::llm_client::LlmClient + Clone + 'static>(
+        model: M,
+        plugin_https_transport: Option<Arc<crate::plugin_https::HttpsTransport>>,
+        app_layer: impl FnOnce(Router) -> Router,
+        prepare: impl FnOnce(&ServerConfig),
+        runtime_layer: impl FnOnce(Router) -> Router,
+    ) -> Self {
         const RUNTIME: &str = CONNECTED_RUNTIME;
         let dir = tempfile::tempdir().unwrap();
         init_clean_git_workspace(dir.path());
@@ -4359,7 +4377,7 @@ impl ConnectedWorkerHarness {
         let captured_startup_failures = runtime_startup_failures.clone();
         let runtime_server = ConnectedRuntimeServer::start(
             runtime_listener,
-            worker_runtime::http_server::runtime_http_router_with_workspace_auth(
+            runtime_layer(worker_runtime::http_server::runtime_http_router_with_workspace_auth(
                 runtime.clone(),
                 None,
                 worker_runtime::http_server::WorkspaceRuntimeHttpAuth {
@@ -4452,7 +4470,7 @@ impl ConnectedWorkerHarness {
                         Response::from_parts(parts, Body::from(bytes))
                     }
                 },
-            )),
+            ))),
         );
         api.runtime.register_or_replace(
             RemoteWorkerRuntime::new(
