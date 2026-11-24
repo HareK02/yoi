@@ -434,6 +434,115 @@ async fn management_continuity_keeps_lifecycle_source_identity_after_succession(
     );
 }
 
+fn assert_endpoint_integrity(conn: &Connection, grant: &WorkerControlGrantRecord) {
+    for column in ["workspace_id", "runtime_id", "worker_id"] {
+        let error = conn
+            .execute(
+                &format!("UPDATE worker_registry SET {column}='missing' WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3"),
+                params![grant.workspace_id, grant.controller.runtime_id, grant.controller.worker_id],
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Referenced Worker identity cannot change"),
+            "{column}: {error}"
+        );
+    }
+    for column in [
+        "controller_runtime_id",
+        "controller_worker_id",
+        "subject_runtime_id",
+        "subject_worker_id",
+    ] {
+        let error = conn
+            .execute(
+                &format!("UPDATE worker_control_grants SET {column}='missing' WHERE workspace_id=?1 AND grant_id=?2"),
+                params![grant.workspace_id, grant.grant_id],
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Worker control endpoints must exist"),
+            "{column}: {error}"
+        );
+    }
+    assert_eq!(conn.execute(
+        "UPDATE worker_registry SET display_name='Renamed',runtime_id=runtime_id,worker_id=worker_id WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3",
+        params![grant.workspace_id, grant.controller.runtime_id, grant.controller.worker_id],
+    ).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn management_continuity_preserves_ordinary_endpoint_constraints_and_deletion() {
+    let f = Fixture::new().await;
+    let mut missing = f.original.clone();
+    missing.grant_id = "missing-endpoint".into();
+    missing.operation_id = "missing-endpoint".into();
+    missing.subject.worker_id = "missing".into();
+    assert!(f.store.create_worker_control_grant(&missing).is_err());
+    f.store
+        .with_conn(|conn| {
+            assert_endpoint_integrity(conn, &f.original);
+            Ok(())
+        })
+        .unwrap();
+    f.store
+        .delete_worker_registry("workspace", &f.parent)
+        .unwrap();
+    for id in ["spawn", "reply"] {
+        assert!(
+            f.store
+                .get_worker_control_grant("workspace", id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn management_continuity_preserves_connected_endpoint_constraints_and_rejects_schema_drift() {
+    let f = Fixture::new().await;
+    f.service("owner-account")
+        .connect_spawned(&f.request)
+        .unwrap();
+    f.store
+        .with_conn(|conn| {
+            assert_endpoint_integrity(conn, &f.original);
+            Ok(())
+        })
+        .unwrap();
+    f.store
+        .revoke_worker_control_grant("workspace", "spawn", "revoked")
+        .unwrap();
+    f.store
+        .with_conn(|conn| {
+            assert_endpoint_integrity(conn, &f.original);
+            conn.execute_batch("DROP TRIGGER worker_control_grant_registry_identity_changed;")?;
+            Ok(())
+        })
+        .unwrap();
+    let error = SqliteWorkspaceStore::open_for_test(&f.path)
+        .err()
+        .expect("missing constraint must reject open");
+    assert!(
+        error
+            .to_string()
+            .contains("Worker management receipt/shape mismatch"),
+        "{error}"
+    );
+    assert_eq!(
+        f.store
+            .get_worker_control_grant("workspace", "spawn")
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .as_deref(),
+        Some("revoked")
+    );
+}
+
 #[test]
 fn management_continuity_migration_preserves_issuance_and_rolls_back_as_one_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -473,6 +582,7 @@ fn management_continuity_migration_preserves_issuance_and_rolls_back_as_one_chan
     assert_eq!(saved.operation_id, "original-operation");
     assert_eq!(saved.revoked_at.as_deref(), Some("revoked-time"));
     upgraded.with_conn(|conn| {
+        assert_endpoint_integrity(conn, &saved);
         assert_eq!(conn.query_row("SELECT last_offered FROM worker_lifecycle_scan_offers WHERE grant_id='preserved'",[],|r|r.get::<_,i64>(0))?,7);
         assert_eq!(conn.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0))?,0);
         assert!(conn.execute("UPDATE worker_control_grants SET continuation_key='unbound' WHERE grant_id='preserved'",[]).is_err());

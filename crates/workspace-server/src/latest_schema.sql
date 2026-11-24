@@ -1731,6 +1731,23 @@ AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_
     OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
     AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
 BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
+CREATE TRIGGER worker_control_grant_endpoint_changed
+BEFORE UPDATE OF workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id ON worker_control_grants
+WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.controller_runtime_id<>OLD.controller_runtime_id
+    OR NEW.controller_worker_id<>OLD.controller_worker_id OR NEW.subject_runtime_id<>OLD.subject_runtime_id
+    OR NEW.subject_worker_id<>OLD.subject_worker_id)
+AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
+    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
+BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
+CREATE TRIGGER worker_control_grant_registry_identity_changed
+BEFORE UPDATE OF workspace_id,runtime_id,worker_id ON worker_registry
+WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.runtime_id<>OLD.runtime_id OR NEW.worker_id<>OLD.worker_id)
+AND EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
+    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id)
+        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id)))
+BEGIN SELECT RAISE(ABORT,'Referenced Worker identity cannot change'); END;
 CREATE TRIGGER worker_control_grant_endpoint_removed AFTER DELETE ON worker_registry
 BEGIN
     DELETE FROM worker_control_grants WHERE workspace_id=OLD.workspace_id

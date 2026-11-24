@@ -89,6 +89,7 @@ pub(super) fn verify_history(conn: &Connection, current: i64) -> Result<()> {
     verify_worker_lifecycle_shape(conn, current)?;
     verify_job_recording_shape(conn, current)?;
     verify_external_session_shape(conn, current)?;
+    verify_worker_management_shape(conn, current)?;
     let tail = failure_tail(conn, current, &rows)?;
     verify_failure_shape(conn, current, tail)?;
     let journal = tail == FailureTail::Journal || current >= 127;
@@ -437,6 +438,7 @@ impl FailureTail {
         tail.push((139, super::backend_job_result_application::MIGRATION_NAME));
         tail.push((140, super::backend_job_recording_input::MIGRATION_NAME));
         tail.push((141, super::EXTERNAL_WORKDIR_SESSION_MIGRATION_NAME));
+        tail.push((142, super::worker_management::MIGRATION_NAME));
         tail
     }
     fn startup(self, current: i64) -> bool {
@@ -645,6 +647,59 @@ fn verify_failure_shape(conn: &Connection, current: i64, tail: FailureTail) -> R
         .collect();
     if actual != expected {
         return Err(invalid("Service outcome receipt/shape mismatch"));
+    }
+    Ok(())
+}
+
+fn verify_worker_management_shape(conn: &Connection, current: i64) -> Result<()> {
+    let select = |shape: Shape| -> Shape {
+        shape
+            .into_iter()
+            .filter(|(name, object)| {
+                object.1 == "worker_control_grants"
+                    || name == "worker_control_grant_endpoint_removed"
+                    || name == "worker_control_grant_registry_identity_changed"
+            })
+            .collect()
+    };
+    if current < 142 {
+        for column in [
+            "continuation_key",
+            "continuation_side",
+            "continuation_connection_json",
+        ] {
+            if super::column_exists(conn, "worker_control_grants", column)? {
+                return Err(invalid("Worker management metadata before its receipt"));
+            }
+        }
+        if snapshot(conn)?.keys().any(|name| {
+            matches!(
+                name.as_str(),
+                "worker_control_grant_endpoint_removed"
+                    | "worker_control_grant_registry_identity_changed"
+                    | "worker_control_grant_endpoint_changed"
+                    | "worker_control_grant_live_endpoints"
+            )
+        }) {
+            return Err(invalid("Worker management triggers before their receipt"));
+        }
+        return Ok(());
+    }
+    static EXPECTED: OnceLock<std::result::Result<Shape, String>> = OnceLock::new();
+    let expected = EXPECTED
+        .get_or_init(|| {
+            (|| {
+                let reference = reference_base()?;
+                reference.execute_batch("DROP TABLE worker_control_grants;")?;
+                reference.execute_batch(super::worker_management::TABLE)?;
+                Ok::<_, Error>(select(snapshot(&reference)?))
+            })()
+            .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(invalid)?;
+    if select(snapshot(conn)?) != *expected {
+        return Err(invalid("Worker management receipt/shape mismatch"));
     }
     Ok(())
 }
@@ -1597,7 +1652,7 @@ mod failure_format_tests {
 
     // The registered tail is not a contiguous integer range: it excludes 132.
     const CURRENT_TAIL: &[i64] = &[
-        124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 135, 136, 137, 138, 139, 140, 141,
+        124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
     ];
 
     #[test]
