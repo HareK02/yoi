@@ -34,6 +34,7 @@ mod chat;
 mod core_worker_creation;
 mod external_grant_failure;
 mod external_operation_audit;
+mod feature_initialization;
 mod grant_cleanup;
 mod launch_policy_registry;
 mod mr_publication;
@@ -41,6 +42,7 @@ mod service_authority;
 mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
+pub(crate) mod subjektiv_worker_initialization;
 mod worker_lifecycle_notifications;
 mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
@@ -6455,8 +6457,10 @@ impl WorkspaceApi {
         if let Some(singleton_key) = request.singleton_key.as_deref() {
             crate::store::validate_worker_singleton_key(singleton_key)?;
         }
+        let initialization_registry = feature_initialization::backend_initialization_registry();
+        let connection_authority = initialization_registry.validate_resolved(self, &request)?;
         if request.resolved_core_execution_grant.is_none()
-            && !request.resolved_subjektiv_attached
+            && connection_authority != feature_initialization::CreationAuthority::FeatureOwned
             && !matches!(&request.intent, WorkerSpawnIntent::BackendJob { .. })
         {
             return Err(Error::WorkspacePermissionDenied(
@@ -6525,23 +6529,20 @@ impl WorkspaceApi {
         let allocation_key = request
             .resolved_control_operation
             .as_ref()
-            .map(|operation| operation.operation_id.clone())
+            .map(|operation| {
+                if connection_authority == feature_initialization::CreationAuthority::FeatureOwned {
+                    format!("manual:{}", operation.operation_id)
+                } else {
+                    operation.operation_id.clone()
+                }
+            })
             .unwrap_or_else(|| format!("manual:{}", WorkerId::now_v7()));
-        let body_subject = singleton_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix(SUBJEKTIV_SINGLETON_PREFIX));
-        if let Some(subject) = body_subject
-            && let Err(error) = subjektiv_journal::recover_failed_subject_create(self, subject)
-        {
-            let diagnostics = cleanup_spawn_created_workdirs(self, &spawned_workdir_ids);
-            return Err(ApiError::with_diagnostics(error, diagnostics));
-        }
-        let subject = body_subject.or_else(|| {
-            request
-                .resolved_execution_grant
-                .as_ref()
-                .map(|grant| grant.subject_id.as_str())
-        });
+        // Delegated execution admission remains owned by the grant authority.
+        // Feature-owned singleton/domain admission is supplied by its adapter.
+        let subject = request
+            .resolved_execution_grant
+            .as_ref()
+            .map(|grant| grant.subject_id.as_str());
         let subject_gate = subject
             .map(|s| subjektiv_journal::lifecycle_lock(self, s))
             .transpose()?;
@@ -6555,52 +6556,82 @@ impl WorkspaceApi {
         if let Some(subject) = subject {
             subjektiv_deletion::require_available(self, subject)?;
         }
-        if let Some(subject) = body_subject {
-            subjektiv_journal::check_start_allowed(self, subject)?;
-        }
-        let reservation_result =
-            if let Some(grant) = request.resolved_core_execution_grant.as_ref() {
-                let operation = request.resolved_control_operation.as_ref().ok_or_else(|| {
-                    Error::Config("core Worker launch operation is missing".into())
-                })?;
-                let bundle = request
-                    .resolved_config_bundle
-                    .as_ref()
-                    .ok_or_else(|| Error::Config("core Worker Profile bundle is missing".into()))?;
-                self.config_store.reserve_worker_create_with_core(
-                    &self.config.workspace_id,
-                    runtime_id,
-                    &allocation_key,
-                    &operation.input_fingerprint,
-                    &operation.input_fingerprint,
-                    singleton_key.as_deref(),
-                    &current_memory_settings,
-                    grant,
-                    bundle,
-                )
-            } else {
-                self.config_store.reserve_worker_create(
-                    &self.config.workspace_id,
-                    runtime_id,
-                    &allocation_key,
-                    &request_fingerprint,
-                    singleton_key.as_deref(),
-                    &current_memory_settings,
-                )
-            };
-        let reservation = match reservation_result {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let error = match error {
-                    Error::RepositoryConflict(message) => Error::RepositoryConflict(message),
+        let reservation_result = initialization_registry.reserve(
+            self,
+            &request.resolved_feature_initialization,
+            &mut || {
+                let result = if let Some(grant) = request.resolved_core_execution_grant.as_ref() {
+                    let operation =
+                        request.resolved_control_operation.as_ref().ok_or_else(|| {
+                            Error::Config("core Worker launch operation is missing".into())
+                        })?;
+                    let bundle = request.resolved_config_bundle.as_ref().ok_or_else(|| {
+                        Error::Config("core Worker Profile bundle is missing".into())
+                    })?;
+                    self.config_store
+                        .reserve_worker_create_with_core_initialization(
+                            &self.config.workspace_id,
+                            runtime_id,
+                            &allocation_key,
+                            &operation.input_fingerprint,
+                            &operation.input_fingerprint,
+                            singleton_key.as_deref(),
+                            &current_memory_settings,
+                            grant,
+                            bundle,
+                            &request.resolved_feature_initialization,
+                        )
+                } else if connection_authority
+                    == feature_initialization::CreationAuthority::FeatureOwned
+                    && let Some(operation) = request.resolved_control_operation.as_ref()
+                {
+                    let bundle = request.resolved_config_bundle.as_ref().ok_or_else(|| {
+                        Error::Config("Feature-owned Worker Profile bundle is missing".into())
+                    })?;
+                    let profile = match &request.profile {
+                        ProfileSelector::Builtin(name) | ProfileSelector::Named(name) => name,
+                    };
+                    self.config_store.reserve_feature_worker_launch(
+                        &self.config.workspace_id,
+                        runtime_id,
+                        &operation.operation_id,
+                        &operation.input_fingerprint,
+                        &request_fingerprint,
+                        singleton_key.as_deref(),
+                        &current_memory_settings,
+                        profile,
+                        bundle,
+                        &request.resolved_feature_initialization,
+                    )
+                } else {
+                    self.config_store.reserve_worker_create_with_initialization(
+                        &self.config.workspace_id,
+                        runtime_id,
+                        &allocation_key,
+                        &request_fingerprint,
+                        singleton_key.as_deref(),
+                        &current_memory_settings,
+                        &request.resolved_feature_initialization,
+                    )
+                };
+                result.map_err(|error| match error {
+                    Error::RepositoryConflict(message) => Error::RepositoryConflict(message).into(),
                     error => Error::RuntimeOperationFailed {
                         runtime_id: runtime_id.to_string(),
-                        code: "workspace_worker_allocation_conflict".to_string(),
+                        code: "workspace_worker_allocation_conflict".into(),
                         message: error.to_string(),
-                    },
-                };
-                let diagnostics = cleanup_spawn_created_workdirs(self, &spawned_workdir_ids);
-                return Err(ApiError::with_diagnostics(error, diagnostics));
+                    }
+                    .into(),
+                })
+            },
+        );
+        let reservation = match reservation_result {
+            Ok(reservation) => reservation,
+            Err(mut error) => {
+                error
+                    .diagnostics
+                    .extend(cleanup_spawn_created_workdirs(self, &spawned_workdir_ids));
+                return Err(error);
             }
         };
         let worker_id = reservation.worker_id;
@@ -6617,6 +6648,15 @@ impl WorkspaceApi {
         // above. Do not reserve its already-linked attachments again, redispatch
         // initial input, or compensate an existing Worker on a replay failure.
         let reserved_worker = RuntimeWorkerRef::new(runtime_id, worker_id.to_string());
+        *reserved_identity = Some(reserved_worker.clone());
+        initialization_registry.reserved(&feature_initialization::ReservedConnection {
+            api: self,
+            worker: &reserved_worker,
+            allocation_key: &allocation_key,
+            operation: request.resolved_control_operation.as_ref(),
+            reservation: &reservation,
+        })?;
+        request.resolved_feature_initialization = reservation.feature_initialization.clone();
         if request.resolved_control_operation.is_some()
             && !self
                 .store
@@ -8195,6 +8235,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         ))
         .merge(server_api::server_api_axum::chat_messages(service.clone()))
         .merge(server_api::server_api_axum::chat_receive(service.clone()))
+        .merge(server_api::server_api_axum::subjektiv_worker_connection(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::chat_worker_operation(
             service.clone(),
         ))
@@ -8761,7 +8804,8 @@ fn worker_spawn_request_from_api(
         resolved_config_bundle: None,
         resolved_workspace_api: None,
         resolved_memory_settings: None,
-        resolved_subjektiv_attached: false,
+        feature_connections: Default::default(),
+        resolved_feature_initialization: Default::default(),
         resolved_worker_observation_enabled: false,
         resolved_worker_observation_grants: Vec::new(),
         resolved_control_operation: None,
@@ -11005,6 +11049,22 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)
     }
+    async fn subjektiv_worker_connection(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+    ) -> std::result::Result<server_api::ResolvedWorkerConnection, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.store
+            .db_executor()
+            .run(move || {
+                subjektiv_worker_initialization::current_connection(&api, &workspace_id, &context)
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
     async fn chat_worker_operation(
         &self,
         context: server_api::ServerRequestContext,
@@ -27842,7 +27902,8 @@ fn start_memory_staging_consolidation(
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
             resolved_memory_settings: None,
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_control_operation: Some(creation),
             resolved_execution_grant: None,
             authorization: Some(authorization),
@@ -29747,7 +29808,8 @@ async fn scoped_start_workspace_orchestrator(
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
             resolved_memory_settings: None,
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
             resolved_execution_grant: None,
             authorization: Some(authorization.clone()),
@@ -29760,7 +29822,7 @@ async fn scoped_start_workspace_orchestrator(
     };
     let (_, profile, bundle, grant) = core_worker_creation::resolve_creation_profile(
         &api, None, Some(&actor.account_id), &authorization, EMBEDDED_WORKER_RUNTIME_ID,
-        Some("builtin:orchestrator".into()), Some(&operation), false,
+        Some("builtin:orchestrator".into()), Some(&operation), feature_initialization::CreationAuthority::Ordinary,
     )?;
     request.profile = profile;
     request.resolved_config_bundle = bundle;
@@ -36132,10 +36194,23 @@ async fn create_workspace_worker_authenticated_on_host(
     } else {
         None
     };
-    let subject_connection = feature_connections.subjektiv.is_some();
-    if source.is_some() && (singleton_key.is_some() || subject_connection) {
+    let source_worker = source
+        .as_ref()
+        .map(|source| RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id));
+    let initialization_registry = feature_initialization::backend_initialization_registry();
+    let connection_authority = initialization_registry.authorize(
+        &feature_initialization::ConnectionCaller {
+            api: &api,
+            source: source_worker.as_ref(),
+            account: account.as_deref(),
+            authorization: &authorization,
+            singleton_key: singleton_key.as_deref(),
+        },
+        &feature_connections,
+    )?;
+    if source.is_some() && singleton_key.is_some() {
         return Err(Error::WorkspacePermissionDenied(
-            "delegated Workers cannot acquire Subject body or singleton identity".into(),
+            "delegated Workers cannot acquire singleton identity".into(),
         )
         .into());
     }
@@ -36145,30 +36220,12 @@ async fn create_workspace_worker_authenticated_on_host(
                 "Worker creation must use the authenticated worker-control reservation path".into(),
             )
         })?)
-    } else if subject_connection {
-        if !matches!(
-            &authorization,
-            server_api::launch_policy::WorkerCreationAuthorization::Assignment { assignment: None }
-        ) {
-            return Err(Error::WorkspacePermissionDenied(
-                "Subject body attachment has dedicated authority, not an ordinary initial grant"
-                    .into(),
-            )
-            .into());
-        }
-        let account = account.as_deref().ok_or_else(|| {
-            Error::WorkspacePermissionDenied(
-                "Subject attachment requires the Workspace owner".into(),
-            )
-        })?;
-        api.config_store.with_conn(|connection| {
-            crate::launch_policy::require_owner(connection, api.workspace_id(), account)
-        })?;
-        resolved_control_operation
+    } else if let Some(operation) = resolved_control_operation {
+        Some(operation)
     } else {
         let account = account.as_deref().ok_or_else(|| {
             Error::WorkspacePermissionDenied(
-                "ordinary Worker creation requires authenticated owner context".into(),
+                "Worker creation requires authenticated owner context".into(),
             )
         })?;
         let key = control_operation_id
@@ -36176,8 +36233,7 @@ async fn create_workspace_worker_authenticated_on_host(
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(|| {
                 Error::InvalidInput(
-                    "control_operation_id is required for replay-safe ordinary Worker creation"
-                        .into(),
+                    "control_operation_id is required for replay-safe Worker creation".into(),
                 )
             })?;
         let encoded = serde_json::to_vec(&(account, &caller_request))
@@ -36214,36 +36270,50 @@ async fn create_workspace_worker_authenticated_on_host(
             &runtime_id,
             profile,
             resolved_control_operation.as_ref(),
-            subject_connection,
+            connection_authority,
         )?;
-    let resolved_subjektiv_attached = match feature_connections.subjektiv {
-        None => {
-            validate_caller_worker_singleton_key(singleton_key.as_deref())?;
-            false
+    let profile_manifest = crate::profile_settings::resolve_profile_manifest_from_config_bundle(
+        resolved_config_bundle
+            .as_ref()
+            .ok_or_else(|| Error::Config("resolved Worker Profile bundle is missing".into()))?,
+        &profile,
+    )?;
+    let saved_initialization =
+        if connection_authority == feature_initialization::CreationAuthority::FeatureOwned {
+            resolved_control_operation
+                .as_ref()
+                .map(|operation| {
+                    api.config_store.saved_feature_worker_launch(
+                        api.workspace_id(),
+                        &operation.operation_id,
+                        &operation.input_fingerprint,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|saved| saved.initialization)
+        } else {
+            None
+        };
+    let current_initialization = initialization_registry.resolve(
+        &api,
+        &profile_manifest,
+        &feature_connections,
+        &mut singleton_key,
+    )?;
+    let resolved_feature_initialization = match saved_initialization {
+        Some(saved) if saved != current_initialization => {
+            return Err(Error::RepositoryConflict(
+                "current Feature connection does not match the original creation resolution".into(),
+            )
+            .into());
         }
-        Some(connection) => {
-            if singleton_key.is_some() {
-                return Err(Error::InvalidInput(
-                    "singleton_key must be omitted when a subjektiv subject connection is requested"
-                        .to_string(),
-                )
-                .into());
-            }
-            let profile_manifest =
-                crate::profile_settings::resolve_profile_manifest_from_config_bundle(
-                    resolved_config_bundle.as_ref().ok_or_else(|| {
-                        Error::Config("resolved Worker Profile bundle is missing".to_string())
-                    })?,
-                    &profile,
-                )?;
-            let attachment = open_subjektiv_store(&api)?
-                .authorize_worker_attachment(&connection.subject_id, &profile_manifest)
-                .map_err(subjektiv_store_error)?;
-            crate::store::validate_worker_singleton_key(&attachment.singleton_key)?;
-            singleton_key = Some(attachment.singleton_key);
-            true
-        }
+        Some(saved) => saved,
+        None => current_initialization,
     };
+    if connection_authority == feature_initialization::CreationAuthority::Ordinary {
+        validate_caller_worker_singleton_key(singleton_key.as_deref())?;
+    }
     let display_name = sanitize_worker_display_name(&display_name).ok_or_else(|| {
         settings_bad_request(
             "invalid_worker_display_name",
@@ -36292,21 +36362,13 @@ async fn create_workspace_worker_authenticated_on_host(
         resolved_core_execution_grant,
         resolved_workspace_api: None,
         resolved_memory_settings: None,
-        resolved_subjektiv_attached,
+        feature_connections,
+        resolved_feature_initialization: resolved_feature_initialization.clone(),
     };
     let result = api.spawn_workspace_worker(&runtime_id, request)?;
-    let result = if resolved_subjektiv_attached {
-        restore_reused_subject_worker(&api, result)?
-    } else {
-        result
-    };
+    let result =
+        initialization_registry.accepted(&api, &resolved_feature_initialization, result)?;
     let response = record_browser_worker_spawn(&api, runtime_id, display_name, result)?;
-    if resolved_subjektiv_attached {
-        dispatch_orchestrator_assignment_attention(
-            &api,
-            &RuntimeWorkerRef::new(&response.runtime_id, &response.worker_id),
-        );
-    }
     Ok(Json(response))
 }
 
@@ -37546,7 +37608,7 @@ async fn create_runtime_worker_authenticated_on_host(
         &runtime_id,
         Some(profile),
         Some(&operation),
-        false,
+        feature_initialization::CreationAuthority::Ordinary,
     )?;
     request.profile = profile;
     request.resolved_config_bundle = bundle;
@@ -41944,6 +42006,7 @@ mod tests {
     mod drive_web_roundtrip_tests;
     mod embedded_owned_execution_tests;
     mod external_checkout_tests;
+    mod feature_initialization_connected_tests;
     mod protocol_backpressure_tests;
     mod repository_http_contract_tests;
     mod restore_workdir_tests;
@@ -42092,12 +42155,13 @@ mod tests {
                         profile: Some("builtin:companion".into()),
                         initial_submit: vec![],
                         workdir_attachments: vec![],
-                        feature_connections: server_api::WorkspaceWorkerFeatureConnectionsRequest {
-                            subjektiv: attached.then(|| {
-                                server_api::SubjektivWorkerConnectionRequest {
-                                    subject_id: subject.clone(),
-                                }
-                            }),
+                        feature_connections: if attached {
+                            crate::server::subjektiv_worker_initialization::subject_connection(
+                                subject.clone(),
+                            )
+                            .unwrap()
+                        } else {
+                            Default::default()
                         },
                         control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
                         authorization:
@@ -48076,7 +48140,8 @@ mod tests {
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
             resolved_memory_settings: None,
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
             resolved_execution_grant: None,
             authorization: None,
@@ -48234,7 +48299,7 @@ mod tests {
 
     #[test]
     fn old_spawn_claim_fields_are_rejected_not_ignored() {
-        let input = json!({"runtime_id":"runtime", "display_name":"worker", "profile":"builtin:coder", "ticket_assignment":{"ticket_id":"T-1","operation_id":"old"}, "feature_connections":{}});
+        let input = json!({"runtime_id":"runtime", "display_name":"worker", "profile":"builtin:coder", "ticket_assignment":{"ticket_id":"T-1","operation_id":"old"}, "feature_connections":[]});
         assert!(serde_json::from_value::<CreateWorkspaceWorkerRequest>(input).is_err());
         assert!(
             serde_json::from_value::<server_api::RuntimeWorkerSpawnIntent>(
@@ -48807,7 +48872,7 @@ mod tests {
                     "working_directory_id": fixture.read_only_workdir_id,
                 }
             ],
-            "feature_connections": {},
+            "feature_connections": [],
             "control_operation_id": operation_id,
             "authorization": fixture.child_authorization,
         })
@@ -49294,7 +49359,7 @@ mod tests {
                     "working_directory_id": read_only_workdir_id,
                 }
             ],
-            "feature_connections": {},
+            "feature_connections": [],
             "control_operation_id": "guarded-strict-remote-success",
             "authorization": child_authorization,
         });
@@ -50127,7 +50192,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -51159,13 +51225,14 @@ mod tests {
                 profile: Some(profile.to_string()),
                 initial_submit: Vec::new(),
                 workdir_attachments: Vec::new(),
-                feature_connections: server_api::WorkspaceWorkerFeatureConnectionsRequest {
-                    subjektiv: subject_id.map(|subject_id| {
-                        server_api::SubjektivWorkerConnectionRequest {
-                            subject_id: subject_id.to_string(),
-                        }
-                    }),
-                },
+                feature_connections: subject_id
+                    .map(|subject_id| {
+                        crate::server::subjektiv_worker_initialization::subject_connection(
+                            subject_id.into(),
+                        )
+                        .unwrap()
+                    })
+                    .unwrap_or_default(),
                 control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
                 authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
                     assignment: None,
@@ -51267,6 +51334,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_subject_create_operation_rejects_changed_connection() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let (api, execution) = test_api_with_recording_backend(workspace.path()).await;
+        let store = open_subjektiv_store(&api).unwrap();
+        let first_subject = store
+            .create_subject(crate::subjektiv::SubjectRole::new("first-operation-subject").unwrap())
+            .unwrap();
+        let other_subject = store
+            .create_subject(crate::subjektiv::SubjectRole::new("other-operation-subject").unwrap())
+            .unwrap();
+        let request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Public connection operation".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: subjektiv_worker_initialization::subject_connection(
+                first_subject.id.clone(),
+            )
+            .unwrap(),
+            control_operation_id: Some("public-feature-replay".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        };
+        let first = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        // Discard the first response and replay through the same public owner
+        // entrypoint: a duplicate response is not evidence of a second creation.
+        let replay = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(replay.worker_id, first.worker_id);
+        let mut alias_request = request.clone();
+        alias_request.control_operation_id = Some("public-feature-alias".into());
+        let alias = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(alias_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(alias.worker_id, first.worker_id);
+
+        let stopped = api
+            .runtime
+            .stop_worker(
+                &RuntimeWorkerRef::new(&first.runtime_id, &first.worker_id),
+                WorkerLifecycleRequest {
+                    stop_intent: None,
+                    reason: Some("public operation Server reopen".into()),
+                    ticket_assignment: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(stopped.state, InternalWorkerOperationState::Accepted);
+        let configuration = api.config.clone();
+        let execution = Arc::new(execution.with_retained_stopped_executions());
+        drop(store);
+        drop(api);
+        execution.accept_restores();
+        let api = WorkspaceApi::new_api_fixture(configuration, execution.clone())
+            .await
+            .unwrap();
+        let reopened = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reopened.worker_id, first.worker_id);
+        let alias_reopened = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(alias_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(alias_reopened.worker_id, first.worker_id);
+        let mut without_connection = request.clone();
+        without_connection.feature_connections = Default::default();
+        let error = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(without_connection),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+        for mut changed in [request, alias_request] {
+            changed.feature_connections =
+                subjektiv_worker_initialization::subject_connection(other_subject.id.clone())
+                    .unwrap();
+            let error = match create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(changed),
+            )
+            .await
+            {
+                Err(error) => error,
+                Ok(response) => panic!(
+                    "same public operation key accepted changed Subject: first={}, other={}",
+                    first.worker_id, response.0.worker_id
+                ),
+            };
+            assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+        }
+    }
+
+    #[tokio::test]
     async fn bound_authorization_rechecks_subject_and_rejects_internal_child_targets() {
         use server_api::authorization::{PermissionResource, ScopedPermission};
 
@@ -51294,11 +51489,11 @@ mod tests {
                 profile: Some("builtin:companion".into()),
                 initial_submit: vec![],
                 workdir_attachments: vec![],
-                feature_connections: server_api::WorkspaceWorkerFeatureConnectionsRequest {
-                    subjektiv: Some(server_api::SubjektivWorkerConnectionRequest {
-                        subject_id: subject.id.clone(),
-                    }),
-                },
+                feature_connections:
+                    crate::server::subjektiv_worker_initialization::subject_connection(
+                        subject.id.clone(),
+                    )
+                    .unwrap(),
                 control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
                 authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
                     assignment: None,
@@ -51464,11 +51659,11 @@ mod tests {
             profile: Some("builtin:companion".to_string()),
             initial_submit: Vec::new(),
             workdir_attachments: Vec::new(),
-            feature_connections: server_api::WorkspaceWorkerFeatureConnectionsRequest {
-                subjektiv: Some(server_api::SubjektivWorkerConnectionRequest {
-                    subject_id: subject.id.clone(),
-                }),
-            },
+            feature_connections:
+                crate::server::subjektiv_worker_initialization::subject_connection(
+                    subject.id.clone(),
+                )
+                .unwrap(),
             control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
             authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
                 assignment: None,
@@ -52659,7 +52854,8 @@ mod tests {
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
             resolved_memory_settings: None,
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_execution_grant: None,
             authorization: None,
             resolved_core_execution_grant: None,
@@ -52705,7 +52901,7 @@ mod tests {
             WorkdirlessFixtureRuntime::RUNTIME_ID,
             Some("builtin:companion".into()),
             Some(&operation),
-            false,
+            feature_initialization::CreationAuthority::Ordinary,
         )
         .unwrap();
         let memory = api
@@ -53001,7 +53197,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: Some(
@@ -55151,7 +55348,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -56618,7 +56816,7 @@ mod tests {
             deletion["blockers"][0]["kind"], "last_accessible_workspace",
             "{deletion}"
         );
-        let worker = request_json_authenticated(app.clone(), "POST", &format!("{scoped}/workers"), Some(json!({"runtime_id": "embedded-worker-runtime", "control_operation_id": "repository-free-worker", "authorization": {"kind": "assignment"}, "display_name": "Worker", "initial_submit": [], "feature_connections": {}})), &owner, StatusCode::OK).await;
+        let worker = request_json_authenticated(app.clone(), "POST", &format!("{scoped}/workers"), Some(json!({"runtime_id": "embedded-worker-runtime", "control_operation_id": "repository-free-worker", "authorization": {"kind": "assignment"}, "display_name": "Worker", "initial_submit": [], "feature_connections": []})), &owner, StatusCode::OK).await;
         assert!(worker["worker_id"].is_string(), "{worker}");
         let detail = request_json_authenticated(
             app.clone(),
@@ -60147,7 +60345,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: Some(test_worker_workspace_api(EMBEDDED_WORKER_RUNTIME_ID)),
                 resolved_memory_settings: Some(test_worker_memory_settings()),
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -61920,7 +62119,8 @@ mod tests {
                         EMBEDDED_WORKER_RUNTIME_ID,
                     )),
                     resolved_memory_settings: Some(test_worker_memory_settings()),
-                    resolved_subjektiv_attached: false,
+                    feature_connections: Default::default(),
+                    resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
                     resolved_execution_grant: None,
                     authorization: None,
@@ -62022,7 +62222,8 @@ mod tests {
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: Some(test_worker_workspace_api(EMBEDDED_WORKER_RUNTIME_ID)),
             resolved_memory_settings: Some(test_worker_memory_settings()),
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
             resolved_execution_grant: None,
             authorization: None,
@@ -62576,7 +62777,8 @@ mod tests {
                         EMBEDDED_WORKER_RUNTIME_ID,
                     )),
                     resolved_memory_settings: Some(test_worker_memory_settings()),
-                    resolved_subjektiv_attached: false,
+                    feature_connections: Default::default(),
+                    resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
                     resolved_execution_grant: None,
                     authorization: None,
@@ -62643,7 +62845,8 @@ mod tests {
                         EMBEDDED_WORKER_RUNTIME_ID,
                     )),
                     resolved_memory_settings: Some(test_worker_memory_settings()),
-                    resolved_subjektiv_attached: false,
+                    feature_connections: Default::default(),
+                    resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
                     resolved_execution_grant: None,
                     authorization: None,
@@ -64227,7 +64430,7 @@ mod tests {
                 runtime_id,
                 Some(profile),
                 Some(&operation),
-                false,
+                feature_initialization::CreationAuthority::Ordinary,
             )?;
             (profile, bundle, grant)
         };
@@ -64265,7 +64468,8 @@ mod tests {
                 resolved_worker_observation_grants: vec![],
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 resolved_core_execution_grant: None,
@@ -64874,7 +65078,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -64950,7 +65155,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -65093,7 +65299,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -68921,7 +69128,8 @@ mod tests {
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
                 resolved_memory_settings: None,
-                resolved_subjektiv_attached: false,
+                feature_connections: Default::default(),
+                resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
                 resolved_execution_grant: None,
                 authorization: None,
@@ -70150,7 +70358,7 @@ mod tests {
             worker_observation_grants: Vec::new(),
             workspace_api: None,
             memory_settings: Some(memory_settings),
-            subjektiv_attached: false,
+            feature_initialization: Default::default(),
             backend_job: None,
         }
     }
@@ -70755,7 +70963,7 @@ mod tests {
                     "working_directory_id": working_directory_id,
                     "relative_cwd": "../escape"
                 }],
-                "feature_connections": {}
+                "feature_connections": []
             })),
             StatusCode::BAD_REQUEST,
         )
@@ -71915,7 +72123,7 @@ mod tests {
                 "authorization": {"kind": "assignment"},
                 "display_name": "",
                 "initial_submit": [],
-                "feature_connections": {}
+                "feature_connections": []
             })),
             &owner,
             StatusCode::OK,
@@ -72847,7 +73055,8 @@ mod tests {
                         "embedded-worker-runtime",
                     )),
                     resolved_memory_settings: Some(test_worker_memory_settings()),
-                    resolved_subjektiv_attached: false,
+                    feature_connections: Default::default(),
+                    resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
                     resolved_execution_grant: None,
                     authorization: None,
@@ -74279,7 +74488,8 @@ mod tests {
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
             resolved_memory_settings: None,
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
             resolved_execution_grant: None,
             authorization: None,
@@ -75174,7 +75384,8 @@ VALUES ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', 3);
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
             resolved_memory_settings: None,
-            resolved_subjektiv_attached: false,
+            feature_connections: Default::default(),
+            resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
             resolved_execution_grant: None,
             authorization: None,
