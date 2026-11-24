@@ -17,7 +17,7 @@ mod lifecycle;
 use agen::{Engine, EngineError, llm_client::LlmClient};
 pub(crate) use lifecycle::{
     InternalWorkerLifecycleCallback, InternalWorkerLifecycleEvent, InternalWorkerLifecycleFact,
-    terminal_sources,
+    recovered_sources, terminal_sources,
 };
 use lifecycle::{LifecyclePublisher, latest_terminal_id};
 use manifest::{Scope, WorkerManifest};
@@ -506,6 +506,11 @@ type InternalInputAcceptance = Arc<
 enum InternalWorkerSessionCommand {
     RunPending,
     RunNotification,
+    #[cfg(test)]
+    FailCompaction {
+        message: String,
+        done: tokio::sync::oneshot::Sender<Result<(), InternalWorkerSessionError>>,
+    },
     Stop(tokio::sync::oneshot::Sender<Result<(), InternalWorkerSessionError>>),
 }
 
@@ -558,6 +563,43 @@ pub(crate) struct InternalWorkerSessionHandle {
 }
 
 impl InternalWorkerSessionHandle {
+    // Invoke the terminal-persistence/lifecycle boundary inside the real actor;
+    // never write a synthetic terminal through the test-side Store handle.
+    #[cfg(test)]
+    pub(crate) async fn fail_compaction_for_test(
+        &self,
+        message: &str,
+    ) -> Result<(), InternalWorkerSessionError> {
+        let _guard = self.stop_lock.lock().await;
+        if self.retained_only {
+            return Err(InternalWorkerSessionError::Stopped);
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.status != InternalWorkerSessionStatus::Idle {
+                return Err(InternalWorkerSessionError::Busy);
+            }
+            state.transition(InternalWorkerSessionStatus::Running, &self.event_tx);
+        }
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.command_tx
+            .send(InternalWorkerSessionCommand::FailCompaction {
+                message: message.into(),
+                done,
+            })
+            .await
+            .map_err(|_| InternalWorkerSessionError::Unavailable)?;
+        result
+            .await
+            .map_err(|_| InternalWorkerSessionError::Unavailable)??;
+        if let Some(termination) = &self.termination {
+            if !termination.clone().await {
+                return Err(InternalWorkerSessionError::Unavailable);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_lifecycle_source_append(
         &self,
@@ -1470,6 +1512,11 @@ where
                                                 stop_reason = "stop_requested";
                                             }
                                             Some(InternalWorkerSessionCommand::RunPending | InternalWorkerSessionCommand::RunNotification) => continue,
+                                            #[cfg(test)]
+                                            Some(InternalWorkerSessionCommand::FailCompaction { done, .. }) => {
+                                                let _ = done.send(Err(InternalWorkerSessionError::Busy));
+                                                continue;
+                                            }
                                             None => { stop_reason = "command_channel_closed"; }
                                         }
                                         stop_requested = true;
@@ -1518,6 +1565,29 @@ where
                             }
                         }
                         state_changed.notify_waiters();
+                    }
+                    #[cfg(test)]
+                    InternalWorkerSessionCommand::FailCompaction { message, done } => {
+                        let prior_terminal = latest_terminal_id(&worker.sink());
+                        let persisted = worker.persist_test_compaction_run_failure(message.clone());
+                        let diagnostic = persisted.as_ref().err()
+                            .map(ToString::to_string).unwrap_or(message);
+                        let outcome = InternalWorkerTurnOutcome::Failed { message: diagnostic.clone() };
+                        *last_error.lock().unwrap() = Some(diagnostic.clone());
+                        *last_outcome.lock().unwrap() = Some(outcome);
+                        let _ = event_tx.send(Event::Error {
+                            code: protocol::ErrorCode::Internal,
+                            message: diagnostic,
+                        });
+                        state.lock().unwrap().transition(InternalWorkerSessionStatus::Failed, &event_tx);
+                        let terminal = latest_terminal_id(&worker.sink())
+                            .filter(|id| Some(id) != prior_terminal.as_ref());
+                        lifecycle.publish(None, InternalWorkerLifecycleFact::RunFailed, terminal);
+                        let _ = done.send(persisted.map_err(|error| InternalWorkerSessionError::Acceptance {
+                            message: error.to_string(),
+                        }));
+                        stop_reason = "run_terminal";
+                        break;
                     }
                     InternalWorkerSessionCommand::Stop(done) => {
                         stop_done = Some(done);

@@ -8044,6 +8044,16 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         }
     }
 
+    // Exercise the owning Worker's real terminal commit without requiring a
+    // model-driven compaction scenario in lifecycle/store recovery tests.
+    #[cfg(test)]
+    pub(crate) fn persist_test_compaction_run_failure(
+        &mut self,
+        message: String,
+    ) -> Result<(), WorkerError> {
+        self.persist_compaction_run_failure(message)
+    }
+
     fn persist_compaction_run_failure(&mut self, message: String) -> Result<(), WorkerError> {
         // The Store is the terminal authority. Only a successful append can be
         // marked as already delivered to clients through the session-log sink.

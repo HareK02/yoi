@@ -529,41 +529,20 @@ impl SubWorkerSpawnTool {
                 .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
             let state = session_store::collect_state(&entries);
             use crate::internal_worker::InternalWorkerLifecycleFact as Fact;
-            let mut last_fact = None;
-            for entry in entries.iter().rev() {
-                if let session_store::LogEntry::Extension {
-                    domain, payload, ..
-                } = entry
-                {
-                    if domain != "internal_worker_lifecycle" {
-                        continue;
-                    }
-                    let event: crate::internal_worker::InternalWorkerLifecycleEvent =
-                        serde_json::from_value(payload.clone()).map_err(|error| {
-                            ToolError::ExecutionFailed(format!(
-                                "invalid saved child lifecycle source: {error}"
-                            ))
-                        })?;
-                    if event.session_id != active.session_id.to_string() || !event.source_recorded {
-                        return Err(ToolError::ExecutionFailed(
-                            "saved child lifecycle source identity mismatch".into(),
-                        ));
-                    }
-                    match event.fact {
-                        Fact::Stopped {
-                            reason: "activation_preparation_failed",
-                        } => {
-                            last_fact = Some(Fact::RunFailed);
-                            break;
-                        }
-                        Fact::Stopped { .. } => continue,
-                        fact => {
-                            last_fact = Some(fact);
-                            break;
-                        }
-                    }
-                }
-            }
+            let sources =
+                crate::internal_worker::recovered_sources(&active.session_id.to_string(), &entries)
+                    .map_err(|error| {
+                        ToolError::ExecutionFailed(format!(
+                            "invalid saved child lifecycle source: {error}"
+                        ))
+                    })?;
+            let last_fact = sources.iter().rev().find_map(|event| match event.fact {
+                Fact::Stopped {
+                    reason: "activation_preparation_failed",
+                } => Some(Fact::RunFailed),
+                Fact::Stopped { .. } => None,
+                fact => Some(fact),
+            });
             if state.last_run_interrupted {
                 InternalSessionRecovery::Interrupted
             } else {
@@ -604,6 +583,17 @@ impl SubWorkerSpawnTool {
             .map_err(|error| {
                 ToolError::ExecutionFailed(format!("build Internal Worker: {error}"))
             })?
+        };
+        // Admission can be committed before Invoke/command delivery. Native
+        // restore reconstructs that queue; it is not proof of an idle producer
+        // or permission to wake it automatically after the Host was lost.
+        let recovery = if restore
+            && recovery == InternalSessionRecovery::Idle
+            && child.pending_submissions().head_id.is_some()
+        {
+            InternalSessionRecovery::Interrupted
+        } else {
+            recovery
         };
         let child_scope = child.scope().clone();
         child.bind_workdir_sessions(workdir_scope.session_router());
@@ -702,6 +692,20 @@ impl SubWorkerSpawnTool {
         let session = session_result.map_err(|error| {
             ToolError::ExecutionFailed(format!("prepare Internal Worker session: {error}"))
         })?;
+        let workdir_scope = if restore
+            && matches!(
+                session.status(),
+                InternalWorkerSessionStatus::Failed | InternalWorkerSessionStatus::Stopped
+            ) {
+            workdir_scope.close().await.map_err(|error| {
+                ToolError::ExecutionFailed(format!(
+                    "close non-runnable restored child scope: {error}"
+                ))
+            })?;
+            Arc::new(workdir::WorkdirScopeLeaseSet::empty())
+        } else {
+            workdir_scope
+        };
         child_registry
             .attach_parent_protocol(session.protocol_sender(), session.session_id_string());
 
@@ -745,8 +749,6 @@ fn flush_child_notifications(
         .list_segments(active.session_id)
         .map_err(std::io::Error::other)?;
     segments.reverse();
-    let mut events = Vec::<(usize, crate::internal_worker::InternalWorkerLifecycleEvent)>::new();
-    let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::new();
     for segment in segments {
         entries.extend(
@@ -755,59 +757,8 @@ fn flush_child_notifications(
                 .map_err(std::io::Error::other)?,
         );
     }
-    let mut terminal_positions = std::collections::HashMap::new();
-    let mut projected_terminals = std::collections::HashSet::new();
-    for (position, entry) in entries.iter().enumerate() {
-        match entry {
-            session_store::LogEntry::RunCompleted {
-                entry_id: Some(id), ..
-            }
-            | session_store::LogEntry::RunCancelled {
-                entry_id: Some(id), ..
-            }
-            | session_store::LogEntry::RunErrored {
-                entry_id: Some(id), ..
-            } => {
-                terminal_positions.insert(id.0.clone(), position);
-            }
-            _ => {}
-        }
-        if let session_store::LogEntry::Extension {
-            domain, payload, ..
-        } = entry
-        {
-            if domain != "internal_worker_lifecycle" {
-                continue;
-            }
-            let event: crate::internal_worker::InternalWorkerLifecycleEvent =
-                serde_json::from_value(payload.clone()).map_err(std::io::Error::other)?;
-            if event.session_id != active.session_id.to_string() || !event.source_recorded {
-                return Err(std::io::Error::other(
-                    "saved lifecycle source does not match its Session",
-                ));
-            }
-            if let Some(terminal) = &event.terminal_entry_id {
-                projected_terminals.insert(terminal.clone());
-            }
-            if seen.insert(event.source_id.clone()) {
-                events.push((position, event));
-            }
-        }
-    }
-    // Missing projections are reconstructed in journal order, before a later
-    // Stop can advance the delivery cursor past an unaccepted completion.
-    for event in crate::internal_worker::terminal_sources(&active.session_id.to_string(), &entries)
-    {
-        let terminal = event
-            .terminal_entry_id
-            .as_ref()
-            .expect("terminal-backed source");
-        if !projected_terminals.contains(terminal) && seen.insert(event.source_id.clone()) {
-            events.push((terminal_positions[terminal], event));
-        }
-    }
-    events.sort_by_key(|(position, _)| *position);
-    let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+    let events =
+        crate::internal_worker::recovered_sources(&active.session_id.to_string(), &entries)?;
     let start = match row.last_notified_source {
         Some(source) => events
             .iter()
@@ -1001,12 +952,13 @@ impl SubWorkerSpawnTool {
             let _ = lease.close().await;
             return Err(ToolError::ExecutionFailed(error.to_string()));
         }
+        let diagnostic = record.session.protocol_snapshot().error;
         reservation
             .commit(record)
             .await
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
         persistence
-            .record_error(row.id, None)
+            .record_error(row.id, diagnostic)
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
         Ok(())
     }

@@ -5,7 +5,7 @@
 
 use super::*;
 mod recovery;
-pub(crate) use recovery::{input_identity, terminal_sources};
+pub(crate) use recovery::{input_identity, recovered_sources, terminal_sources};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InternalWorkerLifecycleEvent {
