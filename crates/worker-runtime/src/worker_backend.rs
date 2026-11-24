@@ -12219,6 +12219,7 @@ mod tests {
             },
             in_flight: Default::default(),
             internal_workers: vec![],
+            sub_worker_restore_diagnostics: Vec::new(),
         }
     }
 

@@ -4363,6 +4363,44 @@ function parentWithChildren(
   return snapshot;
 }
 
+Deno.test("restore diagnostics replace and clear on the accessible parent without fake sessions", () => {
+  const projector = createConsoleProjector();
+  const child = orderedChildSnapshot("readable-child-session", sequencedState(1, "idle"));
+  child.sub_worker_restore_diagnostics = [{
+    child_id: "grandchild-registry-id", name: "unavailable-grandchild", error: "manifest missing",
+  }];
+  const snapshot = parentWithChildren([child], 1);
+  snapshot.data.sub_worker_restore_diagnostics = [{
+    child_id: "child-registry-id", name: "unavailable-child", error: "metadata corrupt",
+  }];
+  const before = projector.append([{ eventId: "restore-initial", event: snapshot }]);
+  const diagnostics = (projection: typeof before) => projection.lines.filter(
+    (line) => line.title === "SubWorker restore unavailable",
+  );
+  assertEquals(diagnostics(before).length, 1);
+  assertEquals(diagnostics(before)[0].body,
+    "unavailable-child (child-registry-id) — Not runnable; Session history and controls unavailable.\nmetadata corrupt");
+  assertEquals(before.internalWorkers.map((worker) => worker.worker.session_id), ["readable-child-session"]);
+  assertEquals(diagnostics(before.internalWorkers[0].console)[0].body,
+    "unavailable-grandchild (grandchild-registry-id) — Not runnable; Session history and controls unavailable.\nmanifest missing");
+  assertEquals(before.internalWorkers[0].console.internalWorkers, []);
+  assertEquals(diagnostics(before)[0].alert, undefined);
+
+  snapshot.data.sub_worker_restore_diagnostics[0].error = "metadata still missing";
+  const replaced = projector.append([{ eventId: "restore-replaced", event: snapshot }]);
+  assertEquals(diagnostics(replaced).length, 1);
+  assertEquals(diagnostics(replaced)[0].body.includes("metadata still missing"), true);
+  assertEquals(diagnostics(replaced)[0].body.includes("metadata corrupt"), false);
+  assertEquals(diagnostics(before)[0].body.includes("metadata corrupt"), true);
+
+  delete snapshot.data.sub_worker_restore_diagnostics;
+  child.sub_worker_restore_diagnostics = [];
+  const cleared = projector.append([{ eventId: "restore-cleared", event: snapshot }]);
+  assertEquals(diagnostics(cleared), []);
+  assertEquals(diagnostics(cleared.internalWorkers[0].console), []);
+  assertEquals(cleared.internalWorkers.length, 1);
+});
+
 Deno.test("full parent snapshots preserve independent child and nested completion observations", () => {
   for (const parentSequence of [0, 100]) {
     const projector = createConsoleProjector();

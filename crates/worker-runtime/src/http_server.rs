@@ -6177,6 +6177,7 @@ mod ws_tests {
                 compaction: None,
             },
             internal_workers: Vec::new(),
+            sub_worker_restore_diagnostics: Vec::new(),
         }
     }
 

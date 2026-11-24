@@ -211,6 +211,12 @@ impl WorkerControlService for WorkspaceWorkerControlService {
             items.truncate(limit);
             payload["truncated"] = serde_json::Value::Bool(true);
         }
+        if let Some(registry) = &self.registry {
+            // Parent diagnostics are not actionable Session targets.
+            payload["sub_worker_restore_diagnostics"] =
+                serde_json::to_value(registry.sub_worker_restore_diagnostics())
+                    .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
+        }
         Ok(WorkspaceResponse {
             content_type: response.content_type,
             status: response.status,

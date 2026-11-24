@@ -346,6 +346,9 @@ pub struct SpawnedWorkerRegistry {
     internal_records: std::sync::Mutex<Vec<InternalSpawnedWorkerRecord>>,
     // Observation membership is Session-qualified and never owns a control name.
     retained_records: std::sync::Mutex<Vec<InternalSpawnedWorkerRecord>>,
+    // Parent-local projection of known rows without readable Sessions; no actor or history.
+    sub_worker_restore_diagnostics:
+        Mutex<BTreeMap<uuid::Uuid, protocol::SubWorkerRestoreDiagnostic>>,
     service_records: std::sync::Mutex<Vec<InternalServiceWorkerRecord>>,
     #[cfg(test)]
     fail_service_stops: std::sync::Mutex<HashMap<String, usize>>,
@@ -502,6 +505,7 @@ impl SpawnedWorkerRegistry {
             persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
             retained_records: std::sync::Mutex::new(Vec::new()),
+            sub_worker_restore_diagnostics: Mutex::new(BTreeMap::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_service_stops: std::sync::Mutex::new(HashMap::new()),
@@ -524,6 +528,7 @@ impl SpawnedWorkerRegistry {
             persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
             retained_records: std::sync::Mutex::new(Vec::new()),
+            sub_worker_restore_diagnostics: Mutex::new(BTreeMap::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_service_stops: std::sync::Mutex::new(HashMap::new()),
@@ -545,6 +550,7 @@ impl SpawnedWorkerRegistry {
             persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
             retained_records: std::sync::Mutex::new(Vec::new()),
+            sub_worker_restore_diagnostics: Mutex::new(BTreeMap::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_service_stops: std::sync::Mutex::new(HashMap::new()),
@@ -1064,6 +1070,40 @@ impl SpawnedWorkerRegistry {
         Some(session.session_attachment(attachment_id, max_attachment_bytes))
     }
 
+    pub(crate) fn record_sub_worker_restore_diagnostic(
+        &self,
+        id: uuid::Uuid,
+        name: &str,
+        error: &str,
+    ) {
+        self.sub_worker_restore_diagnostics.lock().unwrap().insert(
+            id,
+            protocol::SubWorkerRestoreDiagnostic {
+                child_id: id.to_string(),
+                name: name.to_owned(),
+                error: error.to_owned(),
+            },
+        );
+    }
+
+    pub(crate) fn clear_sub_worker_restore_diagnostic(&self, id: uuid::Uuid) {
+        self.sub_worker_restore_diagnostics
+            .lock()
+            .unwrap()
+            .remove(&id);
+    }
+
+    pub(crate) fn sub_worker_restore_diagnostics(
+        &self,
+    ) -> Vec<protocol::SubWorkerRestoreDiagnostic> {
+        self.sub_worker_restore_diagnostics
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn internal_worker_snapshots(&self) -> Vec<InternalWorkerSnapshot> {
         let parent_session_id = self
             .parent_protocol
@@ -1423,6 +1463,7 @@ fn internal_worker_live_snapshot(snapshot: InternalWorkerSnapshot) -> Option<Eve
         state: snapshot.state?,
         in_flight: snapshot.in_flight,
         internal_workers: snapshot.internal_workers,
+        sub_worker_restore_diagnostics: snapshot.sub_worker_restore_diagnostics,
     })
 }
 

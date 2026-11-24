@@ -828,10 +828,16 @@ impl SubWorkerSpawnTool {
                     .any(|record| record.durable_id == Some(row.id));
                 if !known {
                     match self.retained_child(&persistence, &row, row.last_error.clone()) {
-                        Ok(record) => self.registry.retain_internal_observation(record),
-                        Err(error) => persistence
-                            .record_error(row.id, Some(error.to_string()))
-                            .map_err(|save| ToolError::ExecutionFailed(save.to_string()))?,
+                        Ok(record) => {
+                            self.registry.retain_internal_observation(record);
+                            self.registry.clear_sub_worker_restore_diagnostic(row.id);
+                        }
+                        Err(error) => {
+                            persistence
+                                .record_error(row.id, Some(error.to_string()))
+                                .map_err(|save| ToolError::ExecutionFailed(save.to_string()))?;
+                            self.publish_unavailable_child(&persistence, &row);
+                        }
                     }
                 }
                 if row.registered {
@@ -859,22 +865,43 @@ impl SubWorkerSpawnTool {
                     })?;
                 // Retained history remains observable without an execution or filesystem grant.
                 if row.registered {
-                    if let Ok(record) =
-                        self.retained_child(&persistence, &row, Some(error.to_string()))
-                    {
-                        if let Ok(reservation) =
-                            self.registry.reserve_internal_name(row.name.clone())
-                        {
-                            reservation
-                                .commit(record)
-                                .await
-                                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                    match self.retained_child(&persistence, &row, Some(error.to_string())) {
+                        Ok(record) => {
+                            if let Ok(reservation) =
+                                self.registry.reserve_internal_name(row.name.clone())
+                            {
+                                reservation.commit(record).await.map_err(|error| {
+                                    ToolError::ExecutionFailed(error.to_string())
+                                })?;
+                                self.registry.clear_sub_worker_restore_diagnostic(row.id);
+                            }
                         }
+                        Err(_) => self.publish_unavailable_child(&persistence, &row),
                     }
+                } else if row.creation_started {
+                    self.publish_unavailable_child(&persistence, &row);
                 }
+            } else {
+                self.registry.clear_sub_worker_restore_diagnostic(row.id);
             }
         }
         Ok(())
+    }
+
+    fn publish_unavailable_child(
+        &self,
+        persistence: &crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
+        row: &crate::feature::builtin::sub_worker::persistence::ChildRecord,
+    ) {
+        // Inspect metadata without opening a Session or granting scope. Do not
+        // copy private paths, saved prompts or damaged bytes into public errors.
+        let error = if persistence.read_child_metadata(row.id).is_err() {
+            "Saved child metadata is missing or unreadable; execution and history are unavailable."
+        } else {
+            "Saved child Session or history is missing or unreadable; execution and history are unavailable."
+        };
+        self.registry
+            .record_sub_worker_restore_diagnostic(row.id, &row.name, error);
     }
 
     async fn restore_child(

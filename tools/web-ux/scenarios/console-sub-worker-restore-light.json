@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "id": "console-sub-worker-restore-light",
+  "title": "Observe unavailable SubWorkers without fabricated Sessions",
+  "baseUrl": "http://127.0.0.1:15584",
+  "colorScheme": "light",
+  "reducedMotion": "reduce",
+  "personas": [
+    {
+      "id": "fixture",
+      "label": "Live synthetic Worker",
+      "auth": {
+        "kind": "anonymous"
+      }
+    }
+  ],
+  "viewports": [
+    {
+      "label": "desktop",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "label": "narrow",
+      "width": 768,
+      "height": 900
+    },
+    {
+      "label": "mobile",
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "routes": [
+    {
+      "id": "console",
+      "label": "Live Console",
+      "path": "/w/console-live-review/workers/W-901-console-live-fixture/console",
+      "goal": "Read why known children cannot restore while continuing to inspect a healthy child; diagnostics grant no Session or control target.",
+      "dataState": "Synthetic parent with unreadable metadata and Session children, long name/UUID, healthy readable child with an unavailable grandchild. No real Backend or actual filesystem fault is exercised here.",
+      "ready": {
+        "kind": "selector",
+        "selector": "[role=group][aria-label=\"Worker transcript view\"]"
+      },
+      "capturePoints": [
+        {
+          "id": "parent",
+          "label": "Parent unavailable-child diagnostics"
+        },
+        {
+          "id": "nested",
+          "label": "Healthy child and unavailable grandchild",
+          "interaction": [
+            {
+              "action": "click",
+              "selector": "button:has-text(\"healthy\")"
+            }
+          ],
+          "ready": {
+            "kind": "selector",
+            "selector": "text=Healthy retained Session remains available."
+          }
+        }
+      ]
+    }
+  ],
+  "processes": [
+    {
+      "id": "sub-worker-restore-fixture",
+      "command": "deno",
+      "cwd": "..",
+      "args": [
+        "run",
+        "--allow-net",
+        "--allow-read",
+        "--allow-env=WEB_UX_BUILD_ROOT",
+        "browser-tests/console_live_fixture_server.ts",
+        "15584",
+        "--sub-worker-restore"
+      ],
+      "env": {
+        "WEB_UX_BUILD_ROOT": "${WEB_UX_BUILD_ROOT}"
+      },
+      "readyUrl": "http://127.0.0.1:15584/health"
+    }
+  ]
+}

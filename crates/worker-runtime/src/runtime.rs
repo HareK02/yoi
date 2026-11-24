@@ -10855,6 +10855,7 @@ mod tests {
             in_flight: protocol::InFlightSnapshot::default(),
             error: None,
             internal_workers,
+            sub_worker_restore_diagnostics: Vec::new(),
         }
     }
 
@@ -10879,6 +10880,7 @@ mod tests {
             state: protocol::WorkerStatus::Idle.into(),
             in_flight: protocol::InFlightSnapshot::default(),
             internal_workers,
+            sub_worker_restore_diagnostics: Vec::new(),
         }
     }
 
@@ -18469,6 +18471,7 @@ mod tests {
                     compaction: None,
                 },
                 internal_workers: Vec::new(),
+                sub_worker_restore_diagnostics: Vec::new(),
             },
         );
 

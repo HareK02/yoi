@@ -282,6 +282,7 @@ impl WorkerHandle {
             state: self.shared_state.snapshot(),
             in_flight,
             internal_workers: self.spawned_registry.internal_worker_snapshots(),
+            sub_worker_restore_diagnostics: self.spawned_registry.sub_worker_restore_diagnostics(),
         };
         (event, entry_rx)
     }

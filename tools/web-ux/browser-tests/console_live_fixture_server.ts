@@ -3,7 +3,8 @@ import { extname, join, normalize } from "jsr:@std/path@1.1.4";
 
 // Synthetic authority, real production shell and protocol transport. No UI overrides.
 const port = Number(Deno.args[0]);
-const buildRoot = Deno.args[1] ?? Deno.env.get("WEB_UX_BUILD_ROOT");
+const restoreDiagnostics = Deno.args[1] === "--sub-worker-restore";
+const buildRoot = (restoreDiagnostics ? undefined : Deno.args[1]) ?? Deno.env.get("WEB_UX_BUILD_ROOT");
 if (!Number.isInteger(port) || !buildRoot) {
   throw new Error("usage: console_live_fixture_server.ts <port> <build-root>");
 }
@@ -103,7 +104,7 @@ const session = {
   pending_submissions: { notification_count: 0, head_id: null, submissions: [] },
   entries,
 };
-const state = { last_command_id: 0, state: { kind: "idle" } };
+const state = { state_sequence: 0, last_command_id: 0, state: { kind: "idle" } };
 const worker = {
   worker_id: workerId,
   runtime_id: runtimeId,
@@ -139,6 +140,37 @@ const snapshot = {
     },
   },
 };
+if (restoreDiagnostics) {
+  Object.assign(snapshot.data, {
+    sub_worker_restore_diagnostics: [
+      {
+        child_id: "01a20c00-0000-7000-8000-000000000001",
+        name: "unavailable-metadata-child-with-a-long-name",
+        error: "Saved child metadata is missing or unreadable; execution and history are unavailable.",
+      },
+      {
+        child_id: "01a20c00-0000-7000-8000-000000000002",
+        name: "unavailable-session",
+        error: "Saved child Session or history is missing or unreadable; execution and history are unavailable.",
+      },
+    ],
+    internal_workers: [{
+      worker: { session_id: "synthetic-readable-child-session", name: "healthy", kind: "sub_worker" },
+      session: {
+        pending_submissions: session.pending_submissions,
+        entries: [{ ...entries[1], entry_id: "healthy-message", content: [{ kind: "text", text: "Healthy retained Session remains available." }] }],
+      },
+      state,
+      status: "idle",
+      greeting: { ...snapshot.data.greeting, worker_name: "healthy" },
+      sub_worker_restore_diagnostics: [{
+        child_id: "01a20c00-0000-7000-8000-000000000003",
+        name: "unavailable-grandchild",
+        error: "Saved child Session or history is missing or unreadable; execution and history are unavailable.",
+      }],
+    }],
+  });
+}
 const methods: unknown[] = [];
 const requests: { method: string; path: string }[] = [];
 const events: unknown[] = [];

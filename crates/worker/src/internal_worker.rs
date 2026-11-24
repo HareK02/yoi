@@ -528,6 +528,7 @@ pub(crate) struct InternalWorkerSessionSnapshot {
     pub error: Option<String>,
     pub in_flight: InFlightSnapshot,
     pub internal_workers: Vec<protocol::InternalWorkerSnapshot>,
+    pub sub_worker_restore_diagnostics: Vec<protocol::SubWorkerRestoreDiagnostic>,
 }
 
 #[derive(Clone)]
@@ -769,6 +770,11 @@ impl InternalWorkerSessionHandle {
             },
             error: self.last_error.lock().unwrap().clone(),
             in_flight,
+            sub_worker_restore_diagnostics: self
+                .child_registry
+                .as_ref()
+                .map(|registry| registry.sub_worker_restore_diagnostics())
+                .unwrap_or_default(),
             internal_workers: self
                 .child_registry
                 .as_ref()
