@@ -98,6 +98,10 @@ impl ConnectedBody {
             ))
         })
         .await;
+        connected
+            .runtime
+            .bind_runtime_identity(CONNECTED_RUNTIME)
+            .unwrap();
         // Body start intentionally chooses a Runtime itself and prefers embedded.
         // Remove only the unused deterministic fixture Runtime via its real idle
         // removal contract; never route around signed HTTP or replace execution.
