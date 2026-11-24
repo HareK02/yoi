@@ -2252,61 +2252,86 @@ pub(super) fn memory_effect_store_after_reservation(
 /// The caller holds Subject lifecycle ownership. All Server-owned facts and
 /// current policy/shared-set resolution use the binding transaction, never a
 /// recursive Store read or a cached authorization decision.
+pub(super) fn authorize_management_owner(
+    api: &WorkspaceApi,
+    subject: &str,
+    connection: &rusqlite::Connection,
+    owner_key: &str,
+    controller: &RuntimeWorkerRef,
+) -> ApiResult<()> {
+    let authority = WorkerAuthorityView::from(api);
+    let native = authority.subject_store()?;
+    if !native
+        .subject(subject)
+        .map_err(subjektiv_store_error)?
+        .is_some_and(|value| value.state == crate::subjektiv::SubjectState::Active)
+    {
+        return Err(denied("Management owner Subject is not active"));
+    }
+    let expected = format!("{}{}", subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX, subject);
+    if owner_key != expected {
+        return Err(denied("Management owner differs from admitted Subject"));
+    }
+    let deleting: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subject_deletion_workers WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3)",
+        rusqlite::params![api.workspace_id(),controller.runtime_id,controller.worker_id], |r|r.get(0)).map_err(Error::from)?;
+    if deleting {
+        return Err(denied("Management owner is being deleted"));
+    }
+    Ok(())
+}
+
 pub(super) fn authorize_management_connection(
     api: &WorkspaceApi,
     subject: &str,
     connection: &rusqlite::Connection,
     request: &worker::feature::contracts::WorkerManagementConnection,
     registry: &worker::feature::permissions::FeaturePermissionRegistry,
-    operation: &str,
+    operation: Option<&str>,
 ) -> Result<()> {
     use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
     let check = || -> ApiResult<()> {
-        let authority = WorkerAuthorityView::from(api);
-        let native = authority.subject_store()?;
-        if !native
-            .subject(subject)
-            .map_err(subjektiv_store_error)?
-            .is_some_and(|value| value.state == crate::subjektiv::SubjectState::Active)
-        {
-            return Err(denied("Management owner Subject is not active"));
-        }
-        let expected = format!("{}{}", subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX, subject);
-        if request.owner_key != expected {
-            return Err(denied("Management owner differs from admitted Subject"));
-        }
-        let deleting: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM subject_deletion_workers WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3)",
-            rusqlite::params![api.workspace_id(),request.controller.runtime_id,request.controller.worker_id], |r|r.get(0)).map_err(Error::from)?;
-        if deleting {
-            return Err(denied("Management owner is being deleted"));
-        }
-        let policy = crate::subject_policy::current(connection, api.workspace_id(), subject)?
-            .ok_or_else(|| denied("Management owner has no current policy"))?;
-        let host = crate::subject_policy::configured_host(
-            connection,
-            api.workspace_id(),
-            registry.host(),
-        )?;
-        let needed = ScopedPermission {
-            operation: operation.into(),
-            resource: PermissionResource::Workspace {
-                workspace_id: api.workspace_id().into(),
-            },
-        };
-        if !CurrentSubjectPolicy::Canonical(policy).allows_using(
-            &needed,
-            false,
+        authorize_management_owner(
+            api,
             subject,
-            |operation, assignment| {
-                key_allowed_with_host(api.workspace_id(), registry, &host, operation, assignment)
-            },
-            // Both actual collection operations are Workspace-scoped; no alias lookup.
-            |granted, requested| Ok(granted.covers(requested)),
-        )? {
-            return Err(denied(
-                "Current Subject policy denies management connection",
-            ));
+            connection,
+            &request.owner_key,
+            &request.controller,
+        )?;
+        if let Some(operation) = operation {
+            let policy = crate::subject_policy::current(connection, api.workspace_id(), subject)?
+                .ok_or_else(|| denied("Management owner has no current policy"))?;
+            let host = crate::subject_policy::configured_host(
+                connection,
+                api.workspace_id(),
+                registry.host(),
+            )?;
+            let needed = ScopedPermission {
+                operation: operation.into(),
+                resource: PermissionResource::Workspace {
+                    workspace_id: api.workspace_id().into(),
+                },
+            };
+            if !CurrentSubjectPolicy::Canonical(policy).allows_using(
+                &needed,
+                false,
+                subject,
+                |operation, assignment| {
+                    key_allowed_with_host(
+                        api.workspace_id(),
+                        registry,
+                        &host,
+                        operation,
+                        assignment,
+                    )
+                },
+                // Both actual collection operations are Workspace-scoped; no alias lookup.
+                |granted, requested| Ok(granted.covers(requested)),
+            )? {
+                return Err(denied(
+                    "Current Subject policy denies management connection",
+                ));
+            }
         }
         let child: (String,String) = connection.query_row(
             "SELECT subject_runtime_id,subject_worker_id FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",

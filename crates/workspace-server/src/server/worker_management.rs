@@ -16,6 +16,12 @@ mod tests;
 /// It runs inside the same transaction as the canonical relation binding. It
 /// must not reacquire this Store connection or treat request data as authority.
 pub(super) trait CurrentManagementOwner: Send + Sync {
+    fn authorize_owner(
+        &self,
+        connection: &Connection,
+        workspace: &str,
+        owner: &WorkerManagementOwnerConnection,
+    ) -> Result<()>;
     fn authorize(
         &self,
         connection: &Connection,
@@ -64,6 +70,10 @@ impl<A: CurrentManagementOwner> WorkerManagementContinuityService
             self.store.connect_worker_management_owner(
                 &self.workspace,
                 owner,
+                |connection| {
+                    self.authority
+                        .authorize_owner(connection, &self.workspace, owner)
+                },
                 |connection, request| {
                     self.authority
                         .authorize(connection, &self.workspace, request)

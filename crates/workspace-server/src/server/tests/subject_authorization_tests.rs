@@ -593,7 +593,68 @@ impl Fixture {
             worker: worker.clone(),
             handle: tokio::runtime::Handle::current(),
             requests: Mutex::new(vec![]),
+            authorization_requests: Mutex::new(vec![]),
         })
+    }
+    fn management_admission(
+        &self,
+        child: &RuntimeWorkerRef,
+        operation: Option<&str>,
+    ) -> Result<()> {
+        let owner = self
+            .api
+            .config_store
+            .management_owner_connection(
+                TEST_WORKSPACE_ID,
+                &format!(
+                    "{}{}",
+                    subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX,
+                    self.subject
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        let forward = self
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &self.source, &child)
+            .unwrap()
+            .unwrap();
+        let registry = subject_authorization::management_permission_registry(&self.api).unwrap();
+        self.api.config_store.with_conn(|connection| {
+            subject_authorization::authorize_management_connection(
+                &self.api,
+                &self.subject,
+                connection,
+                &worker::feature::contracts::WorkerManagementConnection {
+                    allocation_key: owner.allocation_key,
+                    owner_key: owner.owner_key,
+                    owner_generation: owner.owner_generation,
+                    controller: owner.controller,
+                    spawn_grant_id: forward.grant_id,
+                },
+                &registry,
+                operation,
+            )
+        })
+    }
+    fn assert_management_list_denied(&self) {
+        let grant = self
+            .api
+            .store
+            .list_active_worker_control_grants(TEST_WORKSPACE_ID, &self.source, 500)
+            .unwrap()
+            .into_iter()
+            .find(|grant| grant.relation == "spawned")
+            .unwrap();
+        let error = self
+            .management_admission(&grant.subject, Some("worker.list"))
+            .unwrap_err();
+        assert!(matches!(error, Error::WorkspacePermissionDenied(ref reason)
+            if reason == "Current Subject policy denies management connection"));
+        eprintln!(
+            "OWNER_ADMISSION_FACTS old list-use admission reaches current policy denial; owner binding must not use this operation gate"
+        );
     }
     fn child_request(&self, operation: &str, permissions: Vec<ScopedPermission>) -> Value {
         // Current issuance selects operation keys, not resource capabilities. Never
@@ -869,6 +930,7 @@ struct RouterClient {
     worker: RuntimeWorkerRef,
     handle: tokio::runtime::Handle,
     requests: Mutex<Vec<(String, String)>>,
+    authorization_requests: Mutex<Vec<server_api::authorization::OperationAuthorizationRequest>>,
 }
 impl std::fmt::Debug for RouterClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -902,6 +964,12 @@ impl WorkspaceClient for RouterClient {
             .lock()
             .unwrap()
             .push((method.into(), request.path.clone()));
+        if request.path == authorization_path() {
+            self.authorization_requests
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
+        }
         let request = runtime_source_request(
             &self.identity,
             Some(&self.worker.worker_id),
@@ -1021,42 +1089,7 @@ async fn fixture_retained_child_preserves_exact_scope_without_current_api_issuan
 
     // Historical control is usable under its exact ceilings, but is not proof
     // of a current spawn. Exercise the admission that the old fixture called.
-    let owner = f
-        .api
-        .config_store
-        .management_owner_connection(
-            TEST_WORKSPACE_ID,
-            &format!(
-                "{}{}",
-                subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX,
-                f.subject
-            ),
-        )
-        .unwrap()
-        .unwrap();
-    let forward = f
-        .api
-        .store
-        .get_active_worker_control_grant(TEST_WORKSPACE_ID, &f.source, &child)
-        .unwrap()
-        .unwrap();
-    let registry = subject_authorization::management_permission_registry(&f.api).unwrap();
-    let admission = f.api.config_store.with_conn(|connection| {
-        subject_authorization::authorize_management_connection(
-            &f.api,
-            &f.subject,
-            connection,
-            &worker::feature::contracts::WorkerManagementConnection {
-                allocation_key: owner.allocation_key,
-                owner_key: owner.owner_key,
-                owner_generation: owner.owner_generation,
-                controller: owner.controller,
-                spawn_grant_id: forward.grant_id,
-            },
-            &registry,
-            "worker.create",
-        )
-    });
+    let admission = f.management_admission(&child, Some("worker.create"));
     assert!(matches!(
         admission,
         Err(Error::WorkspacePermissionDenied(ref reason))

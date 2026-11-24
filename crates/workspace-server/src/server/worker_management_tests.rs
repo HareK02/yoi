@@ -17,6 +17,14 @@ struct OwnerAdmission {
     account: String,
 }
 impl CurrentManagementOwner for OwnerAdmission {
+    fn authorize_owner(
+        &self,
+        conn: &Connection,
+        workspace: &str,
+        _: &WorkerManagementOwnerConnection,
+    ) -> Result<()> {
+        crate::launch_policy::require_owner(conn, workspace, &self.account)
+    }
     fn authorize(
         &self,
         conn: &Connection,
@@ -664,5 +672,109 @@ async fn management_continuity_owner_batch_replays_successor_without_replacing_r
             .unwrap()
             .grant_id,
         "spawn"
+    );
+}
+
+#[tokio::test]
+async fn management_owner_batch_leaves_unproven_history_local_without_weakening_admission() {
+    let f = Fixture::new().await;
+    let unknown = RuntimeWorkerRef::new("runtime", "historical-no-core");
+    Fixture::register(&f.store, &unknown);
+    let mut historical = f.original.clone();
+    historical.grant_id = "historical-no-core-grant".into();
+    historical.operation_id = "historical-no-core-operation".into();
+    historical.subject = unknown.clone();
+    f.store.create_worker_control_grant(&historical).unwrap();
+    let owner = WorkerManagementOwnerConnection {
+        allocation_key: f.request.allocation_key.clone(),
+        owner_key: f.request.owner_key.clone(),
+        owner_generation: f.request.owner_generation,
+        controller: f.parent.clone(),
+    };
+    assert!(
+        f.service("not-owner")
+            .connect_owner(&owner)
+            .unwrap_err()
+            .is_authorization_denial()
+    );
+    f.service("owner-account").connect_owner(&owner).unwrap();
+    assert_eq!(
+        f.store
+            .get_worker_control_grant("workspace", &historical.grant_id)
+            .unwrap(),
+        Some(historical.clone())
+    );
+    assert!(
+        f.store
+            .core_worker_execution_grant("workspace", "runtime", &unknown.worker_id)
+            .unwrap()
+            .is_none()
+    );
+    let saved: Option<String> = f.store.with_conn(|conn| Ok(conn.query_row(
+        "SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+        params!["workspace", historical.grant_id], |row| row.get(0))?)).unwrap();
+    assert!(
+        saved.is_none(),
+        "unproven history must not become a continuation"
+    );
+    let next = f.successor();
+    let next_owner = f
+        .store
+        .management_owner_connection("workspace", &owner.owner_key)
+        .unwrap()
+        .unwrap();
+    f.service("owner-account")
+        .connect_owner(&next_owner)
+        .unwrap();
+    assert!(
+        f.store
+            .get_active_worker_control_grant("workspace", &next, &f.child)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.store
+            .get_active_worker_control_grant("workspace", &next, &unknown)
+            .unwrap()
+            .is_none()
+    );
+    let mut stale = next_owner.clone();
+    stale.owner_generation -= 1;
+    assert!(
+        f.service("owner-account")
+            .connect_owner(&stale)
+            .unwrap_err()
+            .is_authorization_denial()
+    );
+    eprintln!(
+        "OWNER_HISTORY_FACTS missing-core history not adopted; proven child survives successor; foreign and stale owner denied"
+    );
+}
+
+#[tokio::test]
+async fn management_owner_admission_is_required_even_when_no_children_are_adoptable() {
+    let f = Fixture::new().await;
+    f.store
+        .revoke_worker_control_grant("workspace", &f.original.grant_id, "revoked")
+        .unwrap();
+    let owner = f
+        .store
+        .management_owner_connection("workspace", &f.request.owner_key)
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.service("not-owner")
+            .connect_owner(&owner)
+            .unwrap_err()
+            .is_authorization_denial()
+    );
+    f.service("owner-account").connect_owner(&owner).unwrap();
+    assert!(
+        f.store
+            .get_worker_control_grant("workspace", &f.original.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
     );
 }

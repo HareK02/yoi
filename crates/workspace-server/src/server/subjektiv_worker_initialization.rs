@@ -437,10 +437,28 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
 struct SubjectManagementAdmission<'a> {
     api: &'a WorkspaceApi,
     subject: &'a str,
-    operation: &'static str,
+    operation: Option<&'static str>,
     registry: worker::feature::permissions::FeaturePermissionRegistry,
 }
 impl worker_management::CurrentManagementOwner for SubjectManagementAdmission<'_> {
+    fn authorize_owner(
+        &self,
+        connection: &rusqlite::Connection,
+        workspace: &str,
+        owner: &worker::feature::contracts::WorkerManagementOwnerConnection,
+    ) -> Result<()> {
+        if workspace != self.api.workspace_id() {
+            return Err(Error::WorkspaceIdMismatch);
+        }
+        subject_authorization::authorize_management_owner(
+            self.api,
+            self.subject,
+            connection,
+            &owner.owner_key,
+            &owner.controller,
+        )
+        .map_err(|error| error.error)
+    }
     fn authorize(
         &self,
         connection: &rusqlite::Connection,
@@ -496,12 +514,9 @@ fn connect_management(
         SubjectManagementAdmission {
             api,
             subject,
-            // Completion binds only this creation; it must not require list authority.
-            operation: if spawn_grant_id.is_some() {
-                "worker.create"
-            } else {
-                "worker.list"
-            },
+            // Binding a legitimate owner is not public collection use. Current
+            // operation policy remains mandatory at every public control/read.
+            operation: spawn_grant_id.map(|_| "worker.create"),
             registry,
         },
     );

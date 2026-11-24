@@ -323,12 +323,14 @@ impl SqliteWorkspaceStore {
         &self,
         workspace: &str,
         owner: &WorkerManagementOwnerConnection,
+        authorize_owner: impl FnOnce(&Connection) -> Result<()>,
         authorize: impl Fn(&Connection, &WorkerManagementConnection) -> Result<()>,
     ) -> Result<()> {
         self.with_conn_mut(|conn| {
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             require_management_owner(&tx,workspace,owner)?;
-            // No LIMIT: binding is atomic for all retained direct children, not a UI page.
+            authorize_owner(&tx)?;
+            // No LIMIT: binding is atomic for all proven direct children, not a UI page.
             // Revoked relations remain untouched. No relation is inferred from names/history.
             let ids = {
                 let mut stmt=tx.prepare("SELECT g.grant_id FROM worker_control_grants g
@@ -340,6 +342,16 @@ impl SqliteWorkspaceStore {
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for id in ids {
+                let child: (String, String) = tx.query_row(
+                    "SELECT subject_runtime_id,subject_worker_id FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+                    params![workspace,id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                if crate::launch_policy::core_grant(&tx, workspace, &child.0, &child.1)?.is_none() {
+                    // Missing historical provenance is local non-adoption, not
+                    // permission to infer a child or to abort a valid owner.
+                    tracing::warn!(workspace_id=workspace, grant_id=id,
+                        "Management history not adopted: missing core spawn provenance");
+                    continue;
+                }
                 let request=WorkerManagementConnection { allocation_key:owner.allocation_key.clone(),
                     owner_key:owner.owner_key.clone(),owner_generation:owner.owner_generation,
                     controller:owner.controller.clone(),spawn_grant_id:id };
