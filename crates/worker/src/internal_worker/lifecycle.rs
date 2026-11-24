@@ -4,6 +4,8 @@
 //! processing. The caller owns child restoration and notification recovery.
 
 use super::*;
+mod recovery;
+pub(crate) use recovery::{input_identity, terminal_sources};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InternalWorkerLifecycleEvent {
@@ -85,10 +87,16 @@ impl InternalWorkerLifecycleFact {
 pub(crate) type InternalWorkerLifecycleCallback =
     Arc<dyn Fn(InternalWorkerLifecycleEvent) + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type SourceAppendFault = Arc<Mutex<Option<Box<dyn FnOnce() -> Box<dyn Send> + Send>>>>;
+
 pub(super) struct LifecyclePublisher<St: Store + Clone> {
     pub(super) session_id: String,
     pub(super) writer: crate::worker::LogWriterHandle<St>,
+    pub(super) sink: SegmentLogSink,
     pub(super) callback: Option<InternalWorkerLifecycleCallback>,
+    #[cfg(test)]
+    pub(super) fail_source_append: SourceAppendFault,
 }
 
 impl<St: Store + Clone> LifecyclePublisher<St> {
@@ -120,9 +128,26 @@ impl<St: Store + Clone> LifecyclePublisher<St> {
             terminal_entry_id,
             source_recorded: true,
         };
+        // A committed terminal is already authoritative source evidence. Derive
+        // the live and reopened delivery from identical bytes, even if the
+        // optional lifecycle projection cannot be appended.
+        let canonical = event.terminal_entry_id.as_ref().and_then(|terminal| {
+            terminal_sources(&self.session_id, &self.sink.subscribe_with_snapshot().0)
+                .into_iter()
+                .find(|source| source.terminal_entry_id.as_ref() == Some(terminal))
+        });
+        let terminal_backed = canonical.is_some();
+        if let Some(canonical) = canonical {
+            event = canonical;
+        }
         if let Some(callback) = &self.callback {
-            // The injected Store owns source facts and terminal history.
-            // Failure is visible in the delivery, never presented as saved evidence.
+            #[cfg(test)]
+            let fault_guard = self
+                .fail_source_append
+                .lock()
+                .unwrap()
+                .take()
+                .map(|hook| hook());
             if self
                 .writer
                 .append_entry(LogEntry::Extension {
@@ -132,9 +157,11 @@ impl<St: Store + Clone> LifecyclePublisher<St> {
                 })
                 .is_err()
             {
-                event.source_recorded = false;
-                tracing::warn!(source_id = %event.source_id, "Internal lifecycle source persistence failed");
+                event.source_recorded = terminal_backed;
+                tracing::warn!(source_id = %event.source_id, terminal_backed, "Internal lifecycle projection persistence failed");
             }
+            #[cfg(test)]
+            drop(fault_guard);
             callback(event);
         }
     }

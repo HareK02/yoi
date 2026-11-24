@@ -210,9 +210,10 @@ impl FeatureExternalStorage {
     ///
     /// `create` is only for a reservation already saved by the Feature. This
     /// neutral capability cannot verify that reservation. Creation admits only a
-    /// missing or empty slot, never replaces nonempty data, and returns unseeded
-    /// stores for the Worker's normal initial publication. Retrying a partial
-    /// creation fails closed; it does not repair, migrate, or erase that slot.
+    /// missing or empty slot, or the exact unused `session/segments/` scaffold
+    /// allocated here. It never replaces data and returns unseeded stores for the
+    /// Worker's normal initial publication. The Feature must reject creation for
+    /// any identity whose metadata/Session publication may already have started.
     ///
     /// Existing opens require matching metadata and a current Session manifest.
     /// They never create or migrate. Returned handles retain this capability and
@@ -234,13 +235,7 @@ impl FeatureExternalStorage {
             let _parent = self.lock_parent()?;
             create_directory(&children)?;
             create_directory(&root)?;
-            if fs::read_dir(&root)?.next().transpose()?.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "external child slot is nonempty; refusing to replace existing data",
-                )
-                .into());
-            }
+            require_unused_child_slot(&root)?;
             let metadata = WorkerAggregateStore::new(&root, worker_name)?;
             let session = WorkerSessionStore::new(root.join("session"))?;
             File::open(root.join("session"))?.sync_all()?;
@@ -794,6 +789,41 @@ fn read_metadata(
         )
         .into()
     })
+}
+
+// Allocation and wrapper writes share the same mutex and namespace writer lease.
+// Only the allocator's empty scaffold (including an empty directory prefix) is
+// reusable: no metadata, manifest, Segment, temporary file, unknown entry or link
+// can be mistaken for unused allocation.
+fn require_unused_child_slot(root: &Path) -> io::Result<()> {
+    let entries = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let occupied = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "external child slot contains data; refusing to replace existing data",
+        )
+    };
+    if entries.len() != 1 || entries[0].file_name() != "session" {
+        return Err(occupied());
+    }
+    let session = root.join("session");
+    require_directory(&session)?;
+    let entries = fs::read_dir(&session)?.collect::<io::Result<Vec<_>>>()?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if entries.len() != 1 || entries[0].file_name() != "segments" {
+        return Err(occupied());
+    }
+    let segments = session.join("segments");
+    require_directory(&segments)?;
+    if fs::read_dir(segments)?.next().transpose()?.is_some() {
+        return Err(occupied());
+    }
+    Ok(())
 }
 
 fn require_directory(path: &Path) -> io::Result<()> {
@@ -1436,6 +1466,56 @@ mod tests {
         ));
         assert_eq!(fs::read(root.join("unexpected")).unwrap(), b"preserve");
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unused_allocator_scaffold_reopens_but_any_publication_or_unknown_entry_is_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::now_v7();
+        let storage = FeatureExternalStorage::open(temp.path()).unwrap();
+        let child = storage.child_store(id, "child", true).unwrap();
+        assert!(child.session_id().unwrap().is_none());
+        drop(child);
+        drop(storage);
+        let storage = FeatureExternalStorage::open(temp.path()).unwrap();
+        let child = storage.child_store(id, "child", true).unwrap();
+        assert!(child.session_id().unwrap().is_none());
+        let root = temp.path().join("children").join(id.to_string());
+        drop(child);
+        fs::remove_dir(root.join("session/segments")).unwrap();
+        let child = storage.child_store(id, "child", true).unwrap();
+        assert!(
+            child.session_id().unwrap().is_none(),
+            "an empty allocation prefix has no published Session"
+        );
+        drop(child);
+        for relative in [
+            "metadata.json",
+            "session/session.json",
+            "session/segments/committed.jsonl",
+            "unknown",
+            "session/unknown",
+        ] {
+            let path = root.join(relative);
+            fs::write(&path, b"preserve").unwrap();
+            assert!(
+                storage.child_store(id, "child", true).is_err(),
+                "{relative}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"preserve");
+            fs::remove_file(path).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let segments = root.join("session/segments");
+            fs::remove_dir(&segments).unwrap();
+            let outside = temp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &segments).unwrap();
+            assert!(storage.child_store(id, "child", true).is_err());
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+            assert!(fs::symlink_metadata(segments).unwrap().is_symlink());
+        }
     }
 
     #[test]

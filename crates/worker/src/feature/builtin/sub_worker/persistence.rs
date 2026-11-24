@@ -125,7 +125,41 @@ impl SubWorkerPersistence {
     }
 
     pub(crate) fn mark_creation_started(&self, id: Uuid) -> io::Result<()> {
-        self.mutate(Mutation::MarkCreationStarted(id)).map(|_| ())
+        let mut state = self.lock()?;
+        match state.mutate(
+            self.storage.as_ref(),
+            self.parent_id,
+            Mutation::MarkCreationStarted(id),
+        ) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // A rename may have succeeded before the directory sync failed.
+                // Observe only our exact candidate before allowing Worker writes.
+                // An unreadable/foreign outcome retains the pending fence.
+                let candidate = state
+                    .pending
+                    .as_ref()
+                    .filter(|pending| {
+                        pending.parent_id == self.parent_id
+                            && pending.mutation == Mutation::MarkCreationStarted(id)
+                    })
+                    .map(|pending| pending.result.clone());
+                if let Some(candidate) = candidate
+                    && state.refresh(self.storage.as_ref()).is_ok()
+                    && state.pending.is_none()
+                    && state.registry.direct_child(self.parent_id, id)? == &candidate
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_creation_publication(&self, hook: impl FnOnce() + Send + 'static) {
+        self.lock().unwrap().before_creation_publication = Some(Box::new(hook));
     }
 
     pub(crate) fn mark_registered(&self, id: Uuid) -> io::Result<()> {
@@ -175,6 +209,11 @@ impl SubWorkerPersistence {
     pub(crate) fn child_store(&self, id: Uuid, create: bool) -> io::Result<FeatureChildStore> {
         let mut state = self.lock()?;
         let row = state.check_child(self.storage.as_ref(), self.parent_id, id, create)?;
+        if create && (row.creation_started || row.registered) {
+            return Err(invalid(
+                "potentially published SubWorker store cannot be allocated again",
+            ));
+        }
         // Keep the shared lock through acquisition: stop/name reuse cannot race
         // the validation. This is a store handle, not fresh execution authority.
         self.storage
@@ -246,6 +285,8 @@ struct RegistryState {
     /// An error can follow rename. Roll back the visible state but retain the
     /// exact candidate, operation and generated UUIDs until disk is reconciled.
     pending: Option<PendingPublication>,
+    #[cfg(test)]
+    before_creation_publication: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl RegistryState {
@@ -268,6 +309,8 @@ impl RegistryState {
             registry,
             bytes,
             pending: None,
+            #[cfg(test)]
+            before_creation_publication: None,
         })
     }
 
@@ -343,6 +386,36 @@ impl RegistryState {
     ) -> io::Result<ChildRecord> {
         self.refresh(storage)?;
         self.registry.check_parent(parent_id)?;
+        // The creation fence follows allocation, before any Worker publication.
+        // If its failed publication is still on the exact old bytes, an exact
+        // spawn replay may reuse that unused allocation instead of publishing the
+        // fence early and making a scaffold look like a damaged known Session.
+        // No other operation/configuration can abandon the pending mutation.
+        let retry_unused = self.pending.as_ref().is_some_and(|pending| {
+            let (
+                Mutation::MarkCreationStarted(id),
+                Mutation::Reserve {
+                    operation_id,
+                    name,
+                    config,
+                },
+            ) = (&pending.mutation, &mutation)
+            else {
+                return false;
+            };
+            pending.parent_id == parent_id
+                && self.registry.direct_child(parent_id, *id).is_ok_and(|row| {
+                    !row.creation_started
+                        && !row.registered
+                        && !row.stop_requested
+                        && row.operation_id == *operation_id
+                        && row.name == *name
+                        && row.config == *config
+                })
+        });
+        if retry_unused {
+            self.pending = None;
+        }
         if let Some(pending) = &self.pending {
             if pending.parent_id != parent_id || pending.mutation != mutation {
                 return Err(pending_error());
@@ -365,6 +438,16 @@ impl RegistryState {
                 bytes,
                 result,
             });
+        }
+        #[cfg(test)]
+        if matches!(
+            self.pending.as_ref().unwrap().mutation,
+            Mutation::MarkCreationStarted(_)
+        ) && let Some(hook) = self.before_creation_publication.take()
+        {
+            // The hook changes the real filesystem; the production publisher
+            // itself must report the error, after the allocator already ran.
+            hook();
         }
         let pending = self.pending.as_ref().expect("publication candidate exists");
         // Failure leaves the old visible state AND the exact pending request.
@@ -901,6 +984,51 @@ mod tests {
         assert_eq!(reserve(&mut state, &disk, None, "key", "reader"), candidate);
         assert_eq!(disk.bytes(), exact_bytes);
         assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn unpublished_creation_fence_only_exact_reserve_reconciles_original_allocation() {
+        let disk = DiskStorage::new();
+        let mut state = RegistryState::open(&disk).unwrap();
+        let child = reserve(&mut state, &disk, None, "key", "reader");
+        let original = disk.bytes();
+        disk.failure.set(Failure::BeforeRename);
+        assert!(
+            state
+                .mutate(&disk, None, Mutation::MarkCreationStarted(child.id))
+                .is_err()
+        );
+        let pending = state.pending.as_ref().unwrap().bytes.clone();
+        let publishes = disk.publishes.get();
+        for mutation in [
+            reservation("other", "reader"),
+            reservation("key", "changed"),
+            Mutation::Reserve {
+                operation_id: "key".into(),
+                name: "reader".into(),
+                config: serde_json::json!({"command": true}),
+            },
+            Mutation::MarkRegistered(child.id),
+        ] {
+            assert_eq!(
+                state.mutate(&disk, None, mutation).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(state.pending.as_ref().unwrap().bytes, pending);
+            assert_eq!(disk.bytes(), original);
+        }
+        assert_eq!(reserve(&mut state, &disk, None, "key", "reader"), child);
+        assert!(state.pending.is_none());
+        assert_eq!(
+            disk.publishes.get(),
+            publishes,
+            "do not fence an unused scaffold during reserve"
+        );
+        assert_eq!(disk.bytes(), original);
+        state
+            .mutate(&disk, None, Mutation::MarkCreationStarted(child.id))
+            .unwrap();
+        assert!(state.rows(&disk, None).unwrap()[0].creation_started);
     }
 
     #[test]

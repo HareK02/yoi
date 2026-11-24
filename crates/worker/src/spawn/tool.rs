@@ -745,33 +745,69 @@ fn flush_child_notifications(
         .list_segments(active.session_id)
         .map_err(std::io::Error::other)?;
     segments.reverse();
-    let mut events = Vec::<crate::internal_worker::InternalWorkerLifecycleEvent>::new();
+    let mut events = Vec::<(usize, crate::internal_worker::InternalWorkerLifecycleEvent)>::new();
     let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
     for segment in segments {
-        for entry in store
-            .read_all(active.session_id, segment)
-            .map_err(std::io::Error::other)?
+        entries.extend(
+            store
+                .read_all(active.session_id, segment)
+                .map_err(std::io::Error::other)?,
+        );
+    }
+    let mut terminal_positions = std::collections::HashMap::new();
+    let mut projected_terminals = std::collections::HashSet::new();
+    for (position, entry) in entries.iter().enumerate() {
+        match entry {
+            session_store::LogEntry::RunCompleted {
+                entry_id: Some(id), ..
+            }
+            | session_store::LogEntry::RunCancelled {
+                entry_id: Some(id), ..
+            }
+            | session_store::LogEntry::RunErrored {
+                entry_id: Some(id), ..
+            } => {
+                terminal_positions.insert(id.0.clone(), position);
+            }
+            _ => {}
+        }
+        if let session_store::LogEntry::Extension {
+            domain, payload, ..
+        } = entry
         {
-            if let session_store::LogEntry::Extension {
-                domain, payload, ..
-            } = entry
-            {
-                if domain != "internal_worker_lifecycle" {
-                    continue;
-                }
-                let event: crate::internal_worker::InternalWorkerLifecycleEvent =
-                    serde_json::from_value(payload).map_err(std::io::Error::other)?;
-                if event.session_id != active.session_id.to_string() || !event.source_recorded {
-                    return Err(std::io::Error::other(
-                        "saved lifecycle source does not match its Session",
-                    ));
-                }
-                if seen.insert(event.source_id.clone()) {
-                    events.push(event);
-                }
+            if domain != "internal_worker_lifecycle" {
+                continue;
+            }
+            let event: crate::internal_worker::InternalWorkerLifecycleEvent =
+                serde_json::from_value(payload.clone()).map_err(std::io::Error::other)?;
+            if event.session_id != active.session_id.to_string() || !event.source_recorded {
+                return Err(std::io::Error::other(
+                    "saved lifecycle source does not match its Session",
+                ));
+            }
+            if let Some(terminal) = &event.terminal_entry_id {
+                projected_terminals.insert(terminal.clone());
+            }
+            if seen.insert(event.source_id.clone()) {
+                events.push((position, event));
             }
         }
     }
+    // Missing projections are reconstructed in journal order, before a later
+    // Stop can advance the delivery cursor past an unaccepted completion.
+    for event in crate::internal_worker::terminal_sources(&active.session_id.to_string(), &entries)
+    {
+        let terminal = event
+            .terminal_entry_id
+            .as_ref()
+            .expect("terminal-backed source");
+        if !projected_terminals.contains(terminal) && seen.insert(event.source_id.clone()) {
+            events.push((terminal_positions[terminal], event));
+        }
+    }
+    events.sort_by_key(|(position, _)| *position);
+    let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
     let start = match row.last_notified_source {
         Some(source) => events
             .iter()
@@ -1257,9 +1293,14 @@ impl Tool for SubWorkerSpawnTool {
             // Fence publication before the Worker can write metadata or a Session.
             // Allocation alone only makes an empty store. Once this is saved,
             // exact replay must validate its canonical data, never recreate it.
-            persistence
-                .mark_creation_started(row.id)
-                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            if let Err(error) = persistence.mark_creation_started(row.id) {
+                workdir_scope.close().await.map_err(|close| {
+                    ToolError::ExecutionFailed(format!(
+                        "{error}; close reserved child scope: {close}"
+                    ))
+                })?;
+                return Err(ToolError::ExecutionFailed(error.to_string()));
+            }
             self.build_child_record(
                 input.name.clone(),
                 child_manifest,

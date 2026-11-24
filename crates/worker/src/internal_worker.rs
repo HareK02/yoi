@@ -17,6 +17,7 @@ mod lifecycle;
 use agen::{Engine, EngineError, llm_client::LlmClient};
 pub(crate) use lifecycle::{
     InternalWorkerLifecycleCallback, InternalWorkerLifecycleEvent, InternalWorkerLifecycleFact,
+    terminal_sources,
 };
 use lifecycle::{LifecyclePublisher, latest_terminal_id};
 use manifest::{Scope, WorkerManifest};
@@ -552,9 +553,19 @@ pub(crate) struct InternalWorkerSessionHandle {
     sink: SegmentLogSink,
     #[cfg(test)]
     fail_stop: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    fail_source_append: lifecycle::SourceAppendFault,
 }
 
 impl InternalWorkerSessionHandle {
+    #[cfg(test)]
+    pub(crate) fn fail_next_lifecycle_source_append(
+        &self,
+        hook: impl FnOnce() -> Box<dyn Send> + Send + 'static,
+    ) {
+        *self.fail_source_append.lock().unwrap() = Some(Box::new(hook));
+    }
+
     /// Construct an observation-only snapshot when authority cannot be restored.
     /// No Worker, Feature runtime, or open command receiver is created.
     pub(crate) fn retained<St: Store + 'static>(
@@ -602,6 +613,8 @@ impl InternalWorkerSessionHandle {
             sink: SegmentLogSink::with_initial(entries),
             #[cfg(test)]
             fail_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_source_append: Arc::default(),
         }
     }
 
@@ -1329,13 +1342,20 @@ where
         sink,
         #[cfg(test)]
         fail_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        #[cfg(test)]
+        fail_source_append: Arc::default(),
     };
 
+    #[cfg(test)]
+    let fail_source_append = handle.fail_source_append.clone();
     let actor_task = tokio::spawn(async move {
         let lifecycle = LifecyclePublisher {
             session_id: session_id.to_string(),
             writer: worker.log_writer_handle(),
+            sink: worker.sink(),
             callback: on_lifecycle,
+            #[cfg(test)]
+            fail_source_append,
         };
         let mut stop_done = None;
         let mut active_input_id = None;
@@ -1428,7 +1448,7 @@ where
                                         let extension = pending_submissions.activation_extension();
                                         worker.run_with_input_extensions_and_commit_hook(
                                             submission.input,
-                                            vec![extension],
+                                            vec![extension, lifecycle::input_identity(&input_id)],
                                             submission.provenance,
                                             input_committed_hook(
                                                 pending_submissions.clone(),
@@ -1843,6 +1863,8 @@ pub(crate) fn test_internal_worker_session_with_greeting(
         sink,
         #[cfg(test)]
         fail_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        #[cfg(test)]
+        fail_source_append: Arc::default(),
     };
     (handle, event_tx)
 }

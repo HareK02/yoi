@@ -7,6 +7,7 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use super::*;
+mod notification_recovery;
 use crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence;
 use crate::feature::builtin::worker_observation::SpawnedSubWorkerObservationProvider;
 use crate::feature::contracts::{WorkerObservationProvider, WorkerObservationSubjectRef};
@@ -446,6 +447,145 @@ async fn creation_checkpoint_reopens_as_same_operation(checkpoint: CreationCheck
     })
     .await
     .expect("creation checkpoint reconciliation must finish without polling");
+}
+
+async fn fail_allocated_creation_publication(
+    fixture: &PersistenceFixture,
+    parent: &ParentGeneration,
+) -> crate::feature::builtin::sub_worker::persistence::ChildRecord {
+    let namespace = fixture.namespace();
+    parent.persistence.before_creation_publication(move || {
+        // Preserve the real saved reservation, but make its destination reject
+        // atomic publication. This is not an early return from the spawn tool.
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(namespace.join("registry.json")).unwrap())
+                .unwrap();
+        let row = &saved["rows"][0];
+        assert_eq!(row["registered"], false);
+        assert_eq!(row["creation_started"], false);
+        let child = namespace.join("children").join(row["id"].as_str().unwrap());
+        assert!(child.join("session/segments").is_dir());
+        assert!(!child.join("metadata.json").exists());
+        assert!(!child.join("session/session.json").exists());
+        assert_eq!(
+            std::fs::read_dir(child.join("session/segments"))
+                .unwrap()
+                .count(),
+            0
+        );
+        std::fs::rename(
+            namespace.join("registry.json"),
+            namespace.join("registry.fault-held"),
+        )
+        .unwrap();
+        std::fs::create_dir(namespace.join("registry.json")).unwrap();
+    });
+    let result = parent.spawn("allocation-fence-spawn", true).await;
+    let registry = fixture.namespace().join("registry.json");
+    assert!(
+        registry.is_dir(),
+        "the real publisher must encounter the fault"
+    );
+    std::fs::remove_dir(&registry).unwrap();
+    std::fs::rename(fixture.namespace().join("registry.fault-held"), registry).unwrap();
+    assert!(
+        result.is_err(),
+        "registry publication must fail after allocation"
+    );
+    assert_eq!(fixture.calls(), 0);
+    assert!(parent.registry.get_internal("child").is_none());
+    let row = parent.persistence.get("child").unwrap().unwrap();
+    assert!(!row.creation_started && !row.registered);
+    row
+}
+
+async fn allocated_creation_fence_exact_retry(reopen_before_retry: bool) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fixture = PersistenceFixture::new();
+        let parent = fixture.open();
+        let row = fail_allocated_creation_publication(&fixture, &parent).await;
+        let parent = if reopen_before_retry {
+            parent.shutdown().await;
+            let parent = fixture.open();
+            parent.tool.restore_children().await.unwrap();
+            assert!(parent.registry.get_internal("child").is_none());
+            assert_eq!(fixture.calls(), 0);
+            parent
+        } else {
+            // A different input must not clear or publish the pending fence.
+            assert!(parent.spawn("allocation-fence-spawn", false).await.is_err());
+            assert!(parent.spawn("different-operation", true).await.is_err());
+            parent
+        };
+        parent.spawn("allocation-fence-spawn", true).await.unwrap();
+        idle(&parent).await;
+        let saved = committed(&parent);
+        assert_eq!(saved.child_id, row.id);
+        let retained = parent.persistence.get("child").unwrap().unwrap();
+        assert_eq!(retained.operation_id, row.operation_id);
+        assert_eq!(retained.initial_input_id, row.initial_input_id);
+        assert_eq!(retained.config, row.config);
+        assert!(retained.registered && retained.creation_started);
+        assert_eq!(
+            (saved.inputs, saved.answers, saved.runs, fixture.calls()),
+            (1, 1, 1, 1)
+        );
+        parent.spawn("allocation-fence-spawn", true).await.unwrap();
+        idle(&parent).await;
+        assert_eq!(committed(&parent), saved);
+        assert_eq!(fixture.child_directories(), vec![row.id.to_string()]);
+        parent.shutdown().await;
+
+        let parent = fixture.open();
+        parent.spawn("allocation-fence-spawn", true).await.unwrap();
+        idle(&parent).await;
+        assert_eq!(committed(&parent), saved);
+        assert_eq!(fixture.calls(), 1);
+        assert_eq!(parent.persistence.rows().unwrap().len(), 1);
+        assert_eq!(
+            parent
+                .persistence
+                .get("child")
+                .unwrap()
+                .unwrap()
+                .initial_input_id,
+            row.initial_input_id
+        );
+        parent.shutdown().await;
+
+        // Even an exact empty allocator scaffold is not reusable once the
+        // creation fence permits Worker/Session publication. Preserve damage.
+        let child = fixture
+            .namespace()
+            .join("children")
+            .join(row.id.to_string());
+        std::fs::remove_file(child.join("metadata.json")).unwrap();
+        std::fs::remove_dir_all(child.join("session")).unwrap();
+        std::fs::create_dir_all(child.join("session/segments")).unwrap();
+        let parent = fixture.open();
+        parent.tool.restore_children().await.unwrap();
+        assert!(parent.spawn("allocation-fence-spawn", true).await.is_err());
+        assert!(parent.registry.get_internal("child").is_none());
+        assert!(!child.join("metadata.json").exists());
+        assert!(!child.join("session/session.json").exists());
+        assert_eq!(fixture.calls(), 1);
+        assert_eq!(parent.persistence.rows().unwrap().len(), 1);
+        assert_eq!(fixture.child_directories(), vec![row.id.to_string()]);
+        parent.shutdown().await;
+    })
+    .await
+    .expect("allocation/fence publication retry must converge without polling");
+}
+
+#[tokio::test]
+async fn allocated_creation_fence_failure_exact_retry_in_generation_keeps_identity_and_input_once()
+{
+    allocated_creation_fence_exact_retry(false).await;
+}
+
+#[tokio::test]
+async fn allocated_creation_fence_failure_exact_retry_after_reopen_keeps_identity_and_input_once() {
+    allocated_creation_fence_exact_retry(true).await;
 }
 
 #[tokio::test]

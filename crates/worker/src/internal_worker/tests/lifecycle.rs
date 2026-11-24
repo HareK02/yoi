@@ -509,7 +509,10 @@ async fn failed_terminal_and_source_appends_do_not_claim_saved_success() {
     let event = next(&mut events).await;
     assert_eq!(event.fact, Fact::RunFinished);
     assert!(event.terminal_entry_id.is_some());
-    assert!(!event.source_recorded);
+    assert!(
+        event.source_recorded,
+        "the committed terminal is recoverable source evidence even without its optional projection"
+    );
     assert!(!handle.entries().iter().any(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == "internal_worker_lifecycle")));
     handle.stop().await.unwrap();
 }
