@@ -958,6 +958,117 @@ async fn subject_body_successor_preserves_spawned_child_control_session_and_repl
     exercise_subject_child_management(true).await;
 }
 
+async fn stop_management_body(f: &ConnectedBody, subject: &str, mut observed: Value) -> usize {
+    let mut stale = 0;
+    for attempt in 0..3 {
+        let request = intent(&format!("management-successor-stop-{attempt}"), &observed);
+        let (status, result) = f
+            .request(
+                "POST",
+                &format!("{}/stop", body_path(subject)),
+                request.clone(),
+            )
+            .await;
+        let fresh = f.read(subject).await;
+        let (outcome_status, outcome) = f
+            .request(
+                "POST",
+                &format!("{}/stop/outcome", body_path(subject)),
+                request.clone(),
+            )
+            .await;
+        let current = &fresh["current"];
+        let worker = RuntimeWorkerRef::new(
+            current["runtime_id"].as_str().unwrap(),
+            current["worker_id"].as_str().unwrap(),
+        );
+        let lease = f
+            .connected
+            .api
+            .store
+            .require_current_worker_singleton_owner(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .unwrap();
+        let store = open_subjektiv_store(&f.connected.api).unwrap();
+        let writers: Vec<_> = store
+            .subject_session_attributions(subject)
+            .unwrap()
+            .into_iter()
+            .filter(|attr| attr.worker_id == worker.worker_id)
+            .map(|attr| {
+                let host = subjektiv::journal::JournalHostContext::validated_session(&store, attr)
+                    .unwrap();
+                let active = host.writer_binding_id().map(|id| {
+                    store
+                        .journal_writer_active(&subjektiv::journal::JournalWriterBinding {
+                            subject_id: subject.into(),
+                            runtime_id: worker.runtime_id.clone(),
+                            worker_id: worker.worker_id.clone(),
+                            binding_id: id.into(),
+                        })
+                        .unwrap()
+                });
+                active
+            })
+            .collect();
+        let sources = session_store::worker_sources::WorkerSessionSources::new(
+            &f.connected.runtime_root,
+            session_store::worker_sources::WorkerSessionOwner {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                worker_id: worker.worker_id.clone(),
+            },
+        )
+        .unwrap();
+        let token_changed = request["expected_observation_token"]
+            != fresh["observation"]["worker"]["restore_observation_token"];
+        eprintln!(
+            "MANAGEMENT_STOP_FACTS {}",
+            json!({
+                "attempt":attempt, "http":status.as_u16(),
+                "resolution":result["request"]["resolution"],
+                "disposition":result["disposition"], "current":current,
+                "canonical_generation":lease.generation.to_string(), "writers_active":writers,
+                "release_fence_exists":sources.release_fence_path().try_exists().unwrap(),
+                "before_state":observed["observation"]["worker"]["state"],
+                "after_state":fresh["observation"]["worker"]["state"],
+                "before_sequence":observed["observation"]["worker"]["worker_state"]["state_sequence"],
+                "after_sequence":fresh["observation"]["worker"]["worker_state"]["state_sequence"],
+                "token_changed":token_changed, "outcome_http":outcome_status.as_u16(),
+                "exact_outcome":outcome["outcome"],
+            })
+        );
+        assert_eq!(outcome_status, StatusCode::OK, "exact outcome unavailable");
+        if status == StatusCode::OK {
+            assert_eq!(result["disposition"], "accepted");
+            assert_eq!(outcome["outcome"], "stopped");
+            return stale;
+        }
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "Stop was not definitively rejected"
+        );
+        assert_eq!(result["request"]["resolution"], "not_accepted");
+        assert_eq!(result["request"]["request_id"], request["request_id"]);
+        assert_eq!(
+            result["message"],
+            "Worker lifecycle observation is stale; this request was not accepted"
+        );
+        assert_eq!(
+            outcome["outcome"], "not_found",
+            "never replace pending/unknown intent"
+        );
+        assert_eq!(
+            fresh["current"], observed["current"],
+            "do not follow a different body"
+        );
+        assert!(token_changed);
+        stale += 1;
+        observed = fresh;
+    }
+    panic!("Stop remained stale after three explicit intents");
+}
+
 async fn exercise_subject_child_management(replace: bool) {
     let mut f = ConnectedBody::with_model(ManagementModel).await;
     let subject = f.subject("management-subject").await;
@@ -1288,6 +1399,43 @@ async fn exercise_subject_child_management(replace: bool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{capture}");
     assert!(serde_json::to_string(&capture).unwrap().contains(marker));
+    let (status, stopped_child) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "POST",
+        &format!("{child_path}/stop"),
+        &json!({"reason":"successor control"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped_child}");
+    assert_eq!(stopped_child["state"], "accepted");
+    let (status, details) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "GET",
+        &child_path,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{details}");
+    assert_eq!(details["state"], "stopped");
+    let (status, restored_child) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "POST",
+        &format!("{child_path}/restore"),
+        &json!({
+            "request_id":"management-successor-child-restore",
+            "expected_observation_token":details["restore_observation_token"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored_child}");
+    assert_eq!(restored_child["result"]["state"], "accepted");
+    eprintln!("MANAGEMENT_CONTROL_FACTS child Stop=accepted/observed=stopped Restore=accepted");
     let (status,reply_result)=connected_worker_request(&f.connected.backend_url,&f.connected.identity,&child,
         "POST",&format!("{control}/{}/{}/input",successor.runtime_id,successor.worker_id),
         &json!({"kind":"notify","content":"explicit successor reply","submission_request_id":"management-successor-reply"})).await;
@@ -1299,6 +1447,35 @@ async fn exercise_subject_child_management(replace: bool) {
         status.is_client_error(),
         "fixed Notify(P) must not silently redirect to P2: {status} {fixed}"
     );
+    let stale_stop_observation = f.read(&subject).await;
+    let mut successor_events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let delivered = f
+        .ok(
+            "POST",
+            &format!(
+                "/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",
+                conversation["id"].as_str().unwrap()
+            ),
+            json!({
+                "operation_id":"management-process-successor-reply",
+                "text":"SUCCESSOR_EXPLICIT_REPLY_TURN",
+            }),
+        )
+        .await;
+    assert_eq!(delivered["delivery"]["state"], "accepted");
+    let successor_input = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let input = f.inputs.recv().await.expect("scripted model request");
+            if input.contains("SUCCESSOR_EXPLICIT_REPLY_TURN") {
+                break input;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(successor_input.contains("explicit successor reply"));
+    body_idle(&mut successor_events, &successor.worker_id).await;
+    eprintln!("MANAGEMENT_REPLY_FACTS successor explicit chat consumed the accepted child reply");
     let other = f.subject("management-other-subject").await;
     f.mutate(&other, "/start", absent_start("management-other-start"))
         .await;
@@ -1320,6 +1497,17 @@ async fn exercise_subject_child_management(replace: bool) {
         status.is_client_error(),
         "another Subject cannot manage C: {status} {denied}"
     );
+    let (status, child_before_denials) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "GET",
+        &child_path,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{child_before_denials}");
+    assert_eq!(child_before_denials["state"], "idle");
     owner_subject_policy(
         &f.connected.api,
         &f.connected.owner,
@@ -1327,6 +1515,39 @@ async fn exercise_subject_child_management(replace: bool) {
         Default::default(),
     )
     .await;
+    for (operation, input) in [
+        ("stop", json!({"reason":"denied successor stop"})),
+        (
+            "restore",
+            json!({
+                "request_id":"denied-successor-child-restore",
+                "expected_observation_token":child_before_denials["restore_observation_token"],
+            }),
+        ),
+    ] {
+        let (status, _) = connected_worker_request(
+            &f.connected.backend_url,
+            &f.connected.identity,
+            &successor,
+            "POST",
+            &format!("{child_path}/{operation}"),
+            &input,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "current policy must deny {operation}"
+        );
+    }
+    let unchanged = f.connected.api.runtime.worker(&child).unwrap();
+    assert_eq!(
+        serde_json::to_value(unchanged.restore_observation_token).unwrap(),
+        child_before_denials["restore_observation_token"]
+    );
+    eprintln!(
+        "MANAGEMENT_CONTROL_FACTS empty current policy Stop=403 Restore=403 child observation fence unchanged"
+    );
     let (status, denied) = connected_worker_request(
         &f.connected.backend_url,
         &f.connected.identity,
@@ -1378,5 +1599,5 @@ async fn exercise_subject_child_management(replace: bool) {
         serde_json::to_value(&execution).unwrap()
     );
     f.stop(&other, "management-other-stop").await;
-    f.stop(&subject, "management-successor-stop").await;
+    assert!(stop_management_body(&f, &subject, stale_stop_observation).await >= 1);
 }
