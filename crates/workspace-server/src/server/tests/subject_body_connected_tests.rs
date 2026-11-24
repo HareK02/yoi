@@ -1619,3 +1619,6 @@ mod management_revocation;
 
 #[path = "subject_lifecycle_notification_tests.rs"]
 mod lifecycle_notification;
+
+#[path = "subject_active_control_tests.rs"]
+mod active_control;

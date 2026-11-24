@@ -53,11 +53,25 @@ fn lifecycle_checkpoint(
 
 // On assertion failure, record only fixture identities, counts and failure codes
 // before ConnectedBody drops its TempDir. Never print private checkpoint bodies.
-struct LifecycleFailureFacts {
+pub(super) struct LifecycleFailureFacts {
     store: Arc<SqliteWorkspaceStore>,
     factory: worker_runtime::worker_backend::ProfileRuntimeWorkerFactory,
     root: PathBuf,
     workers: Arc<Mutex<Vec<RuntimeWorkerRef>>>,
+}
+impl LifecycleFailureFacts {
+    pub(super) fn new(f: &ConnectedBody) -> (Self, Arc<Mutex<Vec<RuntimeWorkerRef>>>) {
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                store: f.connected.api.config_store.clone(),
+                factory: f.connected.factory.clone(),
+                root: f.connected.runtime_root.clone(),
+                workers: workers.clone(),
+            },
+            workers,
+        )
+    }
 }
 impl Drop for LifecycleFailureFacts {
     fn drop(&mut self) {
@@ -70,6 +84,13 @@ impl Drop for LifecycleFailureFacts {
         });
         if let Ok(rows) = rows {
             eprintln!("LIFECYCLE_FAILURE_FACTS ledger={rows:?}");
+        }
+        let removals = self.store.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT worker_id,state,failure_category FROM worker_removal_operations WHERE workspace_id=?1 ORDER BY created_at LIMIT 20")?;
+            Ok(statement.query_map([TEST_WORKSPACE_ID], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        if let Ok(rows) = removals {
+            eprintln!("LIFECYCLE_FAILURE_FACTS removals={rows:?}");
         }
         if let Ok(workers) = self.workers.lock() {
             for worker in workers.iter() {
@@ -140,7 +161,7 @@ async fn lifecycle_diagnostic(f: &ConnectedBody, id: &str) -> Value {
     rows[0].clone()
 }
 
-async fn lifecycle_child_turn(
+pub(super) async fn lifecycle_child_turn(
     f: &mut ConnectedBody,
     parent: &RuntimeWorkerRef,
     child: &RuntimeWorkerRef,
@@ -169,7 +190,7 @@ async fn lifecycle_child_turn(
     body_idle(&mut events, &child.worker_id).await;
 }
 
-async fn lifecycle_body_turn(
+pub(super) async fn lifecycle_body_turn(
     f: &mut ConnectedBody,
     messages: &str,
     parent: &RuntimeWorkerRef,
