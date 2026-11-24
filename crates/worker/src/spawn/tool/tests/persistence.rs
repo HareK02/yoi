@@ -348,31 +348,215 @@ async fn spawn_shutdown_reopen_restores_same_session_without_replaying_first_inp
     .expect("spawn/reopen/continuation must finish without polling");
 }
 
+type ObservationTools = std::collections::BTreeMap<String, Arc<dyn agen::tool::Tool>>;
+
+fn observation_tools(parent: &ParentGeneration) -> ObservationTools {
+    observation_tools_for_registry(parent.registry.clone())
+}
+
+fn observation_tools_for_registry(registry: Arc<SpawnedWorkerRegistry>) -> ObservationTools {
+    use crate::feature::builtin::manage_worker::sub_worker_control_feature;
+    use crate::feature::builtin::worker_observation::WorkerObservationFeature;
+    use crate::feature::{FeatureRegistryBuilder, HookRegistryBuilder};
+
+    // Actual Tool installation, direct-child authorization and capture provider.
+    // The unused Workspace transport is outside this parent-local connection.
+    let mut definitions = Vec::new();
+    let report = FeatureRegistryBuilder::new()
+        .with_module(sub_worker_control_feature(
+            Arc::new(DriveAllowingParentClient::default()),
+            registry.clone(),
+        ))
+        .with_module(WorkerObservationFeature::new(Arc::new(
+            SpawnedSubWorkerObservationProvider::new(registry),
+        )))
+        .install_into_pending(&mut definitions, &mut HookRegistryBuilder::default());
+    assert!(!report.has_errors());
+    definitions
+        .into_iter()
+        .map(|definition| {
+            let (meta, tool) = definition();
+            (meta.name, tool)
+        })
+        .collect()
+}
+
+async fn observation_call(
+    tools: &ObservationTools,
+    name: &str,
+    input: Value,
+) -> Result<Value, ToolError> {
+    let output = tools[name]
+        .execute(
+            &input.to_string(),
+            agen::tool::ToolExecutionContext::direct(),
+        )
+        .await?;
+    Ok(serde_json::from_str(output.content.as_deref().unwrap()).unwrap())
+}
+
+async fn assert_stopped_history(parent: &ParentGeneration, old: &CommittedChild) -> String {
+    let tools = observation_tools(parent);
+    let list = observation_call(&tools, "WorkerList", json!({}))
+        .await
+        .unwrap();
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"]["session_id"] == old.session_id)
+        .expect("ordinary list must retain stopped identity");
+    assert_eq!(item["state"], "stopped");
+    assert_eq!(item["permissions"], json!(["observe"]));
+    let target = item["target"].clone();
+    let search = observation_call(
+        &tools,
+        "SearchSessionEntries",
+        json!({
+            "target":target, "query":"durable child answer 1"
+        }),
+    )
+    .await
+    .unwrap();
+    let entry_ref = search["entries"][0]["entry_ref"].as_str().unwrap();
+    let read = observation_call(
+        &tools,
+        "ReadSessionEntry",
+        json!({
+            "target":target, "entry_ref":entry_ref
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        read["entries"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("durable child answer 1")
+    );
+    assert!(!read.to_string().contains("durable child answer 2"));
+    let overview = observation_call(&tools, "ViewSessionOverview", json!({"target":target}))
+        .await
+        .unwrap();
+    assert!(!overview["entries"].as_array().unwrap().is_empty());
+    for (name, input) in [
+        (
+            "WorkerSendInput",
+            json!({"target":target, "content":"must not redirect"}),
+        ),
+        ("WorkerStop", json!({"target":target})),
+    ] {
+        assert!(observation_call(&tools, name, input).await.is_err());
+    }
+    // A Session known under this parent still cannot be selected with another
+    // child's name, and an unknown Session is not redirected to the active name.
+    for invalid in [
+        json!({"kind":"sub_worker", "name":"another-child", "session_id":old.session_id}),
+        json!({"kind":"sub_worker", "name":"child", "session_id":"unknown-session"}),
+    ] {
+        for (name, input) in [
+            ("ViewSessionOverview", json!({"target":invalid})),
+            ("SearchSessionEntries", json!({"target":invalid})),
+            (
+                "ReadSessionEntry",
+                json!({"target":invalid, "entry_ref":entry_ref}),
+            ),
+        ] {
+            assert!(observation_call(&tools, name, input).await.is_err());
+        }
+    }
+    let other_parent =
+        observation_tools_for_registry(SpawnedWorkerRegistry::new_for_internal_services());
+    let hidden = observation_call(&other_parent, "WorkerList", json!({}))
+        .await
+        .unwrap();
+    assert!(hidden["items"].as_array().unwrap().is_empty());
+    for (name, input) in [
+        ("ViewSessionOverview", json!({"target":target})),
+        ("SearchSessionEntries", json!({"target":target})),
+        (
+            "ReadSessionEntry",
+            json!({"target":target, "entry_ref":entry_ref}),
+        ),
+    ] {
+        assert!(observation_call(&other_parent, name, input).await.is_err());
+    }
+    let observer = SpawnedSubWorkerObservationProvider::new(parent.registry.clone());
+    let subjects = observer.list_worker_sessions().await.unwrap();
+    assert!(subjects.iter().any(|subject| {
+        subject.status == "stopped"
+            && subject.subject
+                == (WorkerObservationSubjectRef::SubWorker {
+                    name: "child".into(),
+                    session_id: old.session_id.clone(),
+                })
+    }));
+    let capture = observer
+        .capture_worker_session(&WorkerObservationSubjectRef::SubWorker {
+            name: "child".into(),
+            session_id: old.session_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_string(&capture.session)
+            .unwrap()
+            .contains(FIRST_INPUT)
+    );
+    let snapshots = parent.registry.internal_worker_snapshots();
+    let snapshot = snapshots
+        .iter()
+        .find(|snapshot| snapshot.worker.session_id == old.session_id)
+        .expect("parent reconnect projection must include stopped history");
+    assert_eq!(snapshot.status, protocol::WorkerStatus::Stopped);
+    assert!(
+        serde_json::to_string(&snapshot.session)
+            .unwrap()
+            .contains("durable child answer 1")
+    );
+    let record = parent
+        .registry
+        .get_internal_observation("child", &old.session_id)
+        .unwrap();
+    assert_eq!(record.durable_id, Some(old.child_id));
+    assert!(record.workdir_tool_scope.session_router().is_empty());
+    assert!(record.session.send("no actor").await.is_err());
+    entry_ref.to_owned()
+}
+
 #[tokio::test]
 async fn explicit_stop_does_not_resume_and_reused_name_has_a_new_durable_identity() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let fixture = PersistenceFixture::new();
-        let old = {
+        let (old, old_entry_ref) = {
             let parent = fixture.open();
             parent.spawn("old-spawn", false).await.unwrap();
             idle(&parent).await;
             let saved = committed(&parent);
-            parent
-                .registry
-                .remove_internal("child")
+            let tools = observation_tools(&parent);
+            let listed = observation_call(&tools, "WorkerList", json!({}))
                 .await
-                .unwrap()
                 .unwrap();
+            let target = listed["items"][0]["target"].clone();
+            assert_eq!(target["session_id"], saved.session_id);
+            observation_call(&tools, "WorkerStop", json!({"target":target}))
+                .await
+                .unwrap();
+            drop(tools);
+            let entry_ref = assert_stopped_history(&parent, &saved).await;
             assert!(parent.persistence.get("child").unwrap().is_none());
             let rows = parent.persistence.rows().unwrap();
             assert_eq!(rows.len(), 1);
             assert!(rows[0].stop_requested);
             parent.shutdown().await;
-            saved
+            (saved, entry_ref)
         };
         let parent = fixture.open();
         parent.tool.restore_children().await.unwrap();
         assert!(parent.registry.get_internal("child").is_none());
+        assert_eq!(assert_stopped_history(&parent, &old).await, old_entry_ref);
+        parent.tool.restore_children().await.unwrap();
+        assert_eq!(parent.registry.list_observable_internal().len(), 1);
         let stopped = parent.spawn("old-spawn", false).await.unwrap();
         assert!(stopped.summary.contains("explicitly stopped"));
         assert!(parent.registry.get_internal("child").is_none());
@@ -416,6 +600,60 @@ async fn explicit_stop_does_not_resume_and_reused_name_has_a_new_durable_identit
             new,
             "old replay must not redirect to the reused name"
         );
+        assert_eq!(fixture.calls(), 2);
+        assert_eq!(assert_stopped_history(&parent, &old).await, old_entry_ref);
+        assert_eq!(
+            committed(&parent),
+            new,
+            "old controls cannot affect the new child"
+        );
+        parent.shutdown().await;
+
+        // Reopen with both identities present: restore must not skip the old
+        // stopped row merely because the reused name now has a live owner.
+        let parent = fixture.open();
+        parent.tool.restore_children().await.unwrap();
+        idle(&parent).await;
+        assert_eq!(assert_stopped_history(&parent, &old).await, old_entry_ref);
+        assert_eq!(committed(&parent), new);
+        let tools = observation_tools(&parent);
+        let list = observation_call(&tools, "WorkerList", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        let target = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["target"]["session_id"] == new.session_id)
+            .unwrap()["target"]
+            .clone();
+        assert!(
+            observation_call(
+                &tools,
+                "ReadSessionEntry",
+                json!({
+                    "target":target, "entry_ref":old_entry_ref
+                })
+            )
+            .await
+            .is_err(),
+            "old entry identity must not select the replacement Session"
+        );
+        observation_call(&tools, "WorkerStop", json!({"target":target}))
+            .await
+            .unwrap();
+        drop(tools);
+        assert_eq!(assert_stopped_history(&parent, &old).await, old_entry_ref);
+        assert!(parent.registry.get_internal("child").is_none());
+        assert_eq!(parent.registry.list_observable_internal().len(), 2);
+        assert_eq!(fixture.calls(), 2, "neither stopped history is auto-run");
+        parent.shutdown().await;
+        let parent = fixture.open();
+        parent.tool.restore_children().await.unwrap();
+        assert_eq!(assert_stopped_history(&parent, &old).await, old_entry_ref);
+        assert_eq!(parent.registry.list_observable_internal().len(), 2);
+        assert!(parent.registry.get_internal("child").is_none());
         assert_eq!(fixture.calls(), 2);
         parent.shutdown().await;
     })

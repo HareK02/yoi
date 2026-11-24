@@ -384,8 +384,12 @@ impl WorkerObservationProvider for SpawnedSubWorkerObservationProvider {
     ) -> Result<Vec<WorkerObservationSubject>, WorkerObservationError> {
         let subjects = self
             .registry
-            .list_internal()
+            .list_observable_internal()
             .into_iter()
+            .filter(|record| {
+                record.session.visibility()
+                    == crate::internal_worker::InternalWorkerVisibility::ParentClient
+            })
             .take(MAX_SUBJECTS)
             .map(|record| WorkerObservationSubject {
                 subject: WorkerObservationSubjectRef::SubWorker {
@@ -409,8 +413,11 @@ impl WorkerObservationProvider for SpawnedSubWorkerObservationProvider {
         };
         let record = self
             .registry
-            .get_internal(name)
-            .filter(|record| record.session.session_id_string() == *session_id)
+            .get_internal_observation(name, session_id)
+            .filter(|record| {
+                record.session.visibility()
+                    == crate::internal_worker::InternalWorkerVisibility::ParentClient
+            })
             .ok_or(WorkerObservationError::NotFound)?;
         let entries = record.session.entries();
         Ok(WorkerSessionCapture {

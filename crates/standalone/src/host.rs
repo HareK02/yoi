@@ -237,13 +237,26 @@ impl StandaloneHost {
         if let Some(model_client) = model_client {
             bootstrap = bootstrap.with_model_client(model_client);
         }
-        let prepared = match bootstrap.prepare().await {
+        let mut prepared = match bootstrap.prepare().await {
             Ok(prepared) => prepared,
             Err(error) => {
                 cancel_unpublished_start(&store, &mut subject, allocation)?;
                 return Err(classify_startup_error(error));
             }
         };
+        if prepared.worker().manifest().feature.sub_worker.enabled {
+            let storage = match store.sub_worker_storage(worker_id, prepared.worker().session_id())
+            {
+                Ok(storage) => storage,
+                Err(_) => {
+                    cancel_unpublished_start(&store, &mut subject, allocation)?;
+                    return Err(StandaloneStartupError::StateStore);
+                }
+            };
+            prepared
+                .worker_mut()
+                .bind_feature_external_storage("builtin.sub-worker", storage);
+        }
         // Reserve a recoverable identity before mandatory initial-context persistence.
         // A failed/unknown seed must be reopened as this Session, never abandoned and
         // replaced by a newly fetched context under an invisible ghost binding.
@@ -448,10 +461,18 @@ impl StandaloneHost {
         if let Some(model_client) = model_client {
             bootstrap = bootstrap.with_model_client(model_client);
         }
-        let prepared = bootstrap
+        let mut prepared = bootstrap
             .prepare_restored(&storage_key)
             .await
             .map_err(classify_startup_error)?;
+        if prepared.worker().manifest().feature.sub_worker.enabled {
+            let storage = store
+                .sub_worker_storage(worker_id, prepared.worker().session_id())
+                .map_err(|_| StandaloneStartupError::StateStore)?;
+            prepared
+                .worker_mut()
+                .bind_feature_external_storage("builtin.sub-worker", storage);
+        }
         if let Some(subject) = &mut subject {
             subject.arm();
         }

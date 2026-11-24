@@ -23,6 +23,13 @@ protocol.workspace = true
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+standalone.workspace = true
+agen.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+wiremock = "0.6.5"
+client.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 yoi-workspace-server.workspace = true
 server-api.workspace = true
@@ -62,6 +69,11 @@ required-features = ["e2e"]
 name = "acquire_restore_fixture"
 path = "examples/acquire_restore_fixture.rs"
 required-features = ["e2e", "fixture-support"]
+
+[[test]]
+name = "sub_worker_host_restart"
+path = "tests/sub_worker_host_restart.rs"
+required-features = ["e2e"]
 
 [[test]]
 name = "worker_restore"

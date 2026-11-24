@@ -66,9 +66,19 @@ impl WorkspaceWorkerControlService {
             return Ok(Vec::new());
         };
         registry
-            .list_internal()
+            .list_observable_internal()
             .into_iter()
             .map(|internal| {
+                let active = registry
+                    .get_internal(&internal.worker_name)
+                    .is_some_and(|record| {
+                        record.session.session_id_string() == internal.session.session_id_string()
+                    });
+                let permissions = if active {
+                    vec!["send_input", "stop", "observe"]
+                } else {
+                    vec!["observe"]
+                };
                 Ok(serde_json::json!({
                     "subject": {
                         "kind": "sub_worker",
@@ -76,7 +86,7 @@ impl WorkspaceWorkerControlService {
                         "session_id": internal.session.session_id_string(),
                     },
                     "relation": "direct_child",
-                    "permissions": ["send_input", "stop", "observe"],
+                    "permissions": permissions,
                     "display_name": internal.worker_name,
                     "state": subworker_list_state(internal.session.status()),
                 }))
@@ -457,11 +467,17 @@ impl WorkerControlService for WorkspaceWorkerControlService {
     ) -> Result<(), WorkspaceClientError> {
         match subject {
             WorkerObservationSubjectRef::SubWorker { name, session_id } => {
-                let known = self
-                    .registry
-                    .as_ref()
-                    .and_then(|registry| registry.get_internal(name))
-                    .is_some_and(|record| record.session.session_id_string() == *session_id);
+                let known = self.registry.as_ref().is_some_and(|registry| {
+                    if permission == "observe" {
+                        registry
+                            .get_internal_observation(name, session_id)
+                            .is_some()
+                    } else {
+                        registry
+                            .get_internal(name)
+                            .is_some_and(|record| record.session.session_id_string() == *session_id)
+                    }
+                });
                 if known && matches!(permission, "send_input" | "stop" | "observe") {
                     // The direct-child registry is the ownership authority.
                     Ok(())

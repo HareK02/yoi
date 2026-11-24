@@ -2990,7 +2990,20 @@ fn for_each_live_session(
                     })?
                 {
                     return if is_archive {
-                        Ok(None)
+                        let manifest: WorkerSessionArchiveManifest = read_json(
+                            &aggregate.join("manifest.json"),
+                            "read pending archive migration identity",
+                        )?;
+                        validate_archive_identity(&aggregate, &manifest)?;
+                        if manifest.source_active_segment_id.is_some() {
+                            return Err(external_corrupt(
+                                &aggregate,
+                                "archive primary Session manifest missing",
+                            ));
+                        }
+                        manifest.source_session_id.parse().map(Some).map_err(|_| {
+                            external_corrupt(&aggregate, "archive Session identity is invalid")
+                        })
                     } else {
                         aggregate_session_id(&aggregate)
                     };
@@ -3111,8 +3124,16 @@ fn validate_archive_migration(aggregate: &Path) -> Result<(), ArchiveMigrationFa
     .map_err(|error| ArchiveMigrationFailure::runtime("archive_manifest", &error))?;
     validate_existing_archive(aggregate, &manifest, false)
         .map_err(|error| ArchiveMigrationFailure::runtime("archive_integrity", &error))?;
-    session_store::WorkerSessionStore::validate_migration(&session)
-        .map_err(ArchiveMigrationFailure::conversion)
+    if session.join("session.json").exists() {
+        session_store::WorkerSessionStore::validate_migration(&session)
+            .map_err(ArchiveMigrationFailure::conversion)?;
+    } else if manifest.source_active_segment_id.is_some() {
+        return Err(ArchiveMigrationFailure {
+            stage: "session_identity",
+            reason: "not_found",
+        });
+    }
+    Ok(())
 }
 
 fn warn_unavailable_archive(aggregate: &Path, failure: ArchiveMigrationFailure) {
@@ -4496,6 +4517,88 @@ mod tests {
         );
         FsRuntimeStore::migrate(&options).unwrap();
         assert!(!aggregate.join("session/session.json").exists());
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn pending_primary_archive_migrates_external_child_without_materializing_parent() {
+        use crate::fs_store::{FsRuntimeStore, FsRuntimeStoreOptions, SCHEMA_VERSION};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime");
+        let (worker, parent, _) = super::runtime_v5_tests::runtime_fixture(&root, SCHEMA_VERSION);
+        let aggregate = root.join("workers").join(worker.to_string());
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, children) = external_source(scratch.path(), worker);
+        let external = scratch
+            .path()
+            .join("workers")
+            .join(worker.to_string())
+            .join("external");
+        fs::create_dir_all(aggregate.join("external")).unwrap();
+        copy_files(
+            &collect_files(&external, "test").unwrap(),
+            &aggregate.join("external"),
+            "test",
+        )
+        .unwrap();
+        fs::remove_dir_all(aggregate.join("session")).unwrap();
+        let mut metadata: session_store::WorkerMetadata =
+            read_json(&aggregate.join("metadata.json"), "test").unwrap();
+        metadata.active = Some(session_store::WorkerActiveSegmentRef::pending_segment(
+            parent,
+        ));
+        write_json(&aggregate.join("metadata.json"), &metadata);
+        let marker = children[0]
+            .aggregate(&aggregate)
+            .join("session/session.json");
+        let mut historical: serde_json::Value = read_json(&marker, "test").unwrap();
+        historical["schema_version"] = serde_json::json!(5);
+        write_json(&marker, &historical);
+        let provider = FsWorkerRetentionProvider::new(&root);
+        let request = request(worker, SessionDisposition::Archive);
+        let manifest = commit_session_archive(&provider, &request, &aggregate).unwrap();
+        assert!(manifest.source_active_segment_id.is_none());
+        // Only the archive contains the historical child; the live owner stays pending.
+        fs::remove_dir_all(aggregate.join("external")).unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        let archive_manifest = fs::read(archive.join("manifest.json")).unwrap();
+        let child = children[0]
+            .aggregate(&archive.join("session"))
+            .join("session");
+        let segment = children[0].active_segment_id.unwrap();
+        let log = child.join("segments").join(format!("{segment}.jsonl"));
+        let committed = fs::read(&log).unwrap();
+        assert!(session_store::WorkerSessionStore::open_read_only(&child).is_err());
+        let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("runtime-a");
+        assert!(
+            FsRuntimeStore::migration_plan(&options)
+                .unwrap()
+                .migration_required
+        );
+        FsRuntimeStore::migrate(&options).unwrap();
+        let store = session_store::WorkerSessionStore::open_read_only(&child).unwrap();
+        assert_eq!(
+            store
+                .read_all_read_only(children[0].session_id.unwrap(), segment)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fs::read(log).unwrap(), committed);
+        assert_eq!(
+            fs::read(archive.join("manifest.json")).unwrap(),
+            archive_manifest
+        );
+        assert!(!archive.join("session/session.json").exists());
+        assert!(!aggregate.join("session/session.json").exists());
+        provider.session_archive_contents("archive-a").unwrap();
+        assert!(
+            !FsRuntimeStore::migration_plan(&options)
+                .unwrap()
+                .migration_required
+        );
+        FsRuntimeStore::migrate(&options).unwrap();
+        assert!(!archive.join("session/session.json").exists());
     }
 
     #[test]

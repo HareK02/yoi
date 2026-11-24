@@ -1092,6 +1092,12 @@ where
         if loaded_registry.reclaimed_unreachable {
             self.worker.push_notify("Restored Worker state contained unreachable delegated child Workers; their delegated write scopes were reclaimed before resume.".to_string());
         }
+        // Feature-owned child recovery follows the Host's restore decision, but
+        // precedes exposure; generic model-visible restore hooks remain deferred.
+        loaded_registry
+            .registry
+            .restore_sub_workers_before_publication()
+            .await?;
         let command_observer = self
             .command_events
             .take()

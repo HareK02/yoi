@@ -123,6 +123,7 @@ pub(crate) fn compose(
         manifest,
         prompts,
     );
+    children.bind_sub_worker_restore(&manager);
     registry.add_module(SubWorkerHostFeature(Arc::new(HostSpawner(tool, manager))));
     registry.add_module(SubWorkerFeature);
     Ok(Some(Arc::new(

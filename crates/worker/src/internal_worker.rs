@@ -532,8 +532,8 @@ pub(crate) struct InternalWorkerSessionHandle {
     termination:
         Option<futures_util::future::Shared<futures_util::future::BoxFuture<'static, bool>>>,
     accept_input: Option<InternalInputAcceptance>,
-    // Only this constructor-owned marker confirms there never was a live actor
-    // for this handle. Failed live execution must not turn into confirmed Stop.
+    // Only a constructor-owned history reader confirms absence of a live actor.
+    // Failed live execution must not turn into confirmed Stop.
     retained_only: bool,
     stop_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<InternalWorkerSessionState>>,
@@ -603,6 +603,21 @@ impl InternalWorkerSessionHandle {
             #[cfg(test)]
             fail_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Freeze a joined stopped actor into a history reader, dropping admission
+    /// callbacks and descendant execution handles rather than retaining authority.
+    pub(crate) fn stopped_observation(&self) -> Self {
+        let (command_tx, command_rx) = tokio::sync::mpsc::channel(1);
+        drop(command_rx);
+        let mut retained = self.clone();
+        retained.command_tx = command_tx;
+        retained.termination = None;
+        retained.accept_input = None;
+        retained.retained_only = true;
+        retained.child_registry = None;
+        retained.sink = SegmentLogSink::with_initial(self.entries());
+        retained
     }
 
     #[cfg(test)]

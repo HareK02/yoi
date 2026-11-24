@@ -807,6 +807,28 @@ impl SubWorkerSpawnTool {
             .rows()
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
         for row in rows {
+            if row.stop_requested {
+                // Historical identity is independent of the reusable active name.
+                // Never reconstruct a Worker or delegated Workdir lease here.
+                let known = self
+                    .registry
+                    .list_observable_internal()
+                    .iter()
+                    .any(|record| record.durable_id == Some(row.id));
+                if !known {
+                    match self.retained_child(&persistence, &row, row.last_error.clone()) {
+                        Ok(record) => self.registry.retain_internal_observation(record),
+                        Err(error) => persistence
+                            .record_error(row.id, Some(error.to_string()))
+                            .map_err(|save| ToolError::ExecutionFailed(save.to_string()))?,
+                    }
+                }
+                if row.registered {
+                    let _ =
+                        flush_child_notifications(&persistence, row.id, &self.parent_notifications);
+                }
+                continue;
+            }
             if self.registry.get_internal(&row.name).is_some() {
                 if row.registered {
                     let _ =

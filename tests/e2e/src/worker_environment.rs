@@ -1509,6 +1509,104 @@ fn shutdown_process(
     }
 }
 
+/// 同じtest binaryの明示選択helperを既存のprocess監督下で実行するfixture。
+/// 製品binaryのbuildやBackend/Runtimeの起動を要求しない。
+pub struct ProcessFixture {
+    allocation: FixtureAllocation,
+}
+
+impl ProcessFixture {
+    pub fn new(kind: &str) -> Result<Self> {
+        Ok(Self {
+            allocation: allocate_fixture(kind)?,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.allocation.root
+    }
+
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.allocation.artifacts_dir
+    }
+
+    pub fn cleanup(self) -> Result<()> {
+        let root = self.allocation.root.clone();
+        let artifacts = self.allocation.artifacts_dir.clone();
+        let result = self.allocation.temp_root.close();
+        fs::write(
+            artifacts.join("cleanup.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "fixture_root":root, "cleanup_success":result.is_ok() && !root.exists(),
+                "fixture_root_exists_after":root.exists(),
+            }))?,
+        )?;
+        result?;
+        if root.exists() {
+            return Err(HarnessError::Protocol(
+                "process fixture root survived cleanup".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// fixtureはargvで渡す。環境は共有harnessが隔離したHOME/XDGだけを供給する。
+    /// 戻る前にexitと出力readerの回収を確認し、timeoutでも所有childを回収する。
+    pub fn run_test_helper(
+        &self,
+        binary: &Path,
+        test: &str,
+        fixture: &Path,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<u32> {
+        let args = vec![
+            "--ignored".to_owned(),
+            "--exact".to_owned(),
+            test.to_owned(),
+            "--nocapture".to_owned(),
+            format!("fixture={}", fixture.display()),
+        ];
+        let mut command = Command::new(binary);
+        command
+            .args(&args)
+            .env_clear()
+            .current_dir(self.root())
+            .env("HOME", &self.allocation.home)
+            .env("XDG_DATA_HOME", &self.allocation.xdg_data_home)
+            .env("XDG_STATE_HOME", &self.allocation.xdg_state_home)
+            .env("XDG_CONFIG_HOME", &self.allocation.xdg_config_home)
+            .env("XDG_RUNTIME_DIR", &self.allocation.xdg_runtime_dir)
+            .stdin(Stdio::null());
+        let mut process = ManagedProcess::spawn(
+            label,
+            command,
+            &self.artifacts_dir().join(format!("{label}.stdout")),
+            &self.artifacts_dir().join(format!("{label}.stderr")),
+        )?;
+        let pid = process.id();
+        let output = process.collect_output(timeout)?;
+        fs::write(
+            self.artifacts_dir().join(format!("{label}.process.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "binary": binary, "args": args, "pid": pid,
+                "success": output.status.success(), "exit_code": output.status.code(),
+                "env_clear": true, "timeout_ms": timeout.as_millis(),
+            }))?,
+        )?;
+        if !output.status.success() {
+            return Err(HarnessError::CommandFailed {
+                program: binary.to_owned(),
+                args,
+                status: output.status,
+                stdout: bounded_text(&output.stdout, MAX_COMMAND_OUTPUT_BYTES),
+                stderr: bounded_text(&output.stderr, MAX_COMMAND_OUTPUT_BYTES),
+            });
+        }
+        Ok(pid)
+    }
+}
+
 #[derive(Debug)]
 struct ManagedProcess {
     name: String,

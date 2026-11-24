@@ -2,9 +2,10 @@
 //!
 //! `SubWorkerSpawn` inserts controllable SubWorker handles, while host services such as
 //! compaction insert parent-visible service handles without joining the model-facing
-//! List/Send/Stop surface. Internal children are not persisted, restored, discovered as
-//! Runtime Workers, or addressed through sockets. Restore consumes any legacy persisted process
-//! child records only to reclaim their delegated scope and clear obsolete metadata.
+//! List/Send/Stop surface. The SubWorker Feature owns persistence and restoration; Internal
+//! children are never Runtime Workers or addressed through sockets. Stopped durable children
+//! remain observable by Session without reserving their former control name. Legacy process
+//! child records are consumed only to reclaim delegated scope and clear obsolete metadata.
 //! Parent registry drop closes all session handles and synchronously returns delegated Write deny
 //! rules to the parent scope.
 
@@ -339,9 +340,12 @@ impl Drop for InternalSpawnReservation {
 }
 
 pub struct SpawnedWorkerRegistry {
+    sub_worker_restore: Mutex<std::sync::Weak<crate::spawn::tool::SubWorkerSpawnTool>>,
     persistence:
         Mutex<Option<crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence>>,
     internal_records: std::sync::Mutex<Vec<InternalSpawnedWorkerRecord>>,
+    // Observation membership is Session-qualified and never owns a control name.
+    retained_records: std::sync::Mutex<Vec<InternalSpawnedWorkerRecord>>,
     service_records: std::sync::Mutex<Vec<InternalServiceWorkerRecord>>,
     #[cfg(test)]
     fail_service_stops: std::sync::Mutex<HashMap<String, usize>>,
@@ -441,6 +445,30 @@ where
 }
 
 impl SpawnedWorkerRegistry {
+    pub(crate) fn bind_sub_worker_restore(
+        &self,
+        tool: &Arc<crate::spawn::tool::SubWorkerSpawnTool>,
+    ) {
+        *self
+            .sub_worker_restore
+            .lock()
+            .expect("SubWorker restore binding poisoned") = Arc::downgrade(tool);
+    }
+
+    pub(crate) async fn restore_sub_workers_before_publication(&self) -> std::io::Result<()> {
+        let tool = self
+            .sub_worker_restore
+            .lock()
+            .expect("SubWorker restore binding poisoned")
+            .upgrade();
+        if let Some(tool) = tool {
+            tool.restore_children()
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_persistence(
         &self,
         persistence: crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
@@ -470,8 +498,10 @@ impl SpawnedWorkerRegistry {
 
     pub(crate) fn new_for_internal_services() -> Arc<Self> {
         Arc::new(Self {
+            sub_worker_restore: Mutex::new(std::sync::Weak::new()),
             persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
+            retained_records: std::sync::Mutex::new(Vec::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_service_stops: std::sync::Mutex::new(HashMap::new()),
@@ -490,8 +520,10 @@ impl SpawnedWorkerRegistry {
     /// Empty registry used by tests and non-spawning projections.
     pub fn new(_runtime_dir: Arc<RuntimeDir>) -> Arc<Self> {
         Arc::new(Self {
+            sub_worker_restore: Mutex::new(std::sync::Weak::new()),
             persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
+            retained_records: std::sync::Mutex::new(Vec::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_service_stops: std::sync::Mutex::new(HashMap::new()),
@@ -509,8 +541,10 @@ impl SpawnedWorkerRegistry {
 
     pub(crate) fn new_internal(_parent_name: String, parent_scope: SharedScope) -> Arc<Self> {
         Arc::new(Self {
+            sub_worker_restore: Mutex::new(std::sync::Weak::new()),
             persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
+            retained_records: std::sync::Mutex::new(Vec::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_service_stops: std::sync::Mutex::new(HashMap::new()),
@@ -1009,15 +1043,13 @@ impl SpawnedWorkerRegistry {
         >,
     > {
         let internal_session = self
-            .internal_records
-            .lock()
-            .ok()?
-            .iter()
+            .list_observable_internal()
+            .into_iter()
             .find(|record| {
                 record.session.visibility() == InternalWorkerVisibility::ParentClient
                     && record.session.session_id_string() == session_id
             })
-            .map(|record| record.session.clone());
+            .map(|record| record.session);
         let session = internal_session.or_else(|| {
             self.service_records
                 .lock()
@@ -1040,10 +1072,8 @@ impl SpawnedWorkerRegistry {
             .as_ref()
             .map(|(_, id)| id.clone());
         let mut snapshots = self
-            .internal_records
-            .lock()
-            .unwrap()
-            .iter()
+            .list_observable_internal()
+            .into_iter()
             .filter(|record| record.session.visibility() == InternalWorkerVisibility::ParentClient)
             .map(|record| {
                 let mut snapshot = record.published.snapshot.lock().unwrap().snapshot.clone();
@@ -1082,6 +1112,50 @@ impl SpawnedWorkerRegistry {
             .lock()
             .map(|records| records.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn list_observable_internal(&self) -> Vec<InternalSpawnedWorkerRecord> {
+        let mut records = self.list_internal();
+        records.extend(self.retained_records.lock().unwrap().iter().cloned());
+        records
+    }
+
+    pub(crate) fn get_internal_observation(
+        &self,
+        name: &str,
+        session_id: &str,
+    ) -> Option<InternalSpawnedWorkerRecord> {
+        self.list_observable_internal().into_iter().find(|record| {
+            record.worker_name == name && record.session.session_id_string() == session_id
+        })
+    }
+
+    pub(crate) fn retain_internal_observation(&self, record: InternalSpawnedWorkerRecord) {
+        let _publication_guard = self.protocol_snapshot_publish_guard();
+        self.retain_internal_observation_locked(record);
+    }
+
+    fn retain_internal_observation_locked(&self, record: InternalSpawnedWorkerRecord) {
+        let mut records = self.retained_records.lock().unwrap();
+        if records.iter().any(|candidate| {
+            candidate.session.session_id_string() == record.session.session_id_string()
+        }) {
+            return;
+        }
+        records.push(record.clone());
+        drop(records);
+        if let Some((parent_tx, parent_session_id)) = self.parent_protocol.lock().unwrap().clone() {
+            // The caller already holds the publication gate. There is no actor
+            // to subscribe or start, only a frozen committed observation.
+            let mut snapshot = record.published.snapshot.lock().unwrap().snapshot.clone();
+            snapshot.worker.parent_session_id = Some(parent_session_id);
+            if let Some(event) = internal_worker_live_snapshot(snapshot.clone()) {
+                let _ = parent_tx.send(Event::InternalWorker {
+                    worker: snapshot.worker,
+                    event: Box::new(event),
+                });
+            }
+        }
     }
 
     fn reclaim_record_scope(&self, record: &InternalSpawnedWorkerRecord) -> io::Result<bool> {
@@ -1153,6 +1227,9 @@ impl SpawnedWorkerRegistry {
                 "an in-flight Internal SubWorker failed cleanup during shutdown",
             ));
         }
+        // Retained observations own Store readers, not actors or name leases.
+        // Drop them with the parent generation so the namespace writer can reopen.
+        self.retained_records.lock().unwrap().clear();
         let output = self.bash_output();
         if !output.is_root() {
             output.revoke();
@@ -1166,12 +1243,12 @@ impl SpawnedWorkerRegistry {
             .store(false, Ordering::Release);
     }
 
-    /// Stop one direct Internal SubWorker and discard its registry/scope state.
+    /// Stop one direct Internal SubWorker and release its control name and scope.
     ///
-    /// The child actor must acknowledge its stop before the registry is removed.
-    /// After scope reclamation and removal, `InternalWorkerRemoved` is published
-    /// exactly once as the parent-stream terminal fence. Callers only receive
-    /// `Done` after all authoritative cleanup succeeds.
+    /// The child actor must acknowledge its stop before control membership is removed.
+    /// Durable explicit stops retain Session-qualified history; other removals publish
+    /// `InternalWorkerRemoved` as the terminal fence. Callers only receive `Done`
+    /// after all authoritative cleanup succeeds.
     pub(crate) async fn remove_internal(
         &self,
         worker_name: &str,
@@ -1252,7 +1329,25 @@ impl SpawnedWorkerRegistry {
                 removed
             };
             if removed.is_some() {
-                self.publish_internal_removal(&publication_guard, &record);
+                if explicit_stop && record.durable_id.is_some() {
+                    // Fence the former live publisher before publishing the
+                    // stopped history. Stop removes control, not retained data.
+                    record.protocol_terminal.store(true, Ordering::Release);
+                    let mut retained = InternalSpawnedWorkerRecord::new(
+                        record.worker_name.clone(),
+                        Vec::new(),
+                        Arc::new(WorkdirScopeLeaseSet::empty()),
+                        #[cfg(test)]
+                        Vec::new(),
+                        record.session.stopped_observation(),
+                        Self::new_for_internal_services(),
+                        None,
+                    );
+                    retained.durable_id = record.durable_id;
+                    self.retain_internal_observation_locked(retained);
+                } else {
+                    self.publish_internal_removal(&publication_guard, &record);
+                }
             }
             removed
         };

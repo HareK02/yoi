@@ -7570,8 +7570,12 @@ dependencies = [
 name = "yoi-e2e"
 version = "0.0.0"
 dependencies = [
+ "agen",
+ "async-trait",
  "chrono",
+ "client",
  "config-source",
+ "futures",
  "libc",
  "manifest",
  "protocol",
@@ -7581,10 +7585,13 @@ dependencies = [
  "server-api",
  "session-store",
  "sha2 0.11.0",
+ "standalone",
  "tempfile",
+ "tokio",
  "tungstenite 0.29.0",
  "webauthn-authenticator-rs",
  "webauthn-rs-proto",
+ "wiremock",
  "worker-runtime",
  "yoi-workspace-server",
 ]
