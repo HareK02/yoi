@@ -80,7 +80,7 @@ pub(crate) fn search(
     ) {
         Ok(index) => index,
         Err(error) => {
-            let (reason, message) = map_index_error(error);
+            let (reason, message) = map_index_error(error, archive_manifest.is_some());
             return unavailable(reason, message);
         }
     };
@@ -190,7 +190,7 @@ pub(crate) fn read(
             );
         }
         Err(error) => {
-            let (reason, message) = map_index_error(error);
+            let (reason, message) = map_index_error(error, archive_manifest.is_some());
             return read_unavailable(reason, message);
         }
     };
@@ -307,8 +307,15 @@ fn lineage(value: &SessionPublicIndexLineage) -> SessionPublicLineage {
 
 fn map_index_error(
     error: SessionPublicIndexReadError,
+    archived: bool,
 ) -> (SessionPublicUnavailableReason, &'static str) {
     match error {
+        // Startup preserves archives whose historical payload cannot be migrated.
+        // They are unavailable archive evidence, not a live Session awaiting migration.
+        SessionPublicIndexReadError::MigrationRequired if archived => (
+            SessionPublicUnavailableReason::ArchiveIncomplete,
+            "Session archive storage could not be migrated",
+        ),
         SessionPublicIndexReadError::MigrationRequired => (
             SessionPublicUnavailableReason::MigrationRequired,
             "Session storage requires migration",
