@@ -1259,9 +1259,10 @@ async fn exercise_subject_child_management(replace: bool) {
     .await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "old body cannot revive authority: {old}"
+        StatusCode::UNAUTHORIZED,
+        "released body's request proof cannot revive authority: {old}"
     );
+    assert_eq!(old["message"], "invalid runtime request proof");
     let marker = "SUBJECT_SUCCESSOR_CHILD_INPUT";
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
     let (status, sent) = connected_worker_request(
