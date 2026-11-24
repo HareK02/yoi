@@ -8,6 +8,92 @@ use crate::store::WorkerLifecycleNotification;
 use rusqlite::OptionalExtension;
 use worker_runtime::worker_backend::RuntimeWorkerFactory;
 
+// Public snapshots deliberately omit Controller extensions. Resolve the active
+// identity through the factory, then read that exact canonical segment boundedly.
+fn lifecycle_checkpoint(
+    root: &std::path::Path,
+    factory: &worker_runtime::worker_backend::ProfileRuntimeWorkerFactory,
+    worker: &RuntimeWorkerRef,
+) -> std::result::Result<Value, &'static str> {
+    let worker_ref =
+        worker_runtime::identity::WorkerRef::try_from(worker).map_err(|_| "invalid_worker")?;
+    let retained = factory
+        .retained_session_snapshot(&worker_ref)
+        .map_err(|_| "active_identity_unavailable")?;
+    let store = session_store::WorkerSessionStore::open_read_only(
+        root.join("workers").join(&worker.worker_id).join("session"),
+    )
+    .map_err(|_| "canonical_store_unavailable")?;
+    let (entries, _) = store
+        .read_all_read_only_bounded(
+            retained
+                .identity
+                .session_id
+                .parse()
+                .map_err(|_| "invalid_session")?,
+            retained
+                .identity
+                .segment_id
+                .parse()
+                .map_err(|_| "invalid_segment")?,
+            session_store::DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES,
+        )
+        .map_err(|_| "canonical_segment_unavailable")?;
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            session_store::LogEntry::Extension {
+                domain, payload, ..
+            } if domain == "worker.pending_activations.v1" => Some(payload.clone()),
+            _ => None,
+        })
+        .ok_or("checkpoint_unavailable")
+}
+
+// On assertion failure, record only fixture identities, counts and failure codes
+// before ConnectedBody drops its TempDir. Never print private checkpoint bodies.
+struct LifecycleFailureFacts {
+    store: Arc<SqliteWorkspaceStore>,
+    factory: worker_runtime::worker_backend::ProfileRuntimeWorkerFactory,
+    root: PathBuf,
+    workers: Arc<Mutex<Vec<RuntimeWorkerRef>>>,
+}
+impl Drop for LifecycleFailureFacts {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let rows = self.store.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT s.input_event_id,d.delivery_id,json_extract(r.target_json,'$.worker.worker_id'),EXISTS(SELECT 1 FROM notification_acknowledgements a WHERE a.workspace_id=s.workspace_id AND a.delivery_id=d.delivery_id),(SELECT code FROM notification_failures f WHERE f.workspace_id=s.workspace_id AND f.delivery_id=d.delivery_id ORDER BY sequence DESC LIMIT 1) FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence LEFT JOIN notification_requests r ON r.workspace_id=s.workspace_id AND r.delivery_id=d.delivery_id WHERE s.workspace_id=?1 AND s.role='worker_lifecycle' ORDER BY s.sequence LIMIT 20")?;
+            Ok(statement.query_map([TEST_WORKSPACE_ID], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        if let Ok(rows) = rows {
+            eprintln!("LIFECYCLE_FAILURE_FACTS ledger={rows:?}");
+        }
+        if let Ok(workers) = self.workers.lock() {
+            for worker in workers.iter() {
+                match lifecycle_checkpoint(&self.root, &self.factory, worker) {
+                    Ok(checkpoint) => eprintln!(
+                        "LIFECYCLE_FAILURE_FACTS worker={} receipt_count={} pending_count={}",
+                        worker.worker_id,
+                        checkpoint["notification_receipts"]
+                            .as_array()
+                            .map_or(0, Vec::len),
+                        checkpoint["pending_notifications"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                    ),
+                    Err(code) => eprintln!(
+                        "LIFECYCLE_FAILURE_FACTS worker={} checkpoint={code}",
+                        worker.worker_id
+                    ),
+                }
+            }
+        }
+    }
+}
+
 async fn recover_lifecycle(f: &ConnectedBody) {
     let api = f.connected.api.clone();
     api.host_executors
@@ -159,6 +245,13 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
         ))
     })
     .await;
+    let diagnostic_workers = Arc::new(Mutex::new(Vec::new()));
+    let _failure_facts = LifecycleFailureFacts {
+        store: f.connected.api.config_store.clone(),
+        factory: f.connected.factory.clone(),
+        root: f.connected.runtime_root.clone(),
+        workers: diagnostic_workers.clone(),
+    };
     let subject = f.subject("unknown-lifecycle-subject").await;
     f.mutate(&subject, "/start", absent_start("unknown-parent-start"))
         .await;
@@ -167,6 +260,7 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
         CONNECTED_RUNTIME,
         current["current"]["worker_id"].as_str().unwrap(),
     );
+    diagnostic_workers.lock().unwrap().push(parent.clone());
     super::super::chat_tests::adopt_chat_defaults(&f.connected.api, &f.connected.owner).await;
     let conversation = f
         .ok(
@@ -227,16 +321,33 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
     assert_eq!(diagnostic["acceptance_outcome_unknown"], true);
     assert_eq!(diagnostic["target_worker_id"], parent.worker_id);
     assert_eq!(diagnostic["last_failure_code"], "acceptance_unknown");
+    let original_source_id = diagnostic["source_id"].clone();
     // The generated HTTP ACK omits the internal notification receipt field;
     // inspect the actual persisted Controller checkpoint, not a fixture ID set.
-    let snapshot = f
-        .connected
-        .factory
-        .retained_session_snapshot(&worker_runtime::identity::WorkerRef::try_from(&parent).unwrap())
-        .unwrap();
-    let committed = serde_json::to_string(&snapshot.snapshot).unwrap();
-    assert!(committed.contains(&old.delivery_id));
-    assert!(committed.contains(&old.event.event_id));
+    let checkpoint =
+        lifecycle_checkpoint(&f.connected.runtime_root, &f.connected.factory, &parent).unwrap();
+    let receipts = checkpoint["notification_receipts"].as_array().unwrap();
+    let receipts = receipts
+        .iter()
+        .filter(|r| r["notification_request_id"] == old.delivery_id)
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts[0]["source_namespace"],
+        format!("backend:{}", old.delivery_id)
+    );
+    let pending = checkpoint["pending_notifications"].as_array().unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|n| n["notification_request_id"] == old.delivery_id
+                && n["message"] == old_request.0)
+            .count(),
+        1
+    );
+    eprintln!(
+        "LIFECYCLE_UNKNOWN_FACTS actual canonical Controller receipt=1/pending=1; public diagnostics unknown with original target after real response loss"
+    );
     // Notify acceptance is not a model turn: explicitly read it through chat.
     assert!(f.inputs.try_recv().is_err());
     let input = lifecycle_body_turn(&mut f, &messages, &parent, "UNKNOWN_PARENT_READ").await;
@@ -281,6 +392,7 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
         current["current"]["worker_id"].as_str().unwrap(),
     );
     assert_ne!(parent, successor);
+    diagnostic_workers.lock().unwrap().push(successor.clone());
     f.mutate(&subject, "/start", start).await;
     assert_eq!(f.worker_count(), 3);
     // Reopen the actual database before recovery; no fabricated delivery row.
@@ -302,6 +414,7 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
     assert_eq!(diagnostic["target_worker_id"], parent.worker_id);
     assert_eq!(diagnostic["acceptance_outcome_unknown"], true);
     assert_eq!(diagnostic["last_failure_code"], "preparation_failed");
+    assert_eq!(diagnostic["source_id"], original_source_id);
     assert_ne!(diagnostic["stage"], "runtime_accepted");
     assert_eq!(
         lifecycle_request(&reopened, &old.delivery_id).unwrap(),
@@ -331,11 +444,28 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
     assert!(attempts.try_recv().is_err());
     let diagnostic = lifecycle_diagnostic(&f, &new.delivery_id).await;
     assert_eq!(diagnostic["stage"], "runtime_accepted");
+    assert_ne!(diagnostic["source_id"], original_source_id);
     assert_eq!(diagnostic["acceptance_outcome_unknown"], false);
     assert_eq!(diagnostic["target_worker_id"], successor.worker_id);
     let input = lifecycle_body_turn(&mut f, &messages, &successor, "UNKNOWN_SUCCESSOR_READ").await;
     assert!(input.contains(&new.event.event_id));
-    assert!(!input.contains(&old.event.event_id));
+    // Historical Subject context is not another Notify delivery. Inspect the
+    // current body's actual receipts to distinguish those contracts.
+    let checkpoint =
+        lifecycle_checkpoint(&f.connected.runtime_root, &f.connected.factory, &successor).unwrap();
+    let receipts = checkpoint["notification_receipts"].as_array().unwrap();
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r["notification_request_id"] == new.delivery_id)
+            .count(),
+        1
+    );
+    assert!(
+        !receipts
+            .iter()
+            .any(|r| r["notification_request_id"] == old.delivery_id)
+    );
     let snapshot = f
         .connected
         .factory
@@ -345,7 +475,6 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
         .unwrap();
     let canonical = serde_json::to_string(&snapshot.snapshot).unwrap();
     assert!(canonical.contains(&new.event.event_id));
-    assert!(!canonical.contains(&old.event.event_id));
 
     // Capture another real terminal while the body is stopped: retain pending
     // evidence without starting it. A later policy shrink must still block it.
@@ -397,6 +526,7 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
     );
     let old_diagnostic = lifecycle_diagnostic(&f, &old.delivery_id).await;
     assert_eq!(old_diagnostic["acceptance_outcome_unknown"], true);
+    assert_eq!(old_diagnostic["source_id"], original_source_id);
     assert_eq!(old_diagnostic["target_worker_id"], parent.worker_id);
     assert_ne!(old_diagnostic["stage"], "runtime_accepted");
     assert_eq!(
@@ -404,6 +534,6 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
         serde_json::to_value(final_sources).unwrap()
     );
     eprintln!(
-        "LIFECYCLE_UNKNOWN_FACTS new terminal accepted by P2 and read in explicit model turn; old event absent from P2 canonical Session; stopped/policy-denied terminal pending without request or implicit start; old unknown never becomes ACK"
+        "LIFECYCLE_UNKNOWN_FACTS new terminal accepted by P2 and read in explicit model turn; old delivery absent from P2 canonical receipts; stopped/policy-denied terminal pending without request or implicit start; old unknown never becomes ACK"
     );
 }
