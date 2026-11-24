@@ -115,7 +115,7 @@ impl WorkerControlService for TestServices {
     ) -> Result<(), WorkspaceClientError> {
         assert_eq!(permission, "observe");
         if !self.revoked.load(Ordering::SeqCst)
-            && matches!(subject, WorkerObservationSubjectRef::SubWorker { name } if name == "child")
+            && matches!(subject, WorkerObservationSubjectRef::SubWorker { name, session_id } if name == "child" && session_id == "child-session")
         {
             Ok(())
         } else {
@@ -237,7 +237,7 @@ async fn consumers_install_and_execute_with_contract_only_test_provider() {
         .install_into_pending(&mut tools, &mut HookRegistryBuilder::default());
     assert!(!report.has_errors(), "{report:?}");
     let overview = tool(&tools, "ViewSessionOverview");
-    let granted = r#"{"target":{"kind":"sub_worker","name":"child"}}"#;
+    let granted = r#"{"target":{"kind":"sub_worker","name":"child","session_id":"child-session"}}"#;
     overview
         .execute(granted, ToolExecutionContext::direct())
         .await
@@ -246,7 +246,7 @@ async fn consumers_install_and_execute_with_contract_only_test_provider() {
     services.revoked.store(true, Ordering::SeqCst);
     for denied in [
         granted,
-        r#"{"target":{"kind":"sub_worker","name":"non-child"}}"#,
+        r#"{"target":{"kind":"sub_worker","name":"non-child","session_id":"other-session"}}"#,
     ] {
         let error = overview
             .execute(denied, ToolExecutionContext::direct())
@@ -350,6 +350,21 @@ fn consumer_plan_rejections_leave_no_partial_installation() {
             (_, error) => panic!("{condition}: unexpected plan error {error:?}"),
         }
     }
+}
+
+#[test]
+fn subworker_observation_wire_targets_require_session_identity() {
+    let target = serde_json::json!({
+        "kind":"sub_worker", "name":"child", "session_id":"child-session"
+    });
+    let local: WorkerObservationSubjectRef = serde_json::from_value(target.clone()).unwrap();
+    let public: server_api::WorkerObservationSubjectRef =
+        serde_json::from_value(target.clone()).unwrap();
+    assert_eq!(serde_json::to_value(local).unwrap(), target);
+    assert_eq!(serde_json::to_value(public).unwrap(), target);
+    let name_only = serde_json::json!({"kind":"sub_worker", "name":"child"});
+    assert!(serde_json::from_value::<WorkerObservationSubjectRef>(name_only.clone()).is_err());
+    assert!(serde_json::from_value::<server_api::WorkerObservationSubjectRef>(name_only).is_err());
 }
 
 #[test]

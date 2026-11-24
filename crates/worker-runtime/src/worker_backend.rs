@@ -928,6 +928,213 @@ impl From<&str> for SessionMaterialSourceError {
     }
 }
 
+/// An owned additional Session keeps its physical store kind. External slots
+/// are Worker aggregates, not FsStore retained-session directories.
+pub(crate) enum AdditionalSessionMaterialBinding {
+    Retained {
+        root: PathBuf,
+        segment: session_store::SegmentId,
+    },
+    External {
+        aggregate: PathBuf,
+        segment: Option<session_store::SegmentId>,
+    },
+}
+
+impl AdditionalSessionMaterialBinding {
+    pub(crate) fn source_path(&self, session: session_store::SessionId) -> PathBuf {
+        match self {
+            Self::Retained { root, .. } => root.join(session.to_string()),
+            Self::External { aggregate, .. } => aggregate.clone(),
+        }
+    }
+
+    pub(crate) fn verify(
+        &self,
+        session: session_store::SessionId,
+    ) -> Result<bool, session_store::StoreError> {
+        match self {
+            Self::Retained { root, segment } => {
+                session_store::FsStore::read_retained_segment(root, session, *segment, u64::MAX)?;
+                Ok(true)
+            }
+            Self::External { aggregate, segment } => {
+                let Some(segment) = segment else {
+                    return Ok(false);
+                };
+                let store =
+                    session_store::WorkerSessionStore::open_read_only(aggregate.join("session"))?;
+                if store.session_id()? != Some(session) {
+                    return Ok(false);
+                }
+                store.read_all_read_only_bounded(session, *segment, u64::MAX)?;
+                Ok(true)
+            }
+        }
+    }
+
+    pub(crate) fn open_reader(
+        &self,
+        session: session_store::SessionId,
+        retention: session_store::retention::SessionRetentionStore,
+    ) -> Result<
+        session_store::public_material::SessionPublicMaterialReader,
+        SessionMaterialSourceError,
+    > {
+        use session_store::public_material::{PublicMaterialLimits, SessionPublicMaterialReader};
+        let reader = match self {
+            Self::Retained { root, segment } => {
+                SessionPublicMaterialReader::open_fs_with_retention(
+                    root,
+                    session,
+                    *segment,
+                    PublicMaterialLimits::default(),
+                    retention,
+                )?
+            }
+            Self::External { aggregate, segment } => {
+                SessionPublicMaterialReader::open_worker_with_retention(
+                    &aggregate.join("session"),
+                    segment.ok_or("External Session active Segment missing")?,
+                    PublicMaterialLimits::default(),
+                    retention,
+                )?
+            }
+        };
+        if reader.session_id() != session {
+            return Err("Session storage identity does not match its owned binding".into());
+        }
+        Ok(reader)
+    }
+}
+
+#[cfg(feature = "fs-store")]
+fn select_additional_session_material_binding(
+    workspace: &str,
+    worker: crate::identity::WorkerId,
+    primary: session_store::SessionId,
+    retained_root: PathBuf,
+    retained: Vec<session_store::worker_sources::RetainedSessionBinding>,
+    external_owner: &Path,
+    external: Vec<crate::retention::ExternalSessionBinding>,
+    session: session_store::SessionId,
+) -> Result<Option<AdditionalSessionMaterialBinding>, SessionMaterialSourceError> {
+    let mut identities = std::collections::HashSet::from([primary]);
+    for binding in &retained {
+        if binding.owner.workspace_id != workspace
+            || binding.owner.worker_id != worker.to_string()
+            || !identities.insert(binding.session_id)
+        {
+            return Err("Retained Session ownership or location is ambiguous".into());
+        }
+    }
+    for binding in &external {
+        if binding.session_id.is_some_and(|id| !identities.insert(id)) {
+            return Err("Session maps to multiple producer locations".into());
+        }
+    }
+    if let Some(binding) = retained
+        .into_iter()
+        .find(|binding| binding.session_id == session)
+    {
+        return Ok(Some(AdditionalSessionMaterialBinding::Retained {
+            root: retained_root,
+            segment: binding.active_segment_id,
+        }));
+    }
+    Ok(external
+        .into_iter()
+        .find(|binding| binding.session_id == Some(session))
+        .map(|binding| AdditionalSessionMaterialBinding::External {
+            aggregate: binding.aggregate(external_owner),
+            segment: binding.active_segment_id,
+        }))
+}
+
+pub(crate) fn live_additional_session_material_binding(
+    runtime_root: &Path,
+    workspace: &str,
+    worker: &WorkerRef,
+    session: session_store::SessionId,
+) -> Result<Option<AdditionalSessionMaterialBinding>, SessionMaterialSourceError> {
+    let owner = session_store::worker_sources::WorkerSessionSources::new(
+        runtime_root,
+        session_store::worker_sources::WorkerSessionOwner {
+            workspace_id: workspace.into(),
+            worker_id: worker.worker_id.to_string(),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let metadata = WorkerAggregateStore::open_read_only(
+        owner.worker_root(),
+        ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(worker),
+    )
+    .and_then(|store| store.read_read_only())
+    .map_err(|error| error.to_string())?
+    .ok_or("Session metadata missing")?;
+    if metadata.workspace_id.as_deref() != Some(workspace) {
+        return Err("Session Workspace does not match the authorized source".into());
+    }
+    let active = metadata.active.ok_or("Session active pointer missing")?;
+    // External publishers serialize slot discovery under the parent, before
+    // taking any child retention guard. Never infer a route from a Worker name.
+    let _parent = crate::session_retention::runtime_session_retention(runtime_root)
+        .lock_live(active.session_id)
+        .map_err(|error| error.to_string())?;
+    let retained = owner
+        .retained_bindings()
+        .map_err(|error| error.to_string())?;
+    #[cfg(feature = "fs-store")]
+    {
+        select_additional_session_material_binding(
+            workspace,
+            worker.worker_id,
+            active.session_id,
+            owner.retained_root(),
+            retained,
+            &owner.worker_root(),
+            crate::retention::external_session_bindings(&owner.worker_root(), workspace)
+                .map_err(|error| error.to_string())?,
+            session,
+        )
+    }
+    #[cfg(not(feature = "fs-store"))]
+    {
+        Ok(retained
+            .into_iter()
+            .find(|binding| binding.session_id == session)
+            .map(|binding| AdditionalSessionMaterialBinding::Retained {
+                root: owner.retained_root(),
+                segment: binding.active_segment_id,
+            }))
+    }
+}
+
+#[cfg(feature = "fs-store")]
+pub(crate) fn archived_additional_session_material_binding(
+    session_root: &Path,
+    manifest: &crate::retention::WorkerSessionArchiveManifest,
+    session: session_store::SessionId,
+) -> Result<Option<AdditionalSessionMaterialBinding>, SessionMaterialSourceError> {
+    select_additional_session_material_binding(
+        &manifest.workspace_id,
+        manifest.source_worker_id,
+        manifest
+            .source_session_id
+            .parse()
+            .map_err(|_| "Invalid archive Session identity")?,
+        session_root.join("retained-sessions"),
+        manifest.retained_sessions.clone(),
+        session_root,
+        crate::retention::archive_external_bindings(
+            session_root.parent().ok_or("Archive root unavailable")?,
+            manifest,
+        )
+        .map_err(|error| error.to_string())?,
+        session,
+    )
+}
+
 pub(crate) fn open_session_public_material_reader(
     aggregate: &Path,
     workspace_id: &str,
@@ -952,27 +1159,20 @@ pub(crate) fn open_session_public_material_reader(
             .parent()
             .and_then(Path::parent)
             .ok_or("Worker aggregate root is unavailable")?;
-        let owner = session_store::worker_sources::WorkerSessionSources::new(
+        let session = expected_session_id
+            .parse()
+            .map_err(|_| "Invalid Session identity")?;
+        let binding = live_additional_session_material_binding(
             runtime_root,
-            session_store::worker_sources::WorkerSessionOwner {
-                workspace_id: workspace_id.into(),
-                worker_id: worker_ref.worker_id.to_string(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
-        let member = owner
-            .retained_bindings()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|member| member.session_id.to_string() == expected_session_id)
-            .ok_or("Session identity does not match an owned retained Session")?;
-        return Ok(SessionPublicMaterialReader::open_fs_with_retention(
-            &owner.retained_root(),
-            member.session_id,
-            member.active_segment_id,
-            PublicMaterialLimits::default(),
+            workspace_id,
+            worker_ref,
+            session,
+        )?
+        .ok_or("Session identity does not match an owned additional Session")?;
+        return binding.open_reader(
+            session,
             crate::session_retention::runtime_session_retention(runtime_root),
-        )?);
+        );
     }
     let reader = SessionPublicMaterialReader::open_worker_with_retention(
         &aggregate.join("session"),
@@ -2440,6 +2640,14 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             RuntimeRestoreFailure::from_bootstrap(RuntimeRestoreStage::Reconstruction, error)
         })?;
         let worker = prepared.worker_mut();
+        if worker.manifest().feature.sub_worker.enabled {
+            let storage = session_store::external_storage::FeatureExternalStorage::open(
+                worker_aggregate_dir.join("external/builtin.sub-worker"),
+            )
+            .map_err(|error| format!("allocate Feature storage: {error}"))?
+            .with_parent_retention(self.session_retention()?, worker.session_id());
+            worker.bind_feature_external_storage("builtin.sub-worker", storage);
+        }
         {
             let mut resources = self
                 .failed_spawn_resources
@@ -3232,6 +3440,23 @@ impl ProfileRuntimeWorkerFactory {
         let mut io_kind = None;
         let mut primary_failure = None;
         let result: Result<ProfileRestoreCandidate, &str> = async {
+            if candidate.manifest().feature.sub_worker.enabled {
+                let aggregate = self
+                    .worker_aggregate_dir(&request.worker_ref)
+                    .map_err(|_| "restore Feature aggregate unavailable")?;
+                let storage = session_store::external_storage::FeatureExternalStorage::open(
+                    aggregate.join("external/builtin.sub-worker"),
+                )
+                .map_err(|_| "restore Feature storage unavailable")?
+                .with_parent_retention(
+                    self.session_retention()
+                        .map_err(|_| "restore retention unavailable")?,
+                    candidate.session_id(),
+                );
+                candidate
+                    .bind_feature_external_storage("builtin.sub-worker", storage)
+                    .map_err(|_| "restore Worker unavailable")?;
+            }
             let feature_tasks = candidate
                 .retain_startup_feature_cleanup()
                 .map_err(|_| "restore cleanup ownership unavailable")?;

@@ -390,6 +390,7 @@ impl WorkerObservationProvider for SpawnedSubWorkerObservationProvider {
             .map(|record| WorkerObservationSubject {
                 subject: WorkerObservationSubjectRef::SubWorker {
                     name: record.worker_name.clone(),
+                    session_id: record.session.session_id_string(),
                 },
                 display_name: record.worker_name,
                 relation: "subworker".to_string(),
@@ -403,16 +404,17 @@ impl WorkerObservationProvider for SpawnedSubWorkerObservationProvider {
         &self,
         subject: &WorkerObservationSubjectRef,
     ) -> Result<WorkerSessionCapture, WorkerObservationError> {
-        let WorkerObservationSubjectRef::SubWorker { name } = subject else {
+        let WorkerObservationSubjectRef::SubWorker { name, session_id } = subject else {
             return Err(WorkerObservationError::NotFound);
         };
         let record = self
             .registry
             .get_internal(name)
+            .filter(|record| record.session.session_id_string() == *session_id)
             .ok_or(WorkerObservationError::NotFound)?;
         let entries = record.session.entries();
         Ok(WorkerSessionCapture {
-            segment_id: format!("subworker:{name}"),
+            segment_id: format!("subworker:{session_id}"),
             session: session_store::public_snapshot::project_current_session_snapshot(&entries),
         })
     }
@@ -484,6 +486,7 @@ enum SessionReadTarget {
     },
     SubWorker {
         name: String,
+        session_id: String,
     },
 }
 
@@ -721,8 +724,11 @@ async fn latest_view(
             runtime_id: runtime_id.clone(),
             worker_id: worker_id.clone(),
         },
-        SessionReadTarget::SubWorker { name } => {
-            WorkerObservationSubjectRef::SubWorker { name: name.clone() }
+        SessionReadTarget::SubWorker { name, session_id } => {
+            WorkerObservationSubjectRef::SubWorker {
+                name: name.clone(),
+                session_id: session_id.clone(),
+            }
         }
     };
     let capture = provider
@@ -949,6 +955,7 @@ mod tests {
             use session_store::Store;
             let child = WorkerObservationSubjectRef::SubWorker {
                 name: "child".into(),
+                session_id: self.session_id.to_string(),
             };
             if !self.readable.load(std::sync::atomic::Ordering::SeqCst)
                 || (subject != &granted_subject() && subject != &child)
@@ -988,7 +995,7 @@ mod tests {
         let read = read_definition(provider.clone(), None)().1;
         for target in [
             serde_json::json!({"kind":"runtime_worker", "runtime_id":"runtime-1", "worker_id":"granted"}),
-            serde_json::json!({"kind":"sub_worker", "name":"child"}),
+            serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":provider.session_id.to_string()}),
         ] {
             let output = execute_json(&overview, serde_json::json!({"target":target})).await;
             assert_eq!(output["entries"][0]["entry_ref"], entry_ref);
@@ -1014,7 +1021,7 @@ mod tests {
             }
         }
 
-        let target = serde_json::json!({"kind":"sub_worker", "name":"child"});
+        let target = serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":provider.session_id.to_string()});
         let long_ref = provider.save_error(&format!("overload {}", "負荷".repeat(MAX_READ_BYTES)));
         let output = execute_json(
             &overview,
@@ -1054,6 +1061,29 @@ mod tests {
                 .contains(message)
         );
 
+        let stale_target = serde_json::json!({
+            "kind":"sub_worker", "name":"child", "session_id":"replaced-session"
+        });
+        for (tool, input) in [
+            (&overview, serde_json::json!({"target":stale_target})),
+            (
+                &search,
+                serde_json::json!({"target":stale_target, "kind":"run_error"}),
+            ),
+            (
+                &read,
+                serde_json::json!({"target":stale_target, "entry_ref":entry_ref}),
+            ),
+        ] {
+            let error = tool
+                .execute(
+                    &input.to_string(),
+                    agen::tool::ToolExecutionContext::direct(),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("not found or is not accessible"));
+        }
         provider
             .readable
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1086,6 +1116,32 @@ mod tests {
             Role::Assistant => Item::assistant_message(content),
             Role::System => Item::system_message(content),
         }
+    }
+
+    #[test]
+    fn subworker_session_read_inputs_require_session_identity() {
+        fn check<I: for<'de> Deserialize<'de> + JsonSchema>(input: serde_json::Value) {
+            let schema = serde_json::to_value(schemars::schema_for!(I)).unwrap();
+            assert!(jsonschema::is_valid(&schema, &input));
+            assert!(serde_json::from_value::<I>(input.clone()).is_ok());
+            let mut missing = input.clone();
+            missing["target"]
+                .as_object_mut()
+                .unwrap()
+                .remove("session_id");
+            let mut null = input;
+            null["target"]["session_id"] = serde_json::Value::Null;
+            for invalid in [missing, null] {
+                assert!(!jsonschema::is_valid(&schema, &invalid));
+                assert!(serde_json::from_value::<I>(invalid).is_err());
+            }
+        }
+        let target = serde_json::json!({
+            "kind":"sub_worker", "name":"child", "session_id":"child-session"
+        });
+        check::<ViewSessionOverviewParams>(serde_json::json!({"target":target}));
+        check::<SearchSessionEntriesParams>(serde_json::json!({"target":target}));
+        check::<ReadSessionEntryParams>(serde_json::json!({"target":target, "entry_ref":"Eentry"}));
     }
 
     #[test]

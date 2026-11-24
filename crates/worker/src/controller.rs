@@ -2167,7 +2167,8 @@ where
             workdir_tool_broker,
             spawned_registry,
             prompts,
-        ) {
+            worker.feature_external_storage("builtin.sub-worker"),
+        )? {
             observation_providers.push(provider);
         }
         // A scoped Backend provider belongs to the Worker Feature's composition,

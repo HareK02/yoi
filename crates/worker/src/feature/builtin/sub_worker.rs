@@ -3,6 +3,8 @@
 //! in the existing spawn implementation. No scope or authority is inferred from
 //! enablement, Profile identity, a service handle, or attachment presence.
 
+pub(crate) mod persistence;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,7 +42,7 @@ fn instruction() -> FeatureInstructionDeclaration {
     .expect("static Worker orchestration instruction declaration is valid")
 }
 
-struct HostSpawner(ToolDefinition);
+struct HostSpawner(ToolDefinition, Arc<crate::spawn::tool::SubWorkerSpawnTool>);
 struct SubWorkerHostFeature(Arc<HostSpawner>);
 
 impl FeatureModule for SubWorkerHostFeature {
@@ -63,6 +65,7 @@ impl FeatureModule for SubWorkerFeature {
             .with_description("Resolved SubWorker enablement publishes spawn and orchestration guidance together; no native WIP projection (normal Tool compatibility applies)")
             .with_tool(ToolDeclaration::new("SubWorkerSpawn", "Start a parent-owned Internal SubWorker"))
             .with_instruction(instruction())
+            .with_hook(crate::feature::HookDeclaration::new("restore-children", crate::feature::FeatureHookPoint::WorkerRestored))
             .with_service_requirement(ServiceRequirement::required(ServiceId::builtin(SPAWNER_SERVICE),
                 "Only the Host supplies live spawn inputs"))
             .with_service_requirement(ServiceRequirement::required(ServiceId::builtin(WORKER_CONTROL_SERVICE_ID),
@@ -75,6 +78,11 @@ impl FeatureModule for SubWorkerFeature {
         context
             .tools()
             .register(ToolContribution::new("SubWorkerSpawn", spawner.0.clone()))?;
+        context.hooks().add_worker_restored(
+            "restore-children",
+            crate::hook::HookExecutionPolicy::fail_closed(),
+            RestoreChildren(spawner.1.clone()),
+        )?;
         context
             .instructions()
             .register(FeatureInstructionContribution::new(instruction()))
@@ -94,11 +102,17 @@ pub(crate) fn compose(
     broker: Option<workdir::WorkdirToolBrokerRouter>,
     children: Arc<SpawnedWorkerRegistry>,
     prompts: Arc<ArcSwap<PromptCatalog>>,
-) -> Option<Arc<dyn crate::feature::contracts::WorkerObservationProvider>> {
+    storage: Option<session_store::external_storage::FeatureExternalStorage>,
+) -> std::io::Result<Option<Arc<dyn crate::feature::contracts::WorkerObservationProvider>>> {
     if !manifest.feature.sub_worker.enabled {
-        return None;
+        return Ok(None);
     }
-    let tool = sub_worker_spawn_tool(
+    if children.persistence().is_none() {
+        if let Some(storage) = storage {
+            children.bind_persistence(persistence::SubWorkerPersistence::root(Arc::new(storage))?);
+        }
+    }
+    let (tool, manager) = sub_worker_spawn_tool(
         manifest.worker.name.clone(),
         workspace_context,
         parent_notifications,
@@ -109,9 +123,26 @@ pub(crate) fn compose(
         manifest,
         prompts,
     );
-    registry.add_module(SubWorkerHostFeature(Arc::new(HostSpawner(tool))));
+    registry.add_module(SubWorkerHostFeature(Arc::new(HostSpawner(tool, manager))));
     registry.add_module(SubWorkerFeature);
-    Some(Arc::new(
+    Ok(Some(Arc::new(
         super::worker_observation::SpawnedSubWorkerObservationProvider::new(children),
-    ))
+    )))
+}
+
+struct RestoreChildren(Arc<crate::spawn::tool::SubWorkerSpawnTool>);
+
+#[async_trait::async_trait]
+impl crate::hook::Hook<crate::hook::WorkerRestored> for RestoreChildren {
+    async fn call(
+        &self,
+        _: &crate::hook::WorkerRestoredContext,
+    ) -> Result<(), crate::hook::HookError> {
+        self.0.restore_children().await.map_err(|error| {
+            crate::hook::HookError::new(
+                crate::hook::HookErrorCategory::Dependency,
+                error.to_string(),
+            )
+        })
+    }
 }

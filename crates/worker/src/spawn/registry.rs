@@ -18,6 +18,7 @@ use std::sync::{
 };
 use std::time::Instant;
 
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use manifest::{Permission, ScopeRule, SharedScope};
@@ -66,8 +67,14 @@ pub(crate) struct SubWorkerStopSummary {
     pub change_stat: Option<SubWorkerChangeStat>,
 }
 
+type ForwardingTask = (
+    tokio::task::AbortHandle,
+    futures_util::future::Shared<futures_util::future::BoxFuture<'static, ()>>,
+);
+
 #[derive(Clone)]
 pub(crate) struct InternalSpawnedWorkerRecord {
+    pub(crate) durable_id: Option<uuid::Uuid>,
     pub worker_name: String,
     pub scope_delegated: Vec<ScopeRule>,
     pub workdir_tool_scope: Arc<WorkdirScopeLeaseSet>,
@@ -81,6 +88,7 @@ pub(crate) struct InternalSpawnedWorkerRecord {
     scope_reclaimed: Arc<AtomicBool>,
     protocol_terminal: Arc<AtomicBool>,
     forwarding_started: Arc<AtomicBool>,
+    forwarding: Arc<Mutex<Option<ForwardingTask>>>,
     published: Arc<super::published::PublishedProtocol>,
 }
 
@@ -95,6 +103,7 @@ impl InternalSpawnedWorkerRecord {
         change_tracker: Option<tools::Tracker>,
     ) -> Self {
         Self {
+            durable_id: None,
             worker_name: worker_name.clone(),
             scope_delegated,
             workdir_tool_scope,
@@ -117,6 +126,17 @@ impl InternalSpawnedWorkerRecord {
             scope_reclaimed: Arc::new(AtomicBool::new(false)),
             protocol_terminal: Arc::new(AtomicBool::new(false)),
             forwarding_started: Arc::new(AtomicBool::new(false)),
+            forwarding: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn join_forwarding(&self) {
+        let task = self.forwarding.lock().unwrap().clone();
+        if let Some((abort, terminated)) = task {
+            // Membership is already fenced. This observer owns no remaining
+            // publication work, but its source handle still owns the Store.
+            abort.abort();
+            terminated.await;
         }
     }
 
@@ -319,6 +339,8 @@ impl Drop for InternalSpawnReservation {
 }
 
 pub struct SpawnedWorkerRegistry {
+    persistence:
+        Mutex<Option<crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence>>,
     internal_records: std::sync::Mutex<Vec<InternalSpawnedWorkerRecord>>,
     service_records: std::sync::Mutex<Vec<InternalServiceWorkerRecord>>,
     #[cfg(test)]
@@ -419,6 +441,25 @@ where
 }
 
 impl SpawnedWorkerRegistry {
+    pub(crate) fn bind_persistence(
+        &self,
+        persistence: crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
+    ) {
+        *self
+            .persistence
+            .lock()
+            .expect("SubWorker persistence lock poisoned") = Some(persistence);
+    }
+
+    pub(crate) fn persistence(
+        &self,
+    ) -> Option<crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence> {
+        self.persistence
+            .lock()
+            .expect("SubWorker persistence lock poisoned")
+            .clone()
+    }
+
     pub(crate) fn bash_output(&self) -> tools::bash_output::BashOutputView {
         self.bash_output.lock().unwrap().clone()
     }
@@ -429,6 +470,7 @@ impl SpawnedWorkerRegistry {
 
     pub(crate) fn new_for_internal_services() -> Arc<Self> {
         Arc::new(Self {
+            persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -448,6 +490,7 @@ impl SpawnedWorkerRegistry {
     /// Empty registry used by tests and non-spawning projections.
     pub fn new(_runtime_dir: Arc<RuntimeDir>) -> Arc<Self> {
         Arc::new(Self {
+            persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -466,6 +509,7 @@ impl SpawnedWorkerRegistry {
 
     pub(crate) fn new_internal(_parent_name: String, parent_scope: SharedScope) -> Arc<Self> {
         Arc::new(Self {
+            persistence: Mutex::new(None),
             internal_records: std::sync::Mutex::new(Vec::new()),
             service_records: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -851,6 +895,10 @@ impl SpawnedWorkerRegistry {
             record.forwarding_started.store(false, Ordering::Release);
             return;
         };
+        let mut forwarding = record.forwarding.lock().unwrap();
+        if record.protocol_terminal.load(Ordering::Acquire) {
+            return;
+        }
         let worker = record.protocol_ref(Some(parent_session_id));
         let protocol_emit_lock = self.protocol_publish_lock.clone();
         let protocol_terminal = record.protocol_terminal.clone();
@@ -870,7 +918,7 @@ impl SpawnedWorkerRegistry {
             &protocol_terminal,
             &published,
         );
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 match child_rx.recv().await {
                     Ok(event) => {
@@ -938,6 +986,15 @@ impl SpawnedWorkerRegistry {
                 }
             }
         });
+        let abort = task.abort_handle();
+        *forwarding = Some((
+            abort,
+            async move {
+                let _ = task.await;
+            }
+            .boxed()
+            .shared(),
+        ));
     }
 
     pub(crate) fn session_attachment(
@@ -1046,10 +1103,17 @@ impl SpawnedWorkerRegistry {
         result
     }
 
-    pub(crate) async fn close_internal_scope(&self, name: &str) -> io::Result<bool> {
+    pub(crate) async fn close_internal_scope(
+        &self,
+        name: &str,
+        session_id: &str,
+    ) -> io::Result<bool> {
         let Some(record) = self.get_internal(name) else {
             return Ok(false);
         };
+        if record.session.session_id_string() != session_id {
+            return Ok(false);
+        }
         Box::pin(record.child_registry.shutdown_internal()).await?;
         record
             .workdir_tool_scope
@@ -1080,7 +1144,7 @@ impl SpawnedWorkerRegistry {
         }
         let mut first_error = None;
         for name in names {
-            if let Err(error) = self.remove_internal(&name).await {
+            if let Err(error) = self.remove_internal_impl(&name, None, false).await {
                 first_error.get_or_insert(error);
             }
         }
@@ -1112,15 +1176,43 @@ impl SpawnedWorkerRegistry {
         &self,
         worker_name: &str,
     ) -> io::Result<Option<SubWorkerStopSummary>> {
+        self.remove_internal_impl(worker_name, None, true).await
+    }
+
+    pub(crate) async fn remove_internal_exact(
+        &self,
+        worker_name: &str,
+        session_id: &str,
+    ) -> io::Result<Option<SubWorkerStopSummary>> {
+        self.remove_internal_impl(worker_name, Some(session_id), true)
+            .await
+    }
+
+    async fn remove_internal_impl(
+        &self,
+        worker_name: &str,
+        expected_session_id: Option<&str>,
+        explicit_stop: bool,
+    ) -> io::Result<Option<SubWorkerStopSummary>> {
         let Some(record) = self.get_internal(worker_name) else {
             return Ok(None);
         };
+        if expected_session_id
+            .is_some_and(|expected| record.session.session_id_string() != expected)
+        {
+            return Ok(None);
+        }
         let _stop_guard = record.stop_lock.lock().await;
         let still_registered = self.get_internal(worker_name).is_some_and(|current| {
             current.session.session_id_string() == record.session.session_id_string()
         });
         if !still_registered {
             return Ok(None);
+        }
+        if explicit_stop {
+            if let (Some(persistence), Some(id)) = (self.persistence(), record.durable_id) {
+                persistence.request_stop(id)?;
+            }
         }
 
         record
@@ -1137,9 +1229,9 @@ impl SpawnedWorkerRegistry {
         let summary = record.stop_summary();
         self.reclaim_record_scope(&record)?;
         // Membership removal and its terminal event are one publication boundary.
-        let publication_guard = self.protocol_snapshot_publish_guard();
-        let removed =
-            {
+        let removed = {
+            let publication_guard = self.protocol_snapshot_publish_guard();
+            let removed = {
                 let mut records = self.internal_records.lock().map_err(|_| {
                     io::Error::other("internal spawned-worker registry lock poisoned")
                 })?;
@@ -1159,9 +1251,12 @@ impl SpawnedWorkerRegistry {
                 }
                 removed
             };
-        if removed.is_some() {
-            self.publish_internal_removal(&publication_guard, &record);
-        }
+            if removed.is_some() {
+                self.publish_internal_removal(&publication_guard, &record);
+            }
+            removed
+        };
+        record.join_forwarding().await;
         Ok(removed.map(|_| summary))
     }
 

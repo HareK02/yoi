@@ -3,8 +3,9 @@
 //! Internal jobs are intentionally not Runtime-catalogued Workers. Each run still owns a
 //! distinct Worker identity and executes through [`Worker`], including feature installation,
 //! Workspace authority, session history, lifecycle records, usage accounting, cancellation,
-//! and error handling. The session store is in-memory and dropped with the run; callers that
-//! need durable domain audit must keep using their domain authority (for example Memory audit).
+//! and error handling. Reusable sessions use a caller-injected store; the caller owns persistence
+//! policy. Service helpers explicitly choose in-memory storage. Session storage does not replace
+//! domain authority for durable audit (for example Memory audit).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,12 +21,14 @@ pub(crate) use lifecycle::{
 use lifecycle::{LifecyclePublisher, latest_terminal_id};
 use manifest::{Scope, WorkerManifest};
 use protocol::{Event, InFlightSnapshot, WorkerStatus};
-use session_store::{LogEntry, SegmentId, SessionId, Store, StoreError, TraceEntry};
+use session_store::{
+    LogEntry, SegmentId, SessionId, Store, StoreError, TraceEntry, WorkerMetadataStore,
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::controller::{
-    build_greeting, wire_event_bridges_on_engine, wire_workdir_command_events,
+    build_greeting, input_committed_hook, wire_event_bridges_on_engine, wire_workdir_command_events,
 };
 use crate::feature::FeatureRegistryBuilder;
 use crate::in_flight::{InFlightEvents, snapshot_from_guard};
@@ -341,12 +344,25 @@ pub(crate) enum InternalWorkerTurnOutcome {
     Failed { message: String },
 }
 
+/// Saved execution state supplied by the owner after reconstructing authority.
+/// Interrupted history is observable but never resumed or notification-driven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InternalSessionRecovery {
+    Idle,
+    Interrupted,
+    Stopped,
+    Failed(String),
+}
+
 // The session owner updates admission and its protocol snapshot under one lock.
 // Publishing under that lock preserves source order even when send races a fast
 // turn completion or Stop.
 struct InternalWorkerSessionState {
     status: InternalWorkerSessionStatus,
     snapshot: protocol::WorkerStateSnapshot,
+    // Only a reconstructed interruption permits fresh input from Paused. A live
+    // Engine pause still belongs to its unfinished logical run.
+    interrupted: bool,
 }
 
 impl InternalWorkerSessionState {
@@ -354,6 +370,7 @@ impl InternalWorkerSessionState {
         Self {
             status: InternalWorkerSessionStatus::Idle,
             snapshot: protocol::WorkerStateSnapshot::initial(),
+            interrupted: false,
         }
     }
 
@@ -465,13 +482,29 @@ pub(crate) enum InternalWorkerSessionError {
     Stopped,
     #[error("internal Worker session actor is unavailable")]
     Unavailable,
+    #[error("internal Worker input acceptance failed: {message}")]
+    Acceptance { message: String },
+    #[error(
+        "internal Worker input {submission_id} was durably accepted, but actor delivery is unconfirmed"
+    )]
+    AcceptedActorUnavailable { submission_id: String },
 }
 
+// Type erasure preserves the caller's Store while admission still uses the
+// Worker's own PendingSubmissionHandle and durable receipt state.
+type InternalInputAcceptance = Arc<
+    dyn Fn(
+            String,
+            String,
+            bool,
+        ) -> Result<crate::controller::SubmissionReceipt, InternalWorkerSessionError>
+        + Send
+        + Sync,
+>;
+
 enum InternalWorkerSessionCommand {
-    Run {
-        input_id: String,
-        input: Option<String>,
-    },
+    RunPending,
+    RunNotification,
     Stop(tokio::sync::oneshot::Sender<Result<(), InternalWorkerSessionError>>),
 }
 
@@ -494,10 +527,19 @@ pub(crate) struct InternalWorkerSessionSnapshot {
 #[derive(Clone)]
 pub(crate) struct InternalWorkerSessionHandle {
     command_tx: tokio::sync::mpsc::Sender<InternalWorkerSessionCommand>,
+    // A stop receipt precedes destruction of Store-owning callbacks. Shared join
+    // preserves the termination witness if a caller cancels its stop future.
+    termination:
+        Option<futures_util::future::Shared<futures_util::future::BoxFuture<'static, bool>>>,
+    accept_input: Option<InternalInputAcceptance>,
+    // Only this constructor-owned marker confirms there never was a live actor
+    // for this handle. Failed live execution must not turn into confirmed Stop.
+    retained_only: bool,
     stop_lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<InternalWorkerSessionState>>,
-    store: EphemeralSessionStore,
+    store: Arc<dyn Store>,
     session_id: SessionId,
+    #[cfg(test)]
     segment_id: SegmentId,
     state_changed: Arc<tokio::sync::Notify>,
     in_flight: InFlightEvents,
@@ -513,6 +555,61 @@ pub(crate) struct InternalWorkerSessionHandle {
 }
 
 impl InternalWorkerSessionHandle {
+    /// Construct an observation-only snapshot when authority cannot be restored.
+    /// No Worker, Feature runtime, or open command receiver is created.
+    pub(crate) fn retained<St: Store + 'static>(
+        store: St,
+        session_id: SessionId,
+        segment_id: SegmentId,
+        entries: Vec<LogEntry>,
+        error: Option<String>,
+        status: InternalWorkerSessionStatus,
+        visibility: InternalWorkerVisibility,
+    ) -> Self {
+        let (command_tx, command_rx) = tokio::sync::mpsc::channel(1);
+        drop(command_rx);
+        let (event_tx, _) = broadcast::channel(256);
+        let mut state = InternalWorkerSessionState::new();
+        let status = match status {
+            InternalWorkerSessionStatus::Stopped
+            | InternalWorkerSessionStatus::Failed
+            | InternalWorkerSessionStatus::Paused => status,
+            _ => InternalWorkerSessionStatus::Failed,
+        };
+        state.transition(status, &event_tx);
+        // Segment identity is also supplied in non-test builds to make the
+        // retained constructor independent of any live Worker allocation.
+        let _ = segment_id;
+        Self {
+            command_tx,
+            termination: None,
+            accept_input: None,
+            retained_only: true,
+            stop_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state: Arc::new(Mutex::new(state)),
+            store: Arc::new(store),
+            session_id,
+            #[cfg(test)]
+            segment_id,
+            state_changed: Arc::new(tokio::sync::Notify::new()),
+            in_flight: InFlightEvents::new(event_tx.clone()),
+            event_tx,
+            visibility,
+            last_error: Arc::new(Mutex::new(error)),
+            last_outcome: Arc::new(Mutex::new(None)),
+            greeting: None,
+            child_registry: None,
+            sink: SegmentLogSink::with_initial(entries),
+            #[cfg(test)]
+            fail_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_drop_witness(&self) -> std::sync::Weak<dyn Store> {
+        Arc::downgrade(&self.store)
+    }
+
     pub(crate) fn session_id_string(&self) -> String {
         self.session_id.to_string()
     }
@@ -583,7 +680,7 @@ impl InternalWorkerSessionHandle {
             state: state.snapshot(),
             session:
                 session_store::public_snapshot::project_current_session_snapshot_with_accounting(
-                    &self.store,
+                    self.store.as_ref(),
                     &entries,
                 ),
             greeting: self.greeting.as_ref().map(|greeting| {
@@ -611,9 +708,8 @@ impl InternalWorkerSessionHandle {
     }
 
     pub(crate) fn entries(&self) -> Vec<LogEntry> {
-        self.store
-            .read_all(self.session_id, self.segment_id)
-            .unwrap_or_default()
+        // The sink follows active-segment rotation and contains only committed entries.
+        self.sink.subscribe_with_snapshot().0
     }
 
     pub(crate) fn session_attachment(
@@ -633,41 +729,72 @@ impl InternalWorkerSessionHandle {
         &self,
         input: impl Into<String>,
     ) -> Result<(), InternalWorkerSessionError> {
+        self.send_with_id(protocol::new_submission_request_id(), input.into())
+            .await
+            .map(|_| ())
+    }
+
+    /// The receipt proves durable admission, not model execution. Exact replay
+    /// uses the Worker's bounded receipt retention, including after restoration.
+    pub(crate) async fn send_with_id(
+        &self,
+        request_id: String,
+        input: String,
+    ) -> Result<crate::controller::SubmissionReceipt, InternalWorkerSessionError> {
         let _command_guard = self.stop_lock.lock().await;
-        {
+        if self.retained_only {
+            return Err(InternalWorkerSessionError::Stopped);
+        }
+        let receipt = {
             let mut state = self
                 .state
                 .lock()
                 .expect("internal Worker state lock poisoned");
-            match state.status {
-                InternalWorkerSessionStatus::Idle => {}
-                InternalWorkerSessionStatus::Running
-                | InternalWorkerSessionStatus::Paused
-                | InternalWorkerSessionStatus::Stopping => {
-                    return Err(InternalWorkerSessionError::Busy);
-                }
-                InternalWorkerSessionStatus::Stopped | InternalWorkerSessionStatus::Failed => {
+            let can_start = state.status == InternalWorkerSessionStatus::Idle
+                || (state.status == InternalWorkerSessionStatus::Paused && state.interrupted);
+            let accept = self
+                .accept_input
+                .as_ref()
+                .ok_or_else(|| match state.status {
+                    InternalWorkerSessionStatus::Stopped | InternalWorkerSessionStatus::Failed => {
+                        InternalWorkerSessionError::Stopped
+                    }
+                    _ if !can_start => InternalWorkerSessionError::Busy,
+                    _ => InternalWorkerSessionError::Unavailable,
+                })?;
+            // Persist the queued acceptance before publishing Running or sending
+            // an actor command. Busy/terminal states permit receipt lookup only.
+            let receipt = match accept(request_id, input, can_start) {
+                Err(InternalWorkerSessionError::Busy)
+                    if matches!(
+                        state.status,
+                        InternalWorkerSessionStatus::Stopped | InternalWorkerSessionStatus::Failed
+                    ) =>
+                {
                     return Err(InternalWorkerSessionError::Stopped);
                 }
+                result => result?,
+            };
+            if receipt.disposition == protocol::SubmissionDisposition::Started || !can_start {
+                return Ok(receipt);
             }
+            state.interrupted = false;
             state.transition(InternalWorkerSessionStatus::Running, &self.event_tx);
-        }
+            receipt
+        };
         *self.last_error.lock().unwrap() = None;
         *self.last_outcome.lock().unwrap() = None;
         if self
             .command_tx
-            .send(InternalWorkerSessionCommand::Run {
-                input_id: protocol::new_submission_request_id(),
-                input: Some(input.into()),
-            })
+            .send(InternalWorkerSessionCommand::RunPending)
             .await
             .is_err()
         {
             let message = "internal Worker session actor is unavailable".to_owned();
             *self.last_error.lock().unwrap() = Some(message.clone());
-            *self.last_outcome.lock().unwrap() = Some(InternalWorkerTurnOutcome::Failed {
-                message: message.clone(),
-            });
+            // Admission is saved, but command delivery is not execution proof.
+            // Leave the turn outcome unknown and retain the exact receipt ID.
+            *self.last_outcome.lock().unwrap() = None;
             let _ = self.event_tx.send(Event::Error {
                 code: protocol::ErrorCode::Internal,
                 message,
@@ -677,9 +804,11 @@ impl InternalWorkerSessionHandle {
                 .expect("internal Worker state lock poisoned")
                 .transition(InternalWorkerSessionStatus::Failed, &self.event_tx);
             self.state_changed.notify_waiters();
-            return Err(InternalWorkerSessionError::Unavailable);
+            return Err(InternalWorkerSessionError::AcceptedActorUnavailable {
+                submission_id: receipt.submission_id,
+            });
         }
-        Ok(())
+        Ok(receipt)
     }
 
     pub(crate) async fn wait_until_idle(&self) -> InternalWorkerSessionStatus {
@@ -719,11 +848,26 @@ impl InternalWorkerSessionHandle {
     }
 
     pub(crate) async fn stop(&self) -> Result<(), InternalWorkerSessionError> {
+        let _guard = self.stop_lock.lock().await;
+        self.request_stop().await?;
+        if let Some(termination) = &self.termination {
+            if !termination.clone().await {
+                return Err(InternalWorkerSessionError::Unavailable);
+            }
+        }
+        Ok(())
+    }
+
+    async fn request_stop(&self) -> Result<(), InternalWorkerSessionError> {
         #[cfg(test)]
         if self.fail_stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err(InternalWorkerSessionError::Unavailable);
         }
-        let _guard = self.stop_lock.lock().await;
+        if self.retained_only {
+            // Confirm only absence of a live actor, not historical execution or
+            // Feature cleanup. Do not overwrite the saved failure/status.
+            return Ok(());
+        }
         {
             let mut state = self
                 .state
@@ -988,14 +1132,115 @@ fn publish_internal_context_usage(
     let _ = event_tx.send(Event::ContextUsage { usage });
 }
 
-pub(crate) async fn prepare_internal_worker_session(
-    mut worker: Worker<Box<dyn LlmClient>, EphemeralSessionStore>,
-    store: EphemeralSessionStore,
+/// Prepare a reusable session without selecting its persistence policy.
+///
+/// `store` must share the Worker's backing storage; the handle uses it for retained accounting.
+/// The caller constructs or restores the Worker and owns the store's lifetime and durability.
+pub(crate) async fn prepare_internal_worker_session<St>(
+    worker: Worker<Box<dyn LlmClient>, St>,
+    store: St,
     visibility: InternalWorkerVisibility,
     child_registry: Option<Arc<SpawnedWorkerRegistry>>,
     on_lifecycle: Option<InternalWorkerLifecycleCallback>,
     command_event_broker: Option<workdir::WorkdirToolBrokerRouter>,
-) -> Result<InternalWorkerSessionHandle, InternalWorkerSessionError> {
+) -> Result<InternalWorkerSessionHandle, InternalWorkerSessionError>
+where
+    St: Store + WorkerMetadataStore + Clone + Send + Sync + 'static,
+{
+    Box::pin(prepare_internal_worker_session_with_recovery(
+        worker,
+        store,
+        visibility,
+        child_registry,
+        on_lifecycle,
+        command_event_broker,
+        InternalSessionRecovery::Idle,
+    ))
+    .await
+}
+
+/// Reconstruct presentation/admission from saved execution evidence. This does
+/// not restore authority: the caller must already have installed Features and
+/// reconstructed the Worker with current grants. No path calls Worker::resume.
+pub(crate) async fn prepare_internal_worker_session_with_recovery<St>(
+    mut worker: Worker<Box<dyn LlmClient>, St>,
+    store: St,
+    visibility: InternalWorkerVisibility,
+    child_registry: Option<Arc<SpawnedWorkerRegistry>>,
+    on_lifecycle: Option<InternalWorkerLifecycleCallback>,
+    command_event_broker: Option<workdir::WorkdirToolBrokerRouter>,
+    recovery: InternalSessionRecovery,
+) -> Result<InternalWorkerSessionHandle, InternalWorkerSessionError>
+where
+    St: Store + WorkerMetadataStore + Clone + Send + Sync + 'static,
+{
+    worker
+        .materialize_durable_session_head()
+        .await
+        .map_err(|error| InternalWorkerSessionError::Build {
+            message: error.to_string(),
+        })?;
+    if matches!(
+        &recovery,
+        InternalSessionRecovery::Stopped | InternalSessionRecovery::Failed(_)
+    ) {
+        let cleanup = worker
+            .stop_feature_runtime_report("internal Worker restored terminal session")
+            .await;
+        let (status, error) = match (recovery, cleanup) {
+            (_, Err(_)) => (
+                InternalWorkerSessionStatus::Failed,
+                Some("internal Worker restored Feature cleanup was not confirmed".to_owned()),
+            ),
+            (InternalSessionRecovery::Failed(message), _) => {
+                (InternalWorkerSessionStatus::Failed, Some(message))
+            }
+            _ => (InternalWorkerSessionStatus::Stopped, None),
+        };
+        return Ok(InternalWorkerSessionHandle::retained(
+            store,
+            worker.session_id(),
+            worker.segment_id(),
+            worker.sink().subscribe_with_snapshot().0,
+            error,
+            status,
+            visibility,
+        ));
+    }
+    let pending_submissions = worker.pending_submission_handle();
+    let admission = pending_submissions.clone();
+    let pending_state = worker.pending_activation_state();
+    let accept_input: InternalInputAcceptance = Arc::new(move |request_id, input, allow_new| {
+        let input = vec![protocol::Segment::text(input)];
+        let namespace = admission.direct_client_namespace();
+        if let Some(receipt) = pending_state
+            .lock()
+            .expect("pending activation state poisoned")
+            .reconcile_submission(&request_id, &input, &namespace)
+            .map_err(|message| InternalWorkerSessionError::Acceptance { message })?
+        {
+            return Ok(receipt);
+        }
+        if !allow_new {
+            return Err(InternalWorkerSessionError::Busy);
+        }
+        let receipt = admission
+            .accept_from_source(
+                request_id,
+                input,
+                namespace,
+                crate::session_history::WorkerHistoryProvenance::LegacyUnknown,
+                false,
+            )
+            .map_err(|error| InternalWorkerSessionError::Acceptance {
+                message: error.to_string(),
+            })?;
+        Ok(crate::controller::SubmissionReceipt {
+            submission_request_id: receipt.submission_request_id,
+            submission_id: receipt.submission_id,
+            disposition: receipt.disposition,
+        })
+    });
     let (event_tx, _event_rx) = broadcast::channel(256);
     let sink = worker.sink();
     spawn_internal_log_event_bridge(sink.clone(), event_tx.clone());
@@ -1035,18 +1280,28 @@ pub(crate) async fn prepare_internal_worker_session(
 
     let actor_greeting = greeting.clone();
     let session_id = worker.session_id();
+    #[cfg(test)]
     let segment_id = worker.segment_id();
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(8);
-    let state = Arc::new(Mutex::new(InternalWorkerSessionState::new()));
+    let mut initial_state = InternalWorkerSessionState::new();
+    if recovery == InternalSessionRecovery::Interrupted {
+        initial_state.interrupted = true;
+        initial_state.transition(InternalWorkerSessionStatus::Paused, &event_tx);
+    }
+    let state = Arc::new(Mutex::new(initial_state));
     let state_changed = Arc::new(tokio::sync::Notify::new());
     let last_error = Arc::new(Mutex::new(None));
     let last_outcome = Arc::new(Mutex::new(None));
-    let handle = InternalWorkerSessionHandle {
+    let mut handle = InternalWorkerSessionHandle {
         command_tx,
+        termination: None,
+        accept_input: Some(accept_input),
+        retained_only: false,
         stop_lock: Arc::new(tokio::sync::Mutex::new(())),
         state: state.clone(),
-        store,
+        store: Arc::new(store),
         session_id,
+        #[cfg(test)]
         segment_id,
         state_changed: state_changed.clone(),
         in_flight,
@@ -1061,7 +1316,7 @@ pub(crate) async fn prepare_internal_worker_session(
         fail_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
-    tokio::spawn(async move {
+    let actor_task = tokio::spawn(async move {
         let lifecycle = LifecyclePublisher {
             session_id: session_id.to_string(),
             writer: worker.log_writer_handle(),
@@ -1081,31 +1336,92 @@ pub(crate) async fn prepare_internal_worker_session(
                         Some(command) => command,
                         None => break,
                     },
+                    _ = std::future::ready(()), if state.lock().expect("internal Worker state lock poisoned").status == InternalWorkerSessionStatus::Idle
+                        && pending_submissions.snapshot().head_id.is_some() => {
+                        let mut current = state.lock().expect("internal Worker state lock poisoned");
+                        if current.status != InternalWorkerSessionStatus::Idle { continue; }
+                        let pending = pending_submissions.snapshot();
+                        if pending.submissions.is_empty() && pending.notification_count == 0 { continue; }
+                        current.transition(InternalWorkerSessionStatus::Running, &event_tx);
+                        if pending.submissions.is_empty() {
+                            InternalWorkerSessionCommand::RunNotification
+                        } else {
+                            InternalWorkerSessionCommand::RunPending
+                        }
+                    }
                     _ = notifications.notified(), if state.lock().expect("internal Worker state lock poisoned").status == InternalWorkerSessionStatus::Idle => {
                         {
                             let mut current = state.lock().expect("internal Worker state lock poisoned");
                             if notifications.is_empty() || current.status != InternalWorkerSessionStatus::Idle { continue; }
                             current.transition(InternalWorkerSessionStatus::Running, &event_tx);
                         }
-                        InternalWorkerSessionCommand::Run {
-                            input_id: protocol::new_submission_request_id(),
-                            input: None,
-                        }
+                        InternalWorkerSessionCommand::RunNotification
                     }
                 };
                 match command {
-                    InternalWorkerSessionCommand::Run { input_id, input } => {
+                    InternalWorkerSessionCommand::RunPending | InternalWorkerSessionCommand::RunNotification => {
+                        let submission = if matches!(command, InternalWorkerSessionCommand::RunPending) {
+                            match pending_submissions.prepare_next_activation(None) {
+                                Ok(Some(crate::worker::PendingActivation::Submission(submission))) => Some(submission),
+                                Ok(None) => {
+                                    // A stale wakeup is not a fresh invocation.
+                                    let mut current = state.lock().expect("internal Worker state lock poisoned");
+                                    if current.status == InternalWorkerSessionStatus::Running {
+                                        current.transition(InternalWorkerSessionStatus::Idle, &event_tx);
+                                    }
+                                    state_changed.notify_waiters();
+                                    continue;
+                                }
+                                Err(error) => {
+                                    *last_error.lock().unwrap() = Some(error.to_string());
+                                    stop_reason = "activation_preparation_failed";
+                                    break;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let input_id = submission.as_ref()
+                            .map(|submission| submission.submission_request_id.clone())
+                            .unwrap_or_else(protocol::new_submission_request_id);
+                        {
+                            let mut current = state.lock().expect("internal Worker state lock poisoned");
+                            // Stop can race an automatic pending wakeup. Preserve
+                            // Stopping while still processing its command below.
+                            if current.status == InternalWorkerSessionStatus::Idle {
+                                current.transition(InternalWorkerSessionStatus::Running, &event_tx);
+                            }
+                        }
+                        // Reuse the same notification commit identities as the
+                        // Controller; Interrupted never reaches this on its own.
+                        for (notification, identity) in pending_submissions.prepare_notification_batch() {
+                            notifications.push_durable_notify(notification.message, notification.provenance, identity);
+                        }
                         active_input_id = Some(input_id.clone());
                         *last_outcome.lock().unwrap() = None;
                         *last_error.lock().unwrap() = None;
                         actor_in_flight.clear();
                         let prior_terminal = latest_terminal_id(&worker.sink());
                         let mut stop_requested = false;
+                        let (input_commit_tx, mut input_commit_rx) = tokio::sync::oneshot::channel();
+                        let prepared_submission = submission.clone();
                         let (turn_status, error, outcome) = {
                             let cancel_sender = worker.engine_mut().cancel_sender();
                             let mut run = std::pin::pin!(async {
-                                match input {
-                                    Some(input) => worker.run_text(input).await,
+                                match submission {
+                                    Some(submission) => {
+                                        let extension = pending_submissions.activation_extension();
+                                        worker.run_with_input_extensions_and_commit_hook(
+                                            submission.input,
+                                            vec![extension],
+                                            submission.provenance,
+                                            input_committed_hook(
+                                                pending_submissions.clone(),
+                                                submission.submission_id,
+                                                input_commit_tx,
+                                            ),
+                                        ).await
+                                    }
                                     None => worker.run_for_notification(protocol::InvokeKind::Notify).await,
                                 }
                             });
@@ -1118,7 +1434,7 @@ pub(crate) async fn prepare_internal_worker_session(
                                                 stop_done = Some(done);
                                                 stop_reason = "stop_requested";
                                             }
-                                            Some(InternalWorkerSessionCommand::Run { .. }) => continue,
+                                            Some(InternalWorkerSessionCommand::RunPending | InternalWorkerSessionCommand::RunNotification) => continue,
                                             None => { stop_reason = "command_channel_closed"; }
                                         }
                                         stop_requested = true;
@@ -1128,6 +1444,13 @@ pub(crate) async fn prepare_internal_worker_session(
                                 }
                             }
                         };
+                        if let Some(submission) = prepared_submission
+                            && input_commit_rx.try_recv().is_err()
+                        {
+                            // Pre-commit failures leave the original durable
+                            // queued acceptance available for explicit recovery.
+                            pending_submissions.abort_activation(submission);
+                        }
                         publish_internal_context_usage(
                             &actor_greeting,
                             &event_tx,
@@ -1213,17 +1536,21 @@ pub(crate) async fn prepare_internal_worker_session(
         }
         state_changed.notify_waiters();
     });
+    handle.termination = Some(async move { actor_task.await.is_ok() }.boxed().shared());
 
     Ok(handle)
 }
 
 #[cfg(test)]
-pub(crate) async fn spawn_prepared_internal_worker_session(
-    worker: Worker<Box<dyn LlmClient>, EphemeralSessionStore>,
-    store: EphemeralSessionStore,
+pub(crate) async fn spawn_prepared_internal_worker_session<St>(
+    worker: Worker<Box<dyn LlmClient>, St>,
+    store: St,
     input: String,
     on_lifecycle: Option<InternalWorkerLifecycleCallback>,
-) -> Result<InternalWorkerSessionHandle, InternalWorkerSessionError> {
+) -> Result<InternalWorkerSessionHandle, InternalWorkerSessionError>
+where
+    St: Store + WorkerMetadataStore + Clone + Send + Sync + 'static,
+{
     let handle = prepare_internal_worker_session(
         worker,
         store,
@@ -1463,6 +1790,7 @@ pub(crate) fn test_internal_worker_session_with_greeting(
 ) -> (InternalWorkerSessionHandle, broadcast::Sender<Event>) {
     let store = EphemeralSessionStore::default();
     let session_id = session_store::new_session_id();
+    #[cfg(test)]
     let segment_id = session_store::new_segment_id();
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(1);
     let (event_tx, _) = broadcast::channel(256);
@@ -1480,10 +1808,14 @@ pub(crate) fn test_internal_worker_session_with_greeting(
     spawn_internal_log_event_bridge(sink.clone(), event_tx.clone());
     let handle = InternalWorkerSessionHandle {
         command_tx,
+        termination: None,
+        accept_input: None,
+        retained_only: false,
         stop_lock: Arc::new(tokio::sync::Mutex::new(())),
         state: Arc::new(Mutex::new(InternalWorkerSessionState::new())),
-        store,
+        store: Arc::new(store),
         session_id,
+        #[cfg(test)]
         segment_id,
         state_changed: Arc::new(tokio::sync::Notify::new()),
         in_flight: InFlightEvents::new(event_tx.clone()),

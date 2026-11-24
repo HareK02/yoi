@@ -266,19 +266,45 @@ fn recording_scope_members(
         }
     };
     members.push(member);
-    drop(_guard);
-    for binding in owner
+    let retained = owner
         .retained_bindings()
-        .map_err(|error| ownership_unknown(error.to_string()))?
+        .map_err(|error| ownership_unknown(error.to_string()))?;
+    let external = crate::retention::external_session_bindings(&owner.worker_root(), workspace_id)?;
+    let mut identities = std::collections::HashSet::from([active.session_id]);
+    for session in retained
+        .iter()
+        .map(|binding| binding.session_id)
+        .chain(external.iter().filter_map(|binding| binding.session_id))
     {
-        if members
-            .iter()
-            .any(|member| member.session_id == binding.session_id)
-        {
+        if !identities.insert(session) {
             return Err(ownership_unknown(
                 "Session maps to multiple producer locations",
             ));
         }
+    }
+    // External publishers take the parent guard before any child guard. Keep it
+    // through inventory, settled-input checks and adoption of the fixed ends.
+    members.extend(
+        FsWorkerRetentionProvider::new(root).capture_external_removal_members(
+            &owner.worker_root(),
+            workspace_id,
+            &_guard,
+        )?,
+    );
+    for binding in external {
+        if let (Some(session), Some(segment)) = (binding.session_id, binding.active_segment_id) {
+            let _child_guard = retention.lock_live(session).map_err(source_error)?;
+            let store = session_store::WorkerSessionStore::open_read_only(
+                binding.aggregate(&owner.worker_root()).join("session"),
+            )
+            .map_err(source_error)?;
+            let (entries, _) = store
+                .read_all_read_only_bounded(session, segment, u64::MAX)
+                .map_err(source_error)?;
+            ensure_inputs_settled(&entries, purpose)?;
+        }
+    }
+    for binding in retained {
         let guard = retention
             .lock_live(binding.session_id)
             .map_err(source_error)?;
@@ -313,6 +339,190 @@ fn recording_scope_members(
     }
     members.sort_by_key(|member| member.session_id);
     Ok(members)
+}
+
+enum FixedRecordingSource {
+    Worker(std::path::PathBuf),
+    Retained(std::path::PathBuf),
+}
+
+struct FixedRecordingSources {
+    primary_session_id: SessionId,
+    primary_segment_id: Option<SegmentId>,
+    primary_root: std::path::PathBuf,
+    retained_root: std::path::PathBuf,
+    external_owner: std::path::PathBuf,
+    retained: Vec<session_store::worker_sources::RetainedSessionBinding>,
+    external: Vec<crate::retention::ExternalSessionBinding>,
+}
+
+impl FixedRecordingSources {
+    fn resolve(
+        &self,
+        member: &WorkerRemovalSessionMember,
+    ) -> Result<FixedRecordingSource, RuntimeError> {
+        let mut identities = std::collections::HashSet::from([self.primary_session_id]);
+        for session in self
+            .retained
+            .iter()
+            .map(|binding| binding.session_id)
+            .chain(
+                self.external
+                    .iter()
+                    .filter_map(|binding| binding.session_id),
+            )
+        {
+            if !identities.insert(session) {
+                return Err(ownership_unknown(
+                    "Session maps to multiple producer locations",
+                ));
+            }
+        }
+        let (source, segment, materialized) = if member.session_id == self.primary_session_id {
+            (
+                FixedRecordingSource::Worker(self.primary_root.clone()),
+                self.primary_segment_id,
+                self.primary_segment_id.is_some(),
+            )
+        } else if let Some(binding) = self
+            .retained
+            .iter()
+            .find(|binding| binding.session_id == member.session_id)
+        {
+            (
+                FixedRecordingSource::Retained(self.retained_root.clone()),
+                Some(binding.active_segment_id),
+                true,
+            )
+        } else if let Some(binding) = self
+            .external
+            .iter()
+            .find(|binding| binding.session_id == Some(member.session_id))
+        {
+            (
+                FixedRecordingSource::Worker(
+                    binding.aggregate(&self.external_owner).join("session"),
+                ),
+                binding.active_segment_id,
+                binding.materialized,
+            )
+        } else {
+            return Err(ownership_unknown("Fixed Session has no producer location"));
+        };
+        if segment != member.active_segment_id || materialized != member.materialized {
+            return Err(ownership_unknown("Fixed Session selector changed"));
+        }
+        Ok(source)
+    }
+}
+
+fn live_recording_sources(
+    root: &Path,
+    owner: &WorkerSessionSources,
+    workspace: &str,
+    worker: WorkerId,
+) -> Result<
+    (
+        session_store::retention::SessionRetentionGuard,
+        FixedRecordingSources,
+    ),
+    RuntimeError,
+> {
+    let metadata = session_store::WorkerAggregateStore::open_read_only(
+        owner.worker_root(),
+        crate::worker_backend::ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(
+            &WorkerRef::new(worker),
+        ),
+    )
+    .and_then(|store| store.read_read_only())
+    .map_err(|_| ownership_unknown("Fixed Session primary ownership unavailable"))?
+    .ok_or_else(|| ownership_unknown("Fixed Session primary ownership missing"))?;
+    if metadata.workspace_id.as_deref() != Some(workspace) {
+        return Err(ownership_unknown(
+            "Fixed Session primary ownership mismatch",
+        ));
+    }
+    let active = metadata
+        .active
+        .ok_or_else(|| ownership_unknown("Fixed Session primary selector missing"))?;
+    let parent = crate::retention::runtime_session_retention(root)
+        .lock_live(active.session_id)
+        .map_err(source_error)?;
+    let sources = FixedRecordingSources {
+        primary_session_id: active.session_id,
+        primary_segment_id: active.segment_id,
+        primary_root: owner.worker_root().join("session"),
+        retained_root: owner.retained_root(),
+        external_owner: owner.worker_root(),
+        retained: owner.retained_bindings().map_err(source_error)?,
+        external: crate::retention::external_session_bindings(&owner.worker_root(), workspace)?,
+    };
+    Ok((parent, sources))
+}
+
+fn archived_recording_sources(
+    archive_root: &Path,
+    manifest: &crate::retention::WorkerSessionArchiveManifest,
+) -> Result<FixedRecordingSources, RuntimeError> {
+    let archive_dir = archive_root
+        .parent()
+        .ok_or_else(|| ownership_unknown("Fixed archive route has no owner"))?;
+    Ok(FixedRecordingSources {
+        primary_session_id: manifest
+            .source_session_id
+            .parse()
+            .map_err(|_| ownership_unknown("Fixed archive Session identity invalid"))?,
+        primary_segment_id: manifest.source_active_segment_id,
+        primary_root: archive_root.to_path_buf(),
+        retained_root: archive_root.join("retained-sessions"),
+        external_owner: archive_root.to_path_buf(),
+        retained: manifest.retained_sessions.clone(),
+        external: crate::retention::archive_external_bindings(archive_dir, manifest)?,
+    })
+}
+
+fn capture_fixed_recording_source(
+    source: &FixedRecordingSource,
+    member: &WorkerRemovalSessionMember,
+    start: RecordingPosition,
+    max_entries: usize,
+    max_serialized_bytes: usize,
+    guard: &session_store::retention::SessionRetentionGuard,
+) -> Result<RecordingCaptureSlice, RuntimeError> {
+    let active = member
+        .active_segment_id
+        .ok_or_else(|| rejected("Fixed Session is not materialized"))?;
+    let result = match source {
+        FixedRecordingSource::Worker(root) => {
+            session_store::capture::capture_recording_union_worker_guarded(
+                root,
+                member.session_id,
+                active,
+                Default::default(),
+                &member.descriptors,
+                start,
+                max_entries,
+                max_serialized_bytes,
+                guard,
+            )
+        }
+        FixedRecordingSource::Retained(root) => {
+            session_store::capture::capture_recording_union_fs_guarded(
+                root,
+                member.session_id,
+                active,
+                Default::default(),
+                &member.descriptors,
+                start,
+                max_entries,
+                max_serialized_bytes,
+                guard,
+            )
+        }
+    };
+    result.map_err(|error| {
+        source_unavailable(format!("Fixed recording capture unavailable: {error}"))
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -775,7 +985,7 @@ impl Runtime {
         scope: &RuntimeWorkspaceScope,
         source: &runtime_api::SessionPublicSource,
         session: SessionId,
-    ) -> Result<Option<(std::path::PathBuf, SegmentId)>, RuntimeError> {
+    ) -> Result<Option<crate::worker_backend::AdditionalSessionMaterialBinding>, RuntimeError> {
         let (root, runtime_id) = {
             let mut state = self.lock()?;
             state.ensure_workspace_owner(scope, false)?;
@@ -791,13 +1001,13 @@ impl Runtime {
         match source {
             runtime_api::SessionPublicSource::Retained { worker_id } => {
                 self.ensure_worker_in_workspace(scope, &WorkerRef::new(*worker_id))?;
-                let owner = sources(&root, &scope.workspace_id, *worker_id)?;
-                Ok(owner
-                    .retained_bindings()
-                    .map_err(source_error)?
-                    .into_iter()
-                    .find(|binding| binding.session_id == session)
-                    .map(|binding| (owner.retained_root(), binding.active_segment_id)))
+                crate::worker_backend::live_additional_session_material_binding(
+                    &root,
+                    &scope.workspace_id,
+                    &WorkerRef::new(*worker_id),
+                    session,
+                )
+                .map_err(|error| ownership_unknown(error.to_string()))
             }
             runtime_api::SessionPublicSource::Archived { archive_id } => {
                 let (manifest, root) =
@@ -807,11 +1017,10 @@ impl Runtime {
                 {
                     return Err(rejected("Archive scope mismatch"));
                 }
-                Ok(manifest
-                    .retained_sessions
-                    .iter()
-                    .find(|binding| binding.session_id == session)
-                    .map(|binding| (root.join("retained-sessions"), binding.active_segment_id)))
+                crate::worker_backend::archived_additional_session_material_binding(
+                    &root, &manifest, session,
+                )
+                .map_err(|error| ownership_unknown(error.to_string()))
             }
         }
     }
@@ -841,7 +1050,10 @@ impl Runtime {
             )
         };
         let worker = match source {
-            runtime_api::SessionPublicSource::Retained { worker_id } => *worker_id,
+            runtime_api::SessionPublicSource::Retained { worker_id } => {
+                self.ensure_worker_in_workspace(scope, &WorkerRef::new(*worker_id))?;
+                *worker_id
+            }
             runtime_api::SessionPublicSource::Archived { archive_id } => {
                 let (manifest, _) =
                     FsWorkerRetentionProvider::new(&root).session_archive_identity(archive_id)?;
@@ -849,13 +1061,6 @@ impl Runtime {
                     || runtime_id.as_deref() != Some(manifest.source_runtime_id.as_str())
                 {
                     return Err(rejected("Archived Session scope mismatch"));
-                }
-                if !manifest
-                    .retained_sessions
-                    .iter()
-                    .any(|binding| binding.session_id == session)
-                {
-                    return Ok(false);
                 }
                 manifest.source_worker_id
             }
@@ -877,26 +1082,84 @@ impl Runtime {
         }
         let owner = sources(&root, &scope.workspace_id, worker)?;
         let _publication = owner.lock_exclusive().map_err(source_error)?;
-        let original = owner.retained_root().join(session.to_string());
-        let selected = match source {
-            runtime_api::SessionPublicSource::Retained { .. } => original.clone(),
+        let (original, selected) = match source {
+            runtime_api::SessionPublicSource::Retained { .. } => {
+                let path = if intent
+                    == session_store::retention::SessionDeletionIntent::ErasePermanently
+                {
+                    crate::retention::live_additional_erase_path(
+                        &root,
+                        &scope.workspace_id,
+                        worker,
+                        session,
+                    )?
+                } else {
+                    crate::worker_backend::live_additional_session_material_binding(
+                        &root,
+                        &scope.workspace_id,
+                        &WorkerRef::new(worker),
+                        session,
+                    )
+                    .map_err(|error| ownership_unknown(error.to_string()))?
+                    .map(|binding| binding.source_path(session))
+                };
+                let Some(path) = path else {
+                    return Ok(false);
+                };
+                (path.clone(), path)
+            }
             runtime_api::SessionPublicSource::Archived { archive_id } => {
-                FsWorkerRetentionProvider::new(&root)
-                    .session_archive_identity(archive_id)?
-                    .1
-                    .join("retained-sessions")
-                    .join(session.to_string())
+                let (manifest, archive_root) =
+                    FsWorkerRetentionProvider::new(&root).session_archive_identity(archive_id)?;
+                if manifest.workspace_id != scope.workspace_id
+                    || runtime_id.as_deref() != Some(manifest.source_runtime_id.as_str())
+                    || manifest.source_worker_id != worker
+                {
+                    return Err(ownership_unknown("Archived Session scope changed"));
+                }
+                let binding = crate::worker_backend::archived_additional_session_material_binding(
+                    &archive_root,
+                    &manifest,
+                    session,
+                )
+                .map_err(|error| ownership_unknown(error.to_string()))?;
+                let Some(binding) = binding else {
+                    return Ok(false);
+                };
+                let selected = binding.source_path(session);
+                let relative = selected
+                    .strip_prefix(&archive_root)
+                    .map_err(|_| ownership_unknown("Archived Session route escaped its owner"))?;
+                let original = owner.worker_root().join(relative);
+                if matches!(
+                    binding,
+                    crate::worker_backend::AdditionalSessionMaterialBinding::External { .. }
+                ) {
+                    match std::fs::symlink_metadata(&original) {
+                        Ok(_) => {
+                            let live =
+                                crate::worker_backend::live_additional_session_material_binding(
+                                    &root,
+                                    &scope.workspace_id,
+                                    &WorkerRef::new(worker),
+                                    session,
+                                )
+                                .map_err(|error| ownership_unknown(error.to_string()))?;
+                            if live.as_ref().map(|binding| binding.source_path(session))
+                                != Some(original.clone())
+                            {
+                                return Err(ownership_unknown(
+                                    "External Session original identity changed",
+                                ));
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(source_error(error.into())),
+                    }
+                }
+                (original, selected)
             }
         };
-        if matches!(source, runtime_api::SessionPublicSource::Retained { .. })
-            && !owner
-                .retained_bindings()
-                .map_err(source_error)?
-                .iter()
-                .any(|binding| binding.session_id == session)
-        {
-            return Ok(false);
-        }
         let retention = crate::retention::runtime_session_retention(&root);
         retention
             .delete(session, intent, || {
@@ -1029,72 +1292,22 @@ impl Runtime {
                     && member.active_segment_id == request.active_segment_id
             })
             .ok_or_else(|| ownership_unknown("Subject release Session is not a fixed member"))?;
-        let active = member
-            .active_segment_id
-            .ok_or_else(|| rejected("Subject release Session is not materialized"))?;
-        let retained = owner
-            .retained_bindings()
-            .map_err(|error| ownership_unknown(error.to_string()))?;
+        let (parent, sources) =
+            live_recording_sources(&root, &owner, &scope.workspace_id, worker_id)?;
+        let source = sources.resolve(member)?;
         let retention = crate::retention::runtime_session_retention(&root);
-        let guard = retention
-            .lock_live(member.session_id)
+        let child = (member.session_id != parent.session_id())
+            .then(|| retention.lock_live(member.session_id))
+            .transpose()
             .map_err(source_error)?;
-        let result = if let Some(binding) = retained
-            .iter()
-            .find(|binding| binding.session_id == member.session_id)
-        {
-            if binding.active_segment_id != active {
-                return Err(ownership_unknown("Retained Session selector changed"));
-            }
-            session_store::capture::capture_recording_union_fs_guarded(
-                &owner.retained_root(),
-                member.session_id,
-                active,
-                Default::default(),
-                &member.descriptors,
-                request.start,
-                request.max_entries,
-                request.max_serialized_bytes,
-                &guard,
-            )
-        } else {
-            // This is an explicitly verified primary source, not a fallback to
-            // whichever Session happens to be active now.
-            let metadata = session_store::WorkerAggregateStore::open_read_only(
-                owner.worker_root(),
-                crate::worker_backend::ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(
-                    &WorkerRef::new(worker_id),
-                ),
-            )
-            .and_then(|store| store.read_read_only())
-            .map_err(|_| ownership_unknown("Subject release primary ownership unavailable"))?
-            .ok_or_else(|| ownership_unknown("Subject release primary ownership missing"))?;
-            if metadata.workspace_id.as_deref() != Some(scope.workspace_id.as_str())
-                || !metadata.active.is_some_and(|selected| {
-                    selected.session_id == member.session_id && selected.segment_id == Some(active)
-                })
-            {
-                return Err(ownership_unknown(
-                    "Subject release primary selector changed",
-                ));
-            }
-            session_store::capture::capture_recording_union_worker_guarded(
-                &owner.worker_root().join("session"),
-                member.session_id,
-                active,
-                Default::default(),
-                &member.descriptors,
-                request.start,
-                request.max_entries,
-                request.max_serialized_bytes,
-                &guard,
-            )
-        };
-        result.map_err(|error| {
-            source_unavailable(format!(
-                "Fixed Subject release capture unavailable: {error}"
-            ))
-        })
+        capture_fixed_recording_source(
+            &source,
+            member,
+            request.start,
+            request.max_entries,
+            request.max_serialized_bytes,
+            child.as_ref().unwrap_or(&parent),
+        )
     }
 
     /// Capture from the immutable per-Session union fixed by this exact removal.
@@ -1171,14 +1384,10 @@ impl Runtime {
             .ok_or_else(|| ownership_unknown("Worker removal Session is not a fixed member"))?;
         let active = active_segment_id
             .ok_or_else(|| rejected("Worker removal Session is not materialized"))?;
-        let (primary_root, retained_root, retained) = if fingerprint.is_some() {
-            (
-                owner.worker_root().join("session"),
-                owner.retained_root(),
-                owner
-                    .retained_bindings()
-                    .map_err(|error| ownership_unknown(error.to_string()))?,
-            )
+        let (parent, sources) = if fingerprint.is_some() {
+            let (parent, sources) =
+                live_recording_sources(&root, &owner, &scope.workspace_id, worker_id)?;
+            (Some(parent), sources)
         } else {
             let archive_id = saved
                 .request
@@ -1202,50 +1411,29 @@ impl Runtime {
                     "Removed Worker archive identity mismatch",
                 ));
             }
-            (
-                archive_root.clone(),
-                archive_root.join("retained-sessions"),
-                manifest.retained_sessions,
-            )
+            (None, archived_recording_sources(&archive_root, &manifest)?)
         };
+        let source = sources.resolve(member)?;
         let retention = crate::retention::runtime_session_retention(&root);
-        let guard = retention.lock_live(session_id).map_err(source_error)?;
-        let result = if let Some(binding) = retained
-            .iter()
-            .find(|binding| binding.session_id == session_id)
-        {
-            if binding.active_segment_id != active {
-                return Err(ownership_unknown("Retained Session selector changed"));
-            }
-            session_store::capture::capture_recording_union_fs_guarded(
-                &retained_root,
-                session_id,
-                active,
-                Default::default(),
-                &member.descriptors,
-                start,
-                max_entries,
-                max_serialized_bytes,
-                &guard,
-            )
-        } else {
-            session_store::capture::capture_recording_union_worker_guarded(
-                &primary_root,
-                session_id,
-                active,
-                Default::default(),
-                &member.descriptors,
-                start,
-                max_entries,
-                max_serialized_bytes,
-                &guard,
-            )
-        };
-        result.map_err(|error| {
-            source_unavailable(format!(
-                "Fixed Worker recording capture unavailable: {error}"
-            ))
-        })
+        // Archived inventory is immutable and has no live publishers. Do not lock
+        // its parent: erasing a sibling must not prevent this fixed member's read.
+        let child = (!parent
+            .as_ref()
+            .is_some_and(|guard| guard.session_id() == session_id))
+        .then(|| retention.lock_live(session_id))
+        .transpose()
+        .map_err(source_error)?;
+        capture_fixed_recording_source(
+            &source,
+            member,
+            start,
+            max_entries,
+            max_serialized_bytes,
+            child
+                .as_ref()
+                .or(parent.as_ref())
+                .expect("locked fixed Session"),
+        )
     }
 }
 
@@ -1301,6 +1489,538 @@ fn ensure_inputs_settled(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod external_source_tests {
+    //! Component coverage connects removal inventory, fixed capture, and material
+    //! read/pin/release/erase routing to real external stores and archive publication.
+    //! Live material checks use the owned-source adapter; archive checks enter the
+    //! scoped Runtime APIs. Worker execution and Backend admission are outside this fixture.
+
+    use super::*;
+    use session_store::external_storage::{FeatureChildStore, FeatureExternalStorage};
+    use session_store::{Store, WorkerMetadataStore};
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        runtime: Runtime,
+        owner: WorkerSessionSources,
+        worker: WorkerId,
+        parent: SessionId,
+        child: FeatureChildStore,
+        session: SessionId,
+        active: SegmentId,
+        pending: SessionId,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = Runtime::with_fs_store(FsRuntimeStoreOptions::new(root.path())).unwrap();
+            runtime.bind_runtime_identity("runtime").unwrap();
+            runtime
+                .lock()
+                .unwrap()
+                .ensure_workspace_owner(&RuntimeWorkspaceScope::new("workspace", "server"), true)
+                .unwrap();
+            let worker = WorkerId::now_v7();
+            let parent = session_store::new_session_id();
+            let owner = sources(root.path(), "workspace", worker).unwrap();
+            let name =
+                crate::worker_backend::ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(
+                    &WorkerRef::new(worker),
+                );
+            let mut metadata = session_store::WorkerMetadata::new(
+                &name,
+                Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                    parent,
+                )),
+            );
+            metadata.workspace_id = Some("workspace".into());
+            session_store::WorkerAggregateStore::new(owner.worker_root(), name)
+                .unwrap()
+                .write(&metadata)
+                .unwrap();
+            let storage = FeatureExternalStorage::open(
+                owner.worker_root().join("external/builtin.sub-worker"),
+            )
+            .unwrap()
+            .with_parent_retention(
+                crate::retention::runtime_session_retention(root.path()),
+                parent,
+            );
+            storage.publish_registry(b"\xffopaque registry").unwrap();
+            let child = storage
+                .child_store(uuid::Uuid::now_v7(), "child", true)
+                .unwrap();
+            let session = session_store::new_session_id();
+            let mut active = session_store::new_segment_id();
+            for _ in 0..2 {
+                active = session_store::new_segment_id();
+                child
+                    .create_segment(
+                        session,
+                        active,
+                        &[session_store::LogEntry::AnnotatedSegmentStart {
+                            ts: 1,
+                            session_id: session,
+                            system_prompt: None,
+                            config: Default::default(),
+                            history: vec![session_store::LoggedHistoryEntry {
+                                item: session_store::LoggedItem::Message {
+                                    role: session_store::LoggedRole::User,
+                                    content: vec![session_store::LoggedContentPart::Text {
+                                        text: active.to_string(),
+                                    }],
+                                },
+                                metadata: session_store::LoggedSessionHistoryMetadata {
+                                    entry_id: session_store::LoggedSessionHistoryEntryId(
+                                        uuid::Uuid::now_v7().to_string(),
+                                    ),
+                                    origin:
+                                        session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
+                                    derivation: None,
+                                    input_metadata: None,
+                                },
+                            }],
+                            forked_from: None,
+                            compacted_from: None,
+                        }],
+                    )
+                    .unwrap();
+            }
+            let mut metadata = session_store::WorkerMetadata::new(
+                "child",
+                Some(session_store::WorkerActiveSegmentRef {
+                    session_id: session,
+                    segment_id: Some(active),
+                }),
+            );
+            metadata.workspace_id = Some("workspace".into());
+            child.write(&metadata).unwrap();
+            let pending = session_store::new_session_id();
+            let pending_child = storage
+                .child_store(uuid::Uuid::now_v7(), "pending", true)
+                .unwrap();
+            let mut metadata = session_store::WorkerMetadata::new(
+                "pending",
+                Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                    pending,
+                )),
+            );
+            metadata.workspace_id = Some("workspace".into());
+            pending_child.write(&metadata).unwrap();
+            Self {
+                root,
+                runtime,
+                owner,
+                worker,
+                parent,
+                child,
+                session,
+                active,
+                pending,
+            }
+        }
+
+        fn members(
+            &self,
+            purpose: RecordingScopePurpose,
+        ) -> Result<Vec<WorkerRemovalSessionMember>, RuntimeError> {
+            let _publication = self.owner.lock_exclusive().unwrap();
+            recording_scope_members(
+                self.root.path(),
+                &self.owner,
+                "workspace",
+                self.worker,
+                None,
+                purpose,
+            )
+        }
+
+        fn checkpoint(&self, field: &str, value: serde_json::Value) {
+            let mut payload = serde_json::json!({
+                "activating": null,
+                "activating_notification": [],
+                "pending": [],
+                "pending_notifications": [],
+                "invocation_recovery_blocked": false,
+            });
+            payload[field] = value;
+            self.child
+                .append(
+                    self.session,
+                    self.active,
+                    &session_store::LogEntry::Extension {
+                        ts: 2,
+                        domain: "worker.pending_activations.v1".into(),
+                        payload,
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn external_scope_and_material_routes_survive_archive_and_individual_erase() {
+        use session_store::retention::{SessionDeletionIntent, SessionRetentionPin};
+        let fixture = Fixture::new();
+        let retention = crate::retention::runtime_session_retention(fixture.root.path());
+        let live_reader = crate::worker_backend::open_session_public_material_reader(
+            &fixture.owner.worker_root(),
+            "workspace",
+            &WorkerRef::new(fixture.worker),
+            &fixture.session.to_string(),
+        )
+        .unwrap();
+        assert_eq!(live_reader.session_id(), fixture.session);
+        let descriptors = live_reader.descriptors().cloned().collect::<Vec<_>>();
+        assert_eq!(descriptors.len(), 1);
+        let binding = crate::worker_backend::live_additional_session_material_binding(
+            fixture.root.path(),
+            "workspace",
+            &WorkerRef::new(fixture.worker),
+            fixture.session,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            &binding,
+            crate::worker_backend::AdditionalSessionMaterialBinding::External { .. }
+        ));
+        let pin = SessionRetentionPin(uuid::Uuid::now_v7());
+        retention
+            .pin(fixture.session, pin, || binding.verify(fixture.session))
+            .unwrap();
+        retention.release(fixture.session, pin).unwrap();
+        retention
+            .pin(fixture.session, pin, || binding.verify(fixture.session))
+            .unwrap();
+        assert!(
+            crate::worker_backend::live_additional_session_material_binding(
+                fixture.root.path(),
+                "other-workspace",
+                &WorkerRef::new(fixture.worker),
+                fixture.session,
+            )
+            .is_err()
+        );
+        let members = fixture.members(RecordingScopePurpose::Removal).unwrap();
+        assert_eq!(
+            members,
+            fixture
+                .members(RecordingScopePurpose::SubjectRelease)
+                .unwrap()
+        );
+        assert_eq!(members.len(), 3);
+        let member = members
+            .iter()
+            .find(|member| member.session_id == fixture.session)
+            .unwrap();
+        assert_eq!(member.descriptors.len(), 2);
+        let pending = members
+            .iter()
+            .find(|member| member.session_id == fixture.pending)
+            .unwrap();
+        assert!(!pending.materialized);
+        assert!(pending.descriptors.is_empty());
+        let (parent, sources) = live_recording_sources(
+            fixture.root.path(),
+            &fixture.owner,
+            "workspace",
+            fixture.worker,
+        )
+        .unwrap();
+        let route = sources.resolve(member).unwrap();
+        let retention = crate::retention::runtime_session_retention(fixture.root.path());
+        let guard = retention.lock_live(fixture.session).unwrap();
+        let live =
+            capture_fixed_recording_source(&route, member, Default::default(), 100, 65536, &guard)
+                .unwrap();
+        assert_eq!(live.capture.session_id, fixture.session.to_string());
+        assert_eq!(live.capture.entries.len(), 2);
+        assert!(live.next.is_none());
+        let mut unknown = member.clone();
+        unknown.session_id = session_store::new_session_id();
+        assert!(matches!(
+            sources.resolve(&unknown),
+            Err(RuntimeError::RecordingOwnershipUnknown { .. })
+        ));
+        let mut changed = member.clone();
+        changed.active_segment_id = Some(session_store::new_segment_id());
+        assert!(matches!(
+            sources.resolve(&changed),
+            Err(RuntimeError::RecordingOwnershipUnknown { .. })
+        ));
+        drop(guard);
+        drop(parent);
+
+        let request = WorkerRetentionExecutionRequest {
+            operation_id: "external-removal".into(),
+            input_fingerprint: "external-input".into(),
+            archive_id: Some("external-archive".into()),
+            workspace_id: "workspace".into(),
+            source_runtime_id: "runtime".into(),
+            worker_id: fixture.worker,
+            source_created_at: "2026-01-01T00:00:00Z".into(),
+            removed_at: "2026-01-02T00:00:00Z".into(),
+            effective_profile: None,
+            retention_class: None,
+            policy_id: "policy".into(),
+            session_disposition: crate::retention::SessionDisposition::Archive,
+            diagnostics_disposition: crate::retention::DiagnosticsDisposition::Purge,
+        };
+        let freeze = WorkerRemovalFreeze {
+            operation_id: request.operation_id.clone(),
+            input_fingerprint: request.input_fingerprint.clone(),
+            workspace_id: request.workspace_id.clone(),
+            source_runtime_id: request.source_runtime_id.clone(),
+            worker_id: fixture.worker,
+            members: members.clone(),
+        };
+        let provider = FsWorkerRetentionProvider::new(fixture.root.path());
+        let manifest = provider.publish_frozen_archive(&request, &freeze).unwrap();
+        assert!(manifest.retained_sessions.is_empty());
+        drop(fixture.child);
+        std::fs::remove_dir_all(fixture.owner.worker_root()).unwrap();
+        let (_, archive_root) = provider
+            .session_archive_identity("external-archive")
+            .unwrap();
+        assert!(!archive_root.join("session.json").exists());
+        assert!(provider.session_archive("external-archive").is_err());
+        provider
+            .session_archive_contents("external-archive")
+            .unwrap();
+        let sources = archived_recording_sources(&archive_root, &manifest).unwrap();
+        let route = sources.resolve(member).unwrap();
+        let guard = retention.lock_live(fixture.session).unwrap();
+        let archived =
+            capture_fixed_recording_source(&route, member, Default::default(), 100, 65536, &guard)
+                .unwrap();
+        assert_eq!(archived, live);
+        drop(guard);
+
+        let scope = RuntimeWorkspaceScope::new("workspace", "server");
+        let source = runtime_api::SessionPublicSource::Archived {
+            archive_id: "external-archive".into(),
+        };
+        let reader = fixture
+            .runtime
+            .session_public_material_reader_scoped(&scope, &source, &fixture.session.to_string())
+            .unwrap();
+        assert_eq!(
+            reader.descriptors().cloned().collect::<Vec<_>>(),
+            descriptors
+        );
+        assert!(fixture.runtime.session_public_material_reader_scoped(
+            &scope, &source, &fixture.parent.to_string(),
+        ).is_err());
+        assert_eq!(retention.pins(fixture.session).unwrap(), [pin]);
+        assert!(
+            fixture
+                .runtime
+                .delete_session_public_source_scoped(
+                    &scope,
+                    &source,
+                    &fixture.session.to_string(),
+                    SessionDeletionIntent::Ordinary,
+                )
+                .is_err()
+        );
+        assert!(
+            fixture
+                .runtime
+                .release_session_public_source_pin_scoped(
+                    &RuntimeWorkspaceScope::new("other-workspace", "server"),
+                    &source,
+                    &fixture.session.to_string(),
+                    pin,
+                )
+                .is_err()
+        );
+        fixture
+            .runtime
+            .release_session_public_source_pin_scoped(
+                &scope,
+                &source,
+                &fixture.session.to_string(),
+                pin,
+            )
+            .unwrap();
+        assert!(retention.pins(fixture.session).unwrap().is_empty());
+        fixture
+            .runtime
+            .pin_session_public_source_scoped(&scope, &source, &fixture.session.to_string(), pin)
+            .unwrap();
+        let external =
+            crate::retention::archive_external_bindings(archive_root.parent().unwrap(), &manifest)
+                .unwrap();
+        let child = external
+            .iter()
+            .find(|binding| binding.session_id == Some(fixture.session))
+            .unwrap();
+        let sibling = external
+            .iter()
+            .find(|binding| binding.session_id == Some(fixture.pending))
+            .unwrap();
+        fixture
+            .runtime
+            .delete_session_public_source_scoped(
+                &scope,
+                &source,
+                &fixture.session.to_string(),
+                SessionDeletionIntent::ErasePermanently,
+            )
+            .unwrap();
+        assert!(!child.aggregate(&archive_root).exists());
+        assert!(sibling.aggregate(&archive_root).exists());
+        assert!(matches!(retention.ensure_live(fixture.session),
+            Err(session_store::StoreError::SessionErased(id)) if id == fixture.session));
+        // Releasing a saved pin uses ownership evidence, not payload existence.
+        fixture
+            .runtime
+            .release_session_public_source_pin_scoped(
+                &scope,
+                &source,
+                &fixture.session.to_string(),
+                pin,
+            )
+            .unwrap();
+        assert!(
+            fixture
+                .runtime
+                .session_public_material_reader_scoped(
+                    &scope,
+                    &source,
+                    &fixture.session.to_string(),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn external_pending_input_blocks_scope_but_notifications_only_block_release() {
+        for (field, value) in [
+            (
+                "activating",
+                serde_json::json!({"submission_id": "activating"}),
+            ),
+            ("pending", serde_json::json!([{"submission_id": "queued"}])),
+            ("invocation_recovery_blocked", serde_json::json!(true)),
+            ("pending", serde_json::json!("invalid checkpoint")),
+        ] {
+            let fixture = Fixture::new();
+            fixture.checkpoint(field, value);
+            for purpose in [
+                RecordingScopePurpose::Removal,
+                RecordingScopePurpose::SubjectRelease,
+            ] {
+                assert!(matches!(
+                    fixture.members(purpose),
+                    Err(RuntimeError::RecordingExecutionUnconfirmed { .. })
+                ));
+            }
+        }
+        let fixture = Fixture::new();
+        fixture.checkpoint(
+            "pending_notifications",
+            serde_json::json!([{"message": "queued"}]),
+        );
+        assert!(fixture.members(RecordingScopePurpose::Removal).is_ok());
+        assert!(matches!(
+            fixture.members(RecordingScopePurpose::SubjectRelease),
+            Err(RuntimeError::RecordingExecutionUnconfirmed { .. })
+        ));
+    }
+
+    #[test]
+    fn external_scope_rejects_retained_identity_collision() {
+        let fixture = Fixture::new();
+        let registry = fixture
+            .owner
+            .worker_root()
+            .join("retained-session-bindings");
+        std::fs::create_dir_all(&registry).unwrap();
+        let binding = session_store::worker_sources::RetainedSessionBinding {
+            owner: fixture.owner.owner().clone(),
+            session_id: fixture.session,
+            active_segment_id: fixture.active,
+        };
+        std::fs::write(
+            registry.join(format!("{}.json", fixture.session)),
+            serde_json::to_vec(&binding).unwrap(),
+        )
+        .unwrap();
+        for purpose in [
+            RecordingScopePurpose::Removal,
+            RecordingScopePurpose::SubjectRelease,
+        ] {
+            assert!(matches!(
+                fixture.members(purpose),
+                Err(RuntimeError::RecordingOwnershipUnknown { .. })
+            ));
+        }
+        let (_parent, sources) = live_recording_sources(
+            fixture.root.path(),
+            &fixture.owner,
+            "workspace",
+            fixture.worker,
+        )
+        .unwrap();
+        let member = WorkerRemovalSessionMember {
+            session_id: fixture.session,
+            active_segment_id: Some(fixture.active),
+            materialized: true,
+            end: Default::default(),
+            descriptors: Vec::new(),
+        };
+        assert!(matches!(
+            sources.resolve(&member),
+            Err(RuntimeError::RecordingOwnershipUnknown { .. })
+        ));
+    }
+
+    #[test]
+    fn external_parent_identity_collision_rejects_scope_before_child_locking() {
+        let fixture = Fixture::new();
+        let mut metadata = session_store::WorkerMetadata::new(
+            "child",
+            Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                fixture.parent,
+            )),
+        );
+        metadata.workspace_id = Some("workspace".into());
+        // Corrupt the Host-owned pending slot, not the Feature registry bytes.
+        let parent = crate::retention::runtime_session_retention(fixture.root.path())
+            .lock_live(fixture.parent)
+            .unwrap();
+        let bindings =
+            crate::retention::external_session_bindings(&fixture.owner.worker_root(), "workspace")
+                .unwrap();
+        let binding = bindings
+            .iter()
+            .find(|binding| binding.session_id == Some(fixture.pending))
+            .unwrap();
+        metadata.worker_name = "pending".into();
+        std::fs::write(
+            binding
+                .aggregate(&fixture.owner.worker_root())
+                .join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        drop(parent);
+        for purpose in [
+            RecordingScopePurpose::Removal,
+            RecordingScopePurpose::SubjectRelease,
+        ] {
+            assert!(matches!(
+                fixture.members(purpose),
+                Err(RuntimeError::RecordingOwnershipUnknown { .. })
+            ));
+        }
+    }
+}
 
 pub(super) fn check_retention_freeze(
     root: &Path,

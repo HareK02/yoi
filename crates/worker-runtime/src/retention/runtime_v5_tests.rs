@@ -281,6 +281,7 @@ fn runtime_v11_and_current_route_v4_stopped_orphan_archive_through_staging() {
                     checksum_sha256,
                     bytes,
                     file_count,
+                    external_sessions: None,
                 },
             );
         }

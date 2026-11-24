@@ -565,6 +565,16 @@ impl std::fmt::Debug for WorkdirScopeLeaseSet {
 }
 
 impl WorkdirScopeLeaseSet {
+    /// No delegation and no routed tools, for retained observations without execution.
+    pub fn empty() -> Self {
+        Self {
+            broker_router: WorkdirToolBrokerRouter::new(Arc::new(
+                crate::WorkdirSessionRouter::new(),
+            )),
+            leases: Vec::new(),
+        }
+    }
+
     pub fn from_single(
         alias: crate::WorkdirAttachmentAlias,
         lease: WorkdirScopeLease,
@@ -604,7 +614,7 @@ impl WorkdirScopeLeaseSet {
     }
 
     pub fn is_active(&self) -> bool {
-        self.leases.iter().all(|(_, lease)| lease.is_active())
+        !self.leases.is_empty() && self.leases.iter().all(|(_, lease)| lease.is_active())
     }
 
     pub fn revoke(&self) {
