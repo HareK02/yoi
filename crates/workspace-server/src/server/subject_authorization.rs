@@ -2258,6 +2258,7 @@ pub(super) fn authorize_management_connection(
     connection: &rusqlite::Connection,
     request: &worker::feature::contracts::WorkerManagementConnection,
     registry: &worker::feature::permissions::FeaturePermissionRegistry,
+    operation: &str,
 ) -> Result<()> {
     use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
     let check = || -> ApiResult<()> {
@@ -2288,7 +2289,7 @@ pub(super) fn authorize_management_connection(
             registry.host(),
         )?;
         let needed = ScopedPermission {
-            operation: "worker.list".into(),
+            operation: operation.into(),
             resource: PermissionResource::Workspace {
                 workspace_id: api.workspace_id().into(),
             },
@@ -2300,7 +2301,7 @@ pub(super) fn authorize_management_connection(
             |operation, assignment| {
                 key_allowed_with_host(api.workspace_id(), registry, &host, operation, assignment)
             },
-            // worker.list is Workspace-scoped; no alias/domain lookup can be needed.
+            // Both actual collection operations are Workspace-scoped; no alias lookup.
             |granted, requested| Ok(granted.covers(requested)),
         )? {
             return Err(denied(

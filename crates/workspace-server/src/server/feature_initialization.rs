@@ -77,6 +77,7 @@ pub(super) trait BackendFeatureInitializationAdapter: Send + Sync {
         &self,
         _api: &WorkspaceApi,
         _controller: &RuntimeWorkerRef,
+        _spawn_grant_id: &str,
         _initialization: &FeatureInitialization,
     ) -> ApiResult<()> {
         Ok(())
@@ -271,13 +272,18 @@ impl BackendInitializationRegistry {
         Ok(())
     }
 
-    pub fn spawned(&self, api: &WorkspaceApi, controller: &RuntimeWorkerRef) -> ApiResult<()> {
+    pub fn spawned(
+        &self,
+        api: &WorkspaceApi,
+        controller: &RuntimeWorkerRef,
+        spawn_grant_id: &str,
+    ) -> ApiResult<()> {
         if let Some(records) = api
             .config_store
             .worker_feature_initializations(api.workspace_id(), controller)?
         {
             for (adapter, record) in self.selected(&records)? {
-                adapter.spawned(api, controller, record)?;
+                adapter.spawned(api, controller, spawn_grant_id, record)?;
             }
         }
         Ok(())

@@ -60,12 +60,18 @@ struct ConnectedBody {
 
 impl ConnectedBody {
     async fn new() -> Self {
+        Self::with_model(BodyModel).await
+    }
+
+    async fn with_model<M: agen::llm_client::LlmClient + Clone + 'static>(
+        model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
+    ) -> Self {
         // Fail before starting either server or touching restore allocation paths.
         crate::restore_test_environment::require_restore_test_environment();
         let (tx, inputs) = tokio::sync::mpsc::channel(8);
         let lose_stop_ack = Arc::new(AtomicBool::new(false));
         let fault = lose_stop_ack.clone();
-        let connected = ConnectedWorkerHarness::start_with_layer(BodyModel(tx), move |router| {
+        let connected = ConnectedWorkerHarness::start_with_layer(model(tx), move |router| {
             router.layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let fault = fault.clone();
@@ -912,4 +918,460 @@ async fn denied_session_registration_releases_failed_body_and_allows_a_new_start
     assert_eq!(f.read(&subject).await["current"]["generation"], "2");
     assert_eq!(f.worker_count(), 1);
     f.stop(&subject, "stop-new-body").await;
+}
+
+// This model supports both the Subject and its ordinary child. No model chooses
+// authority or fabricates execution receipts; it only records real caller input.
+#[derive(Clone)]
+struct ManagementModel(tokio::sync::mpsc::Sender<String>);
+#[async_trait::async_trait]
+impl agen::llm_client::LlmClient for ManagementModel {
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+        Box::new(self.clone())
+    }
+    async fn stream(
+        &self,
+        request: agen::llm_client::Request,
+    ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
+    {
+        use agen::llm_client::event::{Event, StopReason};
+        self.0.send(format!("{:?}", request.items)).await.unwrap();
+        Ok(Box::pin(futures::stream::iter([
+            Ok(Event::text_block_start(0)),
+            Ok(Event::text_delta(0, "scripted management turn")),
+            Ok(Event::text_block_stop(0, Some(StopReason::EndTurn))),
+        ])))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn subject_body_same_id_restore_preserves_spawned_child_control_session_and_reply() {
+    exercise_subject_child_management(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn subject_body_successor_preserves_spawned_child_control_session_and_reply() {
+    exercise_subject_child_management(true).await;
+}
+
+async fn exercise_subject_child_management(replace: bool) {
+    let mut f = ConnectedBody::with_model(ManagementModel).await;
+    let subject = f.subject("management-subject").await;
+    f.mutate(&subject, "/start", absent_start("management-start"))
+        .await;
+    let before = f.read(&subject).await;
+    let parent = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        before["current"]["worker_id"].as_str().unwrap(),
+    );
+    let control = format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers");
+    let request = CreateWorkspaceWorkerRequest {
+        runtime_id: CONNECTED_RUNTIME.into(),
+        display_name: "Subject direct child".into(),
+        singleton_key: None,
+        profile: Some("builtin:companion".into()),
+        initial_submit: vec![],
+        workdir_attachments: vec![],
+        feature_connections: Default::default(),
+        control_operation_id: Some("management-child-create".into()),
+        authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+            assignment: Some(key_assignment(&["worker.messaging"])),
+        },
+    };
+    let (status, created) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "POST",
+        &control,
+        &serde_json::to_value(&request).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "signed normal Subject spawn: {created}"
+    );
+    let child = RuntimeWorkerRef::new(CONNECTED_RUNTIME, created["worker_id"].as_str().unwrap());
+    assert_ne!(child, parent);
+    assert_eq!(f.worker_count(), 2);
+    let canonical = f
+        .connected
+        .api
+        .store
+        .get_active_worker_control_grant(TEST_WORKSPACE_ID, &parent, &child)
+        .unwrap()
+        .unwrap();
+    let execution = f
+        .connected
+        .api
+        .config_store
+        .with_conn(|conn| {
+            crate::launch_policy::core_grant(
+                conn,
+                TEST_WORKSPACE_ID,
+                &child.runtime_id,
+                &child.worker_id,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let grants_before = f
+        .connected
+        .api
+        .store
+        .list_active_worker_control_grants(TEST_WORKSPACE_ID, &parent, 100)
+        .unwrap();
+    let reply = f
+        .connected
+        .api
+        .store
+        .get_active_worker_control_grant(TEST_WORKSPACE_ID, &child, &parent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(canonical.relation, "spawned");
+    assert_eq!(reply.relation, "reply");
+    assert_eq!(reply.permissions, vec!["notify"]);
+
+    f.stop(&subject, "management-stop-parent").await;
+    let stopped = f.read(&subject).await;
+    assert_eq!(stopped["observation"]["worker"]["state"], "stopped");
+    let restore = f
+        .mutate(
+            &subject,
+            "/start",
+            intent("management-restore-parent", &stopped),
+        )
+        .await;
+    assert_eq!(restore["disposition"], "accepted", "{restore}");
+    let restored = f.read(&subject).await;
+    assert_eq!(
+        restored["current"], before["current"],
+        "same Worker and singleton generation"
+    );
+    assert_eq!(
+        f.worker_count(),
+        2,
+        "neither parent nor child is regenerated"
+    );
+    let (status, list) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "GET",
+        &control,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["subject"]["worker_id"] == child.worker_id)
+    );
+    let child_path = format!("{control}/{}/{}", child.runtime_id, child.worker_id);
+    let (status, details) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "GET",
+        &child_path,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{details}");
+    let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let marker = "SUBJECT_RESTORED_CHILD_INPUT";
+    let (status, sent) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "POST",
+        &format!("{child_path}/input"),
+        &json!({"content":marker}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["state"], "accepted");
+    let input = tokio::time::timeout(DEADLINE, f.inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(input.contains(marker), "{input}");
+    body_idle(&mut events, &child.worker_id).await;
+    let (status, capture) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "POST",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/worker-observation/session"),
+        &json!({"kind":"runtime_worker","runtime_id":child.runtime_id,"worker_id":child.worker_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{capture}");
+    let captured: server_api::WorkerObservationCaptureResponse =
+        serde_json::from_value(capture).unwrap();
+    assert_eq!(captured.session.entries.iter().filter(|entry|matches!(&entry.data,
+        protocol::SessionSnapshotEntryData::UserInput { segments } if segments==&vec![protocol::Segment::text(marker)])).count(),1);
+
+    let parent_input = format!("{control}/{}/{}/input", parent.runtime_id, parent.worker_id);
+    let reply_marker = "SUBJECT_CHILD_REPLY_AFTER_RESTORE";
+    let (status,notified)=connected_worker_request(&f.connected.backend_url,&f.connected.identity,&child,
+        "POST",&parent_input,&json!({"kind":"notify","content":reply_marker,"submission_request_id":"management-reply-once"})).await;
+    assert_eq!(status, StatusCode::OK, "{notified}");
+    assert_eq!(
+        notified["disposition"], "accepted",
+        "acceptance is not model processing"
+    );
+    assert_eq!(
+        f.read(&subject).await["observation"]["worker"]["state"],
+        "idle",
+        "Notify does not implicitly start P"
+    );
+    super::chat_tests::adopt_chat_defaults(&f.connected.api, &f.connected.owner).await;
+    let conversation = f
+        .ok(
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations"),
+            json!({"operation_id":"management-conversation","subject_id":subject}),
+        )
+        .await;
+    let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let delivered=f.ok("POST",&format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",conversation["id"].as_str().unwrap()),
+        json!({"operation_id":"management-process-reply","text":"Process the pending child reply"})).await;
+    assert_eq!(delivered["delivery"]["state"], "accepted");
+    let input = tokio::time::timeout(DEADLINE, f.inputs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        input.contains(reply_marker),
+        "real Subject turn must receive child Notify: {input}"
+    );
+    body_idle(&mut events, &parent.worker_id).await;
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .get_worker_control_grant(TEST_WORKSPACE_ID, &canonical.grant_id)
+            .unwrap()
+            .unwrap(),
+        canonical
+    );
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .get_worker_control_grant(TEST_WORKSPACE_ID, &reply.grant_id)
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .list_active_worker_control_grants(TEST_WORKSPACE_ID, &parent, 100)
+            .unwrap(),
+        grants_before
+    );
+    let after = f
+        .connected
+        .api
+        .config_store
+        .with_conn(|conn| {
+            crate::launch_policy::core_grant(
+                conn,
+                TEST_WORKSPACE_ID,
+                &child.runtime_id,
+                &child.worker_id,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(&execution).unwrap()
+    );
+    if !replace {
+        f.stop(&subject, "management-final-parent-stop").await;
+        return;
+    }
+
+    // Normal user Host release seals the real writer/recording scope and waits
+    // for the Runtime disconnect receipt. Never mutate singleton/grant rows.
+    let released = f
+        .ok(
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/subjektiv/journal/release"),
+            json!({"worker":parent,"operation_id":"management-release-parent"}),
+        )
+        .await;
+    assert_eq!(released["state"], "disconnected");
+    let absent = f.read(&subject).await;
+    assert!(absent["current"].is_null(), "{absent}");
+    let next = f
+        .mutate(
+            &subject,
+            "/start",
+            absent_start("management-successor-start"),
+        )
+        .await;
+    assert_eq!(next["disposition"], "accepted", "{next}");
+    let current = f.read(&subject).await;
+    let successor = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        current["current"]["worker_id"].as_str().unwrap(),
+    );
+    assert_ne!(successor, parent);
+    assert_ne!(current["current"], before["current"]);
+    let (status, list) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "GET",
+        &control,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "successor list: {list}");
+    assert!(
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["subject"]["worker_id"] == child.worker_id)
+    );
+    let (status, old) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "GET",
+        &control,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "old body cannot revive authority: {old}"
+    );
+    let marker = "SUBJECT_SUCCESSOR_CHILD_INPUT";
+    let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let (status, sent) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "POST",
+        &format!("{child_path}/input"),
+        &json!({"content":marker}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["state"], "accepted");
+    body_idle(&mut events, &child.worker_id).await;
+    let (status, capture) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "POST",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/worker-observation/session"),
+        &json!({"kind":"runtime_worker","runtime_id":child.runtime_id,"worker_id":child.worker_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{capture}");
+    assert!(serde_json::to_string(&capture).unwrap().contains(marker));
+    let (status,reply_result)=connected_worker_request(&f.connected.backend_url,&f.connected.identity,&child,
+        "POST",&format!("{control}/{}/{}/input",successor.runtime_id,successor.worker_id),
+        &json!({"kind":"notify","content":"explicit successor reply","submission_request_id":"management-successor-reply"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply_result}");
+    assert_eq!(reply_result["disposition"], "accepted");
+    let (status,fixed)=connected_worker_request(&f.connected.backend_url,&f.connected.identity,&child,
+        "POST",&parent_input,&json!({"kind":"notify","content":"fixed old target","submission_request_id":"management-fixed-old-target"})).await;
+    assert!(
+        status.is_client_error(),
+        "fixed Notify(P) must not silently redirect to P2: {status} {fixed}"
+    );
+    let other = f.subject("management-other-subject").await;
+    f.mutate(&other, "/start", absent_start("management-other-start"))
+        .await;
+    let other_body = f.read(&other).await;
+    let other_worker = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        other_body["current"]["worker_id"].as_str().unwrap(),
+    );
+    let (status, denied) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &other_worker,
+        "GET",
+        &child_path,
+        &Value::Null,
+    )
+    .await;
+    assert!(
+        status.is_client_error(),
+        "another Subject cannot manage C: {status} {denied}"
+    );
+    owner_subject_policy(
+        &f.connected.api,
+        &f.connected.owner,
+        &subject,
+        Default::default(),
+    )
+    .await;
+    let (status, denied) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &successor,
+        "GET",
+        &control,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "current policy still fences P2: {denied}"
+    );
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .get_worker_control_grant(TEST_WORKSPACE_ID, &canonical.grant_id)
+            .unwrap()
+            .unwrap(),
+        canonical
+    );
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .get_worker_control_grant(TEST_WORKSPACE_ID, &reply.grant_id)
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+    let after = f
+        .connected
+        .api
+        .config_store
+        .with_conn(|conn| {
+            crate::launch_policy::core_grant(
+                conn,
+                TEST_WORKSPACE_ID,
+                &child.runtime_id,
+                &child.worker_id,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(&execution).unwrap()
+    );
+    f.stop(&other, "management-other-stop").await;
+    f.stop(&subject, "management-successor-stop").await;
 }

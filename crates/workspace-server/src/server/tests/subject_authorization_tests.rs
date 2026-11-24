@@ -3895,6 +3895,17 @@ async fn connected_authorization_post(
     path: &str,
     body: &Value,
 ) -> (StatusCode, Value) {
+    connected_worker_request(base_url, identity, source, "POST", path, body).await
+}
+
+async fn connected_worker_request(
+    base_url: &str,
+    identity: &RuntimeIdentityMaterial,
+    source: &RuntimeWorkerRef,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
     let bytes = serde_json::to_vec(body).unwrap();
     let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(identity)
         .issue(
@@ -3902,7 +3913,7 @@ async fn connected_authorization_post(
             TEST_WORKSPACE_ID,
             Some(&source.worker_id),
             worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
-            "POST",
+            method,
             path,
             &bytes,
             i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap(),
@@ -3913,7 +3924,10 @@ async fn connected_authorization_post(
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .unwrap()
-        .post(format!("{base_url}{path}"))
+        .request(
+            method.parse::<reqwest::Method>().unwrap(),
+            format!("{base_url}{path}"),
+        )
         .header(CONTENT_TYPE, "application/json")
         .header(
             worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,

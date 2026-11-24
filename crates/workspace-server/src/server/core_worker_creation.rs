@@ -270,7 +270,8 @@ pub(super) fn persist_spawn_control(
     assigned: bool,
 ) -> ApiResult<()> {
     subject_authorization::persist_reply_grant(api, controller, child, allocation_key)?;
-    api.store
+    let grant = api
+        .store
         .create_worker_control_grant(&WorkerControlGrantRecord {
             workspace_id: api.workspace_id().into(),
             grant_id: new_id("wcg"),
@@ -295,7 +296,11 @@ pub(super) fn persist_spawn_control(
             revoked_at: None,
         })?;
     if !assigned {
-        feature_initialization::backend_initialization_registry().spawned(api, controller)?;
+        feature_initialization::backend_initialization_registry().spawned(
+            api,
+            controller,
+            &grant.grant_id,
+        )?;
     }
     Ok(())
 }

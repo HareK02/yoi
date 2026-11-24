@@ -393,7 +393,7 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
                         "Reserved management owner was superseded".into(),
                     )
                 })?;
-            connect_management(context.api, subject, Some(owner))?;
+            connect_management(context.api, subject, Some(owner), None)?;
         }
         Ok(())
     }
@@ -402,12 +402,13 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
         &self,
         api: &WorkspaceApi,
         _controller: &RuntimeWorkerRef,
+        spawn_grant_id: &str,
         record: &FeatureInitialization,
     ) -> ApiResult<()> {
         let connection = decode(record, api)?;
         if connection.kind == WorkerConnectionKind::SubjectBody {
             if let Some(subject) = connection.subject_id.as_deref() {
-                connect_management(api, subject, None)?;
+                connect_management(api, subject, None, Some(spawn_grant_id))?;
             }
         }
         Ok(())
@@ -436,6 +437,7 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
 struct SubjectManagementAdmission<'a> {
     api: &'a WorkspaceApi,
     subject: &'a str,
+    operation: &'static str,
     registry: worker::feature::permissions::FeaturePermissionRegistry,
 }
 impl worker_management::CurrentManagementOwner for SubjectManagementAdmission<'_> {
@@ -454,6 +456,7 @@ impl worker_management::CurrentManagementOwner for SubjectManagementAdmission<'_
             connection,
             request,
             &self.registry,
+            self.operation,
         )
     }
 }
@@ -462,6 +465,7 @@ fn connect_management(
     api: &WorkspaceApi,
     subject: &str,
     owner: Option<worker::feature::contracts::WorkerManagementOwnerConnection>,
+    spawn_grant_id: Option<&str>,
 ) -> ApiResult<()> {
     use worker::feature::contracts::WorkerManagementContinuityService;
     let gate = subjektiv_journal::lifecycle_lock(api, subject)?;
@@ -486,15 +490,32 @@ fn connect_management(
             owner
         }
     };
-    worker_management::BackendWorkerManagementService::new(
+    let service = worker_management::BackendWorkerManagementService::new(
         api.config_store.clone(),
         api.workspace_id().into(),
         SubjectManagementAdmission {
             api,
             subject,
+            // Completion binds only this creation; it must not require list authority.
+            operation: if spawn_grant_id.is_some() {
+                "worker.create"
+            } else {
+                "worker.list"
+            },
             registry,
         },
-    )
-    .connect_owner(&owner)
-    .map_err(|error| Error::Store(format!("Subject management connection: {error}")).into())
+    );
+    let result = match spawn_grant_id {
+        Some(grant_id) => {
+            service.connect_spawned(&worker::feature::contracts::WorkerManagementConnection {
+                allocation_key: owner.allocation_key,
+                owner_key: owner.owner_key,
+                owner_generation: owner.owner_generation,
+                controller: owner.controller,
+                spawn_grant_id: grant_id.into(),
+            })
+        }
+        None => service.connect_owner(&owner),
+    };
+    result.map_err(|error| Error::Store(format!("Subject management connection: {error}")).into())
 }
