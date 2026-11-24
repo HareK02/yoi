@@ -6,6 +6,7 @@ use crate::store::{
     ControlPlaneStore, SqliteWorkspaceStore, WorkerControlGrantRecord, WorkerRegistryRecord,
     WorkspaceRecord,
 };
+use rusqlite::params;
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantParent, CoreWorkerGrantSource,
     PermissionReferenceEncoding,

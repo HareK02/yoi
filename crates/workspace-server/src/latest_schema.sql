@@ -842,6 +842,41 @@ CREATE INDEX backend_job_attempts_recovery
         ON backend_job_attempts(workspace_id, state, deadline_at);
 CREATE INDEX backend_job_attempts_worker_cleanup
         ON backend_job_attempts(workspace_id, worker_cleanup_state, updated_at);
+CREATE TRIGGER worker_control_grant_live_endpoints BEFORE INSERT ON worker_control_grants
+WHEN NOT EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=NEW.workspace_id
+    AND controller_runtime_id=NEW.controller_runtime_id AND controller_worker_id=NEW.controller_worker_id
+    AND operation_id=NEW.operation_id)
+AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
+    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
+BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
+CREATE TRIGGER worker_control_grant_endpoint_changed
+BEFORE UPDATE OF workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id ON worker_control_grants
+WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.controller_runtime_id<>OLD.controller_runtime_id
+    OR NEW.controller_worker_id<>OLD.controller_worker_id OR NEW.subject_runtime_id<>OLD.subject_runtime_id
+    OR NEW.subject_worker_id<>OLD.subject_worker_id)
+AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
+    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
+BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
+CREATE TRIGGER worker_control_grant_registry_identity_changed
+BEFORE UPDATE OF workspace_id,runtime_id,worker_id ON worker_registry
+WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.runtime_id<>OLD.runtime_id OR NEW.worker_id<>OLD.worker_id)
+AND EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
+    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id)
+        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id)))
+BEGIN SELECT RAISE(ABORT,'Referenced Worker identity cannot change'); END;
+CREATE TRIGGER worker_control_grant_endpoint_removed AFTER DELETE ON worker_registry
+BEGIN
+    DELETE FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
+    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id
+            AND COALESCE(continuation_side,'')<>'controller')
+        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id
+            AND COALESCE(continuation_side,'')<>'recipient'));
+END;
+
 CREATE TABLE worker_registry_observations (
     workspace_id TEXT NOT NULL,
     runtime_id TEXT NOT NULL,
@@ -1721,38 +1756,3 @@ WHEN (OLD.runtime_id != NEW.runtime_id OR OLD.worker_id != NEW.worker_id OR OLD.
 BEGIN SELECT RAISE(ABORT, 'Worker has unfinished Ticket work'); END;
 
 -- Subject deletion schema is composed by store.rs.
-
-CREATE TRIGGER worker_control_grant_live_endpoints BEFORE INSERT ON worker_control_grants
-WHEN NOT EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=NEW.workspace_id
-    AND controller_runtime_id=NEW.controller_runtime_id AND controller_worker_id=NEW.controller_worker_id
-    AND operation_id=NEW.operation_id)
-AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
-    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
-    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
-    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
-BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
-CREATE TRIGGER worker_control_grant_endpoint_changed
-BEFORE UPDATE OF workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id ON worker_control_grants
-WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.controller_runtime_id<>OLD.controller_runtime_id
-    OR NEW.controller_worker_id<>OLD.controller_worker_id OR NEW.subject_runtime_id<>OLD.subject_runtime_id
-    OR NEW.subject_worker_id<>OLD.subject_worker_id)
-AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
-    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
-    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
-    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
-BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
-CREATE TRIGGER worker_control_grant_registry_identity_changed
-BEFORE UPDATE OF workspace_id,runtime_id,worker_id ON worker_registry
-WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.runtime_id<>OLD.runtime_id OR NEW.worker_id<>OLD.worker_id)
-AND EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
-    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id)
-        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id)))
-BEGIN SELECT RAISE(ABORT,'Referenced Worker identity cannot change'); END;
-CREATE TRIGGER worker_control_grant_endpoint_removed AFTER DELETE ON worker_registry
-BEGIN
-    DELETE FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
-    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id
-            AND COALESCE(continuation_side,'')<>'controller')
-        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id
-            AND COALESCE(continuation_side,'')<>'recipient'));
-END;
