@@ -2,7 +2,7 @@
 //! Issuance identities remain immutable. Active projections resolve only a live current
 //! singleton lease; explicit revocation and ordinary operation authorization still apply.
 use super::*;
-use worker::feature::contracts::WorkerManagementConnection;
+use worker::feature::contracts::{WorkerManagementConnection, WorkerManagementOwnerConnection};
 
 pub(super) const MIGRATION_NAME: &str = "Worker management relation logical owners";
 
@@ -203,45 +203,172 @@ impl SqliteWorkspaceStore {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             authorize(&tx)?;
-            let lease = WorkerSingletonLease { key:request.owner_key.clone(), generation:request.owner_generation, worker:request.controller.clone() };
-            require_current_worker_singleton_lease(&tx,workspace,&lease)?;
-            let allocation_matches: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_create_reservations WHERE workspace_id=?1 AND allocation_key=?2 AND runtime_id=?3 AND worker_id=?4 AND singleton_key=?5 AND singleton_generation=?6 AND state IN ('reserved','created'))",params![workspace,request.allocation_key,lease.worker.runtime_id,lease.worker.worker_id,lease.key,lease.generation],|r|r.get(0))?;
-            if !allocation_matches { return Err(Error::WorkspacePermissionDenied("Management connection differs from its create allocation".into())); }
-            let grant = tx.query_row("SELECT workspace_id,grant_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",params![workspace,request.spawn_grant_id],read_worker_control_grant_record)?;
-            if grant.relation!="spawned" || grant.origin!="worker_spawn" || grant.revoked_at.is_some() {
-                return Err(Error::WorkspacePermissionDenied("Management continuation requires an unrevoked direct spawn relation".into()));
-            }
-            let origin_matches: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND singleton_key=?4)",params![workspace,grant.controller.runtime_id,grant.controller.worker_id,lease.key],|r|r.get(0))?;
-            if !origin_matches { return Err(Error::WorkspacePermissionDenied("Management spawn origin does not match the owner".into())); }
-            use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
-            let execution = crate::launch_policy::core_grant(&tx, workspace, &grant.subject.runtime_id, &grant.subject.worker_id)?
-                .ok_or_else(|| Error::WorkspacePermissionDenied("Management spawn execution provenance is missing".into()))?;
-            let parent = match &execution.source {
-                CoreWorkerGrantSource::Delegation { parent } | CoreWorkerGrantSource::LaunchPolicy { parent, .. } => parent,
-                CoreWorkerGrantSource::Account { .. } => return Err(Error::WorkspacePermissionDenied("Account origin is not a direct Worker spawn".into())),
+            bind(&tx, workspace, request)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+}
+
+fn bind(conn: &Connection, workspace: &str, request: &WorkerManagementConnection) -> Result<()> {
+    let lease = require_management_owner(
+        conn,
+        workspace,
+        &WorkerManagementOwnerConnection {
+            allocation_key: request.allocation_key.clone(),
+            owner_key: request.owner_key.clone(),
+            owner_generation: request.owner_generation,
+            controller: request.controller.clone(),
+        },
+    )?;
+    let grant = conn.query_row("SELECT workspace_id,grant_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",params![workspace,request.spawn_grant_id],read_worker_control_grant_record)?;
+    if grant.relation != "spawned" || grant.origin != "worker_spawn" || grant.revoked_at.is_some() {
+        return Err(Error::WorkspacePermissionDenied(
+            "Management continuation requires an unrevoked direct spawn relation".into(),
+        ));
+    }
+    let origin_matches: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND singleton_key=?4)",params![workspace,grant.controller.runtime_id,grant.controller.worker_id,lease.key],|r|r.get(0))?;
+    if !origin_matches {
+        return Err(Error::WorkspacePermissionDenied(
+            "Management spawn origin does not match the owner".into(),
+        ));
+    }
+    use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
+    let execution = crate::launch_policy::core_grant(
+        conn,
+        workspace,
+        &grant.subject.runtime_id,
+        &grant.subject.worker_id,
+    )?
+    .ok_or_else(|| {
+        Error::WorkspacePermissionDenied("Management spawn execution provenance is missing".into())
+    })?;
+    let parent = match &execution.source {
+        CoreWorkerGrantSource::Delegation { parent }
+        | CoreWorkerGrantSource::LaunchPolicy { parent, .. } => parent,
+        CoreWorkerGrantSource::Account { .. } => {
+            return Err(Error::WorkspacePermissionDenied(
+                "Account origin is not a direct Worker spawn".into(),
+            ));
+        }
+    };
+    let (runtime_id, worker_id) = match parent {
+        CoreWorkerGrantParent::SubjectBody {
+            runtime_id,
+            worker_id,
+            ..
+        }
+        | CoreWorkerGrantParent::LegacySubjectGrant {
+            runtime_id,
+            worker_id,
+            ..
+        }
+        | CoreWorkerGrantParent::WorkerGrant {
+            runtime_id,
+            worker_id,
+            ..
+        } => (runtime_id, worker_id),
+    };
+    if runtime_id != &grant.controller.runtime_id || worker_id != &grant.controller.worker_id {
+        return Err(Error::WorkspacePermissionDenied(
+            "Management relation differs from saved direct spawn provenance".into(),
+        ));
+    }
+    let job: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM backend_job_attempts WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3)",params![workspace,grant.subject.runtime_id,grant.subject.worker_id],|r|r.get(0))?;
+    if job {
+        return Err(Error::WorkspacePermissionDenied(
+            "Jobs cannot acquire management continuity".into(),
+        ));
+    }
+    let encoded = serde_json::to_string(request).map_err(|e| Error::Store(e.to_string()))?;
+    let saved: Option<String> = conn.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",params![workspace,grant.grant_id],|r|r.get(0))?;
+    if let Some(saved) = saved {
+        let original: WorkerManagementConnection =
+            serde_json::from_str(&saved).map_err(|e| Error::Store(e.to_string()))?;
+        if original.owner_key != request.owner_key
+            || original.spawn_grant_id != request.spawn_grant_id
+        {
+            return Err(Error::RepositoryConflict(
+                "Management connection already bound to different input".into(),
+            ));
+        }
+    } else {
+        conn.execute("UPDATE worker_control_grants SET continuation_key=?3,continuation_side='controller',continuation_connection_json=?4 WHERE workspace_id=?1 AND grant_id=?2",params![workspace,grant.grant_id,lease.key,encoded])?;
+        // Reverse control remains notify-only, with its own revocation. No
+        // missing/revoked reverse grant is minted or revived by connecting.
+        conn.execute("UPDATE worker_control_grants SET continuation_key=?6,continuation_side='recipient',continuation_connection_json=?7 WHERE workspace_id=?1 AND controller_runtime_id=?2 AND controller_worker_id=?3 AND subject_runtime_id=?4 AND subject_worker_id=?5 AND relation='reply' AND origin='execution_grant' AND permissions_json='[\"notify\"]' AND revoked_at IS NULL AND continuation_key IS NULL",params![workspace,grant.subject.runtime_id,grant.subject.worker_id,grant.controller.runtime_id,grant.controller.worker_id,lease.key,encoded])?;
+    }
+
+    Ok(())
+}
+
+impl SqliteWorkspaceStore {
+    pub(crate) fn management_owner_connection(
+        &self,
+        workspace: &str,
+        key: &str,
+    ) -> Result<Option<WorkerManagementOwnerConnection>> {
+        self.with_conn(|conn| Ok(conn.query_row(
+            "SELECT r.allocation_key,o.singleton_key,o.generation,o.runtime_id,o.worker_id FROM worker_singleton_owners o
+             JOIN worker_create_reservations r ON r.workspace_id=o.workspace_id AND r.runtime_id=o.runtime_id AND r.worker_id=o.worker_id
+                AND r.singleton_key=o.singleton_key AND r.singleton_generation=o.generation
+             WHERE o.workspace_id=?1 AND o.singleton_key=?2 AND r.state IN ('reserved','created')",
+            params![workspace,key], |r| Ok(WorkerManagementOwnerConnection {
+                allocation_key:r.get(0)?,owner_key:r.get(1)?,owner_generation:r.get(2)?,
+                controller:RuntimeWorkerRef::new(r.get::<_,String>(3)?,r.get::<_,String>(4)?)
+            })).optional()?))
+    }
+
+    pub(crate) fn connect_worker_management_owner(
+        &self,
+        workspace: &str,
+        owner: &WorkerManagementOwnerConnection,
+        authorize: impl Fn(&Connection, &WorkerManagementConnection) -> Result<()>,
+    ) -> Result<()> {
+        self.with_conn_mut(|conn| {
+            let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_management_owner(&tx,workspace,owner)?;
+            // No LIMIT: binding is atomic for all retained direct children, not a UI page.
+            // Revoked relations remain untouched. No relation is inferred from names/history.
+            let ids = {
+                let mut stmt=tx.prepare("SELECT g.grant_id FROM worker_control_grants g
+                    JOIN worker_create_reservations r ON r.workspace_id=g.workspace_id
+                        AND r.runtime_id=g.controller_runtime_id AND r.worker_id=g.controller_worker_id
+                    WHERE g.workspace_id=?1 AND r.singleton_key=?2 AND g.relation='spawned'
+                        AND g.origin='worker_spawn' AND g.revoked_at IS NULL ORDER BY g.grant_id")?;
+                stmt.query_map(params![workspace,owner.owner_key],|r| r.get::<_,String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let (runtime_id, worker_id) = match parent {
-                CoreWorkerGrantParent::SubjectBody { runtime_id, worker_id, .. }
-                | CoreWorkerGrantParent::LegacySubjectGrant { runtime_id, worker_id, .. }
-                | CoreWorkerGrantParent::WorkerGrant { runtime_id, worker_id, .. } => (runtime_id, worker_id),
-            };
-            if runtime_id != &grant.controller.runtime_id || worker_id != &grant.controller.worker_id {
-                return Err(Error::WorkspacePermissionDenied("Management relation differs from saved direct spawn provenance".into()));
-            }
-            let job: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM backend_job_attempts WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3)",params![workspace,grant.subject.runtime_id,grant.subject.worker_id],|r|r.get(0))?;
-            if job { return Err(Error::WorkspacePermissionDenied("Jobs cannot acquire management continuity".into())); }
-            let encoded = serde_json::to_string(request).map_err(|e|Error::Store(e.to_string()))?;
-            let saved: Option<String> = tx.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",params![workspace,grant.grant_id],|r|r.get(0))?;
-            if let Some(saved)=saved {
-                if saved!=encoded { return Err(Error::RepositoryConflict("Management connection already bound to different input".into())); }
-            } else {
-                tx.execute("UPDATE worker_control_grants SET continuation_key=?3,continuation_side='controller',continuation_connection_json=?4 WHERE workspace_id=?1 AND grant_id=?2",params![workspace,grant.grant_id,lease.key,encoded])?;
-                // Reverse control remains notify-only, with its own revocation. No
-                // missing/revoked reverse grant is minted or revived by connecting.
-                tx.execute("UPDATE worker_control_grants SET continuation_key=?6,continuation_side='recipient',continuation_connection_json=?7 WHERE workspace_id=?1 AND controller_runtime_id=?2 AND controller_worker_id=?3 AND subject_runtime_id=?4 AND subject_worker_id=?5 AND relation='reply' AND origin='execution_grant' AND permissions_json='[\"notify\"]' AND revoked_at IS NULL AND continuation_key IS NULL",params![workspace,grant.subject.runtime_id,grant.subject.worker_id,grant.controller.runtime_id,grant.controller.worker_id,lease.key,encoded])?;
+            for id in ids {
+                let request=WorkerManagementConnection { allocation_key:owner.allocation_key.clone(),
+                    owner_key:owner.owner_key.clone(),owner_generation:owner.owner_generation,
+                    controller:owner.controller.clone(),spawn_grant_id:id };
+                authorize(&tx,&request)?;
+                bind(&tx,workspace,&request)?;
             }
             tx.commit()?;
             Ok(())
         })
     }
+}
+
+fn require_management_owner(
+    conn: &Connection,
+    workspace: &str,
+    owner: &WorkerManagementOwnerConnection,
+) -> Result<WorkerSingletonLease> {
+    let lease = WorkerSingletonLease {
+        key: owner.owner_key.clone(),
+        generation: owner.owner_generation,
+        worker: owner.controller.clone(),
+    };
+    require_current_worker_singleton_lease(conn, workspace, &lease)?;
+    let allocation_matches: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM worker_create_reservations WHERE workspace_id=?1 AND allocation_key=?2 AND runtime_id=?3 AND worker_id=?4 AND singleton_key=?5 AND singleton_generation=?6 AND state IN ('reserved','created'))",params![workspace,owner.allocation_key,lease.worker.runtime_id,lease.worker.worker_id,lease.key,lease.generation],|r|r.get(0))?;
+    if !allocation_matches {
+        return Err(Error::WorkspacePermissionDenied(
+            "Management connection differs from its create allocation".into(),
+        ));
+    }
+
+    Ok(lease)
 }

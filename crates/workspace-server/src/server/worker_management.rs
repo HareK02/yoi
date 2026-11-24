@@ -4,7 +4,9 @@
 //! an old or not-yet-created Worker to admit a new controller.
 use super::*;
 use rusqlite::Connection;
-use worker::feature::contracts::{WorkerManagementConnection, WorkerManagementContinuityService};
+use worker::feature::contracts::{
+    WorkerManagementConnection, WorkerManagementContinuityService, WorkerManagementOwnerConnection,
+};
 
 #[cfg(test)]
 #[path = "worker_management_tests.rs"]
@@ -45,6 +47,32 @@ impl<A: CurrentManagementOwner> BackendWorkerManagementService<A> {
 impl<A: CurrentManagementOwner> WorkerManagementContinuityService
     for BackendWorkerManagementService<A>
 {
+    fn connect_owner(
+        &self,
+        owner: &WorkerManagementOwnerConnection,
+    ) -> std::result::Result<(), worker::WorkspaceClientError> {
+        let result = (|| {
+            crate::store::validate_worker_singleton_key(&owner.owner_key)?;
+            if owner.allocation_key.trim().is_empty()
+                || owner.allocation_key.len() > 1024
+                || owner.allocation_key.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidInput(
+                    "Invalid management owner allocation".into(),
+                ));
+            }
+            self.store.connect_worker_management_owner(
+                &self.workspace,
+                owner,
+                |connection, request| {
+                    self.authority
+                        .authorize(connection, &self.workspace, request)
+                },
+            )
+        })();
+        result.map_err(management_error)
+    }
+
     fn connect_spawned(
         &self,
         request: &WorkerManagementConnection,
@@ -67,11 +95,15 @@ impl<A: CurrentManagementOwner> WorkerManagementContinuityService
                         .authorize(connection, &self.workspace, request)
                 })
         })();
-        result.map_err(|error| match error {
-            Error::WorkspacePermissionDenied(_) => {
-                worker::WorkspaceClientError::AuthorizationRejected { status: 403 }
-            }
-            error => worker::WorkspaceClientError::Request(error.to_string()),
-        })
+        result.map_err(management_error)
+    }
+}
+
+fn management_error(error: Error) -> worker::WorkspaceClientError {
+    match error {
+        Error::WorkspacePermissionDenied(_) => {
+            worker::WorkspaceClientError::AuthorizationRejected { status: 403 }
+        }
+        error => worker::WorkspaceClientError::Request(error.to_string()),
     }
 }

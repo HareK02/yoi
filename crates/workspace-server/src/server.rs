@@ -51333,6 +51333,180 @@ mod tests {
         assert_eq!(restored.worker.state, "idle");
     }
 
+    // API integration: real Feature initialization, Host policy, management Service,
+    // SQLite and Controller. The shared Recording backend substitutes execution;
+    // legacy test headers are not signed Runtime/HTTP authentication coverage.
+    #[tokio::test]
+    async fn management_continuity_public_spawn_connects_and_current_policy_denies_replay() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let (api, _) = test_api_with_recording_backend(workspace.path()).await;
+        let subject = open_subjektiv_store(&api)
+            .unwrap()
+            .create_subject(crate::subjektiv::SubjectRole::new("management-api").unwrap())
+            .unwrap();
+        let server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+            assignment: Some(assignment),
+        } = test_worker_operation_authorization(&[(
+            "worker",
+            &["worker.list", "worker.create", "worker.observe"],
+        )])
+        else {
+            unreachable!()
+        };
+        replace_test_subject_policy_as_owner(
+            &api,
+            &subject.id,
+            assignment.clone(),
+            assignment.clone(),
+        )
+        .await;
+        let parent_request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Management body".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: subjektiv_worker_initialization::subject_connection(
+                subject.id.clone(),
+            )
+            .unwrap(),
+            control_operation_id: Some("management-parent".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        };
+        let first = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let parent = RuntimeWorkerRef::new(&first.runtime_id, &first.worker_id);
+        let child_request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Managed child".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: Default::default(),
+            control_operation_id: Some("management-child".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: Some(Default::default()),
+            },
+        };
+        let child = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let child_ref = RuntimeWorkerRef::new(&child.runtime_id, &child.worker_id);
+        let original = api
+            .store
+            .get_active_worker_control_grant(api.workspace_id(), &parent, &child_ref)
+            .unwrap()
+            .unwrap();
+        let saved=api.config_store.with_conn(|connection| Ok(connection.query_row(
+            "SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+            rusqlite::params![api.workspace_id(),original.grant_id],|r|r.get::<_,String>(0))?)).unwrap();
+        let binding: worker::feature::contracts::WorkerManagementConnection =
+            serde_json::from_str(&saved).unwrap();
+        assert_eq!(binding.controller, parent);
+        assert_eq!(binding.owner_key, format!("subjektiv:{}", subject.id));
+        let replay = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(replay.worker_id, child.worker_id);
+        let same = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(same.worker_id, first.worker_id);
+        assert_eq!(
+            api.store
+                .get_active_worker_control_grant(api.workspace_id(), &parent, &child_ref)
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            original.grant_id
+        );
+        let listed = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(
+            listed
+                .items
+                .iter()
+                .any(|item| item.subject.worker_id == child.worker_id)
+        );
+        replace_test_subject_policy_as_owner(
+            &api,
+            &subject.id,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
+        let denied = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        assert!(
+            create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(parent_request)
+            )
+            .await
+            .is_err()
+        );
+        let after = api
+            .store
+            .get_worker_control_grant(api.workspace_id(), &original.grant_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, original);
+        api.config_store.with_conn(|connection| {
+            assert_eq!(connection.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+                rusqlite::params![api.workspace_id(),original.grant_id],|r|r.get::<_,String>(0))?,saved);
+            Ok(())
+        }).unwrap();
+    }
+
     #[tokio::test]
     async fn public_subject_create_operation_rejects_changed_connection() {
         let workspace = tempfile::tempdir().unwrap();

@@ -294,5 +294,8 @@ pub(super) fn persist_spawn_control(
             created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             revoked_at: None,
         })?;
+    if !assigned {
+        feature_initialization::backend_initialization_registry().spawned(api, controller)?;
+    }
     Ok(())
 }

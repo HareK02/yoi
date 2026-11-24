@@ -621,3 +621,48 @@ fn management_continuity_migration_from_oldest_supported_retained_schema_reopens
     drop(store);
     SqliteWorkspaceStore::open_for_test(&path).unwrap();
 }
+
+#[tokio::test]
+async fn management_continuity_owner_batch_replays_successor_without_replacing_receipt() {
+    let f = Fixture::new().await;
+    let owner = WorkerManagementOwnerConnection {
+        allocation_key: f.request.allocation_key.clone(),
+        owner_key: f.request.owner_key.clone(),
+        owner_generation: f.request.owner_generation,
+        controller: f.parent.clone(),
+    };
+    f.service("owner-account").connect_owner(&owner).unwrap();
+    let receipt=f.store.with_conn(|conn| Ok(conn.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE grant_id='spawn'",[],|r|r.get::<_,String>(0))?)).unwrap();
+    let next = f.successor();
+    let successor = f
+        .store
+        .management_owner_connection("workspace", &owner.owner_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.controller, next);
+    f.service("owner-account")
+        .connect_owner(&successor)
+        .unwrap();
+    f.service("owner-account")
+        .connect_owner(&successor)
+        .unwrap();
+    assert!(f.service("owner-account").connect_owner(&owner).is_err());
+    let mut forged = successor.clone();
+    forged.owner_generation += 1;
+    assert!(f.service("owner-account").connect_owner(&forged).is_err());
+    forged = successor.clone();
+    forged.allocation_key = "forged".into();
+    assert!(f.service("owner-account").connect_owner(&forged).is_err());
+    f.store.with_conn(|conn| {
+        assert_eq!(conn.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE grant_id='spawn'",[],|r|r.get::<_,String>(0))?,receipt);
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        f.store
+            .get_active_worker_control_grant("workspace", &next, &f.child)
+            .unwrap()
+            .unwrap()
+            .grant_id,
+        "spawn"
+    );
+}

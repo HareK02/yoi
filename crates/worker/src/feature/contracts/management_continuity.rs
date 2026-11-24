@@ -20,9 +20,24 @@ pub struct WorkerManagementConnection {
     pub spawn_grant_id: String,
 }
 
+/// Current owner create identity. The provider selects existing direct-spawn
+/// relations from canonical issuance records; callers cannot supply child IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerManagementOwnerConnection {
+    pub allocation_key: String,
+    pub owner_key: String,
+    pub owner_generation: u64,
+    pub controller: RuntimeWorkerRef,
+}
+
 /// A successful connection preserves the original grant identities and revocation state.
 /// Each later use must still authorize the current caller, operation and target.
 pub trait WorkerManagementContinuityService: Send + Sync {
+    fn connect_owner(
+        &self,
+        owner: &WorkerManagementOwnerConnection,
+    ) -> Result<(), WorkspaceClientError>;
     fn connect_spawned(
         &self,
         connection: &WorkerManagementConnection,

@@ -372,8 +372,43 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
                 )
                 .into());
             }
-            // The saved connection, stable operation and reserved Worker identity
-            // are the Service handoff boundary. Reservation alone grants nothing.
+            // A new public operation may alias an existing singleton allocation.
+            // Use its canonical saved allocation, not the replay's operation key.
+            let owner = context
+                .api
+                .config_store
+                .management_owner_connection(context.api.workspace_id(), &attachment_key)?
+                .filter(|owner| {
+                    owner.controller == *context.worker
+                        && owner.owner_generation
+                            == context
+                                .reservation
+                                .singleton
+                                .as_ref()
+                                .expect("checked lease")
+                                .generation
+                })
+                .ok_or_else(|| {
+                    Error::WorkspacePermissionDenied(
+                        "Reserved management owner was superseded".into(),
+                    )
+                })?;
+            connect_management(context.api, subject, Some(owner))?;
+        }
+        Ok(())
+    }
+
+    fn spawned(
+        &self,
+        api: &WorkspaceApi,
+        _controller: &RuntimeWorkerRef,
+        record: &FeatureInitialization,
+    ) -> ApiResult<()> {
+        let connection = decode(record, api)?;
+        if connection.kind == WorkerConnectionKind::SubjectBody {
+            if let Some(subject) = connection.subject_id.as_deref() {
+                connect_management(api, subject, None)?;
+            }
         }
         Ok(())
     }
@@ -396,4 +431,70 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
         }
         Ok(result)
     }
+}
+
+struct SubjectManagementAdmission<'a> {
+    api: &'a WorkspaceApi,
+    subject: &'a str,
+    registry: worker::feature::permissions::FeaturePermissionRegistry,
+}
+impl worker_management::CurrentManagementOwner for SubjectManagementAdmission<'_> {
+    fn authorize(
+        &self,
+        connection: &rusqlite::Connection,
+        workspace: &str,
+        request: &worker::feature::contracts::WorkerManagementConnection,
+    ) -> Result<()> {
+        if workspace != self.api.workspace_id() {
+            return Err(Error::WorkspaceIdMismatch);
+        }
+        subject_authorization::authorize_management_connection(
+            self.api,
+            self.subject,
+            connection,
+            request,
+            &self.registry,
+        )
+    }
+}
+
+fn connect_management(
+    api: &WorkspaceApi,
+    subject: &str,
+    owner: Option<worker::feature::contracts::WorkerManagementOwnerConnection>,
+) -> ApiResult<()> {
+    use worker::feature::contracts::WorkerManagementContinuityService;
+    let gate = subjektiv_journal::lifecycle_lock(api, subject)?;
+    let _guard = gate
+        .lock()
+        .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
+    subjektiv_deletion::require_available(api, subject)?;
+    let registry = subject_authorization::management_permission_registry(api)?;
+    let owner = match owner {
+        Some(owner) => owner,
+        None => {
+            let key = format!("{}{}", subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX, subject);
+            let Some(owner) = api
+                .config_store
+                .management_owner_connection(api.workspace_id(), &key)?
+            else {
+                return Err(Error::WorkspacePermissionDenied(
+                    "Management owner has no current live allocation".into(),
+                )
+                .into());
+            };
+            owner
+        }
+    };
+    worker_management::BackendWorkerManagementService::new(
+        api.config_store.clone(),
+        api.workspace_id().into(),
+        SubjectManagementAdmission {
+            api,
+            subject,
+            registry,
+        },
+    )
+    .connect_owner(&owner)
+    .map_err(|error| Error::Store(format!("Subject management connection: {error}")).into())
 }
