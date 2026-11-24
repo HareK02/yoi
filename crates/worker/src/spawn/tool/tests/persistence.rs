@@ -355,9 +355,10 @@ fn observation_tools(parent: &ParentGeneration) -> ObservationTools {
 }
 
 fn observation_tools_for_registry(registry: Arc<SpawnedWorkerRegistry>) -> ObservationTools {
+    use crate::feature::FeatureRegistryBuilder;
     use crate::feature::builtin::manage_worker::sub_worker_control_feature;
     use crate::feature::builtin::worker_observation::WorkerObservationFeature;
-    use crate::feature::{FeatureRegistryBuilder, HookRegistryBuilder};
+    use crate::hook::HookRegistryBuilder;
 
     // Actual Tool installation, direct-child authorization and capture provider.
     // The unused Workspace transport is outside this parent-local connection.
