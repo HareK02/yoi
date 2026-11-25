@@ -1,0 +1,512 @@
+//! Public stopped Remove/retention races with normal Subject succession. Signed
+//! HTTP, real Runtime retention and Backend commit remain production code. Only
+//! model I/O and the timing of a retention request/its real result are gated.
+//! No direct registry deletion, retention-policy relaxation or live cleanup.
+use super::super::active_control::{
+    removal_operations, remove_fixture_worker, remove_fixture_worker_at, retention_policy,
+};
+use super::super::lifecycle_notification::{LifecycleFailureFacts, lifecycle_child_turn};
+use super::*;
+use crate::retention::WorkerRemovalPlanState;
+
+#[derive(Clone, Copy, Debug)]
+enum Boundary {
+    BeforeRuntimeExecution,
+    AfterRuntimeExecution,
+}
+
+struct RetentionGate {
+    boundary: Boundary,
+    target: Mutex<Option<String>>,
+    armed: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+    result: Mutex<Option<runtime_api::WorkerRetentionExecutionResult>>,
+}
+struct ReleaseRetention(Arc<RetentionGate>);
+impl Drop for ReleaseRetention {
+    fn drop(&mut self) {
+        self.0.release.add_permits(1);
+    }
+}
+impl RetentionGate {
+    async fn wait(&self) {
+        self.entered.notify_one();
+        tokio::time::timeout(DEADLINE, self.release.acquire())
+            .await
+            .expect("bounded retention transport gate")
+            .unwrap()
+            .forget();
+    }
+}
+
+async fn details(
+    f: &ConnectedBody,
+    source: &RuntimeWorkerRef,
+    child: &RuntimeWorkerRef,
+) -> (StatusCode, Value) {
+    connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        source,
+        "GET",
+        &format!(
+            "{}/{}/{}",
+            control_path(),
+            child.runtime_id,
+            child.worker_id
+        ),
+        &Value::Null,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn subject_successor_connects_while_public_remove_waits_to_execute_retention() {
+    exercise_public_remove_succession(Boundary::BeforeRuntimeExecution).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn subject_successor_connects_after_runtime_removal_before_backend_commit() {
+    exercise_public_remove_succession(Boundary::AfterRuntimeExecution).await;
+}
+
+async fn exercise_public_remove_succession(boundary: Boundary) {
+    let gate = Arc::new(RetentionGate {
+        boundary,
+        target: Mutex::new(None),
+        armed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+        result: Mutex::new(None),
+    });
+    let transport = gate.clone();
+    let mut f = ConnectedBody::with_model_and_runtime_layer(ManagementModel, move |router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let gate = transport.clone();
+                async move {
+                    let matches = request.method() == Method::POST
+                        && gate.target.lock().unwrap().as_deref() == Some(request.uri().path());
+                    let hold = matches && gate.armed.swap(false, Ordering::SeqCst);
+                    if hold && matches!(gate.boundary, Boundary::BeforeRuntimeExecution) {
+                        gate.wait().await;
+                    }
+                    let response = next.run(request).await;
+                    if !hold {
+                        return response;
+                    }
+                    assert!(
+                        response.status().is_success(),
+                        "actual Runtime retention execution must succeed"
+                    );
+                    let (parts, body) = response.into_parts();
+                    let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                    let result: runtime_api::WorkerRetentionExecutionResult =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert!(result.source_removed);
+                    assert!(
+                        result.archive.is_some(),
+                        "normal retention must archive, not silently purge"
+                    );
+                    *gate.result.lock().unwrap() = Some(result);
+                    if matches!(gate.boundary, Boundary::AfterRuntimeExecution) {
+                        gate.wait().await;
+                    }
+                    Response::from_parts(parts, Body::from(bytes))
+                }
+            },
+        ))
+    })
+    .await;
+    let _release = ReleaseRetention(gate.clone());
+    let (_facts, workers) = LifecycleFailureFacts::new(&f);
+    let (subject, parent) = start_parent(&mut f).await;
+    workers.lock().unwrap().push(parent.clone());
+    let child = spawn(&f, &parent, &child_request("remove-race-child")).await;
+    let sibling = spawn(&f, &parent, &child_request("remove-race-sibling")).await;
+    let revoked_child = spawn(&f, &parent, &child_request("remove-race-revoked")).await;
+    workers
+        .lock()
+        .unwrap()
+        .extend([child.clone(), sibling.clone(), revoked_child.clone()]);
+    lifecycle_child_turn(&mut f, &parent, &child, "RETAIN_THIS_CHILD_TURN").await;
+    let mut issuance = Vec::new();
+    for target in [&child, &sibling, &revoked_child] {
+        let forward = f
+            .connected
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &parent, target)
+            .unwrap()
+            .unwrap();
+        let reply = f
+            .connected
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, target, &parent)
+            .unwrap()
+            .unwrap();
+        issuance.push((forward, reply, execution(&f, target)));
+    }
+    let policy = retention_policy(&f);
+    let (status, stopped) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &parent,
+        "POST",
+        &format!(
+            "{}/{}/{}/stop",
+            control_path(),
+            child.runtime_id,
+            child.worker_id
+        ),
+        &json!({"reason":"stop isolated retention-race child"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["state"], "accepted");
+    let (status, stopped) = details(&f, &parent, &child).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(removal_operations(&f, &child), 0, "Stop is not Remove");
+    assert!(
+        f.connected
+            .api
+            .store
+            .get_worker_registry(TEST_WORKSPACE_ID, &child)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.connected
+            .api
+            .config_store
+            .worker_tombstone(TEST_WORKSPACE_ID, &child)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.connected
+            .api
+            .store
+            .revoke_worker_control_grant(
+                TEST_WORKSPACE_ID,
+                &issuance[2].0.grant_id,
+                "explicit-before-remove-race"
+            )
+            .unwrap()
+    );
+    let revoked = f
+        .connected
+        .api
+        .store
+        .get_worker_control_grant(TEST_WORKSPACE_ID, &issuance[2].0.grant_id)
+        .unwrap()
+        .unwrap();
+    let other_subject = f.subject("remove-race-other-subject").await;
+    f.mutate(
+        &other_subject,
+        "/start",
+        absent_start("remove-race-other-start"),
+    )
+    .await;
+    let current = f.read(&other_subject).await;
+    let other = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        current["current"]["worker_id"].as_str().unwrap(),
+    );
+    workers.lock().unwrap().push(other.clone());
+    let (status, denied) = remove_fixture_worker(&f, &other, &child).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "other Subject lacks directional grant: {denied}"
+    );
+    assert_eq!(removal_operations(&f, &child), 0);
+
+    *gate.target.lock().unwrap() =
+        Some(format!("/v1/workers/{}/retention/execute", child.worker_id));
+    gate.armed.store(true, Ordering::SeqCst);
+    let url = f.connected.backend_url.clone();
+    let identity = f.connected.identity.clone();
+    let source = parent.clone();
+    let target = child.clone();
+    let mut removing =
+        tokio::spawn(
+            async move { remove_fixture_worker_at(&url, &identity, &source, &target).await },
+        );
+    tokio::select! {
+        entered = tokio::time::timeout(DEADLINE, gate.entered.notified()) => entered.expect("public Remove must reach the real retention boundary"),
+        response = &mut removing => panic!("Remove settled before reaching the selected boundary: {response:?}"),
+    }
+    let pending = f
+        .connected
+        .api
+        .config_store
+        .recover_worker_removal_plan(TEST_WORKSPACE_ID, &child)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, WorkerRemovalPlanState::Executing);
+    assert!(pending.blockers.is_empty());
+    assert_eq!(removal_operations(&f, &child), 1);
+    assert!(
+        f.connected
+            .api
+            .config_store
+            .worker_tombstone(TEST_WORKSPACE_ID, &child)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.connected
+            .api
+            .store
+            .get_worker_registry(TEST_WORKSPACE_ID, &child)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(execution(&f, &child), issuance[0].2);
+    let next = succeed_parent(&f, &subject, &parent).await;
+    workers.lock().unwrap().push(next.clone());
+    assert!(
+        !removing.is_finished(),
+        "normal successor connection must finish while public Remove is held"
+    );
+    assert_eq!(
+        f.connected
+            .api
+            .config_store
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &child)
+            .unwrap()
+            .unwrap(),
+        pending,
+        "owner connection must not claim the in-flight removal completed"
+    );
+    for (i, target) in [&child, &sibling].into_iter().enumerate() {
+        assert_eq!(
+            f.connected
+                .api
+                .store
+                .get_active_worker_control_grant(TEST_WORKSPACE_ID, &next, target)
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            issuance[i].0.grant_id
+        );
+        assert_eq!(
+            f.connected
+                .api
+                .store
+                .get_worker_control_grant(TEST_WORKSPACE_ID, &issuance[i].0.grant_id)
+                .unwrap()
+                .unwrap(),
+            issuance[i].0
+        );
+        assert_eq!(execution(&f, target), issuance[i].2);
+    }
+    match boundary {
+        Boundary::BeforeRuntimeExecution => {
+            assert!(gate.result.lock().unwrap().is_none());
+            let (status, detail) = details(&f, &next, &child).await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            assert_eq!(detail["state"], "stopped");
+            let list = public_list(&f, &next).await;
+            assert_eq!(list["items"].as_array().unwrap().len(), 2);
+        }
+        Boundary::AfterRuntimeExecution => {
+            let result = gate.result.lock().unwrap().clone().unwrap();
+            assert!(result.source_removed);
+            assert_eq!(result.operation_id, pending.operation_id);
+            assert_eq!(result.input_fingerprint, pending.input_fingerprint);
+            let (status, detail) = details(&f, &next, &child).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "real Runtime is missing, not stopped/removed-in-Backend: {detail}"
+            );
+            let (status, list) = connected_worker_request(
+                &f.connected.backend_url,
+                &f.connected.identity,
+                &next,
+                "GET",
+                &control_path(),
+                &Value::Null,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "do not substitute an empty successful list for an uncommitted missing Runtime child: {list}"
+            );
+            assert!(list.get("items").is_none());
+        }
+    }
+    let (status, denied) = remove_fixture_worker(&f, &parent, &sibling).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "released old-P request cannot act: {denied}"
+    );
+    let (status, denied) = remove_fixture_worker(&f, &next, &revoked_child).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "explicitly revoked grant must not revive in successor: {denied}"
+    );
+    assert_eq!(removal_operations(&f, &revoked_child), 0);
+    assert_eq!(removal_operations(&f, &sibling), 0);
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .get_worker_control_grant(TEST_WORKSPACE_ID, &revoked.grant_id)
+            .unwrap()
+            .unwrap(),
+        revoked
+    );
+    eprintln!(
+        "REMOVE_SUCCESSION_FACTS boundary={boundary:?} real public Remove executing/registry present/tombstone absent; normal release/P2/start replay completed while removal held; oldP401/otherSubject404/revoked404; no denied removal intents; runtime/Backend completion distinguished"
+    );
+
+    gate.release.add_permits(1);
+    let (status, value) = tokio::time::timeout(DEADLINE, removing)
+        .await
+        .unwrap()
+        .unwrap();
+    let removed: server_api::WorkerRemoveResponse = serde_json::from_value(value.clone())
+        .unwrap_or_else(|error| {
+            panic!("actual Remove response cannot be classified: HTTP{status} {value}: {error}")
+        });
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "saved/held/unknown is not removed: {value}"
+    );
+    assert!(
+        removed.removed,
+        "saved/held/unknown must remain explicit, never retry automatically: {value}"
+    );
+    assert!(removed.state.is_none() && removed.phase.is_none() && removed.cause.is_none());
+    assert_eq!(removed.worker_id, child.worker_id);
+    let result = gate.result.lock().unwrap().clone().unwrap();
+    assert_eq!(result.operation_id, pending.operation_id);
+    assert_eq!(result.input_fingerprint, pending.input_fingerprint);
+    let manifest = result.archive.unwrap();
+    let reopened = SqliteWorkspaceStore::open(&f.connected.api.config.database_path).unwrap();
+    let committed = reopened
+        .recover_worker_removal_plan(TEST_WORKSPACE_ID, &child)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.state, WorkerRemovalPlanState::Succeeded);
+    assert_eq!(committed.operation_id, pending.operation_id);
+    assert_eq!(committed.input_fingerprint, pending.input_fingerprint);
+    let tombstone = reopened
+        .worker_tombstone(TEST_WORKSPACE_ID, &child)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tombstone.operation_id, pending.operation_id);
+    assert_eq!(
+        tombstone.archive_id.as_deref(),
+        Some(manifest.archive_id.as_str())
+    );
+    let archive = reopened
+        .worker_session_archive(TEST_WORKSPACE_ID, &child, &manifest.source_session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(archive.operation_id, pending.operation_id);
+    assert_eq!(archive.archive_id, manifest.archive_id);
+    assert_eq!(archive.checksum_sha256, manifest.content_checksum_sha256);
+    assert_eq!(archive.content_bytes, manifest.content_bytes);
+    assert!(archive.content_bytes > 0 && archive.expires_at.is_none());
+    let origin = reopened.with_conn(|conn| {
+        let mut stmt=conn.prepare("SELECT controller_worker_id,source_grant_id FROM worker_session_archive_observe_grants WHERE workspace_id=?1 AND archive_id=?2 ORDER BY source_grant_id")?;
+        stmt.query_map(rusqlite::params![TEST_WORKSPACE_ID,archive.archive_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>().map_err(crate::Error::from)
+    }).unwrap();
+    assert_eq!(
+        origin,
+        vec![(parent.worker_id.clone(), issuance[0].0.grant_id.clone())]
+    );
+    assert!(
+        reopened
+            .get_worker_registry(TEST_WORKSPACE_ID, &child)
+            .unwrap()
+            .is_none()
+    );
+    for grant in [&issuance[0].0, &issuance[0].1] {
+        assert!(
+            reopened
+                .get_worker_control_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(execution(&f, &child), issuance[0].2);
+    assert_eq!(retention_policy(&f), policy);
+    assert_eq!(removal_operations(&f, &child), 1);
+    f.mutate(&subject, "/start", absent_start("boundary-successor"))
+        .await;
+    let list = public_list(&f, &next).await;
+    let ids: Vec<_> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["subject"]["worker_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![sibling.worker_id.as_str()]);
+    let (status, detail) = details(&f, &next, &child).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{detail}");
+    let (status, denied) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &next,
+        "POST",
+        &format!(
+            "{}/{}/{}/input",
+            control_path(),
+            child.runtime_id,
+            child.worker_id
+        ),
+        &json!({"content":"MUST_NOT_RECREATE_REMOVED_CHILD"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    for grant in [&issuance[1].0, &issuance[1].1] {
+        assert_eq!(
+            reopened
+                .get_worker_control_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .unwrap(),
+            *grant
+        );
+    }
+    assert_eq!(execution(&f, &sibling), issuance[1].2);
+    assert_eq!(execution(&f, &revoked_child), issuance[2].2);
+    assert!(
+        reopened
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &next, &revoked_child)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .get_worker_control_grant(TEST_WORKSPACE_ID, &revoked.grant_id)
+            .unwrap()
+            .unwrap(),
+        revoked
+    );
+    lifecycle_child_turn(
+        &mut f,
+        &next,
+        &sibling,
+        "SIBLING_SURVIVES_PUBLIC_REMOVE_RACE",
+    )
+    .await;
+    eprintln!(
+        "REMOVE_SUCCESSION_FACTS boundary={boundary:?} original public Remove=200/removed:true; same operation succeeded after real Runtime source_removed/archive; reopened archive+tombstone/source-grant originalP; registry/forward/reply gone; P2 List only sibling and removed Details/Input404; sibling control/execution and revoked child execution unchanged; no retry/policy relaxation"
+    );
+    let current = f.read(&other_subject).await;
+    stop_management_body(&f, &other_subject, current).await;
+    let current = f.read(&subject).await;
+    stop_management_body(&f, &subject, current).await;
+}

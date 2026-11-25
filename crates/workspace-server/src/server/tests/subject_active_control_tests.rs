@@ -39,45 +39,58 @@ impl agen::llm_client::LlmClient for ActiveControlModel {
     }
 }
 
-async fn remove_fixture_worker(
+pub(super) async fn remove_fixture_worker(
     f: &ConnectedBody,
+    source: &RuntimeWorkerRef,
+    target: &RuntimeWorkerRef,
+) -> (StatusCode, Value) {
+    remove_fixture_worker_at(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        source,
+        target,
+    )
+    .await
+}
+
+pub(super) async fn remove_fixture_worker_at(
+    backend_url: &str,
+    identity: &RuntimeIdentityMaterial,
     source: &RuntimeWorkerRef,
     target: &RuntimeWorkerRef,
 ) -> (StatusCode, Value) {
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/remove");
     let body = serde_json::to_vec(&json!({"target_runtime_id":target.runtime_id,"target_worker_id":target.worker_id,"reason":"remove disposable active-control fixture"})).unwrap();
-    let proof =
-        worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&f.connected.identity)
-            .issue(
-                &f.connected.backend_url,
+    let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(identity)
+        .issue(
+            backend_url,
+            TEST_WORKSPACE_ID,
+            Some(&source.worker_id),
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            "POST",
+            &path,
+            &body,
+            i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap(),
+            30,
+        )
+        .unwrap();
+    let remove_proof =
+        worker_runtime::auth::RuntimeWorkerMutationSourceSigner::from_identity(identity)
+            .issue_worker_remove(
+                backend_url,
                 TEST_WORKSPACE_ID,
-                Some(&source.worker_id),
-                worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
-                "POST",
-                &path,
-                &body,
-                i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap(),
+                &source.worker_id,
+                &target.runtime_id,
+                &target.worker_id,
                 30,
             )
             .unwrap();
-    let remove_proof = worker_runtime::auth::RuntimeWorkerMutationSourceSigner::from_identity(
-        &f.connected.identity,
-    )
-    .issue_worker_remove(
-        &f.connected.backend_url,
-        TEST_WORKSPACE_ID,
-        &source.worker_id,
-        &target.runtime_id,
-        &target.worker_id,
-        30,
-    )
-    .unwrap();
     let response = reqwest::Client::builder()
         .timeout(DEADLINE)
         .retry(reqwest::retry::never())
         .build()
         .unwrap()
-        .post(format!("{}{path}", f.connected.backend_url))
+        .post(format!("{backend_url}{path}"))
         .header(CONTENT_TYPE, "application/json")
         .header(
             worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
@@ -132,13 +145,13 @@ fn execution_grant(f: &ConnectedBody, worker: &RuntimeWorkerRef) -> Value {
         .unwrap()
 }
 
-fn retention_policy(f: &ConnectedBody) -> (String, String) {
+pub(super) fn retention_policy(f: &ConnectedBody) -> (String, String) {
     f.connected.api.config_store.with_conn(|conn| {
         Ok(conn.query_row("SELECT policy_id,policy_digest FROM workspace_worker_retention_policies WHERE workspace_id=?1", [TEST_WORKSPACE_ID], |r| Ok((r.get(0)?,r.get(1)?)))?)
     }).unwrap()
 }
 
-fn removal_operations(f: &ConnectedBody, worker: &RuntimeWorkerRef) -> i64 {
+pub(super) fn removal_operations(f: &ConnectedBody, worker: &RuntimeWorkerRef) -> i64 {
     f.connected.api.config_store.with_conn(|conn| {
         Ok(conn.query_row("SELECT COUNT(*) FROM worker_removal_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3", rusqlite::params![TEST_WORKSPACE_ID,worker.runtime_id,worker.worker_id], |r| r.get(0))?)
     }).unwrap()

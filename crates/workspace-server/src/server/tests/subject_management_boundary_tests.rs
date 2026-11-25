@@ -6,6 +6,9 @@ use super::lifecycle_notification::lifecycle_body_turn;
 use super::*;
 use worker_runtime::identity::RuntimeWorkerRef;
 
+#[path = "subject_remove_continuity_tests.rs"]
+mod removal;
+
 fn control_path() -> String {
     format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers")
 }
