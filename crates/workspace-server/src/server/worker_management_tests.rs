@@ -738,16 +738,52 @@ async fn management_owner_batch_leaves_unproven_history_local_without_weakening_
             .unwrap()
             .is_none()
     );
+    let before_grant = f
+        .store
+        .get_worker_control_grant("workspace", &f.original.grant_id)
+        .unwrap();
+    let continuations = || {
+        f.store.with_conn(|conn| {
+        let mut statement = conn.prepare("SELECT grant_id,continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 ORDER BY grant_id")?;
+        Ok(statement.query_map(["workspace"], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).unwrap()
+    };
+    let before_continuations = continuations();
     let mut stale = next_owner.clone();
     stale.owner_generation -= 1;
+    let error = f
+        .service("owner-account")
+        .connect_owner(&stale)
+        .unwrap_err();
+    let worker::WorkspaceClientError::Request(message) = error else {
+        panic!("stale owner must retain the singleton conflict classification, got {error:?}");
+    };
     assert!(
-        f.service("owner-account")
-            .connect_owner(&stale)
-            .unwrap_err()
-            .is_authorization_denial()
+        message.starts_with("Repository conflict: worker_singleton_fenced: "),
+        "{message}"
+    );
+    eprintln!("OWNER_STALE_FACTS class=Request reason={message}");
+    assert_eq!(
+        f.store
+            .management_owner_connection("workspace", &owner.owner_key)
+            .unwrap(),
+        Some(next_owner)
+    );
+    assert_eq!(
+        f.store
+            .get_worker_control_grant("workspace", &f.original.grant_id)
+            .unwrap(),
+        before_grant
+    );
+    assert_eq!(continuations(), before_continuations);
+    assert_eq!(
+        f.store
+            .core_worker_execution_grant("workspace", &f.child.runtime_id, &f.child.worker_id)
+            .unwrap(),
+        Some(f.execution.clone())
     );
     eprintln!(
-        "OWNER_HISTORY_FACTS missing-core history not adopted; proven child survives successor; foreign and stale owner denied"
+        "OWNER_HISTORY_FACTS missing-core history not adopted; proven child survives successor; foreign denied and stale owner fenced without lease/grant/continuation/execution changes"
     );
 }
 
