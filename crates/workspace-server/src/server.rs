@@ -42010,6 +42010,7 @@ mod tests {
     mod drive_api_tests;
     mod drive_tests;
     mod drive_web_roundtrip_tests;
+    mod embedded_connection_tests;
     mod embedded_owned_execution_tests;
     mod external_checkout_tests;
     mod feature_initialization_connected_tests;

@@ -268,15 +268,71 @@ fn turn(
         &format!("/chat/conversations/{conversation}/messages"),
         json!({"operation_id":marker,"text":marker}),
     )?;
-    assert_eq!(sent["delivery"]["state"], "accepted", "{sent}");
-    eprintln!("TURN_DELIVERY_ACCEPTED ts_ms={} marker={marker}", now_ms());
-    let observed = m.wait(marker)?;
+    let consuming = marker == "RESTART_CONSUME";
+    let mut receipt = Value::Null;
+    if consuming {
+        assert!(matches!(
+            sent["delivery"]["state"].as_str(),
+            Some("accepted" | "unknown")
+        ));
+        assert_eq!(sent["message"]["operation_id"], marker);
+        assert_eq!(sent["message"]["text"], marker);
+        let sequence = sent["message"]["sequence"]
+            .as_u64()
+            .ok_or("message sequence")?;
+        let page = api(
+            e,
+            "GET",
+            &format!(
+                "/chat/conversations/{conversation}/messages?after_sequence={}&limit=1",
+                sequence
+                    .checked_sub(1)
+                    .ok_or("message sequence starts at one")?
+            ),
+            Value::Null,
+        )?;
+        assert_eq!(
+            page["messages"][0], sent["message"],
+            "original message must be publicly saved"
+        );
+        receipt = json!({"operation_id":marker,"message_id":sent["message"]["id"],"submission_request_id":format!("chat-message:{}",sent["message"]["id"].as_str().ok_or("message id")?),"notification_source":null,"public_saved":true,"delivery_state":sent["delivery"]["state"],"model_response_written":false,"protocol_finished_idle":false});
+        fs::write(
+            e.artifacts_dir.join("consume-observation.json"),
+            serde_json::to_vec_pretty(&receipt)?,
+        )?;
+    } else {
+        assert_eq!(sent["delivery"]["state"], "accepted", "{sent}");
+    }
+    eprintln!(
+        "TURN_DELIVERY_OBSERVED ts_ms={} marker={marker} state={}",
+        now_ms(),
+        sent["delivery"]["state"]
+    );
+    // Observe the original input only. Unknown is never replayed or relabelled.
+    let observed = m.wait(marker);
+    if consuming {
+        receipt["model_response_written"] = json!(observed.is_ok());
+        receipt["first_request_has_original_input"] = json!(m.input(marker).contains(marker));
+        receipt["first_request_has_reply"] = json!(m.input(marker).contains("RESTART_CHILD_REPLY"));
+        fs::write(
+            e.artifacts_dir.join("consume-observation.json"),
+            serde_json::to_vec_pretty(&receipt)?,
+        )?;
+    }
+    let observed = observed?;
     eprintln!(
         "TURN_SSE_WRITTEN ts_ms={} marker={marker} observed_results={}",
         now_ms(),
         observed.len()
     );
     session.finish()?;
+    if consuming {
+        receipt["protocol_finished_idle"] = json!(true);
+        fs::write(
+            e.artifacts_dir.join("consume-observation.json"),
+            serde_json::to_vec_pretty(&receipt)?,
+        )?;
+    }
     eprintln!(
         "TURN_PROTOCOL_FINISHED_IDLE ts_ms={} marker={marker}",
         now_ms()
@@ -370,6 +426,45 @@ fn live_subject_successor_keeps_direct_child_authority_after_server_process_rest
 fn subject_restart(preparation: RestartPreparation) -> Result {
     let model = ModelServer::start()?;
     let mut e = WorkerE2eEnvironment::new()?;
+    let mut owned_pids = Vec::new();
+    let scenario = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restart_scenario(&mut e, &model, preparation, &mut owned_pids)
+    }));
+    // This boundary runs on ordinary errors and assertion unwinds, while the
+    // fixture root still exists. It cannot guarantee capture on process SIGKILL.
+    owned_pids.extend(e.server_pid());
+    owned_pids.extend(e.runtime_pid());
+    let shutdown = e.shutdown();
+    let absent = owned_pids.iter().copied().all(forensics::absent);
+    let preserved = if absent {
+        forensics::capture(&e, "stopped-after-scenario", true)
+    } else {
+        Err("owned process absence not verified; no stopped DB copy".into())
+    };
+    fs::write(
+        e.artifacts_dir.join("scenario-preservation.json"),
+        serde_json::to_vec_pretty(
+            &json!({"ts_ms":now_ms(),"shutdown_success":shutdown.is_ok(),"owned_processes_absent":absent,"capture_success":preserved.is_ok(),"scenario_returned_ok":matches!(&scenario, Ok(Ok(())))}),
+        )?,
+    )?;
+    let cleanup = e.cleanup();
+    match scenario {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(result) => result?,
+    }
+    preserved?;
+    shutdown?;
+    let cleanup = cleanup?;
+    assert!(!cleanup.fixture_root_exists_after, "{cleanup:?}");
+    Ok(())
+}
+
+fn restart_scenario(
+    e: &mut WorkerE2eEnvironment,
+    model: &ModelServer,
+    preparation: RestartPreparation,
+    owned_pids: &mut Vec<u32>,
+) -> Result {
     eprintln!(
         "SUBJECT_RESTART_ROOT={} ARTIFACTS={}",
         e.root.display(),
@@ -510,10 +605,12 @@ fn subject_restart(preparation: RestartPreparation) -> Result {
         }
     }
     let before_pid = e.server_pid().unwrap();
+    owned_pids.push(before_pid);
     if preparation == RestartPreparation::Live {
         forensics::capture(&e, "before-live-restart", false)?;
     }
     let restarted = e.restart_backend();
+    owned_pids.extend(e.server_pid());
     if preparation == RestartPreparation::Live {
         forensics::capture(&e, "after-live-restart", false)?;
         if restarted.is_err() {
@@ -713,7 +810,5 @@ fn subject_restart(preparation: RestartPreparation) -> Result {
         )?,
     )?;
     drop(store);
-    let cleanup = e.cleanup()?;
-    assert!(!cleanup.fixture_root_exists_after, "{cleanup:?}");
     Ok(())
 }
