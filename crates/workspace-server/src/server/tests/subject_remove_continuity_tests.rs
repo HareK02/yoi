@@ -72,7 +72,7 @@ async fn subject_successor_connects_after_runtime_removal_before_backend_commit(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn subject_successor_keeps_children_after_released_parent_public_retention_removal() {
+async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusal() {
     let mut f = ConnectedBody::with_model(ManagementModel).await;
     let (_facts, workers) = LifecycleFailureFacts::new(&f);
     let (subject, parent) = start_parent(&mut f).await;
@@ -105,8 +105,9 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
     let policy = retention_policy(&f);
     let subject_store = open_subjektiv_store(&f.connected.api).unwrap();
     let subject_policy = subject_store.current_subject_policy(&subject).unwrap();
-    f.stop(&subject, "old-parent-stop").await;
-    assert_eq!(removal_operations(&f, &parent), 0, "Stop retains the body");
+    // Release reserves the live Controller's Journal writer; stopping it first
+    // cannot supply that proof. Succession does not imply physical termination.
+    assert_eq!(removal_operations(&f, &parent), 0);
     assert!(
         f.connected
             .api
@@ -191,7 +192,12 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
     );
     assert_eq!(candidate["pinned"], false);
     eprintln!(
-        "OLD_PARENT_RETENTION_FACTS stop/outcome accepted; normal Journal release terminal; P2 start/replay connected6; P2 old-P Remove404/no intent; old-P Details401; Browser cleanup preview unblocked/unpinned"
+        "OLD_PARENT_RETENTION_FACTS normal live Journal release terminal; P2 start/replay connected6; P2 old-P Remove404/no intent; old-P Details401; Browser cleanup preview unblocked/unpinned does not certify stopped"
+    );
+    let old_runtime = f.connected.api.runtime.worker(&parent).unwrap();
+    assert!(
+        old_runtime.state.eq_ignore_ascii_case("idle"),
+        "release is not Stop: {old_runtime:?}"
     );
     let (status, removed) = f
         .request(
@@ -207,55 +213,56 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
     eprintln!("OLD_PARENT_RETENTION_RESULT http={status} result={removed}");
     assert_eq!(
         status,
-        StatusCode::OK,
-        "protection refusal is not deletion: {removed}"
+        StatusCode::BAD_REQUEST,
+        "the cleanup adapter preserves a concrete refusal: {removed}"
     );
-    assert_eq!(removed["results"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        removed["results"][0]["status"], "deleted",
-        "held/waiting is not deletion: {removed}"
+    let diagnostic = removed["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == "workspace_cleanup_worker_removal_rejected")
+        .unwrap_or_else(|| {
+            panic!("wrong cleanup failure, not the stopped precondition: {removed}")
+        });
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .contains("worker_not_stopped"),
+        "{removed}"
+    );
+    assert!(
+        removed.get("results").is_none(),
+        "no deleted/held/waiting result may be invented"
     );
     let reopened = SqliteWorkspaceStore::open(&f.connected.api.config.database_path).unwrap();
-    let plan = reopened
-        .recover_worker_removal_plan(TEST_WORKSPACE_ID, &parent)
-        .unwrap()
-        .unwrap();
-    assert_eq!(plan.state, WorkerRemovalPlanState::Succeeded);
-    assert_eq!(removal_operations(&f, &parent), 1);
-    let tombstone = reopened
-        .worker_tombstone(TEST_WORKSPACE_ID, &parent)
-        .unwrap()
-        .unwrap();
-    assert_eq!(tombstone.operation_id, plan.operation_id);
-    let archive_id = tombstone
-        .archive_id
-        .as_ref()
-        .expect("ordinary Subject removal must archive");
-    let archives = subject_store
-        .subject_session_attributions(&subject)
-        .unwrap();
-    let attr = archives
-        .iter()
-        .find(|attr| attr.worker_id == parent.worker_id)
-        .unwrap();
-    let archive = reopened
-        .worker_session_archive(TEST_WORKSPACE_ID, &parent, &attr.session_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(&archive.archive_id, archive_id);
-    assert_eq!(archive.operation_id, plan.operation_id);
-    assert!(archive.content_bytes > 0);
+    assert!(
+        reopened
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &parent)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(removal_operations(&f, &parent), 0);
+    assert!(
+        reopened
+            .worker_tombstone(TEST_WORKSPACE_ID, &parent)
+            .unwrap()
+            .is_none()
+    );
     assert!(
         reopened
             .get_worker_registry(TEST_WORKSPACE_ID, &parent)
             .unwrap()
-            .is_none()
+            .is_some()
     );
-    assert!(f.connected.api.runtime.worker(&parent).is_err());
+    assert_eq!(
+        f.connected.api.runtime.worker(&parent).unwrap().state,
+        old_runtime.state
+    );
     assert_eq!(
         receipts(&reopened),
         connected_receipts,
-        "removing issuance endpoint must preserve connected relations and receipts"
+        "refused cleanup must preserve connected relations and receipts"
     );
     assert_eq!(
         reopened
@@ -273,7 +280,7 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
     assert_eq!(
         receipts(&reopened),
         connected_receipts,
-        "owner replay after old-P removal must not reissue"
+        "owner replay after refused old-P cleanup must not reissue"
     );
     let list = public_list(&f, &next).await;
     let ids: std::collections::BTreeSet<_> = list["items"]
@@ -336,7 +343,7 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
             revoked.0.runtime_id,
             revoked.0.worker_id
         ),
-        &json!({"content":"MUST_NOT_REVIVE_AFTER_PARENT_REMOVAL"}),
+        &json!({"content":"MUST_NOT_REVIVE_AFTER_PARENT_CLEANUP_REFUSAL"}),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
@@ -344,7 +351,7 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
-        "deleted old-P delayed mutation: {denied}"
+        "retained old-P delayed mutation: {denied}"
     );
     for (i, (child, ..)) in children[..2].iter().enumerate() {
         lifecycle_child_turn(&mut f, &next, child, "CHILD_SURVIVES_OLD_PARENT_RETENTION").await;
@@ -362,7 +369,7 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
         let (status, accepted) = connected_worker_request(
             &f.connected.backend_url, &f.connected.identity, child, "POST",
             &format!("{}/{}/{}/input", control_path(), next.runtime_id, next.worker_id),
-            &json!({"kind":"notify","content":format!("REPLY_AFTER_OLD_PARENT_REMOVAL_{i}"),"submission_request_id":format!("old-parent-reply-{i}")})
+            &json!({"kind":"notify","content":format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}"),"submission_request_id":format!("old-parent-reply-{i}")})
         ).await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
         assert_eq!(accepted["disposition"], "accepted");
@@ -382,11 +389,11 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
         &mut f,
         &messages,
         &next,
-        "EXPLICIT_BODY_AFTER_OLD_PARENT_REMOVAL",
+        "EXPLICIT_BODY_AFTER_OLD_PARENT_CLEANUP_REFUSAL",
     )
     .await;
     for i in 0..2 {
-        assert!(model_input.contains(&format!("REPLY_AFTER_OLD_PARENT_REMOVAL_{i}")));
+        assert!(model_input.contains(&format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}")));
     }
     assert_eq!(retention_policy(&f), policy);
     assert_eq!(
@@ -395,7 +402,7 @@ async fn subject_successor_keeps_children_after_released_parent_public_retention
     );
     assert_eq!(receipts(&reopened), connected_receipts);
     eprintln!(
-        "OLD_PARENT_RETENTION_FACTS Browser cleanup200/deleted/same operation Succeeded; real Runtime old-P absent/reopened archive+tombstone; all6 original-P issuance/receipts preserved; P2 List2/Details/control/Session/reply/model consumed; revoked Details/Input404; delayed old-P401; child core/ceiling, sibling, policies and Journal release responsibility unchanged"
+        "OLD_PARENT_RETENTION_FACTS P2 old-P Remove404/no authority; Browser cleanup400/workspace_cleanup_worker_removal_rejected/worker_not_stopped; no removal plan/tombstone/Runtime termination; reopened registry and all6 original-P issuance/receipts preserved; P2 List2/Details/control/Session/reply/model consumed; revoked Details/Input404; delayed old-P401; child core/ceiling, sibling, policies and Journal release responsibility unchanged"
     );
     let current = f.read(&subject).await;
     stop_management_body(&f, &subject, current).await;
