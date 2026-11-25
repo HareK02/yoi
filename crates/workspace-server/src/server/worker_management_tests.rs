@@ -13,6 +13,9 @@ use server_api::authorization::{
 };
 use worker_runtime::identity::RuntimeWorkerRef;
 
+#[path = "worker_management_boundary_tests.rs"]
+mod boundary;
+
 struct OwnerAdmission {
     account: String,
 }

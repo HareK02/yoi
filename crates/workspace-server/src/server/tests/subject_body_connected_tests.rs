@@ -73,13 +73,24 @@ impl ConnectedBody {
         model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
         runtime_layer: impl FnOnce(Router) -> Router,
     ) -> Self {
+        Self::with_model_runtime_layer_and_limit(model, runtime_layer, None).await
+    }
+
+    async fn with_model_runtime_layer_and_limit<
+        M: agen::llm_client::LlmClient + Clone + 'static,
+    >(
+        model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
+        runtime_layer: impl FnOnce(Router) -> Router,
+        list_limit: Option<usize>,
+    ) -> Self {
         // Fail before starting either server or touching restore allocation paths.
         crate::restore_test_environment::require_restore_test_environment();
         let (tx, inputs) = tokio::sync::mpsc::channel(8);
         let lose_stop_ack = Arc::new(AtomicBool::new(false));
         let fault = lose_stop_ack.clone();
-        let connected = ConnectedWorkerHarness::start_with_runtime_layer(
+        let connected = ConnectedWorkerHarness::start_prepared_layers(
             model(tx),
+            None,
             move |router| {
                 router.layer(axum::middleware::from_fn(
                     move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -106,6 +117,11 @@ impl ConnectedBody {
                         }
                     },
                 ))
+            },
+            |config| {
+                if let Some(limit) = list_limit {
+                    config.max_records = limit;
+                }
             },
             runtime_layer,
         )
@@ -1622,3 +1638,6 @@ mod lifecycle_notification;
 
 #[path = "subject_active_control_tests.rs"]
 mod active_control;
+
+#[path = "subject_management_boundary_tests.rs"]
+mod management_boundary;

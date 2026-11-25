@@ -4318,22 +4318,21 @@ impl ConnectedWorkerHarness {
         app_layer: impl FnOnce(Router) -> Router,
         prepare: impl FnOnce(&ServerConfig),
     ) -> Self {
-        Self::start_prepared_layers(model, plugin_https_transport, app_layer, prepare, |r| r).await
-    }
-
-    async fn start_with_runtime_layer<M: agen::llm_client::LlmClient + Clone + 'static>(
-        model: M,
-        app_layer: impl FnOnce(Router) -> Router,
-        runtime_layer: impl FnOnce(Router) -> Router,
-    ) -> Self {
-        Self::start_prepared_layers(model, None, app_layer, |_| {}, runtime_layer).await
+        Self::start_prepared_layers(
+            model,
+            plugin_https_transport,
+            app_layer,
+            |config| prepare(config),
+            |r| r,
+        )
+        .await
     }
 
     async fn start_prepared_layers<M: agen::llm_client::LlmClient + Clone + 'static>(
         model: M,
         plugin_https_transport: Option<Arc<crate::plugin_https::HttpsTransport>>,
         app_layer: impl FnOnce(Router) -> Router,
-        prepare: impl FnOnce(&ServerConfig),
+        prepare: impl FnOnce(&mut ServerConfig),
         runtime_layer: impl FnOnce(Router) -> Router,
     ) -> Self {
         const RUNTIME: &str = CONNECTED_RUNTIME;
@@ -4351,7 +4350,7 @@ impl ConnectedWorkerHarness {
 
         let mut config = test_server_config(dir.path());
         config.backend_base_url = Some(backend_url.clone());
-        prepare(&config);
+        prepare(&mut config);
         // The embedded Runtime is unused. Connected Workers execute on the real
         // Runtime assembled below, not on this Host fixture's embedded backend.
         let control = Arc::new(test_control_store(&config));
