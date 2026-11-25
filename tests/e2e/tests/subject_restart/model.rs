@@ -209,8 +209,10 @@ impl ModelServer {
         }
     }
 
-    /// Latest actual serialized request for this marker, including real returned
-    /// tool results and reply context. Never print this value in failure messages.
+    /// First actual request for this marker, before new observation-tool output
+    /// can quote a denied notification from the child's Session. This isolates
+    /// delivered reply context from data deliberately read later in the turn.
+    /// Never print this value in failure messages.
     pub fn input(&self, marker: &str) -> String {
         self.shared
             .state
@@ -254,6 +256,15 @@ fn serve(listener: TcpListener, shared: &Shared) -> io::Result<()> {
         if request["stream"] != true || !request["messages"].is_array() {
             return Err(fail("expected streaming Anthropic Messages request"));
         }
+        eprintln!(
+            "MODEL_HTTP ts_ms={} n={} bytes={} journal={} memory={}",
+            super::now_ms(),
+            number,
+            body.len(),
+            has_tool(&request, "ReadJournalState"),
+            has_tool(&request, "SubmitMemorySurface")
+                || has_tool(&request, "SubmitBackendJobResult")
+        );
         let raw = String::from_utf8(body).map_err(|_| fail("request is not UTF-8"))?;
         let view = View::new(&request)?;
         let (answer, completed) = {
@@ -261,7 +272,22 @@ fn serve(listener: TcpListener, shared: &Shared) -> io::Result<()> {
             state.requests = number + 1;
             choose(&request, &view, raw, &mut state)?
         };
+        match &answer {
+            Answer::Tool { id, name, .. } => eprintln!(
+                "MODEL_ANSWER ts_ms={} n={} call={} tool={}",
+                super::now_ms(),
+                number,
+                id,
+                name
+            ),
+            Answer::Text(_) => eprintln!(
+                "MODEL_ANSWER ts_ms={} n={} text_end_turn=true",
+                super::now_ms(),
+                number
+            ),
+        }
         write_response(&mut stream, &request, answer, number)?;
+        eprintln!("MODEL_SSE_WRITTEN ts_ms={} n={}", super::now_ms(), number);
         if let Some(index) = completed {
             shared
                 .state
@@ -521,7 +547,16 @@ fn choose(
         return Ok((Answer::Text("No scripted action for this input."), None));
     };
     let dialog = &mut state.dialogs[index];
-    dialog.input = raw;
+    if dialog.input.is_empty() {
+        dialog.input = raw;
+    }
+    eprintln!(
+        "MODEL_DIALOG ts_ms={} marker={} emitted={} observed={}",
+        super::now_ms(),
+        dialog.marker,
+        dialog.emitted,
+        dialog.observed.len()
+    );
     for (number, call) in dialog.calls.iter().enumerate() {
         let returned = view.result(&call.id, Some(anchor));
         if number < dialog.observed.len() {
@@ -532,6 +567,13 @@ fn choose(
                 return Err(fail("tool result preceded scripted emission"));
             }
             let error = result["is_error"].as_bool().unwrap_or(false);
+            eprintln!(
+                "MODEL_TOOL_RESULT ts_ms={} marker={} id={} is_error={}",
+                super::now_ms(),
+                dialog.marker,
+                call.id,
+                error
+            );
             if error != call.error {
                 return Err(fail("scripted is_error expectation mismatch"));
             }

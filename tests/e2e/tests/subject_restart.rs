@@ -25,8 +25,28 @@ use yoi_workspace_server::store::{ControlPlaneStore, SqliteWorkspaceStore};
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const EMBEDDED: &str = "embedded-worker-runtime";
 
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
 fn api(e: &WorkerE2eEnvironment, method: &str, suffix: &str, body: Value) -> Result<Value> {
+    let started = Instant::now();
     eprintln!("PUBLIC_STEP {method} {suffix}");
+    eprintln!("PUBLIC_BEGIN ts_ms={} {method} {suffix}", now_ms());
+    let result = api_inner(e, method, suffix, body);
+    eprintln!(
+        "PUBLIC_END ts_ms={} elapsed_ms={} ok={} {method} {suffix}",
+        now_ms(),
+        started.elapsed().as_millis(),
+        result.is_ok()
+    );
+    result
+}
+
+fn api_inner(e: &WorkerE2eEnvironment, method: &str, suffix: &str, body: Value) -> Result<Value> {
     if suffix.starts_with("/config/adoption") {
         // ConfigurationSource includes its schema/catalog and exceeds the shared
         // small-command response budget. Keep a separate finite read budget here.
@@ -198,8 +218,10 @@ fn turn(
     marker: &str,
     calls: Vec<Call>,
 ) -> Result<Vec<Observed>> {
+    eprintln!("TURN_BEGIN ts_ms={} marker={marker}", now_ms());
     m.script(marker, calls);
     let mut session = Session::connect(e, w)?;
+    eprintln!("TURN_SNAPSHOT_IDLE ts_ms={} marker={marker}", now_ms());
     let sent = api(
         e,
         "POST",
@@ -207,8 +229,18 @@ fn turn(
         json!({"operation_id":marker,"text":marker}),
     )?;
     assert_eq!(sent["delivery"]["state"], "accepted", "{sent}");
+    eprintln!("TURN_DELIVERY_ACCEPTED ts_ms={} marker={marker}", now_ms());
     let observed = m.wait(marker)?;
+    eprintln!(
+        "TURN_SSE_WRITTEN ts_ms={} marker={marker} observed_results={}",
+        now_ms(),
+        observed.len()
+    );
     session.finish()?;
+    eprintln!(
+        "TURN_PROTOCOL_FINISHED_IDLE ts_ms={} marker={marker}",
+        now_ms()
+    );
     Ok(observed)
 }
 fn restore(e: &WorkerE2eEnvironment, w: &RuntimeWorkerRef, request: &str) -> Result {
@@ -383,7 +415,20 @@ fn subject_successor_keeps_direct_child_authority_after_server_process_restart()
         &format!("/subjektiv/subjects/{subject_id}/body/stop"),
         stop_request.clone(),
     )?;
-    assert_eq!(stopped["disposition"], "accepted");
+    // A dispatched Stop can lose its terminal acknowledgement. Reconcile that
+    // same request/token once; only the saved Stopped outcome permits restart.
+    eprintln!(
+        "STOP_DISPOSITION ts_ms={} value={}",
+        now_ms(),
+        stopped["disposition"]
+    );
+    assert!(
+        matches!(
+            stopped["disposition"].as_str(),
+            Some("accepted" | "unknown")
+        ),
+        "{stopped}"
+    );
     let stopped = api(
         &e,
         "POST",
