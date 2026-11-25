@@ -4077,6 +4077,16 @@ async fn authorize_workspace_api_request(
         return next.run(request).await;
     }
     let request_path = request.uri().path().to_owned();
+    let bound_check = request_path.ends_with("/authorization/bound-check");
+    let auth_started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "received", ?worker_hint_hash);
+    }
     let public_server_api = is_server_global_forward(request.uri().path());
     let workspace_id = api.workspace_id().to_owned();
     let proof = request
@@ -4141,6 +4151,13 @@ async fn authorize_workspace_api_request(
                 StatusCode::FORBIDDEN,
                 "Runtime user-management access denied",
             );
+        }
+        if bound_check {
+            let worker_hash = source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash);
+            tracing::debug!(target: "yoi::bound_authorization", stage = "proof_verified", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, token_id_hash = ?source.token_id_hash);
         }
         request.extensions_mut().insert(source);
         if !matches!(
@@ -10441,9 +10458,18 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
-        api.store
+        let started = std::time::Instant::now();
+        let worker_hash = context
+            .runtime_source
+            .as_ref()
+            .and_then(|source| source.worker_id.as_deref())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "domain_queued", ?worker_hash);
+        let queued_worker_hash = worker_hash.clone();
+        let result = api.store
             .db_executor()
             .run(move || {
+                tracing::debug!(target: "yoi::bound_authorization", stage = "domain_started", elapsed_ms = started.elapsed().as_millis(), worker_hash = ?queued_worker_hash);
                 use server_api::authorization::{
                     BoundAuthorizationTarget, OperationAuthorizationRequest,
                     OperationAuthorizationResponse, PermissionResource,
@@ -10541,8 +10567,9 @@ impl server_api::ServerApi for ServerApiContractService {
                 };
                 Ok(OperationAuthorizationResponse { scope })
             })
-            .await
-            .map_err(ApiError::into_repository_api_error)
+            .await;
+        tracing::debug!(target: "yoi::bound_authorization", stage = "domain_finished", elapsed_ms = started.elapsed().as_millis(), ?worker_hash, success = result.is_ok());
+        result.map_err(ApiError::into_repository_api_error)
     }
 
     async fn subjektiv_subject_policy_get(

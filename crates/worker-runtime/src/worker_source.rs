@@ -491,6 +491,8 @@ impl RuntimeOwnedWorkspaceClient {
             );
         }
         let request_label = format!("{method} {}", request.path);
+        let started = std::time::Instant::now();
+        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
         let response = self
             .request_client
             .execute_blocking(RuntimeWorkspaceRequest {
@@ -516,10 +518,12 @@ impl RuntimeOwnedWorkspaceClient {
                 tracing::warn!(
                     stage = "text_request",
                     kind,
+                    elapsed_ms = started.elapsed().as_millis(),
                     "Runtime Workspace request failed"
                 );
                 WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
             })?;
+        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
         let content_type = response_content_type(&response.headers);
         let body = String::from_utf8(response.body)
             .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
