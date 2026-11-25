@@ -504,6 +504,20 @@ impl RuntimeOwnedWorkspaceClient {
                 max_response_bytes: 8 * 1024 * 1024,
             })
             .map_err(|error| {
+                // Keep transport classification before the legacy text conversion.
+                // No URL, proof, response body, or source error enters this event.
+                let kind = match &error {
+                    RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
+                    RuntimeWorkspaceRequestError::Sign(_) => "signing",
+                    RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
+                    RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
+                    RuntimeWorkspaceRequestError::Transport { .. } => "transport",
+                };
+                tracing::warn!(
+                    stage = "text_request",
+                    kind,
+                    "Runtime Workspace request failed"
+                );
                 WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
             })?;
         let content_type = response_content_type(&response.headers);

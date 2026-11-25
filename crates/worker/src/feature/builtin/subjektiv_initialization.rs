@@ -333,24 +333,38 @@ fn verify_backend_connection(
     use crate::subjektiv::SubjektivHostError;
     use crate::{WorkspaceClientError, WorkspaceRequest};
     use protocol::session_failure::SessionRegistrationCause;
-    let transport_error = |error: WorkspaceClientError| {
-        if expected.kind == WorkerConnectionKind::SubjectBody {
-            let cause = match &error {
-                WorkspaceClientError::Unavailable(_) => SessionRegistrationCause::transport(),
-                WorkspaceClientError::InvalidPath(_) => {
-                    SessionRegistrationCause::invalid_response()
-                }
-                _ => SessionRegistrationCause::outcome_unknown(),
+    let transport_error =
+        |stage: &'static str, status: Option<u16>, error: WorkspaceClientError| {
+            // Do not log the client error, request, or response: they may carry proofs.
+            let kind = match &error {
+                WorkspaceClientError::Unavailable(_) => "unavailable",
+                WorkspaceClientError::InvalidPath(_) => "invalid_path",
+                WorkspaceClientError::AuthorizationRejected { .. } => "authorization_rejected",
+                WorkspaceClientError::Request(_) => "request",
             };
-            WorkerError::SessionRegistration {
-                source: SubjektivHostError::session_registration(cause, error),
+            tracing::warn!(
+                stage,
+                kind,
+                status,
+                "Subjektiv connection verification failed"
+            );
+            if expected.kind == WorkerConnectionKind::SubjectBody {
+                let cause = match &error {
+                    WorkspaceClientError::Unavailable(_) => SessionRegistrationCause::transport(),
+                    WorkspaceClientError::InvalidPath(_) => {
+                        SessionRegistrationCause::invalid_response()
+                    }
+                    _ => SessionRegistrationCause::outcome_unknown(),
+                };
+                WorkerError::SessionRegistration {
+                    source: SubjektivHostError::session_registration(cause, error),
+                }
+            } else {
+                WorkerError::FeatureLifecycle(
+                    "consolidation Host verification refused or unavailable".into(),
+                )
             }
-        } else {
-            WorkerError::FeatureLifecycle(
-                "consolidation Host verification refused or unavailable".into(),
-            )
-        }
-    };
+        };
     let request = WorkspaceRequest::get(format!(
         "/api/w/{}/subjektiv/worker-connection",
         crate::worker::encode_workspace_path_segment(&expected.workspace_id)
@@ -358,26 +372,57 @@ fn verify_backend_connection(
     let execute = || client.execute_with_timeout(request, std::time::Duration::from_secs(10));
     let response = if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| scope.spawn(execute).join()).map_err(|_| {
-            transport_error(WorkspaceClientError::Request(
-                "Subjektiv initialization verification thread panicked".into(),
-            ))
+            transport_error(
+                "request_thread",
+                None,
+                WorkspaceClientError::Request(
+                    "Subjektiv initialization verification thread panicked".into(),
+                ),
+            )
         })?
     } else {
         execute()
     }
-    .map_err(transport_error)?;
-    if !response.is_success() || response.body.len() > 16 * 1024 {
-        return Err(transport_error(WorkspaceClientError::Request(
-            "Subjektiv initialization verification refused or invalid".into(),
-        )));
+    .map_err(|error| transport_error("request", None, error))?;
+    if !response.is_success() {
+        return Err(transport_error(
+            "status",
+            Some(response.status),
+            WorkspaceClientError::Request(
+                "Subjektiv initialization verification refused or invalid".into(),
+            ),
+        ));
+    }
+    if response.body.len() > 16 * 1024 {
+        return Err(transport_error(
+            "response_budget",
+            Some(response.status),
+            WorkspaceClientError::Request(
+                "Subjektiv initialization verification refused or invalid".into(),
+            ),
+        ));
     }
     let actual: ResolvedWorkerConnection = serde_json::from_str(&response.body).map_err(|_| {
-        transport_error(WorkspaceClientError::Request(
-            "invalid Subjektiv initialization verification response".into(),
-        ))
+        transport_error(
+            "decode",
+            Some(response.status),
+            WorkspaceClientError::Request(
+                "invalid Subjektiv initialization verification response".into(),
+            ),
+        )
     })?;
-    actual.validate().map_err(|_| binding_mismatch(expected))?;
+    actual.validate().map_err(|_| {
+        tracing::warn!(
+            stage = "validation",
+            "Subjektiv connection verification failed"
+        );
+        binding_mismatch(expected)
+    })?;
     if actual != *expected {
+        tracing::warn!(
+            stage = "current_binding",
+            "Subjektiv connection verification failed"
+        );
         return Err(binding_mismatch(expected));
     }
     Ok(())
