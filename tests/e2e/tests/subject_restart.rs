@@ -443,6 +443,9 @@ fn with_preserved_fixture(
     let model = ModelServer::start()?;
     let mut e = WorkerE2eEnvironment::new()?;
     e.set_server_debug_targets(&["yoi::bound_authorization", "yoi::workspace_request_timing"])?;
+    e.stream_server_diagnostic_files_until(
+        std::time::Instant::now() + std::time::Duration::from_secs(230),
+    )?;
     let mut owned_pids = Vec::new();
     let scenario = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scenario(&mut e, &model, &mut owned_pids)
