@@ -263,6 +263,7 @@ pub struct WorkerE2eEnvironment {
     command_host_environment: Option<(std::ffi::OsString, std::ffi::OsString)>,
     server_debug_targets: Vec<String>,
     server_diagnostic_file_deadline: Option<Instant>,
+    runtime_diagnostics: Option<(Vec<String>, Instant)>,
     runtime_shutdown: WorkerProcessShutdownOutcome,
     server_shutdown: WorkerProcessShutdownOutcome,
     shutdown_error: Option<String>,
@@ -336,6 +337,7 @@ impl WorkerE2eEnvironment {
             command_host_environment: None,
             server_debug_targets: Vec::new(),
             server_diagnostic_file_deadline: None,
+            runtime_diagnostics: None,
             runtime_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             server_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             shutdown_error: None,
@@ -416,11 +418,11 @@ impl WorkerE2eEnvironment {
         self.start_server_process()
     }
 
-    /// 同じ隔離DB・設定でBackendを再起動する。Runtime付きfixtureには使わない。
+    /// Restart only the Server on the same endpoint; any owned Remote Runtime stays alive.
     pub fn restart_backend(&mut self) -> Result<()> {
-        if self.runtime.is_some() || self.server.is_none() {
+        if self.server.is_none() {
             return Err(HarnessError::Protocol(
-                "Backend-only restart requires a running Server and no Runtime".to_string(),
+                "Backend restart requires a running Server".to_string(),
             ));
         }
         // Saved Worker reconstruction binds its original Workspace API URL.
@@ -489,6 +491,56 @@ impl WorkerE2eEnvironment {
         }
         self.server_diagnostic_file_deadline = Some(deadline);
         Ok(())
+    }
+
+    /// Opt the owned Remote Runtime process into bounded-memory diagnostic streaming.
+    /// CLI/setup children keep ordinary capture and never inherit these directives.
+    pub fn stream_runtime_diagnostics_until(
+        &mut self,
+        targets: &[&str],
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.runtime.is_some()
+            || targets.is_empty()
+            || targets.len() > 8
+            || deadline <= Instant::now()
+            || targets.iter().any(|target| {
+                target.is_empty()
+                    || target.len() > 128
+                    || !target
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_:-.".contains(&byte))
+            })
+        {
+            return Err(HarnessError::Protocol(
+                "invalid or late Runtime diagnostics".into(),
+            ));
+        }
+        self.runtime_diagnostics =
+            Some((targets.iter().map(|s| (*s).to_owned()).collect(), deadline));
+        Ok(())
+    }
+
+    fn runtime_capture_limits(&self) -> CaptureLimits {
+        CaptureLimits {
+            memory: MAX_PROCESS_LOG_BYTES,
+            file: self.runtime_diagnostics.as_ref().map_or(
+                FileCapture::Bounded(MAX_PROCESS_LOG_BYTES),
+                |(_, deadline)| FileCapture::DiagnosticUntil(*deadline),
+            ),
+        }
+    }
+
+    fn runtime_server_command(&self, binary: &Path) -> Command {
+        let mut command = self.runtime_command(binary);
+        if let Some((targets, _)) = &self.runtime_diagnostics {
+            let filter = std::iter::once("warn".to_string())
+                .chain(targets.iter().map(|t| format!("{t}=debug")))
+                .collect::<Vec<_>>()
+                .join(",");
+            command.env("RUST_LOG", filter);
+        }
+        command
     }
 
     fn server_capture_limits(&self) -> CaptureLimits {
@@ -792,7 +844,7 @@ impl WorkerE2eEnvironment {
             .ok_or_else(|| HarnessError::Protocol("Runtime identity is not initialized".into()))?;
         let server_url = self.required_server_url()?.to_string();
         let workspace_id = self.required_workspace_id()?.to_string();
-        let mut command = self.runtime_command(&runtime_binary);
+        let mut command = self.runtime_server_command(&runtime_binary);
         command.args([
             "--bind",
             "127.0.0.1:0",
@@ -807,11 +859,12 @@ impl WorkerE2eEnvironment {
         if let Some(config) = self.restore_checkpoint_config.take() {
             command.arg("--test-restore-checkpoint").arg(config);
         }
-        let runtime = ManagedProcess::spawn(
+        let runtime = ManagedProcess::spawn_captured(
             "runtime",
             command,
-            &self.artifacts_dir.join("runtime.stdout.log"),
-            &self.artifacts_dir.join("runtime.stderr.log"),
+            Some(self.artifacts_dir.join("runtime.stdout.log")),
+            Some(self.artifacts_dir.join("runtime.stderr.log")),
+            self.runtime_capture_limits(),
         )?;
         let runtime_addr = runtime.wait_for_address("listening on ", STARTUP_WAIT)?;
         let runtime_url = format!("http://{runtime_addr}");
@@ -1597,6 +1650,11 @@ impl WorkerE2eEnvironment {
                 "server_pid": self.server_pid(),
                 "runtime_pid": self.runtime_pid(),
                 "env_clear": true,
+                "runtime_log_budget": {
+                    "memory_bytes_per_stream": MAX_PROCESS_LOG_BYTES,
+                    "file_mode": if self.runtime_diagnostics.is_some() { "stream_until_trial_deadline" } else { "bounded_prefix" },
+                    "file_payload_limit": self.runtime_diagnostics.is_none().then_some(MAX_PROCESS_LOG_BYTES),
+                },
                 "server_log_budget": {
                     "memory_bytes_per_stream": MAX_PROCESS_LOG_BYTES,
                     "file_mode": if self.server_diagnostic_file_deadline.is_some() { "stream_until_trial_deadline" } else { "bounded_prefix" },
@@ -2253,6 +2311,62 @@ mod startup_address_tests {
     use super::*;
 
     #[test]
+    fn remote_diagnostics_are_explicit_finite_and_process_only() -> Result<()> {
+        let artifacts = tempfile::tempdir()?;
+        let mut e = synthetic_environment(artifacts.path())?;
+        assert!(e.restart_backend().is_err());
+        assert!(matches!(
+            e.runtime_capture_limits().file,
+            FileCapture::Bounded(MAX_PROCESS_LOG_BYTES)
+        ));
+        assert!(
+            e.stream_runtime_diagnostics_until(&[], Instant::now() + EXIT_WAIT)
+                .is_err()
+        );
+        assert!(
+            e.stream_runtime_diagnostics_until(&["target=trace"], Instant::now() + EXIT_WAIT)
+                .is_err()
+        );
+        assert!(
+            e.stream_runtime_diagnostics_until(&["safe"], Instant::now())
+                .is_err()
+        );
+        e.stream_runtime_diagnostics_until(
+            &["yoi::workspace_request_timing"],
+            Instant::now() + EXIT_WAIT,
+        )?;
+        assert!(matches!(
+            e.runtime_capture_limits().file,
+            FileCapture::DiagnosticUntil(_)
+        ));
+        assert_eq!(e.runtime_capture_limits().memory, MAX_PROCESS_LOG_BYTES);
+        for command in [
+            e.runtime_command(Path::new("/bin/sh")),
+            e.server_command(Path::new("/bin/sh")),
+        ] {
+            assert!(!command.get_envs().any(|(k, _)| k == "RUST_LOG"));
+        }
+        let output = e
+            .runtime_server_command(Path::new("/bin/sh"))
+            .args(["-c", "printf '%s' \"$RUST_LOG\""])
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "warn,yoi::workspace_request_timing=debug"
+        );
+        e.write_metadata("remote-diagnostics")?;
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(artifacts.path().join("worker-environment.json"))?)?;
+        assert_eq!(
+            metadata["runtime_log_budget"]["file_mode"],
+            "stream_until_trial_deadline"
+        );
+        assert!(metadata["runtime_log_budget"]["file_payload_limit"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn diagnostic_files_require_explicit_targets_and_finite_trial_deadline() -> Result<()> {
         let artifacts = tempfile::tempdir()?;
         let mut e = synthetic_environment(artifacts.path())?;
@@ -2552,6 +2666,7 @@ mod startup_address_tests {
             command_host_environment: None,
             server_debug_targets: Vec::new(),
             server_diagnostic_file_deadline: None,
+            runtime_diagnostics: None,
             runtime_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             server_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             shutdown_error: None,

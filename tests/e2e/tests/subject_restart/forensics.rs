@@ -30,6 +30,23 @@ pub fn capture(e: &WorkerE2eEnvironment, label: &str, databases_stopped: bool) -
         &mut bytes,
         0,
     )?;
+    if e.runtime_data_dir.is_dir() {
+        let remote = out.join("remote-runtime");
+        fs::create_dir_all(&remote)?;
+        let first = files.len();
+        copy_selected(
+            &e.runtime_data_dir,
+            &e.runtime_data_dir,
+            &remote,
+            databases_stopped,
+            &mut files,
+            &mut bytes,
+            0,
+        )?;
+        for file in &mut files[first..] {
+            file["name"] = json!(format!("remote-runtime/{}", file["name"].as_str().unwrap()));
+        }
+    }
     assert!(
         files.iter().any(|f| f["name"]
             .as_str()

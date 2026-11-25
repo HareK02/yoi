@@ -1,4 +1,4 @@
-//! Explicit `e2e` target: genuine Subject/Embedded Runtime across a real Server
+//! Explicit `e2e` target: genuine Subject with Embedded or Remote children across a real Server
 //! process restart, using the shared isolated process harness and normal binaries.
 //! Only external model I/O is replaced by a bounded loopback Anthropic endpoint.
 //! Positive ownership transitions use public Subject/Journal APIs and real tools.
@@ -184,12 +184,10 @@ fn output(values: &[Observed], id: &str) -> Value {
 struct Session(WebSocket<TcpStream>);
 impl Session {
     fn connect(e: &WorkerE2eEnvironment, w: &RuntimeWorkerRef) -> Result<Self> {
-        assert_eq!(w.runtime_id, EMBEDDED);
-        // The harness's Runtime selector normally refers to a Remote Runtime.
-        // This test needs the Embedded path, retaining the same fresh user bearer.
+        // Retain the fresh user bearer for either actual Runtime target.
         let authorized = e.worker_protocol_request(&w.worker_id)?;
         let mut url = authorized.url().clone();
-        url.set_path(&url.path().replace(&e.runtime_id, EMBEDDED));
+        url.set_path(&url.path().replace(&e.runtime_id, &w.runtime_id));
         url.set_scheme("ws").map_err(|_| "protocol URL")?;
         let mut request = url.as_str().into_client_request()?;
         request.headers_mut().extend(authorized.headers().clone());
@@ -425,14 +423,21 @@ fn live_subject_successor_keeps_direct_child_authority_after_server_process_rest
 
 fn subject_restart(preparation: RestartPreparation) -> Result {
     with_preserved_fixture(|e, model, owned_pids| {
-        restart_scenario(e, model, preparation, owned_pids)
+        restart_scenario(e, model, preparation, false, owned_pids)
+    })
+}
+
+#[test]
+fn remote_child_keeps_subject_authority_after_server_process_restart() -> Result {
+    with_preserved_fixture(|e, model, owned_pids| {
+        restart_scenario(e, model, RestartPreparation::Live, true, owned_pids)
     })
 }
 
 #[test]
 fn server_logging_targets_reach_real_child_before_restart() -> Result {
     with_preserved_fixture(|e, model, _| {
-        prepare_subject_fixture(e, model)?;
+        prepare_subject_fixture(e, model, false)?;
         Ok(())
     })
 }
@@ -482,6 +487,7 @@ fn with_preserved_fixture(
 fn prepare_subject_fixture(
     e: &mut WorkerE2eEnvironment,
     model: &ModelServer,
+    remote_children: bool,
 ) -> Result<(String, String, Value, String)> {
     eprintln!(
         "SUBJECT_RESTART_ROOT={} ARTIFACTS={}",
@@ -508,6 +514,14 @@ fn prepare_subject_fixture(
         "/config/adoption/commit",
         json!({"operation_id":"restart-adopt","expected_head":adoption.history_head,"expected_catalog_digest":adoption.catalog_digest,"source":{"base_digest":adoption.state.snapshot.digest,"entrypoints":adoption.state.contract.entrypoints,"changes":[]}}),
     )?;
+    if remote_children {
+        e.stream_runtime_diagnostics_until(
+            &["yoi::workspace_request_timing"],
+            Instant::now() + Duration::from_secs(200),
+        )?;
+        e.start_runtime_with_seed(|_| Ok(()))?;
+        e.assert_connected_and_empty()?;
+    }
     let (subject_id, pstate, conversation) = subject(&e, "restart-parent")?;
     forensics::wait_for_debug_stage(e, "yoi::workspace_request_timing", "text_request_finished")?;
     fs::write(
@@ -523,12 +537,20 @@ fn restart_scenario(
     e: &mut WorkerE2eEnvironment,
     model: &ModelServer,
     preparation: RestartPreparation,
+    remote_children: bool,
     owned_pids: &mut Vec<u32>,
 ) -> Result {
-    let (workspace, subject_id, pstate, conversation) = prepare_subject_fixture(e, model)?;
+    let (workspace, subject_id, pstate, conversation) =
+        prepare_subject_fixture(e, model, remote_children)?;
     let parent = worker(&pstate);
+    let child_runtime = if remote_children {
+        e.runtime_id.as_str()
+    } else {
+        EMBEDDED
+    };
+    let remote_pid = e.runtime_pid();
     let assignment=server_api::authorization::CurrentSubjectPolicy::from_legacy(serde_json::from_value(json!({"change_id":"restart-fixture","execution":[{"operation":"worker.messaging","resource":{"kind":"workspace","workspace_id":workspace}}],"delegation":[]}))?)?.execution;
-    let spawned=turn(&e,&model,&conversation,&parent,"RESTART_SPAWN",["restart-child","restart-revoked"].into_iter().map(|id|call(id,"WorkerSpawn",json!({"runtime_id":EMBEDDED,"operation_id":id,"profile":"builtin:companion","initial_submit":[],"workdir_attachments":[],"authorization":{"kind":"assignment","assignment":assignment}}),false)).collect())?;
+    let spawned=turn(&e,&model,&conversation,&parent,"RESTART_SPAWN",["restart-child","restart-revoked"].into_iter().map(|id|call(id,"WorkerSpawn",json!({"runtime_id":child_runtime,"operation_id":id,"profile":"builtin:companion","initial_submit":[],"workdir_attachments":[],"authorization":{"kind":"assignment","assignment":assignment}}),false)).collect())?;
     let children: Vec<_> = ["restart-child", "restart-revoked"]
         .into_iter()
         .map(|id| {
@@ -539,6 +561,7 @@ fn restart_scenario(
             )
         })
         .collect();
+    assert!(children.iter().all(|c| c.runtime_id == child_runtime));
     let child = &children[0];
     let revoked = &children[1];
     let store = SqliteWorkspaceStore::open(e.server_data_dir.join("server.db"))?;
@@ -666,6 +689,15 @@ fn restart_scenario(
     }
     restarted?;
     let after_pid = e.server_pid().unwrap();
+    assert_eq!(
+        e.runtime_pid(),
+        remote_pid,
+        "Server restart must not restart the Remote Runtime"
+    );
+    if remote_children {
+        assert!(remote_pid.is_some());
+        e.assert_connected()?;
+    }
     assert_ne!(before_pid, after_pid);
     assert_eq!(
         body(&e, &subject_id)?["current"],
@@ -842,7 +874,7 @@ fn restart_scenario(
     fs::write(
         e.artifacts_dir.join("subject-restart-evidence.json"),
         serde_json::to_vec_pretty(
-            &json!({"before_pid":before_pid,"after_pid":after_pid,"subject":subject_id,"parent":parent,"successor":successor,"children":children,"execution_grants":execution,"same_current":restored["current"],"reply_model_consumed":true,"fixed_notify_forwarded":false,"old_restore_error":old_restore.err().map(|e|e.to_string())}),
+            &json!({"before_pid":before_pid,"after_pid":after_pid,"remote_runtime_pid":remote_pid,"remote_children":remote_children,"subject":subject_id,"parent":parent,"successor":successor,"children":children,"execution_grants":execution,"same_current":restored["current"],"reply_model_consumed":true,"fixed_notify_forwarded":false,"old_restore_error":old_restore.err().map(|e|e.to_string())}),
         )?,
     )?;
     drop(store);
