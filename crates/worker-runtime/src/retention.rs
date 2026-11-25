@@ -2425,12 +2425,28 @@ pub(crate) fn external_session_bindings(
     owner: &Path,
     workspace: &str,
 ) -> Result<Vec<ExternalSessionBinding>, RuntimeError> {
+    external_session_bindings_for(owner, workspace, ExternalInventoryPurpose::Retention)
+}
+
+#[derive(Clone, Copy)]
+enum ExternalInventoryPurpose {
+    Retention,
+    MigrationDiscovery,
+}
+
+fn external_session_bindings_for(
+    owner: &Path,
+    workspace: &str,
+    purpose: ExternalInventoryPurpose,
+) -> Result<Vec<ExternalSessionBinding>, RuntimeError> {
     let external = owner.join("external");
     if !external_directory(&external)? {
         return Ok(Vec::new());
     }
-    // Reject links anywhere, including assets and metadata, before opening files.
-    collect_files(&external, "inventory external Feature Sessions")?;
+    if matches!(purpose, ExternalInventoryPurpose::Retention) {
+        // Retention/erase must account for every byte, including damaged children.
+        collect_files(&external, "inventory external Feature Sessions")?;
+    }
     let mut bindings = Vec::new();
     let mut identities = BTreeSet::new();
     for namespace in external_entries(&external)? {
@@ -2472,147 +2488,25 @@ pub(crate) fn external_session_bindings(
                 .and_then(|id| id.parse::<uuid::Uuid>().ok())
                 .filter(|id| slot.file_name().to_str() == Some(id.to_string().as_str()))
                 .ok_or_else(|| external_corrupt(&aggregate, "invalid external child slot"))?;
-            if !external_directory(&aggregate)? {
-                return Err(external_corrupt(
-                    &aggregate,
-                    "external child slot disappeared",
-                ));
-            }
-            for entry in external_entries(&aggregate)? {
-                match entry.file_name().to_str() {
-                    Some("metadata.json") => external_file(&entry.path())?,
-                    Some("session") if external_directory(&entry.path())? => (),
-                    _ => {
-                        return Err(external_corrupt(
-                            &entry.path(),
-                            "unmapped external child material",
-                        ));
+            let binding = match external_child_binding(&aggregate, &name, child_id, workspace) {
+                Ok(binding) => binding,
+                Err(error) => match purpose {
+                    ExternalInventoryPurpose::Retention => return Err(error),
+                    ExternalInventoryPurpose::MigrationDiscovery => {
+                        // Owner, namespace and stable slot validation above is not
+                        // deferred. Only this child's metadata/Session material failed.
+                        // Preserve bytes/identity for Feature-owned local recovery.
+                        tracing::warn!(
+                            namespace = %name,
+                            child_id = %child_id,
+                            code = "external_child_migration_unavailable",
+                            "External child material is unavailable; deferring to Feature recovery"
+                        );
+                        continue;
                     }
-                }
-            }
-            external_file(&aggregate.join("metadata.json"))?;
-            let metadata: session_store::WorkerMetadata = read_json(
-                &aggregate.join("metadata.json"),
-                "inventory external child metadata",
-            )?;
-            session_store::validate_worker_name(&metadata.worker_name).map_err(|_| {
-                external_corrupt(&aggregate, "invalid external child metadata name")
-            })?;
-            if metadata
-                .workspace_id
-                .as_deref()
-                .is_some_and(|id| id != workspace)
-            {
-                return Err(external_corrupt(
-                    &aggregate,
-                    "external child workspace mismatch",
-                ));
-            }
-            let session_root = aggregate.join("session");
-            if !external_directory(&session_root)? {
-                return Err(external_corrupt(
-                    &session_root,
-                    "external child Session directory missing",
-                ));
-            }
-            let material = collect_files(&session_root, "inventory external child Session")?;
-            let manifest_path = session_root.join("session.json");
-            let materialized = material
-                .iter()
-                .any(|(relative, _)| relative == Path::new("session.json"));
-            let session_id = if materialized {
-                external_file(&manifest_path)?;
-                let manifest: CanonicalSessionManifest =
-                    read_json(&manifest_path, "inventory external child Session")?;
-                let id = manifest
-                    .session_id
-                    .parse::<session_store::SessionId>()
-                    .map_err(|_| {
-                        external_corrupt(&manifest_path, "invalid external Session identity")
-                    })?;
-                if metadata
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.session_id != id)
-                {
-                    return Err(external_corrupt(
-                        &manifest_path,
-                        "external metadata and Session disagree",
-                    ));
-                }
-                // Store-owned versioned validation catches corrupt complete logs.
-                // It is read-only and also admits convertible historical Sessions.
-                session_store::WorkerSessionStore::validate_migration(&session_root)
-                    .map_err(retention_error)?;
-                if !external_directory(&session_root.join("segments"))?
-                    || !material.iter().any(|(relative, _)| {
-                        relative.parent() == Some(Path::new("segments"))
-                            && relative
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .and_then(|name| name.strip_suffix(".jsonl"))
-                                .is_some_and(|id| id.parse::<session_store::SegmentId>().is_ok())
-                    })
-                {
-                    return Err(external_corrupt(
-                        &session_root,
-                        "materialized external Session has no Segments",
-                    ));
-                }
-                for (relative, path) in &material {
-                    if relative
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.ends_with(".trace.jsonl"))
-                    {
-                        use std::io::BufRead;
-                        let reader =
-                            std::io::BufReader::new(File::open(path).map_err(|source| {
-                                RuntimeError::StoreIo {
-                                    operation: "validate external Session trace",
-                                    path: path.clone(),
-                                    source,
-                                }
-                            })?);
-                        for line in reader.lines() {
-                            let line = line.map_err(|source| RuntimeError::StoreIo {
-                                operation: "validate external Session trace",
-                                path: path.clone(),
-                                source,
-                            })?;
-                            serde_json::from_str::<session_store::TraceEntry>(&line).map_err(
-                                |_| external_corrupt(path, "corrupt external Session trace"),
-                            )?;
-                        }
-                    }
-                }
-                if let Some(segment) = metadata
-                    .active
-                    .as_ref()
-                    .and_then(|active| active.segment_id)
-                {
-                    external_file(
-                        &session_root
-                            .join("segments")
-                            .join(format!("{segment}.jsonl")),
-                    )?;
-                }
-                Some(id)
-            } else {
-                if !material.is_empty()
-                    || metadata
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.segment_id.is_some())
-                {
-                    return Err(external_corrupt(
-                        &session_root,
-                        "external Session material or active Segment has no manifest",
-                    ));
-                }
-                metadata.active.as_ref().map(|active| active.session_id)
+                },
             };
-            if let Some(id) = session_id {
+            if let Some(id) = binding.session_id {
                 if !identities.insert(id) {
                     return Err(external_corrupt(
                         &aggregate,
@@ -2620,16 +2514,165 @@ pub(crate) fn external_session_bindings(
                     ));
                 }
             }
-            bindings.push(ExternalSessionBinding {
-                namespace: name.clone(),
-                child_id,
-                session_id,
-                materialized,
-                active_segment_id: metadata.active.and_then(|active| active.segment_id),
-            });
+            bindings.push(binding);
         }
     }
     Ok(bindings)
+}
+
+// Validate one known slot's material, not its enclosing owner's authority or
+// namespace topology. Migration may defer this local failure; retention,
+// archive and erase always require the complete strict inventory.
+fn external_child_binding(
+    aggregate: &Path,
+    namespace: &str,
+    child_id: uuid::Uuid,
+    workspace: &str,
+) -> Result<ExternalSessionBinding, RuntimeError> {
+    // Refuse a link before walking or reading any child-owned material.
+    if !external_directory(aggregate)? {
+        return Err(external_corrupt(
+            aggregate,
+            "external child slot disappeared",
+        ));
+    }
+    for entry in external_entries(aggregate)? {
+        match entry.file_name().to_str() {
+            Some("metadata.json") => external_file(&entry.path())?,
+            Some("session") if external_directory(&entry.path())? => (),
+            _ => {
+                return Err(external_corrupt(
+                    &entry.path(),
+                    "unmapped external child material",
+                ));
+            }
+        }
+    }
+    collect_files(aggregate, "inventory external child material")?;
+    external_file(&aggregate.join("metadata.json"))?;
+    let metadata: session_store::WorkerMetadata = read_json(
+        &aggregate.join("metadata.json"),
+        "inventory external child metadata",
+    )?;
+    session_store::validate_worker_name(&metadata.worker_name)
+        .map_err(|_| external_corrupt(aggregate, "invalid external child metadata name"))?;
+    if metadata
+        .workspace_id
+        .as_deref()
+        .is_some_and(|id| id != workspace)
+    {
+        return Err(external_corrupt(
+            &aggregate,
+            "external child workspace mismatch",
+        ));
+    }
+    let session_root = aggregate.join("session");
+    if !external_directory(&session_root)? {
+        return Err(external_corrupt(
+            &session_root,
+            "external child Session directory missing",
+        ));
+    }
+    let material = collect_files(&session_root, "inventory external child Session")?;
+    let manifest_path = session_root.join("session.json");
+    let materialized = material
+        .iter()
+        .any(|(relative, _)| relative == Path::new("session.json"));
+    let session_id = if materialized {
+        external_file(&manifest_path)?;
+        let manifest: CanonicalSessionManifest =
+            read_json(&manifest_path, "inventory external child Session")?;
+        let id = manifest
+            .session_id
+            .parse::<session_store::SessionId>()
+            .map_err(|_| external_corrupt(&manifest_path, "invalid external Session identity"))?;
+        if metadata
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session_id != id)
+        {
+            return Err(external_corrupt(
+                &manifest_path,
+                "external metadata and Session disagree",
+            ));
+        }
+        // Store-owned versioned validation catches corrupt complete logs.
+        // It is read-only and also admits convertible historical Sessions.
+        session_store::WorkerSessionStore::validate_migration(&session_root)
+            .map_err(retention_error)?;
+        if !external_directory(&session_root.join("segments"))?
+            || !material.iter().any(|(relative, _)| {
+                relative.parent() == Some(Path::new("segments"))
+                    && relative
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_suffix(".jsonl"))
+                        .is_some_and(|id| id.parse::<session_store::SegmentId>().is_ok())
+            })
+        {
+            return Err(external_corrupt(
+                &session_root,
+                "materialized external Session has no Segments",
+            ));
+        }
+        for (relative, path) in &material {
+            if relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".trace.jsonl"))
+            {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(File::open(path).map_err(|source| {
+                    RuntimeError::StoreIo {
+                        operation: "validate external Session trace",
+                        path: path.clone(),
+                        source,
+                    }
+                })?);
+                for line in reader.lines() {
+                    let line = line.map_err(|source| RuntimeError::StoreIo {
+                        operation: "validate external Session trace",
+                        path: path.clone(),
+                        source,
+                    })?;
+                    serde_json::from_str::<session_store::TraceEntry>(&line)
+                        .map_err(|_| external_corrupt(path, "corrupt external Session trace"))?;
+                }
+            }
+        }
+        if let Some(segment) = metadata
+            .active
+            .as_ref()
+            .and_then(|active| active.segment_id)
+        {
+            external_file(
+                &session_root
+                    .join("segments")
+                    .join(format!("{segment}.jsonl")),
+            )?;
+        }
+        Some(id)
+    } else {
+        if !material.is_empty()
+            || metadata
+                .active
+                .as_ref()
+                .is_some_and(|active| active.segment_id.is_some())
+        {
+            return Err(external_corrupt(
+                &session_root,
+                "external Session material or active Segment has no manifest",
+            ));
+        }
+        metadata.active.as_ref().map(|active| active.session_id)
+    };
+    Ok(ExternalSessionBinding {
+        namespace: namespace.to_owned(),
+        child_id,
+        session_id,
+        materialized,
+        active_segment_id: metadata.active.and_then(|active| active.segment_id),
+    })
 }
 
 fn commit_session_archive(
@@ -3217,11 +3260,19 @@ fn migration_session_roots(
         .workspace_id
         .ok_or_else(|| external_corrupt(aggregate, "external Session owner unavailable"))?
     };
-    for binding in external_session_bindings(&owner, &workspace)? {
+    for binding in external_session_bindings_for(
+        &owner,
+        &workspace,
+        ExternalInventoryPurpose::MigrationDiscovery,
+    )? {
         if let Some(session) = binding.session_id {
-            runtime_session_retention(root)
-                .ensure_live(session)
-                .map_err(retention_error)?;
+            match runtime_session_retention(root).ensure_live(session) {
+                Ok(()) => {}
+                // Fenced descendants are not conversion targets. Ledger failures
+                // still abort admission, as they do for the primary Session.
+                Err(session_store::StoreError::SessionErased(_)) => continue,
+                Err(error) => return Err(retention_error(error)),
+            }
         }
         let session = binding.aggregate(&owner).join("session");
         if session.join("session.json").is_file() {
@@ -4444,6 +4495,79 @@ mod tests {
             );
             assert!(aggregate.exists());
             assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn damaged_child_is_excluded_from_migration_but_not_from_strict_retention_inventory() {
+        use crate::fs_store::{FsRuntimeStore, SCHEMA_VERSION};
+        // Generic Host inventory/migration boundary, not ordinary Spawn coverage.
+        // The controller/Feature connection is covered by worker_backend regressions.
+        for (relative, missing) in [
+            ("metadata.json", false),
+            ("metadata.json", true),
+            ("session/session.json", false),
+            ("session/session.json", true),
+            ("active_log", false),
+            ("active_log", true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("runtime");
+            let (worker, _, _) = super::runtime_v5_tests::runtime_fixture(&root, SCHEMA_VERSION);
+            drop(FsRuntimeStore::open_or_create(root.clone(), "runtime-a").unwrap());
+            let aggregate = root.join("workers").join(worker.to_string());
+            let scratch = tempfile::tempdir().unwrap();
+            let (_, children) = external_source(scratch.path(), worker);
+            let external = scratch
+                .path()
+                .join("workers")
+                .join(worker.to_string())
+                .join("external");
+            fs::create_dir_all(aggregate.join("external")).unwrap();
+            copy_files(
+                &collect_files(&external, "test").unwrap(),
+                &aggregate.join("external"),
+                "test",
+            )
+            .unwrap();
+            let damaged = if relative == "active_log" {
+                children[0]
+                    .aggregate(&aggregate)
+                    .join("session/segments")
+                    .join(format!("{}.jsonl", children[0].active_segment_id.unwrap()))
+            } else {
+                children[0].aggregate(&aggregate).join(relative)
+            };
+            if missing {
+                fs::remove_file(&damaged).unwrap();
+            } else {
+                fs::write(&damaged, b"invalid child bytes\n").unwrap();
+            }
+            let original = fs::read(&damaged).ok();
+            let healthy = children[1].aggregate(&aggregate).join("session");
+            let marker = healthy.join("session.json");
+            let mut historical: serde_json::Value = read_json(&marker, "test").unwrap();
+            historical["schema_version"] = serde_json::json!(5);
+            write_json(&marker, &historical);
+            assert!(external_session_bindings(&aggregate, "workspace-a").is_err());
+            assert!(sessions_require_migration(&root).unwrap());
+            drop(FsRuntimeStore::open_or_create(root.clone(), "runtime-a").unwrap());
+            session_store::WorkerSessionStore::open_read_only(&healthy).unwrap();
+            assert_eq!(fs::read(&damaged).ok(), original);
+            assert!(!sessions_require_migration(&root).unwrap());
+            assert!(external_session_bindings(&aggregate, "workspace-a").is_err());
+            let provider = FsWorkerRetentionProvider::new(&root);
+            assert!(
+                commit_session_archive(
+                    &provider,
+                    &request(worker, SessionDisposition::Archive),
+                    &aggregate
+                )
+                .is_err()
+            );
+            assert!(aggregate.exists());
+            assert_eq!(fs::read(&damaged).ok(), original);
         }
     }
 

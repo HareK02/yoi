@@ -157,7 +157,7 @@ impl SubWorkerPersistence {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn before_creation_publication(&self, hook: impl FnOnce() + Send + 'static) {
         self.lock().unwrap().before_creation_publication = Some(Box::new(hook));
     }
@@ -285,7 +285,7 @@ struct RegistryState {
     /// An error can follow rename. Roll back the visible state but retain the
     /// exact candidate, operation and generated UUIDs until disk is reconciled.
     pending: Option<PendingPublication>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     before_creation_publication: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -309,7 +309,7 @@ impl RegistryState {
             registry,
             bytes,
             pending: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             before_creation_publication: None,
         })
     }
@@ -439,7 +439,7 @@ impl RegistryState {
                 result,
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if matches!(
             self.pending.as_ref().unwrap().mutation,
             Mutation::MarkCreationStarted(_)

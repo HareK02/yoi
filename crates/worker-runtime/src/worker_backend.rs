@@ -9161,6 +9161,7 @@ mod tests {
     #[cfg(all(feature = "fs-store", feature = "ws-server", feature = "http-server"))]
     include!("worker_backend/subjektiv_initialization_tests.rs");
     include!("worker_backend/spawn_tool_startup_tests.rs");
+    include!("worker_backend/sub_worker_runtime_recovery_tests.rs");
     include!("worker_backend/termination_persistence_tests.rs");
     include!("worker_backend/submission_termination_tests.rs");
     #[cfg(feature = "fs-store")]

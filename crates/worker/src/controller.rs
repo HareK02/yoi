@@ -74,6 +74,22 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    /// Install one owned-boundary fault before the next child creation-fence
+    /// publication. The hook may damage the real store; it never replaces the
+    /// publisher or recovery logic. Only explicit test-support builds expose it.
+    #[cfg(feature = "test-support")]
+    pub fn before_sub_worker_creation_publication(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        let persistence = self
+            .spawned_registry
+            .persistence()
+            .ok_or_else(|| "SubWorker persistence is unavailable".to_owned())?;
+        persistence.before_creation_publication(hook);
+        Ok(())
+    }
+
     /// Reserve the actual routed sessions, including already-issued tool handles.
     pub async fn reserve_workdir_publication(
         &self,
