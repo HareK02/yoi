@@ -144,6 +144,149 @@ async fn management_owner_batch_adopts_every_unbound_child_beyond_a_discovery_bo
     );
 }
 
+struct FailSecondChildAdmission {
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl CurrentManagementOwner for FailSecondChildAdmission {
+    fn authorize_owner(
+        &self,
+        conn: &Connection,
+        workspace: &str,
+        _: &WorkerManagementOwnerConnection,
+    ) -> Result<()> {
+        crate::launch_policy::require_owner(conn, workspace, "owner-account")
+    }
+    fn authorize(
+        &self,
+        conn: &Connection,
+        workspace: &str,
+        _: &WorkerManagementConnection,
+    ) -> Result<()> {
+        crate::launch_policy::require_owner(conn, workspace, "owner-account")?;
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            return Err(Error::WorkspacePermissionDenied(
+                "injected second-child admission failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn management_owner_connection_failure_rolls_back_receipts_then_reopens_and_replays() {
+    let f = Fixture::new().await;
+    let (sibling, sibling_grant, sibling_execution) = add_child(&f, "repair-sibling");
+    let receipts = |store: &SqliteWorkspaceStore| {
+        store.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT grant_id,continuation_key,continuation_side,continuation_connection_json FROM worker_control_grants WHERE workspace_id='workspace' ORDER BY grant_id")?;
+            stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>().map_err(crate::Error::from)
+        }).unwrap()
+    };
+    let unbound = receipts(&f.store);
+    assert_eq!(unbound.len(), 4);
+    assert!(
+        unbound
+            .iter()
+            .all(|(_, key, side, receipt)| key.is_none() && side.is_none() && receipt.is_none())
+    );
+    let service = BackendWorkerManagementService::new(
+        f.store.clone(),
+        "workspace".into(),
+        FailSecondChildAdmission {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        },
+    );
+    let error = service.connect_owner(&owner(&f)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            worker::WorkspaceClientError::AuthorizationRejected { status: 403 }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        service
+            .authority
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "first child bound before second admission fails"
+    );
+    assert_eq!(
+        receipts(&f.store),
+        unbound,
+        "real transaction rolls back first child and reply, not just failed row"
+    );
+    let reopened = Arc::new(SqliteWorkspaceStore::open_for_test(&f.path).unwrap());
+    assert_eq!(receipts(&reopened), unbound);
+    assert_eq!(
+        reopened
+            .management_owner_connection("workspace", &f.request.owner_key)
+            .unwrap(),
+        Some(owner(&f))
+    );
+    let repair = BackendWorkerManagementService::new(
+        reopened.clone(),
+        "workspace".into(),
+        OwnerAdmission {
+            account: "owner-account".into(),
+        },
+    );
+    repair.connect_owner(&owner(&f)).unwrap();
+    let committed = receipts(&reopened);
+    assert_eq!(committed.len(), 4);
+    assert!(
+        committed
+            .iter()
+            .all(
+                |(_, key, side, receipt)| key.as_deref() == Some(f.request.owner_key.as_str())
+                    && side.is_some()
+                    && receipt.is_some()
+            )
+    );
+    repair.connect_owner(&owner(&f)).unwrap();
+    repair.connect_spawned(&f.request).unwrap();
+    assert_eq!(
+        receipts(&reopened),
+        committed,
+        "both exact connection replays preserve original receipts"
+    );
+    for (child, grant, execution) in [
+        (&f.child, &f.original, &f.execution),
+        (&sibling, &sibling_grant, &sibling_execution),
+    ] {
+        assert_eq!(
+            reopened
+                .get_worker_control_grant("workspace", &grant.grant_id)
+                .unwrap(),
+            Some(grant.clone())
+        );
+        assert_eq!(
+            reopened
+                .get_active_worker_control_grant("workspace", &f.parent, child)
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            grant.grant_id
+        );
+        assert!(
+            reopened
+                .get_active_worker_control_grant("workspace", child, &f.parent)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            reopened
+                .core_worker_execution_grant("workspace", &child.runtime_id, &child.worker_id)
+                .unwrap(),
+            Some(execution.clone())
+        );
+    }
+    eprintln!(
+        "MANAGEMENT_REPAIR_FACTS component second-child admission403 after first bind; canonical four receipts fully rolled back; owner/grants/execution unchanged; reopened real owner/connect_spawned exact replay commits four stable receipts with same issuance; Subject Host/initialization and Runtime not claimed"
+    );
+}
+
 struct GatedAdmission {
     gate: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
 }

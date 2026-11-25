@@ -9,6 +9,9 @@ use worker_runtime::identity::RuntimeWorkerRef;
 #[path = "subject_remove_continuity_tests.rs"]
 mod removal;
 
+#[path = "subject_spawn_repair_tests.rs"]
+mod spawn_repair;
+
 fn control_path() -> String {
     format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers")
 }
