@@ -3918,6 +3918,18 @@ fn is_workspace_config_editor_path(path: &str) -> bool {
         || resource.starts_with("settings/profiles/")
 }
 
+fn bound_request_token_hint(request: &Request) -> Option<String> {
+    if !tracing::enabled!(target: "yoi::bound_authorization", tracing::Level::DEBUG) {
+        return None;
+    }
+    request
+        .headers()
+        .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|proof| worker_runtime::auth::decode_runtime_request_source_claims(proof).ok())
+        .map(|claims| crate::worker_source::diagnostic_id_hash(&claims.jti))
+}
+
 async fn authorize_scoped_workspace_request(
     api: &WorkspaceServerApi,
     workspace_id: &str,
@@ -3932,7 +3944,7 @@ async fn authorize_scoped_workspace_request(
             .get("x-yoi-worker-id")
             .and_then(|value| value.to_str().ok())
             .map(crate::worker_source::diagnostic_id_hash);
-        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_received", ?worker_hint_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_received", ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
     }
     let proof = request
         .headers()
@@ -4008,10 +4020,11 @@ async fn authorize_scoped_workspace_request(
         } else {
             None
         };
+        let token_id_hash = source.token_id_hash.clone();
         request.extensions_mut().insert(source);
         let result = require_active_scoped_workspace(api, workspace_id, &request_path).await;
         if bound_check {
-            tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_authorized", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, success = result.is_ok());
+            tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_authorized", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, ?token_id_hash, success = result.is_ok());
         }
         return result;
     }
@@ -4291,7 +4304,7 @@ async fn enforce_server_cookie_mutation_origin(
             .get("x-yoi-worker-id")
             .and_then(|value| value.to_str().ok())
             .map(crate::worker_source::diagnostic_id_hash);
-        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_received", ?worker_hint_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_received", ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
     }
     if matches!(
         *request.method(),
@@ -4309,7 +4322,7 @@ async fn enforce_server_cookie_mutation_origin(
             .get("x-yoi-worker-id")
             .and_then(|value| value.to_str().ok())
             .map(crate::worker_source::diagnostic_id_hash);
-        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_checked", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_checked", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
     }
     if actor
         .as_ref()
@@ -4417,8 +4430,12 @@ async fn dispatch_admitted_workspace_request(
     {
         return response;
     }
+    let token_id_hash = request
+        .extensions()
+        .get::<crate::worker_source::VerifiedRuntimeRequestSource>()
+        .and_then(|source| source.token_id_hash.clone());
     if bound_check {
-        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_queued", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_queued", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash);
     }
     let router = if let Some(workspace_id) = workspace_id {
         match api.router_for_workspace(workspace_id).await {
@@ -4469,14 +4486,21 @@ async fn dispatch_admitted_workspace_request(
         return repository_api_rejection(&path, StatusCode::NOT_FOUND, "workspace was not found");
     };
     if bound_check {
-        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_selected", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_selected", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash);
     }
-    let response = match router.oneshot(request).await {
+    // The executor retains the current span across its owned DB thread. Keep
+    // diagnostic correlation out of the public authority context and raw headers.
+    let span = if bound_check && token_id_hash.is_some() {
+        tracing::debug_span!(target: "yoi::bound_authorization", "verified_bound_request", ?token_id_hash)
+    } else {
+        tracing::Span::none()
+    };
+    let response = match tracing::Instrument::instrument(router.oneshot(request), span).await {
         Ok(response) => response,
         Err(error) => match error {},
     };
     if bound_check {
-        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_response", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, status = response.status().as_u16());
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_response", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash, status = response.status().as_u16());
     }
     response
 }

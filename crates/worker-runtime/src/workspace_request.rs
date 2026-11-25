@@ -339,7 +339,9 @@ impl RuntimeWorkspaceRequestClient {
         request: RuntimeWorkspaceRequest,
     ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
         let client = self.clone();
+        let diagnostics = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
+            let _diagnostics = tracing::dispatcher::set_default(&diagnostics);
             client.execute_blocking_inner(request, true, reqwest::blocking::Client::builder())
         })
         .join()
@@ -372,88 +374,117 @@ impl RuntimeWorkspaceRequestClient {
         client_builder: reqwest::blocking::ClientBuilder,
     ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
         let prepared = self.prepare(&request)?;
-        if !follow_redirects {
-            let mut target = prepared.url.path().to_string();
-            if let Some(query) = prepared.url.query() {
-                target.push('?');
-                target.push_str(query);
+        let trace = WorkspaceRequestTrace::new(&request, &prepared);
+        trace.emit("client_prepared", None, None);
+        let result = (|| {
+            if !follow_redirects {
+                let mut target = prepared.url.path().to_string();
+                if let Some(query) = prepared.url.query() {
+                    target.push('?');
+                    target.push_str(query);
+                }
+                if prepared.url.fragment().is_some() || target != request.path_and_query {
+                    return Err(RuntimeWorkspaceRequestError::InvalidRequest(
+                        "binary request target must be exact".to_string(),
+                    ));
+                }
             }
-            if prepared.url.fragment().is_some() || target != request.path_and_query {
-                return Err(RuntimeWorkspaceRequestError::InvalidRequest(
-                    "binary request target must be exact".to_string(),
-                ));
+            // Only text requests opt into a Host-local route. Binary requests retain
+            // their existing exact-target, redirect and response-budget boundary.
+            if follow_redirects && self.embedded_dispatcher.is_some() {
+                trace.emit("client_local_dispatch", None, None);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| RuntimeWorkspaceRequestError::Transport {
+                        message: "Workspace local transport unavailable".into(),
+                        timeout: false,
+                    })?;
+                if let Some(response) =
+                    runtime.block_on(self.dispatch_embedded(&request, &prepared))?
+                {
+                    return Ok(response);
+                }
             }
-        }
-        // Only text requests opt into a Host-local route. Binary requests retain
-        // their existing exact-target, redirect and response-budget boundary.
-        if follow_redirects && self.embedded_dispatcher.is_some() {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
+            // The blocking client defaults to 30 seconds. Apply None explicitly so
+            // provider-owned command waits are not cut short by an HTTP deadline.
+            trace.emit("client_http_build", None, None);
+            let mut client_builder = client_builder.timeout(request.timeout);
+            if !follow_redirects {
+                client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+            }
+            let client = client_builder
                 .build()
-                .map_err(|_| RuntimeWorkspaceRequestError::Transport {
-                    message: "Workspace local transport unavailable".into(),
+                .map_err(RuntimeWorkspaceRequestError::transport)?;
+            let mut builder = client
+                .request(request.method, prepared.url)
+                .headers(request.headers)
+                .header(RUNTIME_ID_HEADER, &self.runtime_id);
+            if let Some(worker_id) = request.worker_id.as_deref() {
+                builder = builder.header(WORKER_ID_HEADER, worker_id);
+            }
+            if let Some(proof) = prepared.proof {
+                builder = builder.header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof);
+            }
+            if !request.body.is_empty() {
+                builder = builder.body(request.body);
+            }
+            trace.emit("client_http_send", None, None);
+            let response = builder
+                .send()
+                .map_err(RuntimeWorkspaceRequestError::transport)?;
+            trace.emit(
+                "client_http_headers",
+                Some(response.status().as_u16()),
+                None,
+            );
+            let status = response.status();
+            let headers = response.headers().clone();
+            if response
+                .content_length()
+                .is_some_and(|size| size > request.max_response_bytes as u64)
+            {
+                return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    max_response_bytes: request.max_response_bytes,
+                });
+            }
+            let limit = u64::try_from(request.max_response_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            let mut body = Vec::new();
+            response
+                .take(limit)
+                .read_to_end(&mut body)
+                .map_err(|error| RuntimeWorkspaceRequestError::Transport {
+                    message: error.to_string(),
                     timeout: false,
                 })?;
-            if let Some(response) = runtime.block_on(self.dispatch_embedded(&request, &prepared))? {
-                return Ok(response);
+            if body.len() > request.max_response_bytes {
+                return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    max_response_bytes: request.max_response_bytes,
+                });
             }
+            Ok(RuntimeWorkspaceResponse {
+                status,
+                headers,
+                body,
+            })
+        })();
+        match &result {
+            Ok(response) => trace.emit("client_finished", Some(response.status.as_u16()), None),
+            Err(error) => trace.emit(
+                "client_failed",
+                None,
+                Some(match error {
+                    RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
+                    RuntimeWorkspaceRequestError::Sign(_) => "signing",
+                    RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
+                    RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
+                    RuntimeWorkspaceRequestError::Transport { .. } => "transport",
+                }),
+            ),
         }
-        // The blocking client defaults to 30 seconds. Apply None explicitly so
-        // provider-owned command waits are not cut short by an HTTP deadline.
-        let mut client_builder = client_builder.timeout(request.timeout);
-        if !follow_redirects {
-            client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
-        }
-        let client = client_builder
-            .build()
-            .map_err(RuntimeWorkspaceRequestError::transport)?;
-        let mut builder = client
-            .request(request.method, prepared.url)
-            .headers(request.headers)
-            .header(RUNTIME_ID_HEADER, &self.runtime_id);
-        if let Some(worker_id) = request.worker_id.as_deref() {
-            builder = builder.header(WORKER_ID_HEADER, worker_id);
-        }
-        if let Some(proof) = prepared.proof {
-            builder = builder.header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof);
-        }
-        if !request.body.is_empty() {
-            builder = builder.body(request.body);
-        }
-        let response = builder
-            .send()
-            .map_err(RuntimeWorkspaceRequestError::transport)?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        if response
-            .content_length()
-            .is_some_and(|size| size > request.max_response_bytes as u64)
-        {
-            return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
-                max_response_bytes: request.max_response_bytes,
-            });
-        }
-        let limit = u64::try_from(request.max_response_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let mut body = Vec::new();
-        response
-            .take(limit)
-            .read_to_end(&mut body)
-            .map_err(|error| RuntimeWorkspaceRequestError::Transport {
-                message: error.to_string(),
-                timeout: false,
-            })?;
-        if body.len() > request.max_response_bytes {
-            return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
-                max_response_bytes: request.max_response_bytes,
-            });
-        }
-        Ok(RuntimeWorkspaceResponse {
-            status,
-            headers,
-            body,
-        })
+        result
     }
 
     async fn dispatch_embedded(
@@ -552,6 +583,51 @@ impl RuntimeWorkspaceRequestClient {
             })
             .transpose()?;
         Ok(PreparedRuntimeWorkspaceRequest { url, proof })
+    }
+}
+
+// Only fingerprints of the proof minted for this request cross the diagnostic boundary.
+// Decoding here does not authenticate at the Server; verification remains unchanged.
+struct WorkspaceRequestTrace {
+    identity: Option<(Option<String>, String)>,
+    started: std::time::Instant,
+}
+
+impl WorkspaceRequestTrace {
+    fn new(request: &RuntimeWorkspaceRequest, prepared: &PreparedRuntimeWorkspaceRequest) -> Self {
+        let identity =
+            (tracing::enabled!(target: "yoi::workspace_request_timing", tracing::Level::DEBUG)
+                && request
+                    .path_and_query
+                    .split('?')
+                    .next()
+                    .is_some_and(|path| path.ends_with("/authorization/bound-check")))
+            .then(|| {
+                prepared
+                    .proof
+                    .as_deref()
+                    .and_then(|proof| crate::auth::decode_runtime_request_source_claims(proof).ok())
+            })
+            .flatten()
+            .map(|claims| {
+                (
+                    claims
+                        .worker_id
+                        .as_deref()
+                        .map(crate::auth::runtime_request_diagnostic_id_hash),
+                    crate::auth::runtime_request_diagnostic_id_hash(&claims.jti),
+                )
+            });
+        Self {
+            identity,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn emit(&self, stage: &'static str, status: Option<u16>, kind: Option<&'static str>) {
+        if let Some((worker_hash, token_id_hash)) = &self.identity {
+            tracing::debug!(target: "yoi::workspace_request_timing", stage, request_kind = "bound_check", ?worker_hash, %token_id_hash, elapsed_ms = self.started.elapsed().as_millis(), ?status, ?kind);
+        }
     }
 }
 
@@ -741,6 +817,165 @@ mod tests {
         })
         .await
         .expect("loopback request did not complete");
+    }
+
+    #[derive(Clone)]
+    struct TraceWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TraceWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The real signer, thread boundary and HTTP transport are connected; only the
+    // remote response is supplied. Repeated requests share a Worker ID, not a JTI.
+    #[tokio::test]
+    async fn signed_http_diagnostics_correlate_each_proof_without_disclosing_request_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let identity = RuntimeIdentityMaterial::generate("private-runtime-id").unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let client = RuntimeWorkspaceRequestClient::new("private-workspace-id", &base, "private-runtime-id")
+                .with_runtime_request_source(&identity, &base);
+            let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = TraceWriter(bytes.clone());
+            let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+                .with_env_filter("yoi::workspace_request_timing=debug").with_writer(move || writer.clone()).finish();
+            let caller = tokio::task::spawn_blocking(move || {
+                tracing::subscriber::with_default(subscriber, || {
+                    for index in 0..3 {
+                        let result = client.execute_blocking(RuntimeWorkspaceRequest {
+                            method: reqwest::Method::POST,
+                            path_and_query: "/api/w/private-workspace-id/authorization/bound-check?private-query".into(),
+                            body: b"private-body".to_vec(), headers: HeaderMap::new(), permission: "test".into(),
+                            worker_id: Some("private-worker-id".into()), timeout: Some(Duration::from_secs(3)), max_response_bytes: 8,
+                        });
+                        match index {
+                            0 => assert_eq!(result.unwrap().status.as_u16(), 200),
+                            1 => assert_eq!(result.unwrap().status.as_u16(), 403),
+                            _ => assert!(matches!(result, Err(RuntimeWorkspaceRequestError::ResponseTooLarge { .. }))),
+                        }
+                    }
+                });
+            });
+            let mut proofs = Vec::new();
+            let mut hashes = Vec::new();
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                    assert!(headers.len() <= 8192);
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                let proof = headers.lines().find_map(|line| line.split_once(':')
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(RUNTIME_REQUEST_SOURCE_PROOF_HEADER))
+                    .map(|(_, value)| value.trim().to_owned())).unwrap();
+                let claims = crate::auth::verify_runtime_request_source(&proof, &identity.public_key, &crate::auth::RuntimeRequestSourceExpectation {
+                    identity_id: "private-runtime-id", audience: &base, workspace_id: "private-workspace-id", worker_id: Some("private-worker-id"),
+                    permission: "test", method: "POST", path: "/api/w/private-workspace-id/authorization/bound-check?private-query",
+                    body_digest: &crate::auth::request_body_digest(b"private-body"), now_unix: unix_now_seconds(),
+                }).unwrap();
+                let mut body = [0; 12];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"private-body");
+                hashes.push(crate::auth::runtime_request_diagnostic_id_hash(&claims.jti));
+                proofs.push(proof);
+                let status = if index == 1 { "403 Forbidden" } else { "200 OK" };
+                let payload = if index == 2 { "private-response" } else { "{}" };
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).as_bytes()).await.unwrap();
+            }
+            caller.await.unwrap();
+            assert_ne!(hashes[0], hashes[1]);
+            assert_ne!(hashes[1], hashes[2]);
+            let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            for (index, hash) in hashes.iter().enumerate() {
+                let events: Vec<_> = logs.lines().filter(|line| line.contains(hash)).collect();
+                for stage in ["client_prepared", "client_http_build", "client_http_send", "client_http_headers", if index == 2 { "client_failed" } else { "client_finished" }] {
+                    assert!(events.iter().any(|line| line.contains(stage)), "missing safe stage {stage}");
+                }
+            }
+            assert!(logs.contains("response_budget"));
+            for secret in proofs.iter().map(String::as_str).chain([identity.private_key.as_str(), base.as_str(), "private-workspace-id", "private-runtime-id", "private-worker-id", "private-query", "private-body", "private-response"]) {
+                assert!(!logs.contains(secret), "request data disclosed");
+            }
+        }).await.expect("signed loopback diagnostics did not finish");
+    }
+
+    #[test]
+    fn signed_local_diagnostics_keep_refusal_failure_and_deadline_distinct() {
+        for mode in ["success", "denied", "failure", "timeout", "large"] {
+            let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+            let client = RuntimeWorkspaceRequestClient::new(
+                "workspace-a",
+                "http://127.0.0.1:1",
+                "runtime-a",
+            )
+            .with_runtime_request_source(&identity, "http://127.0.0.1:1")
+            .with_embedded_dispatcher(std::sync::Arc::new(LocalTransport {
+                mode,
+                public_key: identity.public_key,
+            }));
+            let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = TraceWriter(bytes.clone());
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_env_filter("yoi::workspace_request_timing=debug")
+                .with_writer(move || writer.clone())
+                .finish();
+            let result = tracing::subscriber::with_default(subscriber, || {
+                client.execute_blocking(RuntimeWorkspaceRequest {
+                    method: reqwest::Method::POST,
+                    path_and_query: "/api/w/workspace-a/authorization/bound-check".into(),
+                    body: b"{}".to_vec(),
+                    headers: HeaderMap::new(),
+                    permission: "test".into(),
+                    worker_id: Some("worker-a".into()),
+                    timeout: Some(Duration::from_millis(100)),
+                    max_response_bytes: 1024,
+                })
+            });
+            let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            assert!(logs.contains("client_local_dispatch"));
+            assert!(
+                !logs.contains("client_http_send"),
+                "an admitted local result must not fall back"
+            );
+            match mode {
+                "success" => assert_eq!(result.unwrap().status.as_u16(), 200),
+                "denied" => assert_eq!(result.unwrap().status.as_u16(), 403),
+                "failure" => {
+                    assert!(matches!(
+                        result,
+                        Err(RuntimeWorkspaceRequestError::Transport { timeout: false, .. })
+                    ));
+                    assert!(logs.contains("transport"));
+                }
+                "timeout" => {
+                    assert!(matches!(
+                        result,
+                        Err(RuntimeWorkspaceRequestError::Transport { timeout: true, .. })
+                    ));
+                    assert!(logs.contains("timeout"));
+                }
+                "large" => {
+                    assert!(matches!(
+                        result,
+                        Err(RuntimeWorkspaceRequestError::ResponseTooLarge { .. })
+                    ));
+                    assert!(logs.contains("response_budget"));
+                }
+                _ => unreachable!(),
+            }
+            assert!(!logs.contains("private local failure"));
+        }
     }
 
     #[test]
