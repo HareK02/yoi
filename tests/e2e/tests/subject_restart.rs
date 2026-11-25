@@ -4,6 +4,8 @@
 //! Positive ownership transitions use public Subject/Journal APIs and real tools.
 //! One canonical management-grant revocation is negative-case fault injection;
 //! SQLite inspection is read-only and never installs an owner or connection.
+#[path = "subject_restart/forensics.rs"]
+mod forensics;
 #[path = "subject_restart/model.rs"]
 mod model;
 
@@ -311,8 +313,23 @@ fn execution_snapshot(
     Ok(Value::Array(rows))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartPreparation {
+    Stopped,
+    Live,
+}
+
 #[test]
 fn subject_successor_keeps_direct_child_authority_after_server_process_restart() -> Result {
+    subject_restart(RestartPreparation::Stopped)
+}
+
+#[test]
+fn live_subject_successor_keeps_direct_child_authority_after_server_process_restart() -> Result {
+    subject_restart(RestartPreparation::Live)
+}
+
+fn subject_restart(preparation: RestartPreparation) -> Result {
     let model = ModelServer::start()?;
     let mut e = WorkerE2eEnvironment::new()?;
     eprintln!(
@@ -405,77 +422,106 @@ fn subject_successor_keeps_direct_child_authority_after_server_process_restart()
             ),
         ],
     )?;
-    // Select explicit restoration, not startup's live-execution recovery. All
-    // stopped states are saved through public lifecycle APIs before process exit.
-    let stopping = body(&e, &subject_id)?;
-    let stop_request = json!({"request_id":"restart-stop-successor","expected_current":stopping["current"],"expected_observation_token":stopping["observation"]["worker"]["restore_observation_token"]});
-    let stopped = api(
-        &e,
-        "POST",
-        &format!("/subjektiv/subjects/{subject_id}/body/stop"),
-        stop_request.clone(),
-    )?;
-    // A dispatched Stop can lose its terminal acknowledgement. Reconcile that
-    // same request/token once; only the saved Stopped outcome permits restart.
-    eprintln!(
-        "STOP_DISPOSITION ts_ms={} value={}",
-        now_ms(),
-        stopped["disposition"]
-    );
-    assert!(
-        matches!(
-            stopped["disposition"].as_str(),
-            Some("accepted" | "unknown")
-        ),
-        "{stopped}"
-    );
-    let stopped = api(
-        &e,
-        "POST",
-        &format!("/subjektiv/subjects/{subject_id}/body/stop/outcome"),
-        stop_request,
-    )?;
-    assert_eq!(stopped["outcome"], "stopped");
-    // The released former body retains its Journal release fence; do not issue
-    // a generic unfenced Stop for that retained Subject singleton.
-    for w in [child, revoked] {
-        api(
+    if preparation == RestartPreparation::Stopped {
+        // Select explicit restoration, not startup's live-execution recovery.
+        let stopping = body(&e, &subject_id)?;
+        let stop_request = json!({"request_id":"restart-stop-successor","expected_current":stopping["current"],"expected_observation_token":stopping["observation"]["worker"]["restore_observation_token"]});
+        let stopped = api(
             &e,
             "POST",
-            &format!("/runtimes/{EMBEDDED}/workers/{}/stop", w.worker_id),
-            json!({}),
+            &format!("/subjektiv/subjects/{subject_id}/body/stop"),
+            stop_request.clone(),
         )?;
-        let state = api(
+        // A dispatched Stop can lose its terminal acknowledgement. Reconcile that
+        // same request/token once; only the saved Stopped outcome permits restart.
+        eprintln!(
+            "STOP_DISPOSITION ts_ms={} value={}",
+            now_ms(),
+            stopped["disposition"]
+        );
+        assert!(
+            matches!(
+                stopped["disposition"].as_str(),
+                Some("accepted" | "unknown")
+            ),
+            "{stopped}"
+        );
+        let stopped = api(
             &e,
-            "GET",
-            &format!("/runtimes/{EMBEDDED}/workers/{}", w.worker_id),
-            Value::Null,
+            "POST",
+            &format!("/subjektiv/subjects/{subject_id}/body/stop/outcome"),
+            stop_request,
         )?;
-        assert_eq!(state["state"], "stopped");
+        assert_eq!(stopped["outcome"], "stopped");
+        // The released former body retains its Journal release fence; do not issue
+        // a generic unfenced Stop for that retained Subject singleton.
+        for w in [child, revoked] {
+            api(
+                &e,
+                "POST",
+                &format!("/runtimes/{EMBEDDED}/workers/{}/stop", w.worker_id),
+                json!({}),
+            )?;
+            let state = api(
+                &e,
+                "GET",
+                &format!("/runtimes/{EMBEDDED}/workers/{}", w.worker_id),
+                Value::Null,
+            )?;
+            assert_eq!(state["state"], "stopped");
+        }
     }
     let before_pid = e.server_pid().unwrap();
-    e.restart_backend()?;
+    if preparation == RestartPreparation::Live {
+        forensics::capture(&e, "before-live-restart", false)?;
+    }
+    let restarted = e.restart_backend();
+    if preparation == RestartPreparation::Live {
+        forensics::capture(&e, "after-live-restart", false)?;
+        if restarted.is_err() {
+            let failed_pid = e.server_pid();
+            let shutdown = e.shutdown();
+            let absent = failed_pid.is_none_or(forensics::absent) && forensics::absent(before_pid);
+            fs::write(
+                e.artifacts_dir.join("live-restart-shutdown.json"),
+                serde_json::to_vec_pretty(
+                    &json!({"ts_ms":now_ms(),"shutdown_success":shutdown.is_ok(),"owned_processes_absent":absent}),
+                )?,
+            )?;
+            if absent {
+                forensics::capture(&e, "stopped-after-live-failure", true)?;
+            }
+        }
+    }
+    restarted?;
     let after_pid = e.server_pid().unwrap();
     assert_ne!(before_pid, after_pid);
     assert_eq!(
         body(&e, &subject_id)?["current"],
         successor_state["current"]
     );
-    assert_eq!(
-        body(&e, &subject_id)?["observation"]["worker"]["state"],
-        "stopped"
-    );
+    if preparation == RestartPreparation::Stopped {
+        assert_eq!(
+            body(&e, &subject_id)?["observation"]["worker"]["state"],
+            "stopped"
+        );
+    }
     assert_eq!(
         execution_snapshot(&e.server_data_dir, &workspace, &children)?,
         execution
     );
-    let restored = start(&e, &subject_id, "restart-same-successor")?;
+    let restored = if preparation == RestartPreparation::Stopped {
+        let restored = start(&e, &subject_id, "restart-same-successor")?;
+        restore(&e, child, "restart-restore-child")?;
+        restore(&e, revoked, "restart-restore-revoked")?;
+        restored
+    } else {
+        body(&e, &subject_id)?
+    };
     assert_eq!(
         restored["current"], successor_state["current"],
         "same identity and singleton generation"
     );
-    restore(&e, child, "restart-restore-child")?;
-    restore(&e, revoked, "restart-restore-revoked")?;
     let (_, foreign_state, foreign_conversation) = subject(&e, "restart-foreign")?;
     turn(
         &e,

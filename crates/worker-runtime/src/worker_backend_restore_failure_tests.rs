@@ -2,6 +2,43 @@
 // Worker/bootstrap, local Git Workdir provider, and allocation table. External
 // model I/O is replaced for saved-input coverage; this is not product E2E.
 
+#[test]
+fn reconstruction_classifies_startup_sources_without_disclosing_private_text() {
+    let private = "PRIVATE-RESTORE-SOURCE-CREDENTIAL";
+    let cases = [
+        (
+            WorkerError::WorkspacePromptProjection { message: private.into() },
+            "restored Workspace Prompt projection failed",
+        ),
+        (
+            WorkerError::SessionRegistration {
+                source: worker::subjektiv::SubjektivHostError::SessionRegistration {
+                    cause: protocol::session_failure::SessionRegistrationCause::transport(),
+                    source: Some(Box::new(std::io::Error::other(private))),
+                },
+            },
+            "restored Session registration transport failed",
+        ),
+        (
+            WorkerError::SessionRegistration {
+                source: worker::subjektiv::SubjektivHostError::Unavailable(private.into()),
+            },
+            "restored Session registration outcome unknown",
+        ),
+    ];
+    for (source, expected) in cases {
+        let source = WorkerError::RestoreActivationEffects { source: Box::new(source) };
+        assert_eq!(restore_worker_cause(&source), expected);
+        let failure = RuntimeRestoreFailure::from_worker(RuntimeRestoreStage::Reconstruction, source);
+        let result = failure.execution_result(WorkerExecutionOperation::Restore);
+        let message = result.message.as_deref().unwrap();
+        assert!(message.contains(expected));
+        assert!(!message.contains(private));
+        assert!(!format!("{failure:?}").contains(private));
+        assert!(std::error::Error::source(&failure).is_some());
+    }
+}
+
 struct RestoreOpenCountingMaterializer {
     inner: RuntimeGitMaterializer,
     opens: Arc<AtomicUsize>,
