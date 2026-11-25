@@ -24,12 +24,27 @@ const DEFAULT_REQUEST_PROOF_TTL_SECONDS: u64 = 60;
 const RUNTIME_ID_HEADER: &str = "x-yoi-runtime-id";
 const WORKER_ID_HEADER: &str = "x-yoi-worker-id";
 
+/// Optional Host-local transport. Implementations select their owned routes and
+/// authenticate the signed request just as the network transport does. Returning
+/// None selects HTTP; an admitted failure must never fall back to HTTP.
+#[async_trait::async_trait]
+pub trait EmbeddedWorkspaceRequestDispatcher: std::fmt::Debug + Send + Sync {
+    async fn dispatch(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+        headers: &HeaderMap,
+    ) -> Option<Result<worker::WorkspaceResponse, String>>;
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeWorkspaceRequestClient {
     workspace_id: String,
     base_url: String,
     runtime_id: String,
     request_source: Option<(RuntimeRequestSourceSigner, String)>,
+    embedded_dispatcher: Option<std::sync::Arc<dyn EmbeddedWorkspaceRequestDispatcher>>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +151,16 @@ impl RuntimeWorkspaceRequestClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             runtime_id: runtime_id.into(),
             request_source: None,
+            embedded_dispatcher: None,
         }
+    }
+
+    pub fn with_embedded_dispatcher(
+        mut self,
+        dispatcher: std::sync::Arc<dyn EmbeddedWorkspaceRequestDispatcher>,
+    ) -> Self {
+        self.embedded_dispatcher = Some(dispatcher);
+        self
     }
 
     pub fn with_runtime_request_source(
@@ -255,6 +279,9 @@ impl RuntimeWorkspaceRequestClient {
         request: RuntimeWorkspaceRequest,
     ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
         let prepared = self.prepare(&request)?;
+        if let Some(response) = self.dispatch_embedded(&request, &prepared).await? {
+            return Ok(response);
+        }
         let mut client_builder = reqwest::Client::builder();
         if let Some(timeout) = request.timeout {
             client_builder = client_builder.timeout(timeout);
@@ -357,6 +384,20 @@ impl RuntimeWorkspaceRequestClient {
                 ));
             }
         }
+        // Only text requests opt into a Host-local route. Binary requests retain
+        // their existing exact-target, redirect and response-budget boundary.
+        if follow_redirects && self.embedded_dispatcher.is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| RuntimeWorkspaceRequestError::Transport {
+                    message: "Workspace local transport unavailable".into(),
+                    timeout: false,
+                })?;
+            if let Some(response) = runtime.block_on(self.dispatch_embedded(&request, &prepared))? {
+                return Ok(response);
+            }
+        }
         // The blocking client defaults to 30 seconds. Apply None explicitly so
         // provider-owned command waits are not cut short by an HTTP deadline.
         let mut client_builder = client_builder.timeout(request.timeout);
@@ -413,6 +454,68 @@ impl RuntimeWorkspaceRequestClient {
             headers,
             body,
         })
+    }
+
+    async fn dispatch_embedded(
+        &self,
+        request: &RuntimeWorkspaceRequest,
+        prepared: &PreparedRuntimeWorkspaceRequest,
+    ) -> Result<Option<RuntimeWorkspaceResponse>, RuntimeWorkspaceRequestError> {
+        let Some(dispatcher) = &self.embedded_dispatcher else {
+            return Ok(None);
+        };
+        let mut headers = request.headers.clone();
+        let header = |value: &str| {
+            reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+                RuntimeWorkspaceRequestError::InvalidRequest("invalid source header".into())
+            })
+        };
+        headers.insert(RUNTIME_ID_HEADER, header(&self.runtime_id)?);
+        if let Some(worker_id) = &request.worker_id {
+            headers.insert(WORKER_ID_HEADER, header(worker_id)?);
+        }
+        if let Some(proof) = &prepared.proof {
+            headers.insert(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, header(proof)?);
+        }
+        let mut target = prepared.url.path().to_owned();
+        if let Some(query) = prepared.url.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+        let dispatch =
+            dispatcher.dispatch(request.method.as_str(), &target, &request.body, &headers);
+        let response = match request.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, dispatch).await.map_err(|_| {
+                RuntimeWorkspaceRequestError::Transport {
+                    message: "Workspace local request timed out".into(),
+                    timeout: true,
+                }
+            })?,
+            None => dispatch.await,
+        };
+        let Some(response) = response else {
+            return Ok(None);
+        };
+        let response = response.map_err(|_| RuntimeWorkspaceRequestError::Transport {
+            message: "Workspace local request failed".into(),
+            timeout: false,
+        })?;
+        if response.body.len() > request.max_response_bytes {
+            return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                max_response_bytes: request.max_response_bytes,
+            });
+        }
+        let mut headers = HeaderMap::new();
+        if let Some(content_type) = response.content_type {
+            headers.insert(reqwest::header::CONTENT_TYPE, header(&content_type)?);
+        }
+        Ok(Some(RuntimeWorkspaceResponse {
+            status: reqwest::StatusCode::from_u16(response.status).map_err(|_| {
+                RuntimeWorkspaceRequestError::InvalidRequest("invalid local response status".into())
+            })?,
+            headers,
+            body: response.body.into_bytes(),
+        }))
     }
 
     fn prepare(
@@ -479,6 +582,104 @@ fn unix_now_seconds() -> i64 {
 mod tests {
     use super::*;
     use crate::auth::decode_runtime_request_source_claims;
+
+    #[derive(Debug)]
+    struct LocalTransport {
+        mode: &'static str,
+        public_key: String,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddedWorkspaceRequestDispatcher for LocalTransport {
+        async fn dispatch(
+            &self,
+            method: &str,
+            path: &str,
+            body: &[u8],
+            headers: &HeaderMap,
+        ) -> Option<Result<worker::WorkspaceResponse, String>> {
+            use crate::auth::{RuntimeRequestSourceExpectation, verify_runtime_request_source};
+            let token = headers
+                .get(RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let expected = RuntimeRequestSourceExpectation {
+                identity_id: "runtime-a",
+                audience: "http://127.0.0.1:1",
+                workspace_id: "workspace-a",
+                worker_id: Some("worker-a"),
+                permission: "test",
+                method,
+                path,
+                body_digest: &crate::auth::request_body_digest(body),
+                now_unix: unix_now_seconds(),
+            };
+            verify_runtime_request_source(token, &self.public_key, &expected).unwrap();
+            assert_eq!(headers.get(WORKER_ID_HEADER).unwrap(), "worker-a");
+            match self.mode {
+                "timeout" => futures::future::pending().await,
+                "failure" => Some(Err("private local failure".into())),
+                mode => Some(Ok(worker::WorkspaceResponse {
+                    status: if mode == "denied" { 403 } else { 200 },
+                    content_type: Some("application/json".into()),
+                    body: if mode == "large" {
+                        "x".repeat(1025)
+                    } else {
+                        "{}".into()
+                    },
+                })),
+            }
+        }
+    }
+
+    // The real request signer and local text transport run without an HTTP
+    // listener. Local refusals/errors must not issue a second network request.
+    #[tokio::test]
+    async fn local_transport_preserves_signed_target_deadline_refusal_and_budget() {
+        for mode in ["success", "denied", "failure", "timeout", "large"] {
+            let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+            let client = RuntimeWorkspaceRequestClient::new(
+                "workspace-a",
+                "http://127.0.0.1:1",
+                "runtime-a",
+            )
+            .with_runtime_request_source(&identity, "http://127.0.0.1:1")
+            .with_embedded_dispatcher(std::sync::Arc::new(LocalTransport {
+                mode,
+                public_key: identity.public_key.clone(),
+            }));
+            let result = client
+                .execute(RuntimeWorkspaceRequest {
+                    method: reqwest::Method::POST,
+                    path_and_query: "/api/local?limit=2".into(),
+                    body: b"{}".to_vec(),
+                    headers: HeaderMap::new(),
+                    permission: "test".into(),
+                    worker_id: Some("worker-a".into()),
+                    timeout: Some(Duration::from_millis(100)),
+                    max_response_bytes: 1024,
+                })
+                .await;
+            match mode {
+                "success" => assert_eq!(result.unwrap().status.as_u16(), 200),
+                "denied" => assert_eq!(result.unwrap().status.as_u16(), 403),
+                "failure" => assert!(matches!(
+                    result,
+                    Err(RuntimeWorkspaceRequestError::Transport { timeout: false, .. })
+                )),
+                "timeout" => assert!(matches!(
+                    result,
+                    Err(RuntimeWorkspaceRequestError::Transport { timeout: true, .. })
+                )),
+                "large" => assert!(matches!(
+                    result,
+                    Err(RuntimeWorkspaceRequestError::ResponseTooLarge { .. })
+                )),
+                _ => unreachable!(),
+            }
+        }
+    }
 
     // Component boundary: production request preparation, timeout policy and HTTP execution;
     // only the initial client deadline and remote Workspace are supplied by the fixture.

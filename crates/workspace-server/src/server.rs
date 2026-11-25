@@ -4771,7 +4771,13 @@ impl WorkspaceApi {
                         embedded_request_audience.clone(),
                         EMBEDDED_RUNTIME_ID,
                     )
-                    .with_runtime_request_source(&embedded_identity, embedded_request_audience),
+                    .with_runtime_request_source(&embedded_identity, embedded_request_audience)
+                    .with_embedded_dispatcher(Arc::new(
+                        subjektiv_worker_initialization::EmbeddedConnectionDispatcher::new(
+                            config.clone(),
+                            store.clone(),
+                        ),
+                    )),
                 )
                 .with_runtime_store_dir(config.embedded_runtime_store_root.clone())
                 .with_resource_client(Arc::new(resource_broker.clone())),

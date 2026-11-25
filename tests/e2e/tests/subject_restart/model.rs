@@ -176,9 +176,18 @@ impl ModelServer {
     }
 
     pub fn wait(&self, marker: &str) -> Result<Vec<Observed>, Box<dyn Error>> {
-        let deadline = Instant::now() + WAIT_TIMEOUT;
+        // Journal work can precede this foreground marker after live restore.
+        // Keep a finite total ceiling, and renew only the idle deadline on an
+        // actual model request, never on a notification or a spurious wakeup.
+        let total_deadline = Instant::now() + Duration::from_secs(120);
+        let mut idle_deadline = Instant::now() + WAIT_TIMEOUT;
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut observed_requests = state.requests;
         loop {
+            if state.requests != observed_requests {
+                observed_requests = state.requests;
+                idle_deadline = Instant::now() + WAIT_TIMEOUT;
+            }
             let dialog = state
                 .dialogs
                 .iter()
@@ -190,10 +199,12 @@ impl ModelServer {
             if dialog.done {
                 return Ok(dialog.observed.clone());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = total_deadline
+                .min(idle_deadline)
+                .saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::other(format!(
-                    "model marker wait exceeded 30s; requests={}; emitted={}; observed={}",
+                    "model marker exceeded 30s idle or 120s total; requests={}; emitted={}; observed={}",
                     state.requests,
                     dialog.emitted,
                     dialog.observed.len()
@@ -295,8 +306,8 @@ fn serve(listener: TcpListener, shared: &Shared) -> io::Result<()> {
                 .unwrap_or_else(|e| e.into_inner())
                 .dialogs[index]
                 .done = true;
-            shared.changed.notify_all();
         }
+        shared.changed.notify_all();
     }
     Err(fail("model request budget exhausted (160)"))
 }

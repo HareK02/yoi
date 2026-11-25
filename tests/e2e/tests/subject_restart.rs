@@ -204,7 +204,15 @@ impl Session {
         let (socket, _) = tungstenite::client(request, stream)?;
         let mut session = Self(socket);
         match session.event(Instant::now() + Duration::from_secs(10))? {
-            Event::Snapshot { state, .. } => assert_eq!(state.state, WorkerState::Idle),
+            Event::Snapshot { state, .. } => match state.state {
+                WorkerState::Busy(_) => {
+                    // An accepted child reply may already have started a genuine
+                    // parent run. Observe its successful end and Idle before the
+                    // next explicit input; do not treat delivery as completion.
+                    session.finish()?;
+                }
+                state => assert_eq!(state, WorkerState::Idle),
+            },
             other => panic!("expected initial snapshot: {other:?}"),
         }
         Ok(session)

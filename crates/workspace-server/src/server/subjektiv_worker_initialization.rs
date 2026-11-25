@@ -45,8 +45,23 @@ pub(super) fn current_connection(
         )
         .into());
     }
-    let scope = subjektiv_worker_scope_from_store(api, workspace, context)?;
-    if !matches!(scope.authority, SubjektivStoredScopeAuthority::Subject) {
+    current_subject_connection(api.store.as_ref(), workspace, &worker)
+}
+
+fn current_subject_connection(
+    store: &dyn ControlPlaneStore,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> ApiResult<ResolvedWorkerConnection> {
+    let lease = store
+        .require_current_worker_singleton_owner(workspace, worker)?
+        .ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "current Worker has no keyed singleton ownership".into(),
+            )
+        })?;
+    let (subject_id, authority) = subjektiv_scope_from_singleton_key(&lease.key)?;
+    if !matches!(authority, SubjektivWorkerAuthority::Subject) {
         return Err(Error::WorkspacePermissionDenied(
             "legacy consolidator has no versioned connection".into(),
         )
@@ -54,9 +69,135 @@ pub(super) fn current_connection(
     }
     Ok(ResolvedWorkerConnection {
         workspace_id: workspace.into(),
-        subject_id: Some(scope.subject_id),
+        subject_id: Some(subject_id.into()),
         kind: WorkerConnectionKind::SubjectBody,
     })
+}
+
+/// Store-only connection inspection for embedded Subject bodies. The same proof,
+/// current Runtime trust, catalog membership and singleton checks as HTTP run on
+/// every call. No API or Runtime is retained, and no restore guard is bypassed.
+/// Jobs keep their existing HTTP operation/policy boundary; this adapter does not
+/// turn their independent attempt grant into Subject-body authority.
+#[derive(Clone)]
+pub(super) struct EmbeddedConnectionDispatcher {
+    config: ServerConfig,
+    store: Arc<dyn ControlPlaneStore>,
+}
+
+impl std::fmt::Debug for EmbeddedConnectionDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmbeddedConnectionDispatcher")
+    }
+}
+
+impl EmbeddedConnectionDispatcher {
+    pub(super) fn new(config: ServerConfig, store: Arc<dyn ControlPlaneStore>) -> Self {
+        Self { config, store }
+    }
+}
+
+#[async_trait::async_trait]
+impl worker_runtime::workspace_request::EmbeddedWorkspaceRequestDispatcher
+    for EmbeddedConnectionDispatcher
+{
+    async fn dispatch(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &axum::http::HeaderMap,
+    ) -> Option<std::result::Result<worker::WorkspaceResponse, String>> {
+        let expected_path = format!(
+            "/api/w/{}/subjektiv/worker-connection",
+            encode_path_segment(&self.config.workspace_id)
+        );
+        if method != "GET" || path != expected_path {
+            return None;
+        }
+        // Hints only select the Job transport. They never establish authority.
+        // No proof has been consumed when declining the route.
+        if let (Some(runtime), Some(worker)) = (
+            headers
+                .get("x-yoi-runtime-id")
+                .and_then(|h| h.to_str().ok()),
+            headers.get("x-yoi-worker-id").and_then(|h| h.to_str().ok()),
+        ) {
+            let store = self.store.clone();
+            let workspace = self.config.workspace_id.clone();
+            let worker = RuntimeWorkerRef::new(runtime, worker);
+            match self
+                .store
+                .db_executor()
+                .run(move || store.worker_registry_projection(&workspace, &worker))
+                .await
+            {
+                Ok(Some(projection)) if projection.job.is_some() => return None,
+                Err(_) => return Some(Err("connection authority unavailable".into())),
+                _ => {}
+            }
+        }
+        let Some(proof) = headers
+            .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+            .and_then(|h| h.to_str().ok())
+        else {
+            return Some(Ok(connection_rejected()));
+        };
+        let verified = match crate::worker_source::verify_runtime_request_source_proof_with_store(
+            self.store.clone(),
+            &self.config,
+            proof,
+            &self.config.workspace_id,
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            method,
+            path,
+            &worker_runtime::auth::request_body_digest(body),
+        )
+        .await
+        {
+            Ok(verified) => verified,
+            Err(error) if error.is_availability_error() => {
+                return Some(Err("connection authority unavailable".into()));
+            }
+            Err(_) => return Some(Ok(connection_rejected())),
+        };
+        let Some(worker) = verified.worker_id else {
+            return Some(Ok(connection_rejected()));
+        };
+        let store = self.store.clone();
+        let workspace = self.config.workspace_id.clone();
+        Some(
+            self.store
+                .db_executor()
+                .run(move || {
+                    let worker = RuntimeWorkerRef::new(verified.runtime_id, worker);
+                    match current_subject_connection(store.as_ref(), &workspace, &worker) {
+                        Ok(connection) => serde_json::to_string(&connection)
+                            .map(|body| worker::WorkspaceResponse {
+                                status: 200,
+                                content_type: Some("application/json".into()),
+                                body,
+                            })
+                            .map_err(|_| Error::Store("connection encoding unavailable".into())),
+                        Err(error) => Ok(worker::WorkspaceResponse {
+                            status: error.into_response().status().as_u16(),
+                            content_type: None,
+                            body: String::new(),
+                        }),
+                    }
+                })
+                .await
+                .map_err(|_: Error| "connection authority unavailable".into()),
+        )
+    }
+}
+
+fn connection_rejected() -> worker::WorkspaceResponse {
+    worker::WorkspaceResponse {
+        status: 403,
+        content_type: None,
+        body: String::new(),
+    }
 }
 
 pub(super) struct SubjektivBackendAdapter;
