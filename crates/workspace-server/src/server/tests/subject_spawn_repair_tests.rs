@@ -7,6 +7,46 @@ use super::super::lifecycle_notification::{
 };
 use super::*;
 
+// Any later assertion still reports the canonical repair facts before fixture
+// teardown. Do not expose frozen fingerprints, grant payloads or Session text.
+struct SpawnRepairFailureFacts {
+    store: Arc<SqliteWorkspaceStore>,
+    gate: Arc<CompletionGate>,
+    owner_key: String,
+}
+impl Drop for SpawnRepairFailureFacts {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Some(child) = self.gate.child.lock().ok().and_then(|child| child.clone()) else {
+            return;
+        };
+        let facts = self.store.with_conn(|conn| {
+            let registry: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM worker_registry WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3)",rusqlite::params![TEST_WORKSPACE_ID,child.runtime_id,child.worker_id],|r|r.get(0))?;
+            let mut stmt = conn.prepare("SELECT state FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 ORDER BY allocation_key LIMIT 2")?;
+            let creation = stmt.query_map(rusqlite::params![TEST_WORKSPACE_ID,child.runtime_id,child.worker_id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = conn.prepare("SELECT relation,revoked_at IS NOT NULL,continuation_side,continuation_connection_json IS NOT NULL FROM worker_control_grants WHERE workspace_id=?1 AND ((controller_runtime_id=?2 AND controller_worker_id=?3) OR (subject_runtime_id=?2 AND subject_worker_id=?3)) ORDER BY grant_id LIMIT 8")?;
+            let grants = stmt.query_map(rusqlite::params![TEST_WORKSPACE_ID,child.runtime_id,child.worker_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((registry,creation,grants))
+        });
+        if let Ok(facts) = facts {
+            eprintln!(
+                "SPAWN_REPAIR_FAILURE_FACTS registry/creation/grant-revoked-side-receipt={facts:?}"
+            );
+        }
+        if let Ok(owner) = self
+            .store
+            .management_owner_connection(TEST_WORKSPACE_ID, &self.owner_key)
+        {
+            eprintln!(
+                "SPAWN_REPAIR_FAILURE_FACTS current_owner={:?}",
+                owner.map(|owner| (owner.controller, owner.owner_generation))
+            );
+        }
+    }
+}
+
 async fn held_completion_fixture() -> (ConnectedBody, Arc<CompletionGate>) {
     let gate = Arc::new(CompletionGate {
         armed: AtomicBool::new(false),
@@ -110,6 +150,14 @@ async fn exercise_absent_completion(revoke_before_repair: bool) {
     workers.lock().unwrap().push(sibling.clone());
     let sibling_execution = execution(&f, &sibling);
     let sibling_receipts = receipts(&f.connected.api.config_store, &sibling);
+    let sibling_grants = [(&parent, &sibling), (&sibling, &parent)].map(|(source, target)| {
+        f.connected
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, source, target)
+            .unwrap()
+            .unwrap()
+    });
     let policy = open_subjektiv_store(&f.connected.api)
         .unwrap()
         .current_subject_policy(&subject)
@@ -123,6 +171,11 @@ async fn exercise_absent_completion(revoke_before_repair: bool) {
         .management_owner_connection(TEST_WORKSPACE_ID, &owner_key)
         .unwrap()
         .unwrap();
+    let _repair_failure_facts = SpawnRepairFailureFacts {
+        store: f.connected.api.config_store.clone(),
+        gate: gate.clone(),
+        owner_key: owner_key.clone(),
+    };
     let request = child_request("absent-completion-child");
     let url = f.connected.backend_url.clone();
     let identity = f.connected.identity.clone();
@@ -391,6 +444,14 @@ async fn exercise_absent_completion(revoke_before_repair: bool) {
         Some(reply.clone())
     );
     assert_eq!(receipts(&reopened, &sibling), sibling_receipts);
+    for grant in sibling_grants {
+        assert_eq!(
+            reopened
+                .get_worker_control_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap(),
+            Some(grant)
+        );
+    }
     assert_eq!(execution(&f, &sibling), sibling_execution);
     assert_eq!(execution(&f, &child), issued);
     assert!(
