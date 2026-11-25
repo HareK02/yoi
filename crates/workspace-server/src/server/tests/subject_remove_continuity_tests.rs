@@ -71,6 +71,336 @@ async fn subject_successor_connects_after_runtime_removal_before_backend_commit(
     exercise_public_remove_succession(Boundary::AfterRuntimeExecution).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn subject_successor_keeps_children_after_released_parent_public_retention_removal() {
+    let mut f = ConnectedBody::with_model(ManagementModel).await;
+    let (_facts, workers) = LifecycleFailureFacts::new(&f);
+    let (subject, parent) = start_parent(&mut f).await;
+    workers.lock().unwrap().push(parent.clone());
+    let mut children = Vec::new();
+    for operation in [
+        "old-parent-child",
+        "old-parent-sibling",
+        "old-parent-revoked",
+    ] {
+        let child = spawn(&f, &parent, &child_request(operation)).await;
+        workers.lock().unwrap().push(child.clone());
+        let forward = f
+            .connected
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &parent, &child)
+            .unwrap()
+            .unwrap();
+        let reply = f
+            .connected
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &child, &parent)
+            .unwrap()
+            .unwrap();
+        let core = execution(&f, &child);
+        children.push((child, forward, reply, core));
+    }
+    let policy = retention_policy(&f);
+    let subject_store = open_subjektiv_store(&f.connected.api).unwrap();
+    let subject_policy = subject_store.current_subject_policy(&subject).unwrap();
+    f.stop(&subject, "old-parent-stop").await;
+    assert_eq!(removal_operations(&f, &parent), 0, "Stop retains the body");
+    assert!(
+        f.connected
+            .api
+            .store
+            .get_worker_registry(TEST_WORKSPACE_ID, &parent)
+            .unwrap()
+            .is_some()
+    );
+    let next = succeed_parent(&f, &subject, &parent).await;
+    workers.lock().unwrap().push(next.clone());
+    assert!(
+        subject_store
+            .journal_worker_was_released(&subject, &parent.runtime_id, &parent.worker_id)
+            .unwrap()
+    );
+    let released = f
+        .connected
+        .api
+        .config_store
+        .get_subject_release_input_handoff(TEST_WORKSPACE_ID, &parent)
+        .unwrap()
+        .expect("normal release retains its Journal input responsibility");
+    assert!(released.released && released.handoff.handoff_status.terminal());
+
+    let revoked = &children[2];
+    assert!(
+        f.connected
+            .api
+            .store
+            .revoke_worker_control_grant(
+                TEST_WORKSPACE_ID,
+                &revoked.1.grant_id,
+                "explicit-before-old-parent-retention"
+            )
+            .unwrap()
+    );
+    let revoked_grant = f
+        .connected
+        .api
+        .store
+        .get_worker_control_grant(TEST_WORKSPACE_ID, &revoked.1.grant_id)
+        .unwrap()
+        .unwrap();
+    let receipts = |store: &SqliteWorkspaceStore| {
+        store.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT grant_id,continuation_key,continuation_side,continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 ORDER BY grant_id")?;
+            stmt.query_map([TEST_WORKSPACE_ID], |row| Ok((row.get::<_,String>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,Option<String>>(2)?, row.get::<_,Option<String>>(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>().map_err(crate::Error::from)
+        }).unwrap()
+    };
+    let connected_receipts = receipts(&f.connected.api.config_store);
+    assert_eq!(connected_receipts.len(), 6);
+    assert!(
+        connected_receipts
+            .iter()
+            .all(|row| row.1.is_some() && row.2.is_some() && row.3.is_some())
+    );
+    // Child management never grants P2 control over the old parent itself.
+    let (status, denied) = remove_fixture_worker(&f, &next, &parent).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    assert_eq!(removal_operations(&f, &parent), 0);
+    let (status, denied) = details(&f, &parent, &children[0].0).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "released P must remain fenced: {denied}"
+    );
+
+    let cleanup = format!("/api/w/{TEST_WORKSPACE_ID}/runtimes/{CONNECTED_RUNTIME}");
+    let preview = f
+        .ok("GET", &format!("{cleanup}/cleanup-plan"), Value::Null)
+        .await;
+    let candidate = preview["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["runtime_worker_id"] == parent.worker_id)
+        .unwrap();
+    assert!(
+        candidate["blocking_reason"].is_null(),
+        "no protection may be bypassed: {candidate}"
+    );
+    assert_eq!(candidate["pinned"], false);
+    eprintln!(
+        "OLD_PARENT_RETENTION_FACTS stop/outcome accepted; normal Journal release terminal; P2 start/replay connected6; P2 old-P Remove404/no intent; old-P Details401; Browser cleanup preview unblocked/unpinned"
+    );
+    let (status, removed) = f
+        .request(
+            "POST",
+            &format!("{cleanup}/cleanup-executions"),
+            json!({
+                "expected_plan_digest":preview["digest"],
+                "worker_target_ids":[candidate["target_id"]],
+                "workdir_target_ids":[],"confirm_dirty_discard_target_ids":[]
+            }),
+        )
+        .await;
+    eprintln!("OLD_PARENT_RETENTION_RESULT http={status} result={removed}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "protection refusal is not deletion: {removed}"
+    );
+    assert_eq!(removed["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        removed["results"][0]["status"], "deleted",
+        "held/waiting is not deletion: {removed}"
+    );
+    let reopened = SqliteWorkspaceStore::open(&f.connected.api.config.database_path).unwrap();
+    let plan = reopened
+        .recover_worker_removal_plan(TEST_WORKSPACE_ID, &parent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.state, WorkerRemovalPlanState::Succeeded);
+    assert_eq!(removal_operations(&f, &parent), 1);
+    let tombstone = reopened
+        .worker_tombstone(TEST_WORKSPACE_ID, &parent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tombstone.operation_id, plan.operation_id);
+    let archive_id = tombstone
+        .archive_id
+        .as_ref()
+        .expect("ordinary Subject removal must archive");
+    let archives = subject_store
+        .subject_session_attributions(&subject)
+        .unwrap();
+    let attr = archives
+        .iter()
+        .find(|attr| attr.worker_id == parent.worker_id)
+        .unwrap();
+    let archive = reopened
+        .worker_session_archive(TEST_WORKSPACE_ID, &parent, &attr.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&archive.archive_id, archive_id);
+    assert_eq!(archive.operation_id, plan.operation_id);
+    assert!(archive.content_bytes > 0);
+    assert!(
+        reopened
+            .get_worker_registry(TEST_WORKSPACE_ID, &parent)
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.connected.api.runtime.worker(&parent).is_err());
+    assert_eq!(
+        receipts(&reopened),
+        connected_receipts,
+        "removing issuance endpoint must preserve connected relations and receipts"
+    );
+    assert_eq!(
+        reopened
+            .get_subject_release_input_handoff(TEST_WORKSPACE_ID, &parent)
+            .unwrap()
+            .unwrap(),
+        released
+    );
+    f.mutate(&subject, "/start", absent_start("boundary-successor"))
+        .await;
+    assert_eq!(
+        f.read(&subject).await["current"]["worker_id"],
+        next.worker_id
+    );
+    assert_eq!(
+        receipts(&reopened),
+        connected_receipts,
+        "owner replay after old-P removal must not reissue"
+    );
+    let list = public_list(&f, &next).await;
+    let ids: std::collections::BTreeSet<_> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["subject"]["worker_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [&children[0].0.worker_id, &children[1].0.worker_id]
+            .into_iter()
+            .map(String::as_str)
+            .collect()
+    );
+    for (i, (child, forward, reply, core)) in children.iter().enumerate() {
+        assert!(
+            reopened
+                .get_worker_registry(TEST_WORKSPACE_ID, child)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(execution(&f, child), *core);
+        assert_eq!(
+            reopened
+                .get_worker_control_grant(TEST_WORKSPACE_ID, &reply.grant_id)
+                .unwrap(),
+            Some(reply.clone())
+        );
+        assert_eq!(
+            reopened
+                .get_worker_control_grant(TEST_WORKSPACE_ID, &forward.grant_id)
+                .unwrap(),
+            Some(if i == 2 {
+                revoked_grant.clone()
+            } else {
+                forward.clone()
+            })
+        );
+        let (status, value) = details(&f, &next, child).await;
+        assert_eq!(
+            status,
+            if i == 2 {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            },
+            "{value}"
+        );
+        assert_eq!(removal_operations(&f, child), 0);
+    }
+    let (status, denied) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &next,
+        "POST",
+        &format!(
+            "{}/{}/{}/input",
+            control_path(),
+            revoked.0.runtime_id,
+            revoked.0.worker_id
+        ),
+        &json!({"content":"MUST_NOT_REVIVE_AFTER_PARENT_REMOVAL"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    let (status, denied) = remove_fixture_worker(&f, &parent, &children[0].0).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "deleted old-P delayed mutation: {denied}"
+    );
+    for (i, (child, ..)) in children[..2].iter().enumerate() {
+        lifecycle_child_turn(&mut f, &next, child, "CHILD_SURVIVES_OLD_PARENT_RETENTION").await;
+        let (status, capture) = connected_worker_request(
+            &f.connected.backend_url, &f.connected.identity, &next, "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/worker-observation/session"),
+            &json!({"kind":"runtime_worker","runtime_id":child.runtime_id,"worker_id":child.worker_id})
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{capture}");
+        assert!(
+            capture
+                .to_string()
+                .contains("CHILD_SURVIVES_OLD_PARENT_RETENTION")
+        );
+        let (status, accepted) = connected_worker_request(
+            &f.connected.backend_url, &f.connected.identity, child, "POST",
+            &format!("{}/{}/{}/input", control_path(), next.runtime_id, next.worker_id),
+            &json!({"kind":"notify","content":format!("REPLY_AFTER_OLD_PARENT_REMOVAL_{i}"),"submission_request_id":format!("old-parent-reply-{i}")})
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(accepted["disposition"], "accepted");
+    }
+    let conversation = f
+        .ok(
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations"),
+            json!({"operation_id":"old-parent-reply-conversation","subject_id":subject}),
+        )
+        .await;
+    let messages = format!(
+        "/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",
+        conversation["id"].as_str().unwrap()
+    );
+    let model_input = lifecycle_body_turn(
+        &mut f,
+        &messages,
+        &next,
+        "EXPLICIT_BODY_AFTER_OLD_PARENT_REMOVAL",
+    )
+    .await;
+    for i in 0..2 {
+        assert!(model_input.contains(&format!("REPLY_AFTER_OLD_PARENT_REMOVAL_{i}")));
+    }
+    assert_eq!(retention_policy(&f), policy);
+    assert_eq!(
+        subject_store.current_subject_policy(&subject).unwrap(),
+        subject_policy
+    );
+    assert_eq!(receipts(&reopened), connected_receipts);
+    eprintln!(
+        "OLD_PARENT_RETENTION_FACTS Browser cleanup200/deleted/same operation Succeeded; real Runtime old-P absent/reopened archive+tombstone; all6 original-P issuance/receipts preserved; P2 List2/Details/control/Session/reply/model consumed; revoked Details/Input404; delayed old-P401; child core/ceiling, sibling, policies and Journal release responsibility unchanged"
+    );
+    let current = f.read(&subject).await;
+    stop_management_body(&f, &subject, current).await;
+}
+
 async fn exercise_public_remove_succession(boundary: Boundary) {
     let gate = Arc::new(RetentionGate {
         boundary,
