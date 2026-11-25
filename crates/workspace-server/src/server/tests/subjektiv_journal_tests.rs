@@ -13,7 +13,7 @@ use subjektiv::journal::*;
 mod application;
 
 #[path = "subjektiv_journal_connected_tests.rs"]
-mod connected;
+pub(super) mod connected;
 
 #[path = "journal_removal_tests.rs"]
 mod removal;

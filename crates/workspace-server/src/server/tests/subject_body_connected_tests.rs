@@ -16,6 +16,9 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[path = "subject_body_embedded_tests.rs"]
+mod embedded;
+
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]

@@ -55,7 +55,7 @@ fn connected_subject_permissions(
 }
 
 #[derive(Clone, Default)]
-struct ConnectedJournalModel {
+pub(in crate::server::tests) struct ConnectedJournalModel {
     dialogs: Arc<Mutex<Vec<Request>>>,
     journal_inputs: Arc<Mutex<Vec<String>>>,
     journal_observations: Arc<Mutex<Vec<Value>>>,
