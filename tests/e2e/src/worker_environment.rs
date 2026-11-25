@@ -418,12 +418,15 @@ impl WorkerE2eEnvironment {
                 "Backend-only restart requires a running Server and no Runtime".to_string(),
             ));
         }
+        // Saved Worker reconstruction binds its original Workspace API URL.
+        // Reuse this fixture's owned endpoint after reap, never a newly chosen port.
+        let listen = format!("127.0.0.1:{}", self.server_port()?);
         shutdown_process(&mut self.server, &mut self.server_shutdown);
         if let WorkerProcessShutdownOutcome::Failed { error } = &self.server_shutdown {
             return Err(HarnessError::Protocol(error.clone()));
         }
         self.server_url = None;
-        self.start_server_process()
+        self.start_server_process_at(&listen)
     }
 
     /// host CLIだけで管理者を明示設定する。初回bearerはartifactへ保存しない。
@@ -445,6 +448,10 @@ impl WorkerE2eEnvironment {
     }
 
     fn start_server_process(&mut self) -> Result<()> {
+        self.start_server_process_at("127.0.0.1:0")
+    }
+
+    fn start_server_process_at(&mut self, listen: &str) -> Result<()> {
         if self.server.is_some() {
             return Err(HarnessError::Protocol(
                 "Server is already running".to_string(),
@@ -456,7 +463,7 @@ impl WorkerE2eEnvironment {
         command.args([
             "serve",
             "--listen",
-            "127.0.0.1:0",
+            listen,
             "--config",
             self.server_config.to_string_lossy().as_ref(),
         ]);
