@@ -64,6 +64,34 @@ async fn management_owner_batch_adopts_every_unbound_child_beyond_a_discovery_bo
     for i in 1..5 {
         children.push(add_child(&f, &i.to_string()));
     }
+    let grandchild = RuntimeWorkerRef::new("runtime", "grandchild");
+    Fixture::register(&f.store, &grandchild);
+    let grandchild_execution = CoreWorkerExecutionGrant {
+        grant_id: "grandchild-execution".into(),
+        worker_id: grandchild.worker_id.clone(),
+        creation_operation_id: "grandchild-create".into(),
+        source: CoreWorkerGrantSource::Delegation {
+            parent: CoreWorkerGrantParent::WorkerGrant {
+                grant_id: f.execution.grant_id.clone(),
+                runtime_id: f.child.runtime_id.clone(),
+                worker_id: f.child.worker_id.clone(),
+            },
+        },
+        ..f.execution.clone()
+    };
+    f.store
+        .bind_core_worker_execution_grant(&grandchild_execution)
+        .unwrap();
+    let grandchild_relation = WorkerControlGrantRecord {
+        grant_id: "grandchild-spawn".into(),
+        controller: f.child.clone(),
+        subject: grandchild.clone(),
+        operation_id: "grandchild-spawn".into(),
+        ..f.original.clone()
+    };
+    f.store
+        .create_worker_control_grant(&grandchild_relation)
+        .unwrap();
     let receipts = || {
         f.store.with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT grant_id,continuation_connection_json FROM worker_control_grants ORDER BY grant_id")?;
@@ -75,8 +103,22 @@ async fn management_owner_batch_adopts_every_unbound_child_beyond_a_discovery_bo
         .connect_owner(&owner(&f))
         .unwrap();
     let saved = receipts();
-    assert_eq!(saved.len(), 10);
-    assert!(saved.iter().all(|(_, receipt)| receipt.is_some()));
+    assert_eq!(saved.len(), 11);
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|(_, receipt)| receipt.is_some())
+            .count(),
+        10
+    );
+    assert_eq!(
+        saved
+            .iter()
+            .find(|(grant, _)| grant == "grandchild-spawn")
+            .unwrap()
+            .1,
+        None
+    );
     f.service("owner-account")
         .connect_owner(&owner(&f))
         .unwrap();
@@ -105,6 +147,30 @@ async fn management_owner_batch_adopts_every_unbound_child_beyond_a_discovery_bo
     assert_eq!(all.len(), 5);
     let ids: std::collections::BTreeSet<_> = all.iter().map(|grant| &grant.grant_id).collect();
     assert_eq!(ids.len(), 5);
+    assert!(
+        reopened
+            .get_active_worker_control_grant("workspace", &next, &grandchild)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .get_active_worker_control_grant("workspace", &f.child, &grandchild)
+            .unwrap(),
+        Some(grandchild_relation.clone())
+    );
+    assert_eq!(
+        reopened
+            .get_worker_control_grant("workspace", &grandchild_relation.grant_id)
+            .unwrap(),
+        Some(grandchild_relation)
+    );
+    assert_eq!(
+        reopened
+            .core_worker_execution_grant("workspace", &grandchild.runtime_id, &grandchild.worker_id)
+            .unwrap(),
+        Some(grandchild_execution)
+    );
     for (child, original, execution) in children {
         assert_eq!(
             reopened
@@ -140,7 +206,7 @@ async fn management_owner_batch_adopts_every_unbound_child_beyond_a_discovery_bo
         );
     }
     eprintln!(
-        "MANAGEMENT_BATCH_FACTS initially unbound forward/reverse=10; one owner batch binds all5 beyond discovery bound2; exact replay/successor/reopen preserve original receipts/issuance/execution; unique5"
+        "MANAGEMENT_BATCH_FACTS initially unbound forward/reverse=10; one owner batch binds all5 beyond discovery bound2; exact replay/successor/reopen preserve original receipts/issuance/execution; unique5; proven WorkerGrant grandchild stays with immediate parent/unbound/unexpanded"
     );
 }
 

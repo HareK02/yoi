@@ -2,8 +2,8 @@
 //! (`subject_body_connected` filter). The authenticated human router, signed
 //! Backend <-> RuntimeHTTP requests, ProfileRuntimeWorkerFactory/Controller,
 //! singleton reservations, SQLite and canonical FS Session storage are real.
-//! Only the external model stream is scripted. One transport fault discards an
-//! already-produced stop response; it does not replace stop execution or receipts.
+//! Only the external model stream is scripted. Transport faults discard an
+//! already-produced stop/start response, not operation execution or receipts.
 //! Existing Memory is fixture input through the domain store; Journal admission
 //! uses real, authorized canonical Session capture, not invented source identity.
 //!
@@ -58,6 +58,7 @@ impl agen::llm_client::LlmClient for BodyModel {
 struct ConnectedBody {
     connected: ConnectedWorkerHarness,
     lose_stop_ack: Arc<AtomicBool>,
+    lose_start_ack: Arc<AtomicBool>,
     inputs: tokio::sync::mpsc::Receiver<String>,
 }
 
@@ -91,6 +92,8 @@ impl ConnectedBody {
         let (tx, inputs) = tokio::sync::mpsc::channel(8);
         let lose_stop_ack = Arc::new(AtomicBool::new(false));
         let fault = lose_stop_ack.clone();
+        let lose_start_ack = Arc::new(AtomicBool::new(false));
+        let start_fault = lose_start_ack.clone();
         let connected = ConnectedWorkerHarness::start_prepared_layers(
             model(tx),
             None,
@@ -98,20 +101,30 @@ impl ConnectedBody {
                 router.layer(axum::middleware::from_fn(
                     move |request: axum::extract::Request, next: axum::middleware::Next| {
                         let fault = fault.clone();
+                        let start_fault = start_fault.clone();
                         async move {
                             let discard = request.uri().path().ends_with("/body/stop")
                                 && fault.swap(false, Ordering::SeqCst);
+                            let discard_start = request.uri().path().ends_with("/body/start")
+                                && start_fault.swap(false, Ordering::SeqCst);
                             let result = next.run(request).await;
-                            if discard {
+                            if discard || discard_start {
                                 assert!(
                                     result.status().is_success(),
-                                    "stop must execute before ACK loss"
+                                    "operation must execute before ACK loss"
                                 );
+                                if discard_start {
+                                    let bytes = to_bytes(result.into_body(), 2 * 1024 * 1024)
+                                        .await
+                                        .unwrap();
+                                    let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+                                    assert_eq!(receipt["disposition"], "accepted");
+                                }
                                 return Response::builder()
                                     .status(StatusCode::BAD_GATEWAY)
                                     .header(CONTENT_TYPE, "application/json")
                                     .body(Body::from(
-                                        json!({"message":"injected lost stop response"})
+                                        json!({"message":"injected lost operation response"})
                                             .to_string(),
                                     ))
                                     .unwrap();
@@ -151,6 +164,7 @@ impl ConnectedBody {
         Self {
             connected,
             lose_stop_ack,
+            lose_start_ack,
             inputs,
         }
     }

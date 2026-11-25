@@ -91,7 +91,7 @@ async fn held_completion_fixture() -> (ConnectedBody, Arc<CompletionGate>) {
     (f, gate)
 }
 
-fn receipts(
+pub(super) fn receipts(
     store: &SqliteWorkspaceStore,
     child: &RuntimeWorkerRef,
 ) -> Vec<(String, Option<String>, Option<String>, Option<String>)> {
@@ -101,7 +101,7 @@ fn receipts(
     }).unwrap()
 }
 
-fn creation(store: &SqliteWorkspaceStore, child: &RuntimeWorkerRef) -> Value {
+pub(super) fn creation(store: &SqliteWorkspaceStore, child: &RuntimeWorkerRef) -> Value {
     store.with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT allocation_key,request_fingerprint,create_fingerprint,state,feature_initialization_json FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 ORDER BY allocation_key")?;
         let rows = stmt.query_map(rusqlite::params![TEST_WORKSPACE_ID,child.runtime_id,child.worker_id], |r| Ok(json!({"allocation":r.get::<_,String>(0)?,"request":r.get::<_,Option<String>>(1)?,"create":r.get::<_,Option<String>>(2)?,"state":r.get::<_,String>(3)?,"initialization":r.get::<_,Option<String>>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;

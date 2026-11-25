@@ -12,6 +12,9 @@ mod removal;
 #[path = "subject_spawn_repair_tests.rs"]
 mod spawn_repair;
 
+#[path = "subject_management_replay_tests.rs"]
+mod replay;
+
 fn control_path() -> String {
     format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers")
 }
@@ -161,6 +164,21 @@ async fn subject_successor_keeps_all_children_beyond_bounded_public_list() {
         children.push((child.clone(), grant, reply, execution(&f, &child)));
     }
     assert_eq!(f.worker_count(), 6);
+    let other_subject = f.subject("boundary-foreign-subject").await;
+    f.mutate(
+        &other_subject,
+        "/start",
+        absent_start("boundary-foreign-start"),
+    )
+    .await;
+    let other_body = f.read(&other_subject).await;
+    let other = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        other_body["current"]["worker_id"].as_str().unwrap(),
+    );
+    let foreign_child = spawn(&f, &other, &child_request("boundary-foreign-child")).await;
+    let foreign_execution = execution(&f, &foreign_child);
+    let foreign_receipts = spawn_repair::receipts(&f.connected.api.config_store, &foreign_child);
     let list = public_list(&f, &parent).await;
     assert_eq!(list["limit"], 2);
     assert_eq!(list["truncated"], true);
@@ -240,6 +258,62 @@ async fn subject_successor_keeps_all_children_beyond_bounded_public_list() {
     let (status, denial) = connected_worker_request(
         &f.connected.backend_url,
         &f.connected.identity,
+        &next,
+        "GET",
+        &format!(
+            "{}/{}/{}",
+            control_path(),
+            foreign_child.runtime_id,
+            foreign_child.worker_id
+        ),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "foreign detail must not expand with page continuation: {denial}"
+    );
+    assert_eq!(denial["yoi_failure"]["reason"], "worker_missing");
+    let (status, detail) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
+        &other,
+        "GET",
+        &format!(
+            "{}/{}/{}",
+            control_path(),
+            foreign_child.runtime_id,
+            foreign_child.worker_id
+        ),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "foreign child still exists for its actual parent: {detail}"
+    );
+    assert!(
+        reopened
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &next, &foreign_child)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &other, &foreign_child)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(execution(&f, &foreign_child), foreign_execution);
+    assert_eq!(
+        spawn_repair::receipts(&reopened, &foreign_child),
+        foreign_receipts
+    );
+    let (status, denial) = connected_worker_request(
+        &f.connected.backend_url,
+        &f.connected.identity,
         &parent,
         "GET",
         &control_path(),
@@ -252,10 +326,12 @@ async fn subject_successor_keeps_all_children_beyond_bounded_public_list() {
         "old proof cannot become an empty list: {denial}"
     );
     eprintln!(
-        "MANAGEMENT_BOUNDARY_FACTS public limit=2/truncated=true/items=2; canonical children=5/unique=5/outside-visible=3; normal successor/start replay/reopen and exact-spawn replay preserve all issuance/execution/reply; oldP=401"
+        "MANAGEMENT_BOUNDARY_FACTS public limit=2/truncated=true/items=2; canonical children=5/unique=5/outside-visible=3; foreign detail=404/worker_missing/actual parent detail=200/owner relation and issuance unchanged; normal successor/start replay/reopen and exact-spawn replay preserve all issuance/execution/reply; oldP=401"
     );
     let current = f.read(&subject).await;
     stop_management_body(&f, &subject, current).await;
+    let foreign_current = f.read(&other_subject).await;
+    stop_management_body(&f, &other_subject, foreign_current).await;
 }
 
 struct CompletionGate {
