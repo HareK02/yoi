@@ -4,10 +4,13 @@
 
 #[test]
 fn reconstruction_classifies_startup_sources_without_disclosing_private_text() {
+    use protocol::session_failure::{SessionPrincipal, SessionRegistrationCause};
     let private = "PRIVATE-RESTORE-SOURCE-CREDENTIAL";
-    let cases = [
+    let mut cases = vec![
         (
-            WorkerError::WorkspacePromptProjection { message: private.into() },
+            WorkerError::WorkspacePromptProjection {
+                message: private.into(),
+            },
             "restored Workspace Prompt projection failed",
         ),
         (
@@ -26,10 +29,49 @@ fn reconstruction_classifies_startup_sources_without_disclosing_private_text() {
             "restored Session registration outcome unknown",
         ),
     ];
+    cases.extend(
+        [
+            (
+                SessionRegistrationCause::denied(SessionPrincipal::Subject),
+                "restored Session registration permission denied",
+            ),
+            (
+                SessionRegistrationCause::attribution_missing(),
+                "restored Session attribution missing",
+            ),
+            (
+                SessionRegistrationCause::binding_mismatch(),
+                "restored Session binding mismatch",
+            ),
+            (
+                SessionRegistrationCause::outcome_unknown(),
+                "restored Session registration outcome unknown",
+            ),
+            (
+                SessionRegistrationCause::invalid_response(),
+                "restored Session registration invalid response",
+            ),
+        ]
+        .into_iter()
+        .map(|(cause, expected)| {
+            (
+                WorkerError::SessionRegistration {
+                    source: worker::subjektiv::SubjektivHostError::SessionRegistration {
+                        cause,
+                        source: Some(Box::new(std::io::Error::other(private))),
+                    },
+                },
+                expected,
+            )
+        }),
+    );
     for (source, expected) in cases {
-        let source = WorkerError::RestoreActivationEffects { source: Box::new(source) };
+        let source = WorkerError::RestoreActivationEffects {
+            source: Box::new(source),
+        };
         assert_eq!(restore_worker_cause(&source), expected);
-        let failure = RuntimeRestoreFailure::from_worker(RuntimeRestoreStage::Reconstruction, source);
+        let failure =
+            RuntimeRestoreFailure::from_worker(RuntimeRestoreStage::Reconstruction, source);
         let result = failure.execution_result(WorkerExecutionOperation::Restore);
         let message = result.message.as_deref().unwrap();
         assert!(message.contains(expected));
@@ -818,7 +860,12 @@ fn profile_restore_v4_readiness_check_preserves_saved_restrictions_and_history()
             .clone();
         assert_eq!(handle.shared_state.catalog_status(), WorkerStatus::Idle);
         let restored_history = serde_json::to_value(handle.committed_entries()).unwrap();
-        assert!(restored_history.as_array().unwrap().starts_with(history_before));
+        assert!(
+            restored_history
+                .as_array()
+                .unwrap()
+                .starts_with(history_before)
+        );
         fixture.runtime.stop_worker(worker_ref, None).unwrap();
 
         let restored_metadata = WorkerAggregateStore::open_read_only(&aggregate, &name)
@@ -836,14 +883,20 @@ fn profile_restore_v4_readiness_check_preserves_saved_restrictions_and_history()
             serde_json::to_value(&restored_manifest.scope).unwrap(),
             serde_json::to_value(&expected.scope).unwrap()
         );
-        let restored_sessions = WorkerSessionStore::open_read_only(aggregate.join("session")).unwrap();
+        let restored_sessions =
+            WorkerSessionStore::open_read_only(aggregate.join("session")).unwrap();
         let retained_history = serde_json::to_value(
             restored_sessions
                 .read_all_read_only(session_id, segment_id)
                 .unwrap(),
         )
         .unwrap();
-        assert!(retained_history.as_array().unwrap().starts_with(history_before));
+        assert!(
+            retained_history
+                .as_array()
+                .unwrap()
+                .starts_with(history_before)
+        );
         assert_eq!(fixture.provider_opens.load(Ordering::SeqCst), 0);
     }
 }

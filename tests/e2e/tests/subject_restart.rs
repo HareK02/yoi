@@ -49,16 +49,17 @@ fn api(e: &WorkerE2eEnvironment, method: &str, suffix: &str, body: Value) -> Res
 }
 
 fn api_inner(e: &WorkerE2eEnvironment, method: &str, suffix: &str, body: Value) -> Result<Value> {
-    if suffix.starts_with("/config/adoption") {
-        // ConfigurationSource includes its schema/catalog and exceeds the shared
-        // small-command response budget. Keep a separate finite read budget here.
+    if suffix.starts_with("/config/adoption") || suffix.ends_with("/body/start") {
+        // StartはJournal保持処理を含み、実測で共有20秒枠を超えた。
+        // 当該fixtureだけ有限枠を分け、timeout後も新しい開始要求は作らない。
+        let is_start = suffix.ends_with("/body/start");
         let authorized = e.worker_protocol_request("unused")?;
         let (base, workspace) = e.backend_target()?;
         let response = reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(if is_start { 60 } else { 15 }))
             .build()?
             .request(
                 reqwest::Method::from_bytes(method.as_bytes())?,
@@ -97,14 +98,43 @@ fn start(e: &WorkerE2eEnvironment, subject: &str, operation: &str) -> Result<Val
     let before = body(e, subject)?;
     let request = json!({"request_id":operation,"expected_current":before["current"],
         "expected_observation_token":before["observation"]["worker"]["restore_observation_token"]});
-    let result = api(
-        e,
-        "POST",
-        &format!("/subjektiv/subjects/{subject}/body/start"),
-        request,
-    )?;
+    let suffix = format!("/subjektiv/subjects/{subject}/body/start");
+    let first = api(e, "POST", &suffix, request.clone());
+    let result = match first {
+        Ok(result) if result["disposition"] != "unknown" => result,
+        unconfirmed => {
+            if let Err(error) = &unconfirmed {
+                if !error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+                {
+                    return unconfirmed;
+                }
+            }
+            // GETは現在の観測であり、開始receiptの成功証拠にはしない。
+            // 公開Startのexact replayが同じ予約/Restore要求を照合する。
+            let observed = body(e, subject)?;
+            eprintln!(
+                "START_UNCONFIRMED ts_ms={} request_id={operation} current={} state={}",
+                now_ms(),
+                observed["current"],
+                observed["observation"]["worker"]["state"]
+            );
+            api(e, "POST", &suffix, request)?
+        }
+    };
+    assert_eq!(result["request_id"], operation);
     assert_eq!(result["disposition"], "accepted", "{result}");
-    body(e, subject)
+    let observed = body(e, subject)?;
+    assert_eq!(result["body"]["current"], observed["current"]);
+    assert!(!observed["current"].is_null());
+    eprintln!(
+        "START_CONFIRMED ts_ms={} request_id={operation} current={} state={}",
+        now_ms(),
+        observed["current"],
+        observed["observation"]["worker"]["state"]
+    );
+    Ok(observed)
 }
 fn subject(e: &WorkerE2eEnvironment, operation: &str) -> Result<(String, Value, String)> {
     let created = api(
