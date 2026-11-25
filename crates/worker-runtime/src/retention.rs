@@ -2462,6 +2462,12 @@ fn external_session_bindings_for(
         for entry in external_entries(&path)? {
             match entry.file_name().to_str() {
                 Some("registry.json" | ".writer.lock") => external_file(&entry.path())?,
+                Some(name) if session_store::external_storage::FeatureExternalStorage::is_registry_publication_temporary_name(name) => {
+                    // These bytes are not registry authority. Inventory preserves
+                    // them; only a new Feature owner reconciles under its writer
+                    // lease and parent fence. Never accept a link or arbitrary prefix.
+                    external_file(&entry.path())?;
+                }
                 Some("children") if external_directory(&entry.path())? => (),
                 _ => {
                     return Err(external_corrupt(
@@ -4028,6 +4034,112 @@ mod tests {
         }
         bindings.sort_by_key(|binding| binding.child_id);
         (parent, bindings)
+    }
+
+    #[test]
+    fn external_inventory_rejects_temp_lookalikes_and_nonregular_publisher_names() {
+        for kind in ["unknown", "bad-pid", "bad-uuid", "directory", "symlink"] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            external_source(temp.path(), worker);
+            let aggregate = temp.path().join("workers").join(worker.to_string());
+            let namespace = aggregate.join("external/builtin.sub-worker");
+            let id = uuid::Uuid::now_v7();
+            let name = match kind {
+                "unknown" => "unmapped.swp".to_owned(),
+                "bad-pid" => format!(".registry.tmp-01-{id}"),
+                "bad-uuid" => format!(".registry.tmp-1-{}", uuid::Uuid::nil()),
+                _ => format!(".registry.tmp-1-{id}"),
+            };
+            let path = namespace.join(name);
+            let outside = temp.path().join("outside");
+            fs::write(&outside, b"must remain unchanged").unwrap();
+            match kind {
+                "directory" => fs::create_dir(&path).unwrap(),
+                "symlink" => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&outside, &path).unwrap();
+                    #[cfg(not(unix))]
+                    continue;
+                }
+                _ => fs::write(&path, b"unmapped bytes").unwrap(),
+            }
+            let canonical = fs::read(namespace.join("registry.json")).unwrap();
+            for purpose in [
+                ExternalInventoryPurpose::Retention,
+                ExternalInventoryPurpose::MigrationDiscovery,
+            ] {
+                assert!(
+                    external_session_bindings_for(&aggregate, "workspace-a", purpose).is_err(),
+                    "{kind}"
+                );
+                assert_eq!(
+                    fs::read(namespace.join("registry.json")).unwrap(),
+                    canonical
+                );
+                assert_eq!(fs::read(&outside).unwrap(), b"must remain unchanged");
+                assert!(fs::symlink_metadata(&path).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn external_archive_preserves_actual_unpublished_registry_temp_without_promotion() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (_, bindings) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        let aggregate = provider.worker_dir(worker);
+        let namespace = aggregate.join("external/builtin.sub-worker");
+        let storage =
+            session_store::external_storage::FeatureExternalStorage::open(&namespace).unwrap();
+        let canonical = storage.read_registry().unwrap().unwrap();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured = observed.clone();
+        storage
+            .after_registry_temp_sync(move |path| {
+                *captured.lock().unwrap() = Some(path.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "actual publisher post-sync fault",
+                ))
+            })
+            .unwrap();
+        assert!(
+            storage
+                .publish_registry(b"unpublished, never canonical")
+                .is_err()
+        );
+        let temporary = observed.lock().unwrap().take().unwrap();
+        let relative = temporary
+            .strip_prefix(aggregate.join("external"))
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(
+            fs::read(namespace.join("registry.json")).unwrap(),
+            canonical
+        );
+        drop(storage);
+        assert_eq!(
+            external_session_bindings(&aggregate, "workspace-a").unwrap(),
+            bindings
+        );
+        let result = provider
+            .execute(&request(worker, SessionDisposition::Archive))
+            .unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        assert_eq!(
+            archive_external_bindings(&archive, result.archive.as_ref().unwrap()).unwrap(),
+            bindings
+        );
+        assert_eq!(
+            fs::read(archive.join("session/external").join(relative)).unwrap(),
+            b"unpublished, never canonical"
+        );
+        assert_eq!(
+            fs::read(archive.join("session/external/builtin.sub-worker/registry.json")).unwrap(),
+            canonical
+        );
     }
 
     #[test]

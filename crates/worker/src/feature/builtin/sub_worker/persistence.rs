@@ -69,6 +69,7 @@ pub(crate) struct SubWorkerPersistence {
 
 impl SubWorkerPersistence {
     pub(crate) fn root(storage: Arc<FeatureExternalStorage>) -> io::Result<Self> {
+        storage.reconcile_registry_publication()?;
         let state = RegistryState::open(storage.as_ref())?;
         Ok(Self {
             storage,
@@ -160,6 +161,14 @@ impl SubWorkerPersistence {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn before_creation_publication(&self, hook: impl FnOnce() + Send + 'static) {
         self.lock().unwrap().before_creation_publication = Some(Box::new(hook));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn after_registry_temp_sync(
+        &self,
+        hook: impl FnOnce(&std::path::Path) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<()> {
+        self.storage.after_registry_temp_sync(hook)
     }
 
     pub(crate) fn mark_registered(&self, id: Uuid) -> io::Result<()> {
@@ -1234,6 +1243,35 @@ mod tests {
             fs::read(temp.path().join("registry.json")).unwrap(),
             b"corrupt"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn corrupt_canonical_registry_is_not_repaired_from_real_unpublished_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
+        let root = SubWorkerPersistence::root(storage.clone()).unwrap();
+        root.reserve("real", "real", config()).unwrap();
+        let valid = storage.read_registry().unwrap().unwrap();
+        drop(root);
+        storage
+            .after_registry_temp_sync(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "post-sync fault",
+                ))
+            })
+            .unwrap();
+        assert!(storage.publish_registry(&valid).is_err());
+        fs::write(temp.path().join("registry.json"), b"corrupt canonical").unwrap();
+        drop(storage);
+        let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
+        assert!(SubWorkerPersistence::root(storage.clone()).is_err());
+        assert_eq!(
+            storage.read_registry().unwrap().unwrap(),
+            b"corrupt canonical"
+        );
+        assert!(!temp.path().join("children").exists());
     }
 
     #[test]

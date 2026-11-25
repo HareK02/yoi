@@ -26,6 +26,9 @@ const REGISTRY_FILE: &str = "registry.json";
 const WRITER_LOCK_FILE: &str = ".writer.lock";
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(any(test, feature = "test-support"))]
+type RegistryPublicationHook = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
+
 /// Errors retain the Session and aggregate stores' existing failure distinctions.
 #[derive(Debug, thiserror::Error)]
 pub enum FeatureExternalStorageError {
@@ -51,6 +54,8 @@ pub struct FeatureExternalStorage {
     // preparation. It is shared by independently reopened handles in this namespace.
     allocation_lock: Arc<Mutex<()>>,
     parent_retention: Option<(SessionRetentionStore, SessionId)>,
+    #[cfg(any(test, feature = "test-support"))]
+    after_temp_sync: Arc<Mutex<Option<RegistryPublicationHook>>>,
 }
 
 impl FeatureExternalStorage {
@@ -79,7 +84,81 @@ impl FeatureExternalStorage {
             _writer: Arc::new(writer),
             allocation_lock: Arc::new(Mutex::new(())),
             parent_retention: None,
+            #[cfg(any(test, feature = "test-support"))]
+            after_temp_sync: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Recognize only this publisher's canonical PID/UUIDv7 temporary name.
+    /// This is a storage-layout discriminator, never evidence of publication.
+    /// Callers must separately reject symlinks and other non-regular entries.
+    pub fn is_registry_publication_temporary_name(name: &str) -> bool {
+        let Some((pid, id)) = name
+            .strip_prefix(".registry.tmp-")
+            .and_then(|s| s.split_once('-'))
+        else {
+            return false;
+        };
+        let Ok(number) = pid.parse::<u32>() else {
+            return false;
+        };
+        let Ok(id_value) = uuid::Uuid::parse_str(id) else {
+            return false;
+        };
+        number > 0
+            && number.to_string() == pid
+            && id_value.to_string() == id
+            && id_value.get_version_num() == 7
+            && id_value.get_variant() == uuid::Variant::RFC4122
+    }
+
+    /// Discard unpublished publisher files, never treating their bytes as registry
+    /// authority. The retained writer lease and mutation lock exclude a current
+    /// publisher; the parent retention guard excludes archive/erase publication.
+    /// Validate all recognized entries before deleting any, without following links.
+    pub fn reconcile_registry_publication(&self) -> io::Result<()> {
+        let _mutation = self
+            .allocation_lock
+            .lock()
+            .map_err(|_| io::Error::other("external storage mutation lock poisoned"))?;
+        let _parent = self.lock_parent().map_err(retention_io_error)?;
+        require_directory(&self.root)?;
+        check_regular_file_if_present(&self.root.join(REGISTRY_FILE))?;
+        let mut pending = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(Self::is_registry_publication_temporary_name)
+            {
+                require_regular_file(&entry.path())?;
+                pending.push(entry.path());
+            }
+        }
+        for path in &pending {
+            fs::remove_file(path)?;
+        }
+        if !pending.is_empty() {
+            File::open(&self.root)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Inject one interruption after real temporary bytes are synced, before
+    /// rename. Returning an error deliberately leaves the real unpublished file;
+    /// this models interruption, not the ordinary error path's cleanup attempt.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn after_registry_temp_sync(
+        &self,
+        hook: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<()> {
+        *self
+            .after_temp_sync
+            .lock()
+            .map_err(|_| io::Error::other("registry test hook lock poisoned"))? =
+            Some(Box::new(hook));
+        Ok(())
     }
 
     /// Bind the Host's durable parent fence and the child Session control store.
@@ -175,6 +254,10 @@ impl FeatureExternalStorage {
     /// bytes published; reread before deciding how to recover. No domain CAS is
     /// implied: the Feature must serialize its read/modify/publish operations.
     pub fn publish_registry(&self, bytes: &[u8]) -> io::Result<()> {
+        let _mutation = self
+            .allocation_lock
+            .lock()
+            .map_err(|_| io::Error::other("external storage mutation lock poisoned"))?;
         let _parent = self.lock_parent().map_err(retention_io_error)?;
         if bytes.len() > MAX_REGISTRY_BYTES {
             return Err(io::Error::new(
@@ -193,10 +276,24 @@ impl FeatureExternalStorage {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
+        let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = prepared {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self
+                .after_temp_sync
+                .lock()
+                .map_err(|_| io::Error::other("registry test hook lock poisoned"))?
+                .take();
+            if let Some(hook) = hook {
+                hook(&temporary)?;
+            }
+        }
         let result = (|| {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
             fs::rename(&temporary, &path)?;
             File::open(&self.root)?.sync_all()
         })();
@@ -868,6 +965,142 @@ mod tests {
     use super::*;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::{Store, WorkerActiveSegmentRef, WorkerMetadataStore};
+
+    #[test]
+    fn unpublished_registry_temporary_is_discarded_without_promoting_or_crossing_owner() {
+        let owner = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let storage = FeatureExternalStorage::open(owner.path()).unwrap();
+        let foreign = FeatureExternalStorage::open(other.path()).unwrap();
+        for store in [&storage, &foreign] {
+            store.publish_registry(b"canonical").unwrap();
+        }
+        let mut remnants = Vec::new();
+        for store in [&storage, &foreign] {
+            let observed = Arc::new(Mutex::new(None));
+            let record = observed.clone();
+            store
+                .after_registry_temp_sync(move |path| {
+                    assert_eq!(fs::read(path)?, b"unpublished");
+                    *record.lock().unwrap() = Some(path.to_path_buf());
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "post-sync interruption",
+                    ))
+                })
+                .unwrap();
+            assert_eq!(
+                store.publish_registry(b"unpublished").unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            remnants.push(observed.lock().unwrap().take().unwrap());
+            assert_eq!(store.read_registry().unwrap().unwrap(), b"canonical");
+        }
+        assert_eq!(
+            FeatureExternalStorage::open(owner.path())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(storage);
+        let recovered = FeatureExternalStorage::open(owner.path()).unwrap();
+        recovered.reconcile_registry_publication().unwrap();
+        recovered.reconcile_registry_publication().unwrap();
+        assert!(!remnants[0].exists());
+        assert_eq!(fs::read(&remnants[1]).unwrap(), b"unpublished");
+        assert_eq!(recovered.read_registry().unwrap().unwrap(), b"canonical");
+        assert_eq!(foreign.read_registry().unwrap().unwrap(), b"canonical");
+    }
+
+    #[test]
+    fn registry_temporary_names_and_reconciliation_never_admit_prefix_lookalikes() {
+        let owner = tempfile::tempdir().unwrap();
+        let storage = FeatureExternalStorage::open(owner.path()).unwrap();
+        let id = uuid::Uuid::now_v7();
+        let genuine = format!(".registry.tmp-{}-{id}", std::process::id());
+        assert!(FeatureExternalStorage::is_registry_publication_temporary_name(&genuine));
+        let wrong_version = uuid::Uuid::nil();
+        for name in [
+            "other".to_owned(),
+            ".registry.tmp-".to_owned(),
+            format!(".registry.tmp-0-{id}"),
+            format!(".registry.tmp-01-{id}"),
+            format!(".registry.tmp--1-{id}"),
+            format!(".registry.tmp-1-{wrong_version}"),
+            format!("{genuine}.extra"),
+            format!("../{genuine}"),
+        ] {
+            assert!(
+                !FeatureExternalStorage::is_registry_publication_temporary_name(&name),
+                "{name}"
+            );
+            if !name.contains('/') {
+                fs::write(owner.path().join(&name), b"unmapped").unwrap();
+            }
+        }
+        storage
+            .publish_registry(b"corrupt domain registry remains opaque")
+            .unwrap();
+        storage.reconcile_registry_publication().unwrap();
+        assert_eq!(
+            storage.read_registry().unwrap().unwrap(),
+            b"corrupt domain registry remains opaque"
+        );
+        assert!(owner.path().join(format!("{genuine}.extra")).is_file());
+        fs::create_dir(owner.path().join(&genuine)).unwrap();
+        assert!(storage.reconcile_registry_publication().is_err());
+        assert!(owner.path().join(&genuine).is_dir());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(owner.path().join(&genuine)).unwrap();
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            fs::write(outside.path(), b"outside").unwrap();
+            std::os::unix::fs::symlink(outside.path(), owner.path().join(&genuine)).unwrap();
+            assert!(storage.reconcile_registry_publication().is_err());
+            assert!(
+                fs::symlink_metadata(owner.path().join(&genuine))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read(outside.path()).unwrap(), b"outside");
+        }
+    }
+
+    #[test]
+    fn erased_parent_blocks_registry_temporary_reconciliation_before_mutation() {
+        let fixture = FencedChild::new();
+        fixture.storage.publish_registry(b"canonical").unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let observed = captured.clone();
+        fixture
+            .storage
+            .after_registry_temp_sync(move |path| {
+                *observed.lock().unwrap() = Some(path.to_path_buf());
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "post-sync interruption",
+                ))
+            })
+            .unwrap();
+        assert!(fixture.storage.publish_registry(b"unpublished").is_err());
+        let temporary = captured.lock().unwrap().take().unwrap();
+        fixture
+            .retention
+            .delete(
+                fixture.parent,
+                crate::retention::SessionDeletionIntent::ErasePermanently,
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(fixture.storage.reconcile_registry_publication().is_err());
+        assert_eq!(fs::read(temporary).unwrap(), b"unpublished");
+        assert_eq!(
+            fixture.storage.read_registry().unwrap().unwrap(),
+            b"canonical"
+        );
+    }
 
     #[test]
     fn registry_publication_replaces_complete_bytes_and_survives_reopen() {

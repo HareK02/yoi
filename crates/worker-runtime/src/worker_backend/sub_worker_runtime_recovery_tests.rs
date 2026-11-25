@@ -954,6 +954,376 @@ mod sub_worker_runtime_recovery_tests {
 
     #[test]
     #[serial_test::serial(worker_allocation)]
+    fn real_unpublished_registry_temp_survives_owner_reopen_then_feature_reconciles() {
+        let (fixture, first, healthy) = Fixture::new();
+        let namespace = fixture.aggregate().join("external/builtin.sub-worker");
+        let registry = namespace.join("registry.json");
+        let name = "interrupted-real-registry-temp";
+        let (runtime, backend) = fixture.open();
+        runtime
+            .restore_worker_scoped(
+                &scope(),
+                &fixture.worker,
+                runtime.test_restore_request(&fixture.worker),
+            )
+            .unwrap();
+        let baseline = wait_snapshot(&backend, &fixture.worker, |event| {
+            matches!(event,
+                protocol::Event::Snapshot { internal_workers, .. }
+                    if internal_workers.len() == 2 && internal_workers.iter().all(child_idle)
+            )
+        });
+        let protocol::Event::Snapshot {
+            internal_workers: mut expected_children,
+            ..
+        } = baseline
+        else {
+            unreachable!()
+        };
+        // Resolve existing Session roots before adding an intentionally unseeded
+        // reservation; child_root() requires every examined slot to have a Session.
+        let child_roots =
+            [&first, &healthy].map(|child| fixture.child_root(&child.worker.session_id));
+        let reserved = Arc::new(Mutex::new(None::<(Value, Vec<u8>)>));
+        let published_temp = Arc::new(Mutex::new(None::<(PathBuf, Vec<u8>)>));
+        let handle = backend.workers.lock().unwrap()[&fixture.worker]
+            .handle
+            .clone();
+        let arm_handle = handle.clone();
+        let fault_namespace = namespace.clone();
+        let observed_reservation = reserved.clone();
+        let observed_temp = published_temp.clone();
+        handle
+            .before_sub_worker_creation_publication(move || {
+                let row = reservation(&fault_namespace, name);
+                assert_eq!(row["registered"], false);
+                assert_eq!(row["creation_started"], false);
+                let root = fault_namespace
+                    .join("children")
+                    .join(row["id"].as_str().unwrap());
+                assert!(root.join("session/segments").is_dir());
+                assert!(persisted_files(&root).is_empty());
+                *observed_reservation.lock().unwrap() = Some((
+                    row,
+                    fs::read(fault_namespace.join("registry.json")).unwrap(),
+                ));
+                // Arm only after the real reservation and allocation exist. The
+                // next actual publisher writes/syncs/drops its own temp before
+                // this callback interrupts the creation-fence rename.
+                arm_handle
+                    .after_sub_worker_registry_temp_sync(move |path| {
+                        assert_eq!(path.parent(), Some(fault_namespace.as_path()));
+                        assert_ne!(path, fault_namespace.join("registry.json"));
+                        assert!(fs::symlink_metadata(path).unwrap().file_type().is_file());
+                        let bytes = fs::read(path).unwrap();
+                        assert!(!bytes.is_empty());
+                        assert!(
+                            observed_temp
+                                .lock()
+                                .unwrap()
+                                .replace((path.to_path_buf(), bytes))
+                                .is_none()
+                        );
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "test interruption after real registry temp sync",
+                        ))
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        let input = json!({"name":name, "profile":"inherit", "task":"child-initial-interrupted-real-registry-temp",
+            "scope":[{"target_workdir":"checkout", "target":".", "permission":"read"}]});
+        // call() waits for the committed ordinary spawn failure, with bounded
+        // Snapshot/controller-event diagnostics if that phase fails to finish.
+        fixture.call(
+            &runtime,
+            &backend,
+            "spawn-real-temp-interruption",
+            "SubWorkerSpawn",
+            input.clone(),
+            true,
+        );
+        let (original, canonical) = reserved.lock().unwrap().take().unwrap();
+        let (temp_path, temp_bytes) = published_temp.lock().unwrap().take().unwrap();
+        assert_eq!(fs::read(&registry).unwrap(), canonical);
+        assert_eq!(fs::read(&temp_path).unwrap(), temp_bytes);
+        assert_ne!(
+            temp_bytes, canonical,
+            "unpublished fence is not the reservation"
+        );
+        let root = fixture.children().join(original["id"].as_str().unwrap());
+        let ids = fixture.child_ids();
+        assert_eq!(ids.len(), 3);
+        let scaffold = persisted_files(&root);
+        assert!(scaffold.is_empty());
+        assert!(!root.join("metadata.json").exists());
+        assert!(!root.join("session/session.json").exists());
+        assert_eq!(fixture.model.child_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.model.child_reads.load(Ordering::SeqCst), 2);
+        let child_metadata = child_roots
+            .each_ref()
+            .map(|root| fs::read(root.join("metadata.json")).unwrap());
+        runtime
+            .stop_worker_scoped(&scope(), &fixture.worker, None)
+            .unwrap();
+        drop(handle);
+        drop(runtime);
+        drop(backend);
+        assert_eq!(fs::read(&temp_path).unwrap(), temp_bytes);
+        assert_eq!(fs::read(&registry).unwrap(), canonical);
+        let parent_metadata: Value =
+            serde_json::from_slice(&fs::read(fixture.aggregate().join("metadata.json")).unwrap())
+                .unwrap();
+        let aggregate: Value =
+            serde_json::from_slice(&fs::read(fixture.aggregate().join("worker.json")).unwrap())
+                .unwrap();
+        let request = &aggregate["execution_state"]["execution"]["request"];
+        assert!(request.is_object());
+        let assert_registry_identity = || {
+            let current: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+            let mut expected: Value = serde_json::from_slice(&canonical).unwrap();
+            // Restore acknowledges each healthy child's newly committed Stop
+            // notification. Only that projection may advance; verify its exact
+            // source exists in this child's own persisted lifecycle history.
+            for (index, child) in [&first, &healthy].into_iter().enumerate() {
+                let row = current["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == child.worker.name)
+                    .unwrap();
+                let source = row["last_notified_source"].as_str().unwrap();
+                assert!(source.starts_with(&format!(
+                    "internal-lifecycle:{}:stop-",
+                    child.worker.session_id
+                )));
+                assert!(
+                    persisted_files(&child_roots[index])
+                        .iter()
+                        .any(|(_, bytes)| bytes
+                            .windows(source.len())
+                            .any(|part| part == source.as_bytes()))
+                );
+                let expected_row = expected["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| row["name"] == child.worker.name)
+                    .unwrap();
+                expected_row["last_notified_source"] = row["last_notified_source"].clone();
+            }
+            assert_eq!(
+                current, expected,
+                "no unpublished fence/config/identity is promoted"
+            );
+        };
+        let conversation = |child: &protocol::InternalWorkerSnapshot| {
+            child
+                .session
+                .entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        &entry.data,
+                        protocol::SessionSnapshotEntryData::UserInput { .. }
+                            | protocol::SessionSnapshotEntryData::Message { .. }
+                            | protocol::SessionSnapshotEntryData::ToolCall { .. }
+                            | protocol::SessionSnapshotEntryData::ToolResult { .. }
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for generation in 0..2 {
+            let retained = child_roots
+                .iter()
+                .zip([&first, &healthy])
+                .map(|(root, child)| {
+                    session_store::read_retained_session_snapshot(
+                        root,
+                        &child.worker.name,
+                        1024 * 1024,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let before_open = persisted_files(&namespace);
+            // Real Runtime inventory admits the publisher-owned name but must
+            // not reconcile or otherwise mutate any Feature material on read.
+            let (runtime, backend) = fixture.open();
+            assert_eq!(persisted_files(&namespace), before_open);
+            if generation == 0 {
+                assert_eq!(fs::read(&temp_path).unwrap(), temp_bytes);
+            } else {
+                assert!(!temp_path.exists());
+            }
+            runtime
+                .restore_worker_scoped(
+                    &scope(),
+                    &fixture.worker,
+                    runtime.test_restore_request(&fixture.worker),
+                )
+                .unwrap();
+            let restored = wait_snapshot(&backend, &fixture.worker, |event| {
+                matches!(event,
+                    protocol::Event::Snapshot { internal_workers, sub_worker_restore_diagnostics, state, .. }
+                        if internal_workers.len() == 2 && internal_workers.iter().all(child_idle)
+                            && sub_worker_restore_diagnostics.is_empty()
+                            && matches!(state.state, protocol::WorkerState::Idle)
+                )
+            });
+            let protocol::Event::Snapshot {
+                internal_workers, ..
+            } = restored
+            else {
+                unreachable!()
+            };
+            assert!(
+                !temp_path.exists(),
+                "Feature initialization removes only the unpublished temp"
+            );
+            assert_registry_identity();
+            assert_eq!(reservation(&namespace, name), original);
+            assert_eq!(fixture.child_ids(), ids);
+            assert_eq!(persisted_files(&root), scaffold);
+            assert!(root.join("session/segments").is_dir());
+            for (index, old) in [&first, &healthy].into_iter().enumerate() {
+                let current = internal_workers
+                    .iter()
+                    .find(|child| child.worker == old.worker)
+                    .unwrap();
+                let expected = expected_children
+                    .iter()
+                    .find(|child| child.worker == old.worker)
+                    .unwrap();
+                assert_eq!(
+                    conversation(current),
+                    conversation(expected),
+                    "no new child input or conversation entries on restore"
+                );
+                assert_eq!(
+                    fs::read(child_roots[index].join("metadata.json")).unwrap(),
+                    child_metadata[index]
+                );
+                let after = session_store::read_retained_session_snapshot(
+                    &child_roots[index],
+                    &old.worker.name,
+                    1024 * 1024,
+                )
+                .unwrap();
+                assert_eq!(
+                    after.identity.session_id,
+                    retained[index].identity.session_id
+                );
+                assert_eq!(
+                    after.identity.segment_id,
+                    retained[index].identity.segment_id
+                );
+                // Full canonical history includes auxiliary entries; public
+                // conversation IDs/content above are checked independently.
+                assert!(
+                    after
+                        .snapshot
+                        .entries
+                        .starts_with(&retained[index].snapshot.entries)
+                );
+            }
+            let current_parent: Value = serde_json::from_slice(
+                &fs::read(fixture.aggregate().join("metadata.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                current_parent["active"]["session_id"],
+                parent_metadata["active"]["session_id"]
+            );
+            let current_aggregate: Value =
+                serde_json::from_slice(&fs::read(fixture.aggregate().join("worker.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                &current_aggregate["execution_state"]["execution"]["request"],
+                request
+            );
+            let expected_calls = if generation == 0 { 4 } else { 6 };
+            assert_eq!(
+                fixture.model.child_calls.load(Ordering::SeqCst),
+                expected_calls
+            );
+            assert_eq!(fixture.model.child_reads.load(Ordering::SeqCst), 2);
+            let listing = fixture
+                .call(
+                    &runtime,
+                    &backend,
+                    &format!("real-temp-list-{generation}"),
+                    "WorkerList",
+                    json!({}),
+                    false,
+                )
+                .unwrap();
+            let listing: Value = serde_json::from_str(&listing).unwrap();
+            assert_eq!(listing["sub_worker_restore_diagnostics"], json!([]));
+            let items = listing["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            for child in [&first, &healthy] {
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| item["target"]["session_id"] == child.worker.session_id)
+                );
+            }
+            // Same provider ID under a new Submit is NOT exact logical-operation
+            // replay. It must not steal the genuine unused reservation or run it.
+            fixture.call(
+                &runtime,
+                &backend,
+                "spawn-real-temp-interruption",
+                "SubWorkerSpawn",
+                input.clone(),
+                true,
+            );
+            assert_eq!(
+                fixture.model.child_calls.load(Ordering::SeqCst),
+                expected_calls
+            );
+            if generation == 0 {
+                for child in [&first, &healthy] {
+                    fixture.call(&runtime, &backend, &format!("real-temp-continue-{}", child.worker.name), "WorkerSendInput", json!({
+                        "target":{"kind":"sub_worker", "name":child.worker.name, "session_id":child.worker.session_id},
+                        "content":format!("child-continue-after-real-temp-{}", child.worker.name)
+                    }), false);
+                }
+                let model = fixture.model.clone();
+                let continued = wait_snapshot(&backend, &fixture.worker, move |event| {
+                    matches!(event,
+                        protocol::Event::Snapshot { internal_workers, .. }
+                            if internal_workers.len() == 2 && internal_workers.iter().all(child_idle)
+                                && model.child_calls.load(Ordering::SeqCst) == 6
+                    )
+                });
+                let protocol::Event::Snapshot {
+                    internal_workers, ..
+                } = continued
+                else {
+                    unreachable!()
+                };
+                expected_children = internal_workers;
+            }
+            assert_eq!(fixture.model.child_calls.load(Ordering::SeqCst), 6);
+            assert_eq!(fixture.model.child_reads.load(Ordering::SeqCst), 2);
+            runtime
+                .stop_worker_scoped(&scope(), &fixture.worker, None)
+                .unwrap();
+            drop(runtime);
+            drop(backend);
+            assert!(!temp_path.exists());
+            assert_registry_identity();
+            assert_eq!(fixture.child_ids(), ids);
+            assert_eq!(persisted_files(&root), scaffold);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(worker_allocation)]
     fn runtime_reopen_still_rejects_corrupt_runtime_or_parent_aggregate_authority() {
         for runtime_authority in [true, false] {
             let (fixture, _, _) = Fixture::new();
