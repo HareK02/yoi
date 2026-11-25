@@ -424,11 +424,28 @@ fn live_subject_successor_keeps_direct_child_authority_after_server_process_rest
 }
 
 fn subject_restart(preparation: RestartPreparation) -> Result {
+    with_preserved_fixture(|e, model, owned_pids| {
+        restart_scenario(e, model, preparation, owned_pids)
+    })
+}
+
+#[test]
+fn server_logging_targets_reach_real_child_before_restart() -> Result {
+    with_preserved_fixture(|e, model, _| {
+        prepare_subject_fixture(e, model)?;
+        Ok(())
+    })
+}
+
+fn with_preserved_fixture(
+    scenario: impl FnOnce(&mut WorkerE2eEnvironment, &ModelServer, &mut Vec<u32>) -> Result,
+) -> Result {
     let model = ModelServer::start()?;
     let mut e = WorkerE2eEnvironment::new()?;
+    e.set_server_debug_targets(&["yoi::bound_authorization", "yoi::workspace_request_timing"])?;
     let mut owned_pids = Vec::new();
     let scenario = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        restart_scenario(&mut e, &model, preparation, &mut owned_pids)
+        scenario(&mut e, &model, &mut owned_pids)
     }));
     // This boundary runs on ordinary errors and assertion unwinds, while the
     // fixture root still exists. It cannot guarantee capture on process SIGKILL.
@@ -459,12 +476,10 @@ fn subject_restart(preparation: RestartPreparation) -> Result {
     Ok(())
 }
 
-fn restart_scenario(
+fn prepare_subject_fixture(
     e: &mut WorkerE2eEnvironment,
     model: &ModelServer,
-    preparation: RestartPreparation,
-    owned_pids: &mut Vec<u32>,
-) -> Result {
+) -> Result<(String, String, Value, String)> {
     eprintln!(
         "SUBJECT_RESTART_ROOT={} ARTIFACTS={}",
         e.root.display(),
@@ -480,6 +495,7 @@ fn restart_scenario(
     )?;
     fs::write(config.join("models.toml"), "")?;
     e.start_backend()?;
+    forensics::confirm_bound_logging(e)?;
     let workspace = e.workspace_id.clone().unwrap();
     let adoption: server_api::ConfigurationSourceResponse =
         serde_json::from_value(api(&e, "GET", "/config/adoption", Value::Null)?)?;
@@ -490,6 +506,23 @@ fn restart_scenario(
         json!({"operation_id":"restart-adopt","expected_head":adoption.history_head,"expected_catalog_digest":adoption.catalog_digest,"source":{"base_digest":adoption.state.snapshot.digest,"entrypoints":adoption.state.contract.entrypoints,"changes":[]}}),
     )?;
     let (subject_id, pstate, conversation) = subject(&e, "restart-parent")?;
+    forensics::wait_for_debug_stage(e, "yoi::workspace_request_timing", "text_request_finished")?;
+    fs::write(
+        e.artifacts_dir.join("logging-confirmation.json"),
+        serde_json::to_vec_pretty(
+            &json!({"server_pid":e.server_pid(),"bound_authorization_debug":true,"workspace_request_timing_debug":true,"ts_ms":now_ms()}),
+        )?,
+    )?;
+    Ok((workspace, subject_id, pstate, conversation))
+}
+
+fn restart_scenario(
+    e: &mut WorkerE2eEnvironment,
+    model: &ModelServer,
+    preparation: RestartPreparation,
+    owned_pids: &mut Vec<u32>,
+) -> Result {
+    let (workspace, subject_id, pstate, conversation) = prepare_subject_fixture(e, model)?;
     let parent = worker(&pstate);
     let assignment=server_api::authorization::CurrentSubjectPolicy::from_legacy(serde_json::from_value(json!({"change_id":"restart-fixture","execution":[{"operation":"worker.messaging","resource":{"kind":"workspace","workspace_id":workspace}}],"delegation":[]}))?)?.execution;
     let spawned=turn(&e,&model,&conversation,&parent,"RESTART_SPAWN",["restart-child","restart-revoked"].into_iter().map(|id|call(id,"WorkerSpawn",json!({"runtime_id":EMBEDDED,"operation_id":id,"profile":"builtin:companion","initial_submit":[],"workdir_attachments":[],"authorization":{"kind":"assignment","assignment":assignment}}),false)).collect())?;

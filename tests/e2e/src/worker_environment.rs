@@ -260,6 +260,7 @@ pub struct WorkerE2eEnvironment {
     server: Option<ManagedProcess>,
     runtime: Option<ManagedProcess>,
     command_host_environment: Option<(std::ffi::OsString, std::ffi::OsString)>,
+    server_debug_targets: Vec<String>,
     runtime_shutdown: WorkerProcessShutdownOutcome,
     server_shutdown: WorkerProcessShutdownOutcome,
     shutdown_error: Option<String>,
@@ -331,6 +332,7 @@ impl WorkerE2eEnvironment {
             server: None,
             runtime: None,
             command_host_environment: None,
+            server_debug_targets: Vec::new(),
             runtime_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             server_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             shutdown_error: None,
@@ -447,6 +449,43 @@ impl WorkerE2eEnvironment {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    /// Select explicit target-only DEBUG directives for the owned Server child.
+    /// Parent environment, credentials and other product processes stay isolated.
+    pub fn set_server_debug_targets(&mut self, targets: &[&str]) -> Result<()> {
+        if self.server.is_some()
+            || targets.len() > 8
+            || targets.iter().any(|target| {
+                target.is_empty()
+                    || target.len() > 128
+                    || !target
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_:-.".contains(&byte))
+            })
+        {
+            return Err(HarnessError::Protocol(
+                "invalid or late Server logging selection".into(),
+            ));
+        }
+        self.server_debug_targets = targets.iter().map(|target| (*target).to_owned()).collect();
+        Ok(())
+    }
+
+    fn server_command(&self, binary: &Path) -> Command {
+        let mut command = self.isolated_command(binary);
+        if !self.server_debug_targets.is_empty() {
+            let filter = std::iter::once("warn".to_string())
+                .chain(
+                    self.server_debug_targets
+                        .iter()
+                        .map(|target| format!("{target}=debug")),
+                )
+                .collect::<Vec<_>>()
+                .join(",");
+            command.env("RUST_LOG", filter);
+        }
+        command
+    }
+
     fn start_server_process(&mut self) -> Result<()> {
         self.start_server_process_at("127.0.0.1:0")
     }
@@ -459,7 +498,7 @@ impl WorkerE2eEnvironment {
         }
         let started = Instant::now();
         let server_binary = self.binaries.binary("yoi-server")?;
-        let mut command = self.isolated_command(&server_binary);
+        let mut command = self.server_command(&server_binary);
         command.args([
             "serve",
             "--listen",
@@ -2012,6 +2051,55 @@ fn io_error(operation: &str, error: std::io::Error) -> HarnessError {
 mod startup_address_tests {
     use super::*;
 
+    #[test]
+    fn server_debug_targets_are_explicit_child_only_and_reject_filter_syntax() -> Result<()> {
+        let artifacts = tempfile::tempdir()?;
+        let mut environment = synthetic_environment(artifacts.path())?;
+        assert!(
+            !environment
+                .server_command(Path::new("/bin/sh"))
+                .get_envs()
+                .any(|(key, _)| key == "RUST_LOG")
+        );
+        environment.set_server_debug_targets(&["yoi::bound_authorization"])?;
+        for invalid in [
+            "",
+            "warn,other",
+            "target=trace",
+            "target[field]",
+            "target\n",
+            "target value",
+        ] {
+            assert!(environment.set_server_debug_targets(&[invalid]).is_err());
+        }
+        let mut command = environment.server_command(Path::new("/bin/sh"));
+        let keys: Vec<_> = command
+            .get_envs()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "HOME",
+                "RUST_LOG",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_RUNTIME_DIR",
+                "XDG_STATE_HOME"
+            ]
+        );
+        let child = command.args(["-c", "printf '%s' \"$RUST_LOG\""]).output()?;
+        assert!(child.status.success());
+        assert_eq!(child.stdout, b"warn,yoi::bound_authorization=debug");
+        assert!(
+            !environment
+                .runtime_command(Path::new("/bin/sh"))
+                .get_envs()
+                .any(|(key, _)| key == "RUST_LOG")
+        );
+        Ok(())
+    }
+
     // 製品binary providerを呼ばず、同じ所有・収集・cleanup経路へ合成childだけを接続する。
     fn synthetic_environment(artifacts_dir: &Path) -> Result<WorkerE2eEnvironment> {
         let temp_root = tempfile::tempdir()?;
@@ -2036,6 +2124,7 @@ mod startup_address_tests {
             server: None,
             runtime: None,
             command_host_environment: None,
+            server_debug_targets: Vec::new(),
             runtime_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             server_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             shutdown_error: None,

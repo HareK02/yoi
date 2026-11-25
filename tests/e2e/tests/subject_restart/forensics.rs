@@ -113,3 +113,51 @@ pub fn absent(pid: u32) -> bool {
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 }
+
+pub fn wait_for_debug_stage(e: &WorkerE2eEnvironment, target: &str, stage: &str) -> Result {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let mut text = String::new();
+        fs::File::open(e.artifacts_dir.join("server.stdout.log"))?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > 8 * 1024 * 1024 {
+            return Err("Server diagnostic log exceeded fixture budget".into());
+        }
+        if text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|event| {
+                event["target"] == target && event["stage"] == stage && event["level"] == "DEBUG"
+            })
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("explicit child Server DEBUG stage was not observed".into());
+        }
+        // Poll an observable child log predicate; elapsed time never proves readiness.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+pub fn confirm_bound_logging(e: &WorkerE2eEnvironment) -> Result {
+    let authorization = e.worker_protocol_request("unused")?;
+    let (base, workspace) = e.backend_target()?;
+    // The owner is not a Runtime source. This read-only authorization query must
+    // be denied while still producing a harmless positive diagnostic event.
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?
+        .post(format!(
+            "{base}/api/w/{workspace}/authorization/bound-check"
+        ))
+        .headers(authorization.headers().clone())
+        .json(&json!({"operation":"session.record","target":{"kind":"subject"}}))
+        .send()?;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    wait_for_debug_stage(e, "yoi::bound_authorization", "domain_finished")
+}
