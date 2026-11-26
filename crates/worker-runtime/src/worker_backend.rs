@@ -504,7 +504,6 @@ fn restore_worker_cause(error: &WorkerError) -> &'static str {
         WorkerError::WorkspacePromptProjection { .. } => {
             "restored Workspace Prompt projection failed"
         }
-        WorkerError::WorkspaceMemoryBackend(_) => "restored Workspace Memory initialization failed",
         WorkerError::WorkerMetadataManifestSnapshot { .. } => "saved manifest snapshot invalid",
         WorkerError::ManifestParse(_) => "saved manifest parse failed",
         WorkerError::ManifestResolve(_) => "saved manifest resolution failed",
