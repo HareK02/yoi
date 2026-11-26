@@ -345,6 +345,13 @@ where
         Ok(self.worker_mut()?.workspace_client_handle())
     }
 
+    /// Retain saved local policy even before a deferred provider is opened.
+    pub fn local_workdir_scope(&mut self) -> Result<Option<manifest::SharedScope>, WorkerError> {
+        let worker = self.worker_mut()?;
+        let has_policy = worker.scope().load().readable_paths().next().is_some();
+        Ok(has_policy.then(|| worker.scope().clone()))
+    }
+
     pub fn retain_startup_feature_cleanup(
         &mut self,
     ) -> Result<crate::WorkerStartupFeatureCleanup, WorkerError> {
@@ -376,7 +383,7 @@ where
         worker.bind_worker_observation_provider(bindings.observation_provider);
         bindings
             .initialization_registry
-            .prepare_host(worker, &bindings.feature_initialization)
+            .prepare_restored_host(worker, &bindings.feature_initialization)
             .map_err(WorkerBootstrapError::Worker)?;
         let flow_enabled = worker.manifest().feature.flow.enabled;
         if flow_enabled {

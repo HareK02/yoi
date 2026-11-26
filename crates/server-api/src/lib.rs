@@ -58,6 +58,8 @@ mod ticket_browse;
 pub use ticket_browse::*;
 pub mod repository_openapi_typescript;
 pub use drive::*;
+mod workspace_members;
+pub use workspace_members::*;
 mod workspace_config;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -97,11 +99,6 @@ pub struct SubjectPermissionInterruption {
     pub backend_command_sessions_closed: bool,
     pub diagnostics: Vec<String>,
 }
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct ServerJsonSafeU64(#[schemars(range(min = 0, max = 9_007_199_254_740_991_u64))] u64);
-type JsonSafeU64Pair = [ServerJsonSafeU64; 2];
 
 pub use runtime_api::control_failure;
 
@@ -475,6 +472,13 @@ impl_openapi_schema!(
     PasskeyLoginOptionsRequest,
     PasskeyLoginOptionsResponse,
     PasskeyLoginCompleteRequest,
+    PasskeyAdditionCodeStatusResponse,
+    PasskeyAdditionCodeStatus,
+    PasskeyAdditionCodeRequest,
+    PasskeyAdditionCodeResponse,
+    PasskeyAdditionCodeRevokeRequest,
+    PasskeyAdditionCodeRevokeResponse,
+    PasskeyAdditionCodeOptionsRequest,
     PasskeyAdditionOptionsRequest,
     PasskeySummary,
     PasskeyListResponse,
@@ -495,6 +499,12 @@ impl_openapi_schema!(
     WorkspaceDeletionRequest,
     WorkspaceListQuery,
     WorkspaceCatalogListResponse,
+    WorkspaceMemberListQuery,
+    WorkspaceMember,
+    WorkspaceMemberListResponse,
+    WorkspaceMemberAddRequest,
+    WorkspaceMemberRemoveRequest,
+    WorkspaceMemberMutationResponse,
     CreateWorkspaceRepositoryRequest,
     CreateWorkspaceRepositoryResponse,
     WorkdirOperationApiError,
@@ -549,8 +559,6 @@ impl_openapi_schema!(
     UpdateWorkspaceMetadataRequest,
     WorkspaceMetadataMutationResponse,
     WorkspaceSigningIdentityResponse,
-    WorkspaceMemorySettings,
-    UpdateWorkspaceMemorySettingsRequest,
     RepositoryAccessProjection,
     RepositorySshCredentialListResponse,
     RepositorySshCredential,
@@ -575,13 +583,6 @@ impl_openapi_schema!(
     PutFlowRequest,
     FlowSourceResolveRequest,
     ResolvedFlowSource,
-    MemoryDocumentResponse,
-    LegacyMemoryResetRequest,
-    LegacyMemoryResetResponse,
-    MemoryStagingQuery,
-    MemoryStagingListResponse,
-    MemoryBackendRequest,
-    MemoryBackendResponse,
     MemoryConsolidateStagingRequest,
     MemoryConsolidationResponse,
     SubjektivSubjectCreateRequest,
@@ -830,7 +831,10 @@ pub trait ServerApi {
     async fn health(&self) -> Result<HealthResponse, RepositoryApiError>;
 
     #[get("/api/auth/config", status = 200, error_status = 400)]
-    async fn auth_config(&self) -> Result<AuthPublicConfig, RepositoryApiError>;
+    async fn auth_config(
+        &self,
+        #[extension] context: ServerRequestContext,
+    ) -> Result<AuthPublicConfig, RepositoryApiError>;
 
     #[get("/api/auth/registration-policy", status = 200, error_status = 400)]
     async fn auth_registration_policy(&self) -> Result<HostingSettings, RepositoryApiError>;
@@ -883,6 +887,7 @@ pub trait ServerApi {
     )]
     async fn auth_activation_complete(
         &self,
+        #[extension] context: ServerRequestContext,
         #[body] request: PasskeyRegistrationCompleteRequest,
     ) -> Result<server_api_responses::AuthActivationComplete, RepositoryApiError>;
 
@@ -919,8 +924,45 @@ pub trait ServerApi {
     )]
     async fn auth_passkey_registration_complete(
         &self,
+        #[extension] context: ServerRequestContext,
         #[body] request: PasskeyRegistrationCompleteRequest,
     ) -> Result<server_api_responses::AuthPasskeyRegistrationComplete, RepositoryApiError>;
+
+    #[get("/api/auth/passkeys/addition-code", status = 200, error_status = 400, additional_error_statuses = [403, 500], browser_auth = true)]
+    async fn auth_passkey_addition_code_status(
+        &self,
+        #[extension] context: ServerRequestContext,
+    ) -> Result<PasskeyAdditionCodeStatusResponse, RepositoryApiError>;
+
+    #[post("/api/auth/passkeys/addition-code", status = 200, error_status = 400, additional_error_statuses = [403, 500], browser_auth = true)]
+    async fn auth_passkey_addition_code_issue(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[body] request: PasskeyAdditionCodeRequest,
+    ) -> Result<PasskeyAdditionCodeResponse, RepositoryApiError>;
+
+    #[post("/api/auth/passkeys/addition-code/revoke", status = 200, error_status = 400, additional_error_statuses = [403, 500], browser_auth = true)]
+    async fn auth_passkey_addition_code_revoke(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[body] request: PasskeyAdditionCodeRevokeRequest,
+    ) -> Result<PasskeyAdditionCodeRevokeResponse, RepositoryApiError>;
+
+    #[post("/api/auth/passkeys/addition-code/options", status = 200, error_status = 400, additional_error_statuses = [403, 500])]
+    async fn auth_passkey_addition_code_options(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[body] request: PasskeyAdditionCodeOptionsRequest,
+    ) -> Result<PasskeyRegistrationOptionsResponse, RepositoryApiError>;
+
+    #[post("/api/auth/passkeys/addition-code/complete",
+        responses = [(status = 200, body = AuthUserResponse, headers = [("set-cookie", SetCookieHeader)])],
+        error_status = 400, additional_error_statuses = [403, 500])]
+    async fn auth_passkey_addition_code_complete(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[body] request: PasskeyRegistrationCompleteRequest,
+    ) -> Result<server_api_responses::AuthPasskeyAdditionCodeComplete, RepositoryApiError>;
 
     #[get(
         "/api/auth/passkeys",
@@ -1001,6 +1043,7 @@ pub trait ServerApi {
     )]
     async fn auth_passkey_login_complete(
         &self,
+        #[extension] context: ServerRequestContext,
         #[body] request: PasskeyLoginCompleteRequest,
     ) -> Result<server_api_responses::AuthPasskeyLoginComplete, RepositoryApiError>;
 
@@ -1056,6 +1099,7 @@ pub trait ServerApi {
     )]
     async fn auth_logout(
         &self,
+        #[extension] context: ServerRequestContext,
         #[header("cookie")] cookie: Option<String>,
     ) -> Result<server_api_responses::AuthLogout, RepositoryApiError>;
 
@@ -1087,6 +1131,29 @@ pub trait ServerApi {
         #[extension] context: ServerRequestContext,
         #[body] request: WorkspaceCreateRequest,
     ) -> Result<WorkspaceCreateResponse, RepositoryApiError>;
+
+    #[get("/api/w/{workspace_id}/members", status = 200, error_status = 400, additional_error_statuses = [401,403,404,500], bearer_auth = true, browser_auth = true)]
+    async fn workspace_members_list(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[query] query: WorkspaceMemberListQuery,
+    ) -> Result<WorkspaceMemberListResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/members", status = 200, error_status = 400, additional_error_statuses = [401,403,404,409,500], bearer_auth = true, browser_auth = true)]
+    async fn workspace_members_add(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: WorkspaceMemberAddRequest,
+    ) -> Result<WorkspaceMemberMutationResponse, RepositoryApiError>;
+    #[delete("/api/w/{workspace_id}/members/{account_id}", status = 200, error_status = 400, additional_error_statuses = [401,403,404,409,500], bearer_auth = true, browser_auth = true)]
+    async fn workspace_members_remove(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] account_id: String,
+        #[body] request: WorkspaceMemberRemoveRequest,
+    ) -> Result<WorkspaceMemberMutationResponse, RepositoryApiError>;
 
     #[get(
         "/api/workspaces/{workspace_id}/deletion",
@@ -1228,33 +1295,6 @@ pub trait ServerApi {
         #[extension] actor: RequestActor,
         #[path] workspace_id: String,
     ) -> Result<WorkspaceSigningIdentityResponse, RepositoryApiError>;
-
-    #[get(
-        "/api/w/{workspace_id}/settings/memory",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
-        bearer_auth = true,
-        browser_auth = true
-    )]
-    async fn workspace_memory_settings(
-        &self,
-        #[path] workspace_id: String,
-    ) -> Result<WorkspaceMemorySettings, RepositoryApiError>;
-
-    #[put(
-        "/api/w/{workspace_id}/settings/memory",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 409, 500],
-        bearer_auth = true,
-        browser_auth = true
-    )]
-    async fn workspace_memory_settings_update(
-        &self,
-        #[path] workspace_id: String,
-        #[body] request: UpdateWorkspaceMemorySettingsRequest,
-    ) -> Result<WorkspaceMemorySettings, RepositoryApiError>;
 
     #[get(
         "/api/w/{workspace_id}/settings/repository-access",
@@ -1605,76 +1645,6 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] flow_id: String,
     ) -> Result<FlowSourceRecord, RepositoryApiError>;
-
-    #[get(
-        "/api/w/{workspace_id}/memory",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
-        bearer_auth = true,
-        browser_auth = true
-    )]
-    async fn memory_document(
-        &self,
-        #[path] workspace_id: String,
-    ) -> Result<MemoryDocumentResponse, RepositoryApiError>;
-
-    #[post(
-        "/api/w/{workspace_id}/memory/reset",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
-        bearer_auth = true,
-        browser_auth = true
-    )]
-    async fn legacy_memory_reset(
-        &self,
-        #[extension] actor: RequestActor,
-        #[path] workspace_id: String,
-        #[body] request: LegacyMemoryResetRequest,
-    ) -> Result<LegacyMemoryResetResponse, RepositoryApiError>;
-
-    #[get(
-        "/api/w/{workspace_id}/memory/staging",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
-        bearer_auth = true,
-        browser_auth = true
-    )]
-    async fn memory_staging_list(
-        &self,
-        #[path] workspace_id: String,
-        #[query] query: MemoryStagingQuery,
-    ) -> Result<MemoryStagingListResponse, RepositoryApiError>;
-    #[post(
-        "/api/w/{workspace_id}/memory/backend",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
-        bearer_auth = true,
-        browser_auth = true,
-    )]
-    async fn memory_backend(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[body] request: MemoryBackendRequest,
-    ) -> Result<MemoryBackendResponse, RepositoryApiError>;
-    #[post(
-        "/api/w/{workspace_id}/memory/consolidation",
-        status = 200,
-        error_status = 400,
-        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503],
-        bearer_auth = true,
-        browser_auth = true,
-    )]
-    async fn memory_consolidation(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[body] request: MemoryConsolidateStagingRequest,
-    ) -> Result<MemoryConsolidationResponse, RepositoryApiError>;
 
     #[post(
         "/api/w/{workspace_id}/authorization/check",
@@ -4824,6 +4794,87 @@ pub struct PasskeyRegistrationOptionsRequest {
     pub browser_origin: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeStatusResponse {
+    pub user: AuthenticatedUser,
+    pub public_urls: Vec<String>,
+    pub active: Option<PasskeyAdditionCodeStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeStatus {
+    pub issuance_id: String,
+    pub target_origin: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeRequest {
+    pub expected_user_id: String,
+    pub expected_account_id: String,
+    pub expected_authentication_reference: String,
+    pub target_origin: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeResponse {
+    pub user: AuthenticatedUser,
+    pub issuance_id: String,
+    pub code: String,
+    pub target_origin: String,
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for PasskeyAdditionCodeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyAdditionCodeResponse")
+            .field("code", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeRevokeRequest {
+    pub expected_user_id: String,
+    pub expected_account_id: String,
+    pub expected_authentication_reference: String,
+    pub issuance_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeRevokeResponse {
+    pub revoked: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAdditionCodeOptionsRequest {
+    pub handle: String,
+    pub code: String,
+    pub browser_origin: String,
+}
+
+impl std::fmt::Debug for PasskeyAdditionCodeOptionsRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyAdditionCodeOptionsRequest")
+            .field("code", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Adds to the current actor. Expected identity/binding fields only fence stale UI;
 /// they never select an owner or authorize an addition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -5565,9 +5616,7 @@ impl api_macros::HttpSuccess for WorkspaceCreateResponse {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub enum WorkspaceAuthConfig {
     Passkey {
-        rp_id: String,
-        origin: String,
-        public_base_url: String,
+        public_urls: Vec<String>,
         cookie_name: String,
     },
 }
@@ -5938,24 +5987,6 @@ pub struct ResolvedFlowSource {
     pub definition: CompiledFlowDefinition,
 }
 
-/// Query parameters for the bounded Memory staging list.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct MemoryStagingQuery {
-    #[schemars(range(min = 0, max = 1000))]
-    pub limit: Option<u32>,
-}
-
-/// Public wrapper retaining the established tagged Memory backend wire shape.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct MemoryBackendRequest(pub memory::backend::MemoryBackendOperation);
-
-/// Public wrapper retaining the established tagged Memory backend response shape.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct MemoryBackendResponse(pub memory::backend::MemoryBackendHttpResponse);
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryConsolidateStagingRequest {
@@ -6208,7 +6239,7 @@ pub struct SubjektivMemoryChangesQuery {
 pub struct SubjektivStageCandidateRequest {
     /// Committed parent Session identity captured by the Worker host.
     pub session_id: String,
-    pub operation: memory::backend::MemoryStageCandidateOperation,
+    pub operation: memory::subject::MemoryStageCandidateOperation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -6849,11 +6880,19 @@ pub struct SubjektivSurfacePublishRequest {
     pub points: Vec<SubjektivSurfacePoint>,
 }
 
+/// Maximum UTF-8 bytes in a restricted Resident context failure diagnostic.
+pub const SUBJEKTIV_SURFACE_FAILURE_DETAIL_MAX_BYTES: usize = 8 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubjektivSurfaceFailureRequest {
     pub generation_id: String,
     pub reason_code: String,
+    /// Restricted diagnostic, not surface text. Do not include prompts, Memory
+    /// materials, model output, or credentials. Bounded by
+    /// SUBJEKTIV_SURFACE_FAILURE_DETAIL_MAX_BYTES UTF-8 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -6877,14 +6916,14 @@ pub struct SubjektivResidentContextOutput {
     /// Exact user-managed document. Empty means explicitly unset.
     pub behavior_md: String,
     /// Independently-fresh generated Memory projection.
-    pub memory_surface: memory::backend::MemoryResidentSummaryOutput,
+    pub memory_surface: memory::subject::MemoryResidentSummaryOutput,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "operation", content = "input", rename_all = "snake_case")]
 pub enum SubjektivMemoryBackendOperation {
-    ResidentSummary(memory::backend::MemoryResidentSummaryOperation),
-    ResidentContext(memory::backend::MemoryResidentSummaryOperation),
+    ResidentSummary(memory::subject::MemoryResidentSummaryOperation),
+    ResidentContext(memory::subject::MemoryResidentSummaryOperation),
     Query(SubjektivMemoryQueryRequest),
     Read(SubjektivMemoryReadRequest),
     ListChanges(SubjektivMemoryListChangesRequest),
@@ -7050,7 +7089,7 @@ pub struct SubjektivMemoryStageExplicitResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "result", content = "data", rename_all = "snake_case")]
 pub enum SubjektivMemoryBackendResponse {
-    ResidentSummary(memory::backend::MemoryResidentSummaryOutput),
+    ResidentSummary(memory::subject::MemoryResidentSummaryOutput),
     ResidentContext(SubjektivResidentContextOutput),
     Query(SubjektivMemoryQueryResponse),
     Read(SubjektivMemoryReadResponse),
@@ -11748,57 +11787,7 @@ pub const MEMORY_API_MAX_COLLECTION_ITEMS: usize = 500;
 pub const MEMORY_API_MAX_STRING_BYTES: usize = 1024 * 1024;
 pub const MEMORY_API_MAX_IDENTIFIER_BYTES: usize = 512;
 
-/// Public Workspace Memory document projection.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemoryDocumentResponse {
-    pub body_md: String,
-    pub created_at: String,
-    pub updated_at: String,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub bytes: usize,
-    pub record_source: String,
-}
-
-pub const LEGACY_MEMORY_RESET_MAX_CONFIRMATION_BYTES: usize = 256;
-
-fn deserialize_legacy_memory_reset_confirmation<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = String::deserialize(deserializer)?;
-    if value.len() > LEGACY_MEMORY_RESET_MAX_CONFIRMATION_BYTES {
-        return Err(serde::de::Error::custom(
-            "legacy Memory reset confirmation is too long",
-        ));
-    }
-    Ok(value)
-}
-
-/// Explicit destructive reset request. The confirmation must exactly equal
-/// `RESET LEGACY MEMORY <workspace_id>` for the Workspace named in the route.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyMemoryResetRequest {
-    #[serde(deserialize_with = "deserialize_legacy_memory_reset_confirmation")]
-    #[schemars(length(max = 256))]
-    pub confirmation: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyMemoryResetResponse {
-    pub workspace_id: String,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub documents_deleted: usize,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub staging_records_deleted: usize,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub staging_resolutions_deleted: usize,
-}
-
-/// Candidate kinds exposed by the Memory staging resource.
+/// Candidate kinds shared by Subject Memory projections.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -11854,108 +11843,6 @@ pub struct MemoryEvidenceOrigin {
     pub flow_definition_fingerprint: Option<String>,
 }
 
-/// Record-level source range for one Memory staging candidate.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemorySourceRef {
-    pub segment_id: String,
-    #[cfg_attr(feature = "typescript", ts(type = "[number, number]"))]
-    #[schemars(with = "JsonSafeU64Pair")]
-    pub range: [u64; 2],
-}
-
-/// Bounded evidence snippet included in one Memory staging record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemoryStagingEvidence {
-    pub id: String,
-    pub kind: String,
-    #[cfg_attr(feature = "typescript", ts(type = "[number, number] | null"))]
-    #[schemars(with = "Option<JsonSafeU64Pair>")]
-    pub entry_range: Option<[u64; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(optional, type = "MemoryEvidenceOrigin | null")
-    )]
-    pub origin: Option<MemoryEvidenceOrigin>,
-    pub excerpt: Option<String>,
-    pub summary: Option<String>,
-}
-
-/// Bounded source anchor included in one Memory staging record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemorySourceEvidenceRef {
-    pub session_id: Option<String>,
-    pub segment_id: Option<String>,
-    #[cfg_attr(feature = "typescript", ts(type = "[number, number] | null"))]
-    #[schemars(with = "Option<JsonSafeU64Pair>")]
-    pub entry_range: Option<[u64; 2]>,
-    pub evidence_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(
-        feature = "typescript",
-        ts(optional, type = "MemoryEvidenceOrigin | null")
-    )]
-    pub origin: Option<MemoryEvidenceOrigin>,
-    pub evidence_kind: Option<String>,
-    pub label: Option<String>,
-    pub summary: Option<String>,
-}
-
-/// Public projection of one valid Memory staging record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemoryStagingRecord {
-    pub schema_version: u32,
-    pub id: String,
-    pub extract_run_id: String,
-    pub source: MemorySourceRef,
-    pub kind: MemoryCandidateKind,
-    pub claim: String,
-    pub why_useful: String,
-    pub staleness: Option<String>,
-    pub evidence: Vec<MemoryStagingEvidence>,
-    pub source_refs: Vec<MemorySourceEvidenceRef>,
-}
-
-/// Public list entry for one valid Memory staging record.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemoryStagingEntry {
-    pub id: String,
-    #[cfg_attr(feature = "typescript", ts(type = "number"))]
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_u64))]
-    pub byte_len: u64,
-    pub record: MemoryStagingRecord,
-}
-
-/// Public response returned by the Workspace Memory staging list resource.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct MemoryStagingListResponse {
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub limit: usize,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub returned_count: usize,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub total_valid_count: usize,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub invalid_count: usize,
-    pub truncated: bool,
-    pub order: String,
-    pub record_authority: String,
-    pub items: Vec<MemoryStagingEntry>,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
 #[cfg(feature = "typescript")]
 pub fn memory_api_typescript() -> String {
     use ts_rs::TS;
@@ -11964,16 +11851,9 @@ pub fn memory_api_typescript() -> String {
     let declarations = [
         DiagnosticSeverity::decl(&config),
         Diagnostic::decl(&config),
-        MemoryDocumentResponse::decl(&config),
         MemoryCandidateKind::decl(&config),
         MemoryEvidenceOriginKind::decl(&config),
         MemoryEvidenceOrigin::decl(&config),
-        MemorySourceRef::decl(&config),
-        MemoryStagingEvidence::decl(&config),
-        MemorySourceEvidenceRef::decl(&config),
-        MemoryStagingRecord::decl(&config),
-        MemoryStagingEntry::decl(&config),
-        MemoryStagingListResponse::decl(&config),
         authorization::PermissionResource::decl(&config),
         authorization::ScopedPermission::decl(&config),
         authorization::SubjectPermissions::decl(&config),
@@ -12049,22 +11929,6 @@ export type SubjektivMemoryListChangesResponse = { memory_id: string, current_ch
             .collect::<Vec<_>>()
             .join("\n\n")
     )
-}
-
-/// Workspace-owned Memory settings returned by the shared Server API.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceMemorySettings {
-    pub workspace_id: String,
-    pub language: String,
-}
-
-/// Compare-and-swap update for Workspace-owned Memory settings.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateWorkspaceMemorySettingsRequest {
-    pub expected_language: String,
-    pub language: String,
 }
 
 /// Public metadata for one Workspace-scoped Repository SSH credential.
@@ -12640,6 +12504,12 @@ pub fn legacy_catalog_typescript() -> String {
     let declarations = [
         WorkspaceSummary::decl(&config),
         WorkspaceCatalogListResponse::decl(&config),
+        WorkspaceMemberListQuery::decl(&config),
+        WorkspaceMember::decl(&config),
+        WorkspaceMemberListResponse::decl(&config),
+        WorkspaceMemberAddRequest::decl(&config),
+        WorkspaceMemberRemoveRequest::decl(&config),
+        WorkspaceMemberMutationResponse::decl(&config),
         WorkspaceRepositoryRecord::decl(&config),
         WorkspaceCreateResponse::decl(&config),
         WorkspaceAuthConfig::decl(&config),
@@ -12789,6 +12659,13 @@ pub fn auth_api_typescript() -> String {
         WhoamiResponse::decl(&config),
         AuthBootstrapUserRequest::decl(&config),
         AuthUserResponse::decl(&config),
+        PasskeyAdditionCodeStatusResponse::decl(&config),
+        PasskeyAdditionCodeStatus::decl(&config),
+        PasskeyAdditionCodeRequest::decl(&config),
+        PasskeyAdditionCodeResponse::decl(&config),
+        PasskeyAdditionCodeRevokeRequest::decl(&config),
+        PasskeyAdditionCodeRevokeResponse::decl(&config),
+        PasskeyAdditionCodeOptionsRequest::decl(&config),
         PasskeyAdditionOptionsRequest::decl(&config),
         PasskeySummary::decl(&config),
         PasskeyListResponse::decl(&config),
@@ -12947,6 +12824,26 @@ mod skill_typescript_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_failure_request_detail_is_backward_compatible_and_roundtrips() {
+        let legacy = serde_json::json!({
+            "generation_id": "generation-1",
+            "reason_code": "editor_failed",
+        });
+        let mut request: SubjektivSurfaceFailureRequest =
+            serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(request.detail, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+
+        request.detail = Some("Internal: surface editor failed: diagnostic fixture".into());
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["detail"], request.detail.as_deref().unwrap());
+        assert_eq!(
+            serde_json::from_value::<SubjektivSurfaceFailureRequest>(encoded).unwrap(),
+            request
+        );
+    }
 
     #[test]
     fn subject_policy_operations_use_individual_subject_routes_and_typed_mutations() {
@@ -13598,6 +13495,46 @@ mod tests {
     }
 
     #[test]
+    fn retired_workspace_memory_has_no_public_routes() {
+        assert!(ServerApiMetadata::OPERATIONS.iter().all(|operation| {
+            !operation.path.starts_with("/api/w/{workspace_id}/memory")
+                && operation.path != "/api/w/{workspace_id}/settings/memory"
+        }));
+    }
+
+    #[test]
+    fn memory_permissions_only_target_subjects() {
+        let catalog = authorization::subject_permission_operations();
+        for operation in catalog
+            .iter()
+            .filter(|item| item.operation.starts_with("memory."))
+        {
+            assert_eq!(
+                operation.resource_kinds,
+                vec![authorization::PermissionResourceKind::Subject],
+                "{} must only target Subject Memory",
+                operation.operation,
+            );
+        }
+        for removed in [
+            "memory.document.read",
+            "memory.document.update",
+            "memory.audit.append",
+            "memory.staging.close",
+        ] {
+            assert!(!catalog.iter().any(|item| item.operation == removed));
+        }
+        for retained in [
+            "memory.query",
+            "memory.staging.write",
+            "memory.resident.supply",
+            "memory.consolidation.request",
+        ] {
+            assert!(catalog.iter().any(|item| item.operation == retained));
+        }
+    }
+
+    #[test]
     fn auth_and_workspace_catalog_operations_are_in_server_api_metadata() {
         let operations = ServerApiMetadata::OPERATIONS;
         for (operation_id, method, path) in [
@@ -13790,16 +13727,6 @@ mod tests {
                 "/api/w/{workspace_id}/settings/signing-identity/provision",
             ),
             (
-                "workspace_memory_settings",
-                HttpMethod::Get,
-                "/api/w/{workspace_id}/settings/memory",
-            ),
-            (
-                "workspace_memory_settings_update",
-                HttpMethod::Put,
-                "/api/w/{workspace_id}/settings/memory",
-            ),
-            (
                 "repository_access_projection",
                 HttpMethod::Get,
                 "/api/w/{workspace_id}/settings/repository-access",
@@ -13905,26 +13832,6 @@ mod tests {
                 "flow_get",
                 HttpMethod::Get,
                 "/api/w/{workspace_id}/flows/{flow_id}",
-            ),
-            (
-                "memory_document",
-                HttpMethod::Get,
-                "/api/w/{workspace_id}/memory",
-            ),
-            (
-                "memory_staging_list",
-                HttpMethod::Get,
-                "/api/w/{workspace_id}/memory/staging",
-            ),
-            (
-                "memory_backend",
-                HttpMethod::Post,
-                "/api/w/{workspace_id}/memory/backend",
-            ),
-            (
-                "memory_consolidation",
-                HttpMethod::Post,
-                "/api/w/{workspace_id}/memory/consolidation",
             ),
             (
                 "skill_list",
@@ -14752,9 +14659,7 @@ mod tests {
             "record_authority": "workspace-control-plane",
             "schema_version": 46,
             "auth": {"Passkey": {
-                "rp_id": "example.test",
-                "origin": "https://example.test",
-                "public_base_url": "https://example.test",
+                "public_urls": ["https://example.test", "http://localhost:8787"],
                 "cookie_name": "yoi_session"
             }},
             "permissions": {
@@ -16033,6 +15938,8 @@ mod openapi_artifact_tests {
             "auth_registration_policy",
             "auth_activation_options",
             "auth_activation_complete",
+            "auth_passkey_addition_code_options",
+            "auth_passkey_addition_code_complete",
             "auth_bootstrap_user",
             "auth_passkey_registration_options",
             "auth_passkey_registration_complete",
@@ -16093,7 +16000,12 @@ mod openapi_artifact_tests {
         // the Runtime/Worker-source signed operation inventory above.
         const OTHER_OPENAPI_EXCLUDED: &[&str] = &["worker_session", "worker_session_history"];
         const DOCUMENTED_SIGNED_INTERNAL: &[&str] = &["workspace_runtime_config", "plugin_host"];
-        const BROWSER_ONLY: &[&str] = &["merge_request_selector_repair"];
+        const BROWSER_ONLY: &[&str] = &[
+            "merge_request_selector_repair",
+            "auth_passkey_addition_code_status",
+            "auth_passkey_addition_code_issue",
+            "auth_passkey_addition_code_revoke",
+        ];
 
         let document = canonical_openapi_document().expect("canonical OpenAPI contract must build");
         let value: serde_json::Value =
@@ -16550,4 +16462,30 @@ pub struct CompleteMergeRequestRequest {
     pub expected_owner_operation_id: String,
     pub approval_event_id: String,
     pub expected_source_ref: String,
+}
+
+#[cfg(test)]
+mod addition_code_contract_tests {
+    use super::*;
+    #[test]
+    fn addition_code_inputs_reject_authority_injection_and_redact_secrets() {
+        let input = serde_json::json!({"handle":"owner","code":"one-time-secret","browser_origin":"https://second.test"});
+        let decoded: PasskeyAdditionCodeOptionsRequest =
+            serde_json::from_value(input.clone()).unwrap();
+        assert!(!format!("{decoded:?}").contains("one-time-secret"));
+        for field in ["user_id", "account_id", "purpose", "issuance_id"] {
+            let mut injected = input.clone();
+            injected[field] = "forged".into();
+            assert!(serde_json::from_value::<PasskeyAdditionCodeOptionsRequest>(injected).is_err());
+        }
+        let issued: PasskeyAdditionCodeResponse = serde_json::from_value(serde_json::json!({
+            "user":{"user_id":"u","account_id":"a","handle":"owner","display_name":"Owner"},
+            "issuance_id":"i","code":"one-time-secret","target_origin":"https://second.test","expires_at":"expiry",
+        })).unwrap();
+        assert!(!format!("{issued:?}").contains("one-time-secret"));
+        let mut issue = serde_json::json!({"expected_user_id":"u","expected_account_id":"a","expected_authentication_reference":"r","target_origin":"https://second.test"});
+        assert!(serde_json::from_value::<PasskeyAdditionCodeRequest>(issue.clone()).is_ok());
+        issue["browser_origin"] = "https://first.test".into();
+        assert!(serde_json::from_value::<PasskeyAdditionCodeRequest>(issue).is_err());
+    }
 }

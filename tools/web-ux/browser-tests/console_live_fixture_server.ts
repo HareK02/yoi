@@ -267,9 +267,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       schema_version: 1,
       auth: {
         Passkey: {
-          rp_id: "127.0.0.1",
-          origin: url.origin,
-          public_base_url: url.origin,
+          public_urls: [url.origin],
           cookie_name: "fixture",
         },
       },
@@ -515,6 +513,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
               event: "worker_state",
               data: {
                 snapshot: {
+                  state_sequence: ++state.state_sequence,
                   last_command_id: 0,
                   state: submitMode === "hold"
                     ? { kind: "busy", state: { kind: "run", state: "running" } }

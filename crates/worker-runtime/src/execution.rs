@@ -782,6 +782,10 @@ pub struct WorkerExecutionRestoreRequest {
     /// Process-owned sessions that open providers only on a Workdir operation.
     pub deferred_workdir_sessions:
         BTreeMap<workdir::WorkdirAttachmentAlias, workdir::WorkdirSessionHandle>,
+    /// One preparation binds the reconstructed Worker policy before lazy local
+    /// providers may open. None inside the cell is the explicit multi/logical
+    /// capability-only policy, not an unbound implicit grant.
+    pub deferred_workdir_scope: Arc<std::sync::OnceLock<Option<manifest::SharedScope>>>,
     pub config_bundle: Option<ConfigBundle>,
 }
 

@@ -203,11 +203,10 @@ mod configuration_adoption_http_integration {
                 })
                 .unwrap();
             let AuthConfig::Passkey {
-                origin,
+                public_urls,
                 cookie_name,
-                ..
             } = &api.config.auth;
-            let origin = origin.clone();
+            let origin = public_urls[0].clone();
             let cookie = format!("{cookie_name}={COOKIE_TOKEN}");
 
             // Startup has already transferred native authority. Seed the current
@@ -1928,11 +1927,6 @@ mod configuration_adoption_http_integration {
         )
         .unwrap();
         let bundle = bundle.unwrap();
-        let memory = f
-            .api
-            .config_store
-            .get_workspace_memory_settings(TEST_WORKSPACE_ID)
-            .unwrap();
         f.api
             .config_store
             .reserve_worker_create_with_core(
@@ -1942,7 +1936,6 @@ mod configuration_adoption_http_integration {
                 &operation.input_fingerprint,
                 &operation.input_fingerprint,
                 None,
-                &memory,
                 &grant.unwrap(),
                 &bundle,
             )

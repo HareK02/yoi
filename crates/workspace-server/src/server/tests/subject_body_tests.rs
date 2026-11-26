@@ -77,11 +77,6 @@ impl BodyFixture {
                 "failed-body-create",
                 &"f".repeat(64),
                 Some(&key),
-                &self
-                    .api
-                    .config_store
-                    .get_workspace_memory_settings(TEST_WORKSPACE_ID)
-                    .unwrap(),
             )
             .unwrap();
         self.api
@@ -105,11 +100,6 @@ impl BodyFixture {
                 "body-start-reservation",
                 &"f".repeat(64),
                 Some(&key),
-                &self
-                    .api
-                    .config_store
-                    .get_workspace_memory_settings(TEST_WORKSPACE_ID)
-                    .unwrap(),
             )
             .unwrap()
             .singleton
@@ -142,10 +132,10 @@ async fn browser_subject_and_conversation_reads_allow_missing_origin_but_mutatio
         })
         .unwrap();
     let AuthConfig::Passkey {
+        public_urls,
         cookie_name,
-        origin,
-        ..
     } = &f.api.config.auth;
+    let origin = &public_urls[0];
     let browser_request = |method: &str, path: &str, body: Option<Value>, origin: Option<&str>| {
         let mut request = Request::builder()
             .method(method)
