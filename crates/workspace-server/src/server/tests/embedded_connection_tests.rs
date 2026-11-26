@@ -25,10 +25,6 @@ impl Fixture {
             .unwrap()
             .id;
         let key = crate::subjektiv::subject_worker_singleton_key(&subject).unwrap();
-        let memory = api
-            .config_store
-            .get_workspace_memory_settings(TEST_WORKSPACE_ID)
-            .unwrap();
         let reservation = api
             .config_store
             .reserve_worker_create(
@@ -37,7 +33,6 @@ impl Fixture {
                 "local-connection-create",
                 "local-connection-intent",
                 Some(&key),
-                &memory,
             )
             .unwrap();
         let worker = RuntimeWorkerRef::new(RUNTIME, reservation.worker_id.to_string());

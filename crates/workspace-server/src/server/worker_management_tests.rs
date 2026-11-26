@@ -64,7 +64,6 @@ impl Fixture {
             })
             .await
             .unwrap();
-        let memory = store.get_workspace_memory_settings("workspace").unwrap();
         let reserved = store
             .reserve_worker_create(
                 "workspace",
@@ -72,7 +71,6 @@ impl Fixture {
                 "parent-create",
                 "parent-intent",
                 Some("management:owner"),
-                &memory,
             )
             .unwrap();
         let lease = reserved.singleton.unwrap();
@@ -84,7 +82,6 @@ impl Fixture {
                 "child-create",
                 "child-intent",
                 None,
-                &memory,
             )
             .unwrap();
         let child = RuntimeWorkerRef::new("runtime", child_reserved.worker_id.to_string());
@@ -185,10 +182,6 @@ impl Fixture {
         self.store
             .delete_worker_registry("workspace", &self.parent)
             .unwrap();
-        let memory = self
-            .store
-            .get_workspace_memory_settings("workspace")
-            .unwrap();
         let next = self
             .store
             .reserve_worker_create(
@@ -197,7 +190,6 @@ impl Fixture {
                 "successor-create",
                 "successor-intent",
                 Some("management:owner"),
-                &memory,
             )
             .unwrap()
             .singleton
