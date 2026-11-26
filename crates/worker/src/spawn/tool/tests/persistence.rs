@@ -9,6 +9,7 @@
 use super::*;
 mod notification_recovery;
 mod pending_recovery;
+mod stopped_subtree;
 mod unavailable;
 use crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence;
 use crate::feature::builtin::worker_observation::SpawnedSubWorkerObservationProvider;

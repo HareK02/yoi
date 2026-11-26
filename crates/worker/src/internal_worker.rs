@@ -661,19 +661,16 @@ impl InternalWorkerSessionHandle {
         }
     }
 
-    /// Freeze a joined stopped actor into a history reader, dropping admission
-    /// callbacks and descendant execution handles rather than retaining authority.
-    pub(crate) fn stopped_observation(&self) -> Self {
-        let (command_tx, command_rx) = tokio::sync::mpsc::channel(1);
-        drop(command_rx);
-        let mut retained = self.clone();
-        retained.command_tx = command_tx;
-        retained.termination = None;
-        retained.accept_input = None;
-        retained.retained_only = true;
-        retained.child_registry = None;
-        retained.sink = SegmentLogSink::with_initial(self.entries());
-        retained
+    /// Attach only reconstructed observation readers to a retained handle.
+    /// Its closed receiver and absent admission callback remain unchanged.
+    pub(crate) fn with_retained_descendants(
+        mut self,
+        children: Arc<SpawnedWorkerRegistry>,
+    ) -> Self {
+        assert!(self.retained_only);
+        assert!(children.list_internal().is_empty());
+        self.child_registry = Some(children);
+        self
     }
 
     #[cfg(test)]

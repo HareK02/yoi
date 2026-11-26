@@ -67,7 +67,62 @@ pub(crate) struct SubWorkerPersistence {
     notifications: Arc<Mutex<()>>,
 }
 
+/// A qualified history reader, deliberately lacking every mutation/admission API.
+/// Stopped ancestors still own their saved descendants; observation is not execution.
+#[derive(Clone)]
+pub(crate) struct RetainedSubWorkerView(SubWorkerPersistence);
+
+impl RetainedSubWorkerView {
+    pub(crate) fn rows(&self) -> io::Result<Vec<ChildRecord>> {
+        let mut state = self.0.lock()?;
+        state.refresh(self.0.storage.as_ref())?;
+        if let Some(id) = self.0.parent_id {
+            if !state.registry.rows.iter().any(|row| row.id == id) {
+                return Err(invalid("retained SubWorker parent is missing"));
+            }
+        }
+        Ok(state
+            .registry
+            .rows
+            .iter()
+            .filter(|row| row.parent_id == self.0.parent_id)
+            .cloned()
+            .collect())
+    }
+
+    pub(crate) fn row(&self, id: Uuid) -> io::Result<ChildRecord> {
+        self.rows()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unknown or non-direct retained SubWorker identity",
+                )
+            })
+    }
+
+    pub(crate) fn child(&self, id: Uuid) -> io::Result<Self> {
+        self.row(id)?;
+        let mut inner = self.0.clone();
+        inner.parent_id = Some(id);
+        Ok(Self(inner))
+    }
+
+    pub(crate) fn child_store(&self, id: Uuid) -> io::Result<FeatureChildStore> {
+        let row = self.row(id)?;
+        self.0
+            .storage
+            .child_store(row.id, &row.name, false)
+            .map_err(io::Error::other)
+    }
+}
+
 impl SubWorkerPersistence {
+    pub(crate) fn retained_view(&self) -> RetainedSubWorkerView {
+        RetainedSubWorkerView(self.clone())
+    }
+
     pub(crate) fn root(storage: Arc<FeatureExternalStorage>) -> io::Result<Self> {
         storage.reconcile_registry_publication()?;
         let state = RegistryState::open(storage.as_ref())?;

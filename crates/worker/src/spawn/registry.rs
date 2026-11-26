@@ -1345,6 +1345,22 @@ impl SpawnedWorkerRegistry {
             .map_err(|error| io::Error::other(error.to_string()))?;
         let summary = record.stop_summary();
         self.reclaim_record_scope(&record)?;
+        let retained = if explicit_stop {
+            if let Some(id) = record.durable_id {
+                let persistence = self
+                    .persistence()
+                    .ok_or_else(|| io::Error::other("durable SubWorker owner is unavailable"))?;
+                Some(super::retained::child(
+                    &persistence.retained_view(),
+                    id,
+                    None,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Membership removal and its terminal event are one publication boundary.
         let removed = {
             let publication_guard = self.protocol_snapshot_publish_guard();
@@ -1369,21 +1385,10 @@ impl SpawnedWorkerRegistry {
                 removed
             };
             if removed.is_some() {
-                if explicit_stop && record.durable_id.is_some() {
+                if let Some(retained) = retained {
                     // Fence the former live publisher before publishing the
-                    // stopped history. Stop removes control, not retained data.
+                    // complete stopped tree, reconstructed with no execution leases.
                     record.protocol_terminal.store(true, Ordering::Release);
-                    let mut retained = InternalSpawnedWorkerRecord::new(
-                        record.worker_name.clone(),
-                        Vec::new(),
-                        Arc::new(WorkdirScopeLeaseSet::empty()),
-                        #[cfg(test)]
-                        Vec::new(),
-                        record.session.stopped_observation(),
-                        Self::new_for_internal_services(),
-                        None,
-                    );
-                    retained.durable_id = record.durable_id;
                     self.retain_internal_observation_locked(retained);
                 } else {
                     self.publish_internal_removal(&publication_guard, &record);

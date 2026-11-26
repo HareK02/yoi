@@ -996,49 +996,8 @@ impl SubWorkerSpawnTool {
         row: &crate::feature::builtin::sub_worker::persistence::ChildRecord,
         error: Option<String>,
     ) -> Result<crate::spawn::registry::InternalSpawnedWorkerRecord, ToolError> {
-        use session_store::{Store, WorkerMetadataStore};
-        let store = persistence
-            .child_store(row.id, false)
-            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-        let metadata = store
-            .read_by_name(&row.name)
-            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
-            .ok_or_else(|| ToolError::ExecutionFailed("retained metadata missing".into()))?;
-        let active = metadata
-            .active
-            .ok_or_else(|| ToolError::ExecutionFailed("retained active Session missing".into()))?;
-        let segment = active
-            .segment_id
-            .ok_or_else(|| ToolError::ExecutionFailed("retained active Segment missing".into()))?;
-        let entries = store
-            .read_all(active.session_id, segment)
-            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-        let status = if row.stop_requested {
-            InternalWorkerSessionStatus::Stopped
-        } else {
-            InternalWorkerSessionStatus::Failed
-        };
-        let session = crate::internal_worker::InternalWorkerSessionHandle::retained(
-            store,
-            active.session_id,
-            segment,
-            entries,
-            error,
-            status,
-            InternalWorkerVisibility::ParentClient,
-        );
-        let mut record = crate::spawn::registry::InternalSpawnedWorkerRecord::new(
-            row.name.clone(),
-            Vec::new(),
-            Arc::new(workdir::WorkdirScopeLeaseSet::empty()),
-            #[cfg(test)]
-            Vec::new(),
-            session,
-            SpawnedWorkerRegistry::new_for_internal_services(),
-            None,
-        );
-        record.durable_id = Some(row.id);
-        Ok(record)
+        super::retained::child(&persistence.retained_view(), row.id, error)
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))
     }
 }
 

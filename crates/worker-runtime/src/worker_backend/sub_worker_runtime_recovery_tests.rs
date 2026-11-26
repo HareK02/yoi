@@ -310,10 +310,7 @@ mod sub_worker_runtime_recovery_tests {
                 workspace_id: WORKSPACE.into(),
                 base_url: authorization.url.clone(),
             });
-            request.memory_settings = Some(manifest::WorkspaceMemorySettingsSnapshot {
-                workspace_id: WORKSPACE.into(),
-                language: "English".into(),
-            });
+            request.memory_settings = None;
             request.profile_source = ProfileSourceArchiveSource::Embedded {
                 archive: crate::profile_archive::ProfileSourceArchive::build_evaluated_profile(
                     "profile-source-archive:child-recovery".into(), "builtin:companion".into(),
