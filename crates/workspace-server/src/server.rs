@@ -105,10 +105,7 @@ use chrono::{Duration, SecondsFormat, Utc};
 use config_source::ConfigTreeSnapshot;
 use flow::{FlowSourceKind, FlowSourceResolveRequest, ResolvedFlowSource};
 use futures::{SinkExt, StreamExt};
-use memory::backend::{
-    MemoryBackendHttpResponse, MemoryBackendOperation, MemoryConsolidateStagingOperation,
-    MemoryConsolidationOutput,
-};
+use memory::subject::{MemoryConsolidateStagingOperation, MemoryConsolidationOutput};
 use protocol::Segment;
 use protocol::stream::{decode_method, encode_event};
 use serde::{Deserialize, Serialize};
@@ -127,19 +124,19 @@ use server_api::{
     DeviceLoginPollResponse, DeviceLoginPollStatus, DeviceLoginStartRequest,
     DeviceLoginStartResponse, ExecuteRuntimeCleanupRequest, ExternalWorkdirGrantCreateRequest,
     ExternalWorkdirGrantResponse, GenerateRepositorySshCredentialRequest, LogoutResponse,
-    LogoutStatus, MemoryDocumentResponse, MemoryStagingListResponse, ObjectiveCreateRequest,
-    ObjectiveEditRequest, ObjectiveLinkTicketRequest, ObjectiveStateRequest,
-    PasskeyLoginCompleteRequest, PasskeyLoginOptionsRequest, PasskeyLoginOptionsResponse,
-    PasskeyRegistrationCompleteRequest, PasskeyRegistrationOptionsRequest,
-    PasskeyRegistrationOptionsResponse, ProfileSettingsResponse, PutRepositorySshHostTrustRequest,
-    RemoveRuntimeRequest, RepositoryAccessProjection, RepositoryDetailResponse,
-    RepositoryListResponse, RepositoryLogResponse, RepositorySshConnectionProbeRequest,
-    RepositorySshConnectionProbeResponse, RepositorySshConnectionTrustState,
-    RepositorySshCredential, RepositorySshHostKeyCandidate, RepositorySshHostTrust,
-    RepositorySshPublicKey, RequestActor, RotateRepositorySshCredentialRequest,
-    RuntimeCleanupExecutionResponse, RuntimeCleanupExecutionResult, RuntimeCleanupPlanResponse,
-    RuntimeConnectionTestFailureKind, RuntimeConnectionTestResponse, RuntimeConnectionTestStatus,
-    RuntimeManagementSummary, RuntimeRemovalOperationResponse,
+    LogoutStatus, ObjectiveCreateRequest, ObjectiveEditRequest, ObjectiveLinkTicketRequest,
+    ObjectiveStateRequest, PasskeyLoginCompleteRequest, PasskeyLoginOptionsRequest,
+    PasskeyLoginOptionsResponse, PasskeyRegistrationCompleteRequest,
+    PasskeyRegistrationOptionsRequest, PasskeyRegistrationOptionsResponse, ProfileSettingsResponse,
+    PutRepositorySshHostTrustRequest, RemoveRuntimeRequest, RepositoryAccessProjection,
+    RepositoryDetailResponse, RepositoryListResponse, RepositoryLogResponse,
+    RepositorySshConnectionProbeRequest, RepositorySshConnectionProbeResponse,
+    RepositorySshConnectionTrustState, RepositorySshCredential, RepositorySshHostKeyCandidate,
+    RepositorySshHostTrust, RepositorySshPublicKey, RequestActor,
+    RotateRepositorySshCredentialRequest, RuntimeCleanupExecutionResponse,
+    RuntimeCleanupExecutionResult, RuntimeCleanupPlanResponse, RuntimeConnectionTestFailureKind,
+    RuntimeConnectionTestResponse, RuntimeConnectionTestStatus, RuntimeManagementSummary,
+    RuntimeRemovalOperationResponse,
     RuntimeRemovalOperationState as ApiRuntimeRemovalOperationState, RuntimeTrustAuditAction,
     RuntimeTrustAuditEntry, RuntimeTrustKeyRevealResponse, RuntimeTrustKeyState,
     RuntimeTrustKeyStatus, UpdateRemoteRuntimeRequest, UpdateWorkspaceMetadataRequest,
@@ -218,8 +215,8 @@ use crate::auth::{
     token_hash,
 };
 use crate::authority::{
-    MemoryAuthority, ObjectiveAuthority, ObjectiveCreateInput, ObjectiveEditInput,
-    SqliteWorkspaceAuthority, TicketAuthority, TicketSourceCommitResolver, merge_request_summary,
+    ObjectiveAuthority, ObjectiveCreateInput, ObjectiveEditInput, SqliteWorkspaceAuthority,
+    TicketAuthority, TicketSourceCommitResolver, merge_request_summary,
 };
 use crate::backend_job::{
     ABSOLUTE_MAX_CONCURRENT_JOBS, BackendJobAttemptRecord, BackendJobAttemptState,
@@ -245,10 +242,6 @@ use crate::hosts::{
     WorkerTicketAssignmentRequest, WorkspaceRuntimeAuthorization,
     is_disallowed_remote_runtime_address, is_loopback_runtime_origin,
     worker_spawn_create_fingerprint, workspace_worker_summary,
-};
-use crate::memory_backend::execute_memory_backend_operation_with_authority;
-use crate::memory_staging::{
-    list_memory_staging_from_authority, memory_staging_backlog_from_authority,
 };
 use crate::observation::{
     BackendObservationProxy, ObservationProxyError, RuntimeObservationSource,
@@ -363,9 +356,7 @@ impl ServerConfig {
             embedded_runtime_store_root,
             static_assets_dir: None,
             auth: AuthConfig::Passkey {
-                rp_id: "localhost".to_string(),
-                origin: "http://localhost:5173".to_string(),
-                public_base_url: "http://localhost:5173".to_string(),
+                public_urls: Vec::new(),
                 cookie_name: "yoi_workspace_session".to_string(),
             },
             max_records: 200,
@@ -445,12 +436,10 @@ impl ServerConfig {
     }
 
     fn plugin_control_plane_endpoints(&self) -> std::collections::BTreeSet<String> {
-        let AuthConfig::Passkey {
-            public_base_url, ..
-        } = &self.auth;
+        let AuthConfig::Passkey { public_urls, .. } = &self.auth;
         self.control_plane_endpoints
             .iter()
-            .chain(std::iter::once(public_base_url))
+            .chain(public_urls.iter())
             .chain(self.backend_base_url.iter())
             .chain(
                 self.remote_runtime_sources
@@ -2243,7 +2232,6 @@ pub struct WorkspaceApi {
     pub(crate) worker_projection: Arc<crate::worker_projection::WorkerProjectionService>,
     resource_broker: BackendResourceBroker,
     workdir_sessions: Arc<Mutex<WorkdirSessionRegistry>>,
-    memory_operation_lock: Arc<Mutex<()>>,
     external_workdir_providers: Arc<Mutex<ExternalProviderRegistry>>,
     external_workdir_expiry_tasks: Arc<Mutex<HashMap<String, ExternalWorkdirExpiryTask>>>,
     workdir_session_locks: Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>,
@@ -3800,8 +3788,8 @@ async fn resolve_server_actor(
     api: &WorkspaceServerApi,
     headers: &HeaderMap,
 ) -> std::result::Result<Option<RequestActor>, Error> {
-    let cookie_name = auth_public_config(api.template.as_ref()).cookie_name;
-    resolve_request_actor(api.store.clone(), headers, &cookie_name).await
+    let cookie_name = auth_cookie_name(api.template.as_ref());
+    resolve_request_actor(api.store.clone(), headers, cookie_name).await
 }
 
 fn signed_request_target(uri: &Uri) -> &str {
@@ -3930,6 +3918,87 @@ fn bound_request_token_hint(request: &Request) -> Option<String> {
         .map(|claims| crate::worker_source::diagnostic_id_hash(&claims.jti))
 }
 
+fn is_workspace_members_path(path: &str) -> bool {
+    path.strip_prefix("/api/w/")
+        .and_then(|p| p.split_once('/'))
+        .is_some_and(|(_, p)| p == "members" || p.starts_with("members/"))
+}
+
+// Configuration remains owner-facing. Runtime/Worker projections and delegated
+// operations retain their separate explicit authorization, not human membership.
+fn is_workspace_owner_path(path: &str, method: &Method) -> bool {
+    is_workspace_members_path(path)
+        || is_workspace_config_editor_path(path)
+        || path
+            .strip_prefix("/api/w/")
+            .and_then(|p| p.split_once('/'))
+            .is_some_and(|(_, p)| {
+                p == "settings"
+                    || p.starts_with("settings/")
+                    || (p == "flows" && method == Method::PUT)
+            })
+}
+
+async fn authorize_workspace_account(
+    store: Arc<dyn ControlPlaneStore>,
+    workspace_id: &str,
+    actor: &RequestActor,
+    path: &str,
+    method: &Method,
+) -> std::result::Result<(), Response> {
+    let workspace = workspace_id.to_owned();
+    let account = actor.account_id.clone();
+    let check = store.clone();
+    if !store
+        .db_executor()
+        .run(move || check.workspace_account_has_access(&workspace, &account))
+        .await
+        .map_err(server_error_response)?
+    {
+        return Err(repository_api_rejection(
+            path,
+            StatusCode::FORBIDDEN,
+            "Workspace membership required",
+        ));
+    }
+    if is_workspace_owner_path(path, method)
+        && !store
+            .get_workspace(workspace_id)
+            .await
+            .map_err(server_error_response)?
+            .is_some_and(|w| w.owner_account_id == actor.account_id)
+    {
+        return Err(repository_api_rejection(
+            path,
+            StatusCode::FORBIDDEN,
+            "Workspace settings require the owner account",
+        ));
+    }
+    Ok(())
+}
+
+async fn require_workspace_member(
+    api: &WorkspaceApi,
+    workspace: &str,
+    actor: &RequestActor,
+) -> ApiResult<()> {
+    validate_workspace_scope(api, workspace)?;
+    let store = api.store.clone();
+    let workspace = workspace.to_owned();
+    let account = actor.account_id.clone();
+    if !api
+        .store
+        .db_executor()
+        .run(move || store.workspace_account_has_access(&workspace, &account))
+        .await?
+    {
+        return Err(
+            Error::WorkspacePermissionDenied("Workspace membership required".into()).into(),
+        );
+    }
+    Ok(())
+}
+
 async fn authorize_scoped_workspace_request(
     api: &WorkspaceServerApi,
     workspace_id: &str,
@@ -4004,7 +4073,9 @@ async fn authorize_scoped_workspace_request(
                 .map(crate::worker_source::diagnostic_id_hash);
             tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_proof_verified", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, token_id_hash = ?source.token_id_hash);
         }
-        if is_workspace_config_editor_path(&request_path) || plugin::is_catalog_path(&request_path)
+        if is_workspace_members_path(&request_path)
+            || is_workspace_config_editor_path(&request_path)
+            || plugin::is_catalog_path(&request_path)
         {
             return Err(repository_api_rejection(
                 &request_path,
@@ -4045,15 +4116,10 @@ async fn authorize_scoped_workspace_request(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
-    if cookie_authenticated && mutating {
-        let AuthConfig::Passkey { origin, .. } = &api.template.auth;
-        if origin
-            != request
-                .headers()
-                .get(ORIGIN)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-        {
+    if cookie_authenticated
+        && (mutating || request.headers().contains_key(axum::http::header::UPGRADE))
+    {
+        if !allowed_request_origin(&api.template, request.headers()) {
             return Err(repository_api_rejection(
                 &request_path,
                 StatusCode::FORBIDDEN,
@@ -4061,24 +4127,16 @@ async fn authorize_scoped_workspace_request(
             ));
         }
     }
-    // The Journal browser uses POST only to carry bounded typed read selectors. Its
-    // action set is read-only and follows the same user read authority as Memory GET.
-    if (mutating && !subjektiv_journal_browser::is_read_path(&request_path, workspace_id))
-        || request.headers().contains_key(axum::http::header::UPGRADE)
-    {
-        let workspace = api
-            .store
-            .get_workspace(workspace_id)
-            .await
-            .map_err(server_error_response)?;
-        if !workspace.is_some_and(|workspace| workspace.owner_account_id == actor.account_id) {
-            return Err(repository_api_rejection(
-                &request_path,
-                StatusCode::FORBIDDEN,
-                "Workspace mutations and interactive control require the owner account",
-            ));
-        }
-    }
+    // Journal browser POST actions are bounded reads, but still require current
+    // membership and normal origin checks; owner-only paths remain restricted.
+    authorize_workspace_account(
+        api.store.clone(),
+        workspace_id,
+        &actor,
+        &request_path,
+        request.method(),
+    )
+    .await?;
     request.extensions_mut().insert(actor);
     require_active_scoped_workspace(api, workspace_id, &request_path).await
 }
@@ -4186,7 +4244,9 @@ async fn authorize_workspace_api_request(
                 );
             }
         };
-        if is_workspace_config_editor_path(&request_path) || plugin::is_catalog_path(&request_path)
+        if is_workspace_members_path(&request_path)
+            || is_workspace_config_editor_path(&request_path)
+            || plugin::is_catalog_path(&request_path)
         {
             return repository_api_rejection(
                 &request_path,
@@ -4242,15 +4302,10 @@ async fn authorize_workspace_api_request(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
-    if cookie_authenticated && mutating {
-        let AuthConfig::Passkey { origin, .. } = &api.config.auth;
-        if origin
-            != request
-                .headers()
-                .get(ORIGIN)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-        {
+    if cookie_authenticated
+        && (mutating || request.headers().contains_key(axum::http::header::UPGRADE))
+    {
+        if !allowed_request_origin(&api.config, request.headers()) {
             return repository_api_rejection(
                 &request_path,
                 StatusCode::FORBIDDEN,
@@ -4258,20 +4313,17 @@ async fn authorize_workspace_api_request(
             );
         }
     }
-    if !public_server_api
-        && ((mutating && !subjektiv_journal_browser::is_read_path(&request_path, &workspace_id))
-            || request.headers().contains_key(axum::http::header::UPGRADE))
-    {
-        let workspace = match api.store.get_workspace(&workspace_id).await {
-            Ok(workspace) => workspace,
-            Err(error) => return server_error_response(error),
-        };
-        if !workspace.is_some_and(|workspace| workspace.owner_account_id == actor.account_id) {
-            return repository_api_rejection(
-                &request_path,
-                StatusCode::FORBIDDEN,
-                "Workspace mutations and interactive control require the owner account",
-            );
+    if !public_server_api {
+        if let Err(response) = authorize_workspace_account(
+            api.store.clone(),
+            &workspace_id,
+            &actor,
+            &request_path,
+            request.method(),
+        )
+        .await
+        {
+            return response;
         }
     }
     request.extensions_mut().insert(actor);
@@ -4309,7 +4361,8 @@ async fn enforce_server_cookie_mutation_origin(
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
+    ) && !request.headers().contains_key(axum::http::header::UPGRADE)
+    {
         return next.run(request).await;
     }
     let actor = match resolve_server_actor(&api, request.headers()).await {
@@ -4328,12 +4381,7 @@ async fn enforce_server_cookie_mutation_origin(
         .as_ref()
         .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
     {
-        let AuthConfig::Passkey { origin, .. } = &api.template.auth;
-        let presented_origin = request
-            .headers()
-            .get(ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        if presented_origin != Some(origin.as_str()) {
+        if !allowed_request_origin(&api.template, request.headers()) {
             return forbidden_server_response(
                 "cookie-authenticated mutations require the configured Browser origin",
             );
@@ -5296,7 +5344,6 @@ impl WorkspaceApi {
             worker_projection,
             resource_broker,
             workdir_sessions: Arc::new(Mutex::new(WorkdirSessionRegistry::default())),
-            memory_operation_lock: Arc::new(Mutex::new(())),
             external_workdir_providers: Arc::new(Mutex::new(ExternalProviderRegistry::default())),
             external_workdir_expiry_tasks: Arc::new(Mutex::new(HashMap::new())),
             workdir_session_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -6638,9 +6685,6 @@ impl WorkspaceApi {
         let request_fingerprint = worker_spawn_create_fingerprint(&request)
             .map_err(|message| Error::Config(message.to_string()))?;
         let singleton_key = request.singleton_key.clone();
-        let current_memory_settings = self
-            .config_store
-            .get_workspace_memory_settings(&self.config.workspace_id)?;
         let allocation_key = request
             .resolved_control_operation
             .as_ref()
@@ -6691,7 +6735,6 @@ impl WorkspaceApi {
                             &operation.input_fingerprint,
                             &operation.input_fingerprint,
                             singleton_key.as_deref(),
-                            &current_memory_settings,
                             grant,
                             bundle,
                             &request.resolved_feature_initialization,
@@ -6713,7 +6756,6 @@ impl WorkspaceApi {
                         &operation.input_fingerprint,
                         &request_fingerprint,
                         singleton_key.as_deref(),
-                        &current_memory_settings,
                         profile,
                         bundle,
                         &request.resolved_feature_initialization,
@@ -6725,7 +6767,6 @@ impl WorkspaceApi {
                         &allocation_key,
                         &request_fingerprint,
                         singleton_key.as_deref(),
-                        &current_memory_settings,
                         &request.resolved_feature_initialization,
                     )
                 };
@@ -6772,6 +6813,7 @@ impl WorkspaceApi {
             reservation: &reservation,
         })?;
         request.resolved_feature_initialization = reservation.feature_initialization.clone();
+        request.resolved_subjektiv_memory_settings = reservation.subjektiv_memory_settings.clone();
         if request.resolved_control_operation.is_some()
             && !self
                 .store
@@ -6818,7 +6860,6 @@ impl WorkspaceApi {
                 return Err(ApiError::with_diagnostics(error, diagnostics));
             }
         };
-        request.resolved_memory_settings = Some(reservation.memory_settings);
         let reservation_fingerprint = create_binding.create_fingerprint.clone();
         *reserved_identity = Some(reserved_worker.clone());
         let compensation_context = WorkerSpawnCompensationContext {
@@ -7406,6 +7447,31 @@ impl WorkspaceApi {
                 .get_workdir_registry(&self.config.workspace_id, &claim.working_directory_id)?
                 .ok_or_else(|| Error::InvalidInput("unknown Workdir in this Workspace".into()))?;
             claim.capabilities = workdir_source_capabilities(self, &workdir)?;
+            claim.provider = match &workdir.source {
+                WorkdirRegistrySource::Repository { .. } => {
+                    runtime_api::WorkdirAttachmentProvider::Runtime
+                }
+                WorkdirRegistrySource::ExternalGrant { .. } => {
+                    // External providers own their root and session cwd.
+                    if claim
+                        .relative_cwd
+                        .as_deref()
+                        .is_some_and(|cwd| !cwd.trim().is_empty() && cwd.trim() != ".")
+                    {
+                        return Err(Error::InvalidInput(
+                            "External Workdir attachments use the provider session cwd".into(),
+                        )
+                        .into());
+                    }
+                    runtime_api::WorkdirAttachmentProvider::Workspace
+                }
+                WorkdirRegistrySource::WorkspaceConfig { .. } => {
+                    return Err(Error::WorkspacePermissionDenied(
+                        "Use the grant-bound Workspace config attachment operation".into(),
+                    )
+                    .into());
+                }
+            };
         }
         Ok(())
     }
@@ -8000,7 +8066,7 @@ async fn attach_server_request_context(
         match resolve_request_actor(
             auth.store.clone(),
             request.headers(),
-            &auth_public_config(&auth.config).cookie_name,
+            auth_cookie_name(&auth.config),
         )
         .await
         {
@@ -8036,9 +8102,12 @@ async fn attach_server_request_context(
 }
 
 fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
-    let auth = auth_public_config(&service.auth_api().config);
+    let auth_api = service.auth_api();
+    let cookie_name = auth_cookie_name(&auth_api.config).to_owned();
     let service = Arc::new(service);
     let origin_context = Router::new()
+        .merge(server_api::server_api_axum::auth_passkey_addition_code_options(service.clone()))
+        .merge(server_api::server_api_axum::auth_passkey_addition_code_complete(service.clone()))
         .merge(server_api::server_api_axum::auth_activation_options(
             service.clone(),
         ))
@@ -8048,6 +8117,9 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
         ))
         .layer(middleware::from_fn(attach_server_origin_context));
     let actor_context = Router::new()
+        .merge(server_api::server_api_axum::auth_passkey_addition_code_status(service.clone()))
+        .merge(server_api::server_api_axum::auth_passkey_addition_code_issue(service.clone()))
+        .merge(server_api::server_api_axum::auth_passkey_addition_code_revoke(service.clone()))
         .merge(server_api::server_api_axum::hosting_account_create(
             service.clone(),
         ))
@@ -8104,8 +8176,13 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
         .merge(server_api::server_api_axum::auth_device_login_poll(service))
         .merge(origin_context)
         .merge(actor_context)
+        .layer(middleware::from_fn(attach_server_origin_context))
         .layer(middleware::from_fn_with_state(
-            auth,
+            auth_api,
+            enforce_auth_cookie_origin,
+        ))
+        .layer(middleware::from_fn_with_state(
+            cookie_name,
             append_session_marker_cookie,
         ))
         .layer(middleware::map_response(
@@ -8120,11 +8197,37 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
         ))
 }
 
+async fn enforce_auth_cookie_origin(
+    State(api): State<ServerAuthApi>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) || request.headers().contains_key(axum::http::header::UPGRADE)
+    {
+        match resolve_actor(&api, request.headers()).await {
+            Ok(Some(actor))
+                if actor.auth_method == ActorAuthMethod::BrowserSession
+                    && !allowed_request_origin(&api.config, request.headers()) =>
+            {
+                return forbidden_server_response(
+                    "cookie-authenticated mutations require an allowed Browser origin",
+                );
+            }
+            Err(error) => return error.into_response(),
+            _ => {}
+        }
+    }
+    next.run(request).await
+}
+
 // The typed auth operations expose one Set-Cookie. At the HTTP boundary, pair only a real
 // session Set-Cookie with a non-authenticating expiry marker, including login and logout.
 // Mirroring its attributes keeps Secure/Path/Domain/SameSite aligned without a second policy.
 async fn append_session_marker_cookie(
-    State(auth): State<AuthPublicConfig>,
+    State(cookie_name): State<String>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -8137,7 +8240,7 @@ async fn append_session_marker_cookie(
             let value = value.to_str().ok()?;
             let (pair, attributes) = value.split_once(';')?;
             let (name, token) = pair.split_once('=')?;
-            if name != auth.cookie_name {
+            if name != cookie_name {
                 return None;
             }
             let max_age = attributes
@@ -8204,6 +8307,15 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
     let service = Arc::new(service);
     Router::new()
         .merge(drive::router(service.clone()))
+        .merge(server_api::server_api_axum::workspace_members_list(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::workspace_members_add(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::workspace_members_remove(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::workspace_current(
             service.clone(),
         ))
@@ -8221,10 +8333,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::workspace_signing_identity_provision(service.clone()))
-        .merge(server_api::server_api_axum::workspace_memory_settings(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::workspace_memory_settings_update(service.clone()))
         .merge(server_api::server_api_axum::repository_access_projection(
             service.clone(),
         ))
@@ -8274,19 +8382,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::flow_put(service.clone()))
         .merge(server_api::server_api_axum::flow_resolve(service.clone()))
         .merge(server_api::server_api_axum::flow_get(service.clone()))
-        .merge(server_api::server_api_axum::memory_document(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::legacy_memory_reset(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::memory_staging_list(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::memory_backend(service.clone()))
-        .merge(server_api::server_api_axum::memory_consolidation(
-            service.clone(),
-        ))
         .merge(server_api::server_api_axum::operation_authorize(
             service.clone(),
         ))
@@ -8918,7 +9013,7 @@ fn worker_spawn_request_from_api(
         resolved_workdir_attachments: Vec::new(),
         resolved_config_bundle: None,
         resolved_workspace_api: None,
-        resolved_memory_settings: None,
+        resolved_subjektiv_memory_settings: None,
         feature_connections: Default::default(),
         resolved_feature_initialization: Default::default(),
         resolved_worker_observation_enabled: false,
@@ -9230,8 +9325,11 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn auth_config(
         &self,
+        context: server_api::ServerRequestContext,
     ) -> std::result::Result<AuthPublicConfig, server_api::RepositoryApiError> {
-        Ok(auth_public_config(&self.auth_api().config))
+        let headers = contract_request_headers(&context)?;
+        auth_config_for_request(&self.auth_api().config, &headers, None)
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn auth_registration_policy(
@@ -9356,21 +9454,22 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::ActivationOptionsRequest,
     ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
     {
+        let headers = contract_request_headers(&context)?;
         let api = self.auth_api();
         api.store
             .db_executor()
             .run(move || {
                 // Validate the allowed WebAuthn origin before spending an attempt. Neither
                 // a browser cookie nor a bearer token can select this enrollment target.
-                let origin = request
-                    .browser_origin
-                    .as_deref()
-                    .or(context.origin.as_deref());
-                auth_config_for_origin(&api.config, origin)?;
+                let auth = auth_config_for_request(
+                    &api.config,
+                    &headers,
+                    request.browser_origin.as_deref(),
+                )?;
                 let target = api
                     .store
                     .verify_activation_code(&request.handle, &request.code)?;
-                start_passkey_registration(&api, &HeaderMap::new(), origin, target)
+                start_passkey_registration(&api, &headers, Some(&auth.origin), target)
             })
             .await
             .map_err(ApiError::into_repository_api_error)
@@ -9378,17 +9477,24 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn auth_activation_complete(
         &self,
+        context: server_api::ServerRequestContext,
         request: PasskeyRegistrationCompleteRequest,
     ) -> std::result::Result<
         server_api::server_api_responses::AuthActivationComplete,
         server_api::RepositoryApiError,
     > {
+        let headers = contract_request_headers(&context)?;
         let api = self.auth_api();
         let (body, header_set_cookie) = api
             .store
             .db_executor()
             .run(move || {
-                complete_passkey_enrollment(&api, request, EnrollmentCompletion::Activation)
+                complete_passkey_enrollment(
+                    &api,
+                    request,
+                    EnrollmentCompletion::Activation,
+                    &headers,
+                )
             })
             .await
             .map_err(ApiError::into_repository_api_error)?;
@@ -9413,13 +9519,11 @@ impl server_api::ServerApi for ServerApiContractService {
     async fn auth_passkey_registration_options(
         &self,
         context: server_api::ServerRequestContext,
-        mut request: PasskeyRegistrationOptionsRequest,
+        request: PasskeyRegistrationOptionsRequest,
     ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
     {
-        if request.browser_origin.is_none() {
-            request.browser_origin = context.origin;
-        }
-        post_passkey_registration_options(State(self.auth_api()), HeaderMap::new(), Json(request))
+        let headers = contract_request_headers(&context)?;
+        post_passkey_registration_options(State(self.auth_api()), headers, Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -9427,20 +9531,178 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn auth_passkey_registration_complete(
         &self,
+        context: server_api::ServerRequestContext,
         request: PasskeyRegistrationCompleteRequest,
     ) -> std::result::Result<
         server_api::server_api_responses::AuthPasskeyRegistrationComplete,
         server_api::RepositoryApiError,
     > {
+        let headers = contract_request_headers(&context)?;
         let api = self.auth_api();
         let (body, header_set_cookie) = api
             .store
             .db_executor()
-            .run(move || complete_passkey_registration(&api, request))
+            .run(move || complete_passkey_registration(&api, request, &headers))
             .await
             .map_err(ApiError::into_repository_api_error)?;
         Ok(
             server_api::server_api_responses::AuthPasskeyRegistrationComplete::Status200 {
+                body,
+                header_set_cookie,
+            },
+        )
+    }
+
+    async fn auth_passkey_addition_code_status(
+        &self,
+        context: server_api::ServerRequestContext,
+    ) -> std::result::Result<
+        server_api::PasskeyAdditionCodeStatusResponse,
+        server_api::RepositoryApiError,
+    > {
+        let headers = contract_request_headers(&context)?;
+        let api = self.auth_api();
+        api.store
+            .db_executor()
+            .run(move || {
+                let (user, binding) = addition_code_owner(&api, &headers, false)?;
+                let PasskeyAuthenticationBinding::BrowserSession(hash) = binding else {
+                    unreachable!()
+                };
+                let active = api.store.addition_code_status(&user, &hash)?;
+                let AuthConfig::Passkey { public_urls, .. } = &api.config.auth;
+                Ok::<_, ApiError>(server_api::PasskeyAdditionCodeStatusResponse {
+                    user: user_response(user),
+                    public_urls: public_urls.clone(),
+                    active,
+                })
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn auth_passkey_addition_code_issue(
+        &self,
+        context: server_api::ServerRequestContext,
+        request: server_api::PasskeyAdditionCodeRequest,
+    ) -> std::result::Result<server_api::PasskeyAdditionCodeResponse, server_api::RepositoryApiError>
+    {
+        let headers = contract_request_headers(&context)?;
+        let api = self.auth_api();
+        api.store
+            .db_executor()
+            .run(move || {
+                let (user, binding) = addition_code_owner(&api, &headers, true)?;
+                require_expected_passkey_owner(
+                    &user,
+                    &binding,
+                    &request.expected_user_id,
+                    &request.expected_account_id,
+                    &request.expected_authentication_reference,
+                )?;
+                let auth = auth_config_for_origin(&api.config, Some(&request.target_origin))?;
+                let PasskeyAuthenticationBinding::BrowserSession(hash) = binding else {
+                    unreachable!()
+                };
+                Ok::<_, ApiError>(api.store.issue_addition_code(
+                    &user,
+                    &hash,
+                    &auth.origin,
+                    &auth.rp_id,
+                )?)
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn auth_passkey_addition_code_revoke(
+        &self,
+        context: server_api::ServerRequestContext,
+        request: server_api::PasskeyAdditionCodeRevokeRequest,
+    ) -> std::result::Result<
+        server_api::PasskeyAdditionCodeRevokeResponse,
+        server_api::RepositoryApiError,
+    > {
+        let headers = contract_request_headers(&context)?;
+        let api = self.auth_api();
+        api.store
+            .db_executor()
+            .run(move || {
+                let (user, binding) = addition_code_owner(&api, &headers, true)?;
+                require_expected_passkey_owner(
+                    &user,
+                    &binding,
+                    &request.expected_user_id,
+                    &request.expected_account_id,
+                    &request.expected_authentication_reference,
+                )?;
+                let PasskeyAuthenticationBinding::BrowserSession(hash) = binding else {
+                    unreachable!()
+                };
+                Ok::<_, ApiError>(server_api::PasskeyAdditionCodeRevokeResponse {
+                    revoked: api
+                        .store
+                        .revoke_addition_code(&user, &hash, &request.issuance_id)?,
+                })
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn auth_passkey_addition_code_options(
+        &self,
+        context: server_api::ServerRequestContext,
+        request: server_api::PasskeyAdditionCodeOptionsRequest,
+    ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
+    {
+        let headers = contract_request_headers(&context)?;
+        let api = self.auth_api();
+        api.store
+            .db_executor()
+            .run(move || {
+                let auth =
+                    auth_config_for_request(&api.config, &headers, Some(&request.browser_origin))?;
+                let target = api.store.verify_addition_code(
+                    &request.handle,
+                    &request.code,
+                    &auth.origin,
+                    &auth.rp_id,
+                )?;
+                let PasskeyRegistrationTarget::AdditionCode { user, .. } = &target else {
+                    unreachable!()
+                };
+                require_addition_code_cookie_owner(&api, &headers, user)?;
+                start_passkey_registration(&api, &headers, Some(&auth.origin), target)
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn auth_passkey_addition_code_complete(
+        &self,
+        context: server_api::ServerRequestContext,
+        request: PasskeyRegistrationCompleteRequest,
+    ) -> std::result::Result<
+        server_api::server_api_responses::AuthPasskeyAdditionCodeComplete,
+        server_api::RepositoryApiError,
+    > {
+        let headers = contract_request_headers(&context)?;
+        let api = self.auth_api();
+        let (body, header_set_cookie) = api
+            .store
+            .db_executor()
+            .run(move || {
+                complete_passkey_enrollment(
+                    &api,
+                    request,
+                    EnrollmentCompletion::AdditionCode,
+                    &headers,
+                )
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)?;
+        Ok(
+            server_api::server_api_responses::AuthPasskeyAdditionCodeComplete::Status200 {
                 body,
                 header_set_cookie,
             },
@@ -9553,7 +9815,12 @@ impl server_api::ServerApi for ServerApiContractService {
             .store
             .db_executor()
             .run(move || {
-                complete_passkey_enrollment(&api, request, EnrollmentCompletion::Addition(&headers))
+                complete_passkey_enrollment(
+                    &api,
+                    request,
+                    EnrollmentCompletion::Addition(&headers),
+                    &headers,
+                )
             })
             .await
             .map_err(ApiError::into_repository_api_error)?;
@@ -9568,12 +9835,10 @@ impl server_api::ServerApi for ServerApiContractService {
     async fn auth_passkey_login_options(
         &self,
         context: server_api::ServerRequestContext,
-        mut request: PasskeyLoginOptionsRequest,
+        request: PasskeyLoginOptionsRequest,
     ) -> std::result::Result<PasskeyLoginOptionsResponse, server_api::RepositoryApiError> {
-        if request.browser_origin.is_none() {
-            request.browser_origin = context.origin;
-        }
-        post_passkey_login_options(State(self.auth_api()), HeaderMap::new(), Json(request))
+        let headers = contract_request_headers(&context)?;
+        post_passkey_login_options(State(self.auth_api()), headers, Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -9581,16 +9846,18 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn auth_passkey_login_complete(
         &self,
+        context: server_api::ServerRequestContext,
         request: PasskeyLoginCompleteRequest,
     ) -> std::result::Result<
         server_api::server_api_responses::AuthPasskeyLoginComplete,
         server_api::RepositoryApiError,
     > {
+        let headers = contract_request_headers(&context)?;
         let api = self.auth_api();
         let (body, header_set_cookie) = api
             .store
             .db_executor()
-            .run(move || complete_passkey_login(&api, request))
+            .run(move || complete_passkey_login(&api, request, &headers))
             .await
             .map_err(ApiError::into_repository_api_error)?;
         Ok(
@@ -9616,20 +9883,25 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
         request: DeviceLoginApproveRequest,
     ) -> std::result::Result<DeviceLoginApproveResponse, server_api::RepositoryApiError> {
-        let actor = context.actor.ok_or_else(|| {
-            server_api::RepositoryApiError::new(
-                StatusCode::UNAUTHORIZED.as_u16(),
-                "Unauthorized",
-                "request requires a browser session or Bearer API token",
-                Vec::new(),
-            )
-        })?;
         let api = self.auth_api();
         api.store
             .db_executor()
-            .run(move || approve_device_login(&api, actor, request))
+            .run(move || {
+                let Some(actor) = live_transport_actor(&api, &context, true)? else {
+                    return Ok(None);
+                };
+                approve_device_login(&api, actor, request).map(Some)
+            })
             .await
-            .map_err(ApiError::into_repository_api_error)
+            .map_err(ApiError::into_repository_api_error)?
+            .ok_or_else(|| {
+                server_api::RepositoryApiError::new(
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    "Unauthorized",
+                    "request requires a browser session or Bearer API token",
+                    Vec::new(),
+                )
+            })
     }
 
     async fn auth_device_login_poll(
@@ -9648,27 +9920,25 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<WhoamiResponse, server_api::RepositoryApiError> {
         let headers = contract_request_headers(&context)?;
         let api = self.auth_api();
-        crate::auth::resolve_whoami(
-            api.store.clone(),
-            &headers,
-            &auth_public_config(&api.config).cookie_name,
-        )
-        .await
-        .map_err(|error| ApiError::from(error).into_repository_api_error())
+        crate::auth::resolve_whoami(api.store.clone(), &headers, auth_cookie_name(&api.config))
+            .await
+            .map_err(|error| ApiError::from(error).into_repository_api_error())
     }
 
     async fn auth_logout(
         &self,
+        context: server_api::ServerRequestContext,
         cookie: Option<String>,
     ) -> std::result::Result<
         server_api::server_api_responses::AuthLogout,
         server_api::RepositoryApiError,
     > {
+        let headers = contract_request_headers(&context)?;
         let api = self.auth_api();
         let (body, header_set_cookie) = api
             .store
             .db_executor()
-            .run(move || logout_browser_session(&api, cookie))
+            .run(move || logout_browser_session(&api, cookie, &headers))
             .await
             .map_err(ApiError::into_repository_api_error)?;
         Ok(server_api::server_api_responses::AuthLogout::Status200 {
@@ -9872,6 +10142,76 @@ impl server_api::ServerApi for ServerApiContractService {
         })
     }
 
+    async fn workspace_members_list(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        query: server_api::WorkspaceMemberListQuery,
+    ) -> std::result::Result<server_api::WorkspaceMemberListResponse, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?;
+        let actor = subject_authorization::administration_actor(&context)
+            .map_err(|e| e.into_repository_api_error())?
+            .clone();
+        validate_workspace_scope(api, &workspace_id).map_err(|e| e.into_repository_api_error())?;
+        let store = api.store.clone();
+        api.store
+            .db_executor()
+            .run(move || store.workspace_members_list(&workspace_id, &actor.account_id, &query))
+            .await
+            .map_err(|e| ApiError::from(e).into_repository_api_error())
+    }
+    async fn workspace_members_add(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        request: server_api::WorkspaceMemberAddRequest,
+    ) -> std::result::Result<
+        server_api::WorkspaceMemberMutationResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?;
+        let actor = subject_authorization::administration_actor(&context)
+            .map_err(|e| e.into_repository_api_error())?
+            .clone();
+        validate_workspace_scope(api, &workspace_id).map_err(|e| e.into_repository_api_error())?;
+        let store = api.store.clone();
+        api.store
+            .db_executor()
+            .run(move || store.workspace_members_add(&workspace_id, &actor.account_id, &request))
+            .await
+            .map_err(|e| ApiError::from(e).into_repository_api_error())
+    }
+    async fn workspace_members_remove(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        account_id: String,
+        request: server_api::WorkspaceMemberRemoveRequest,
+    ) -> std::result::Result<
+        server_api::WorkspaceMemberMutationResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?;
+        let actor = subject_authorization::administration_actor(&context)
+            .map_err(|e| e.into_repository_api_error())?
+            .clone();
+        validate_workspace_scope(api, &workspace_id).map_err(|e| e.into_repository_api_error())?;
+        let store = api.store.clone();
+        api.store
+            .db_executor()
+            .run(move || {
+                store.workspace_members_remove(
+                    &workspace_id,
+                    &actor.account_id,
+                    &account_id,
+                    &request,
+                )
+            })
+            .await
+            .map_err(|e| ApiError::from(e).into_repository_api_error())
+    }
+
     async fn workspace_current(
         &self,
         context: server_api::ServerRequestContext,
@@ -9974,36 +10314,6 @@ impl server_api::ServerApi for ServerApiContractService {
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
             Extension(actor),
-        )
-        .await
-        .map(|Json(response)| response)
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn workspace_memory_settings(
-        &self,
-        workspace_id: String,
-    ) -> std::result::Result<server_api::WorkspaceMemorySettings, server_api::RepositoryApiError>
-    {
-        scoped_get_workspace_memory_settings(
-            State(self.workspace_api()?.clone()),
-            AxumPath(workspace_id),
-        )
-        .await
-        .map(|Json(response)| response)
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn workspace_memory_settings_update(
-        &self,
-        workspace_id: String,
-        request: server_api::UpdateWorkspaceMemorySettingsRequest,
-    ) -> std::result::Result<server_api::WorkspaceMemorySettings, server_api::RepositoryApiError>
-    {
-        scoped_update_workspace_memory_settings(
-            State(self.workspace_api()?.clone()),
-            AxumPath(workspace_id),
-            Json(request),
         )
         .await
         .map(|Json(response)| response)
@@ -10424,95 +10734,6 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map(|Json(response)| flow_source_record_to_api(response))
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn memory_document(
-        &self,
-        workspace_id: String,
-    ) -> std::result::Result<MemoryDocumentResponse, server_api::RepositoryApiError> {
-        scoped_get_memory_document(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-        )
-        .await
-        .map(|Json(response)| response)
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn legacy_memory_reset(
-        &self,
-        actor: RequestActor,
-        workspace_id: String,
-        request: server_api::LegacyMemoryResetRequest,
-    ) -> std::result::Result<server_api::LegacyMemoryResetResponse, server_api::RepositoryApiError>
-    {
-        scoped_reset_legacy_memory(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Extension(actor),
-            Json(request),
-        )
-        .await
-        .map(|Json(response)| response)
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn memory_staging_list(
-        &self,
-        workspace_id: String,
-        query: server_api::MemoryStagingQuery,
-    ) -> std::result::Result<MemoryStagingListResponse, server_api::RepositoryApiError> {
-        scoped_list_memory_staging(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Query(query),
-        )
-        .await
-        .map(|Json(response)| response)
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn memory_backend(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        request: server_api::MemoryBackendRequest,
-    ) -> std::result::Result<server_api::MemoryBackendResponse, server_api::RepositoryApiError>
-    {
-        scoped_memory_backend_operation(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            context,
-            Json(request.0),
-        )
-        .await
-        .map(|Json(response)| server_api::MemoryBackendResponse(response))
-        .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn memory_consolidation(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        request: server_api::MemoryConsolidateStagingRequest,
-    ) -> std::result::Result<server_api::MemoryConsolidationResponse, server_api::RepositoryApiError>
-    {
-        scoped_memory_consolidation(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            context,
-            Json(MemoryConsolidateStagingOperation {
-                force: request.force,
-            }),
-        )
-        .await
-        .map(|Json(response)| server_api::MemoryConsolidationResponse {
-            status: response.status,
-            summary: response.summary,
-            candidate_count: response.candidate_count,
-            total_bytes: response.total_bytes,
-        })
         .map_err(ApiError::into_repository_api_error)
     }
 
@@ -16677,51 +16898,6 @@ async fn scoped_get_prompt_projection(
         .await
 }
 
-async fn scoped_get_workspace_memory_settings(
-    State(api): State<WorkspaceApi>,
-    AxumPath(workspace_id): AxumPath<String>,
-) -> ApiResult<Json<server_api::WorkspaceMemorySettings>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &workspace_id)?;
-            let settings = api
-                .config_store
-                .get_workspace_memory_settings(&workspace_id)
-                .map_err(ApiError::from)?;
-            Ok(Json(server_api::WorkspaceMemorySettings {
-                workspace_id: settings.workspace_id,
-                language: settings.language,
-            }))
-        })
-        .await
-}
-
-async fn scoped_update_workspace_memory_settings(
-    State(api): State<WorkspaceApi>,
-    AxumPath(workspace_id): AxumPath<String>,
-    Json(request): Json<server_api::UpdateWorkspaceMemorySettingsRequest>,
-) -> ApiResult<Json<server_api::WorkspaceMemorySettings>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &workspace_id)?;
-            let settings = api
-                .config_store
-                .update_workspace_memory_settings(
-                    &workspace_id,
-                    &request.expected_language,
-                    &request.language,
-                )
-                .map_err(ApiError::from)?;
-            Ok(Json(server_api::WorkspaceMemorySettings {
-                workspace_id: settings.workspace_id,
-                language: settings.language,
-            }))
-        })
-        .await
-}
-
 async fn require_workspace_owner(
     api: &WorkspaceApi,
     workspace_id: &str,
@@ -22098,13 +22274,11 @@ async fn project_ticket_parent_eligibility(
             .await?;
     }
     detail.action_eligibility.can_set_parent = match context.actor.as_ref() {
-        Some(actor) if context.runtime_source.is_none() && context.worker_source.is_none() => api
-            .store
-            .get_workspace(workspace_id)
-            .await?
-            .is_some_and(|workspace| {
-                workspace.owner_account_id == actor.account_id && workspace.state == "active"
-            }),
+        Some(actor) if context.runtime_source.is_none() && context.worker_source.is_none() => {
+            require_workspace_member(api, workspace_id, actor)
+                .await
+                .is_ok()
+        }
         _ => false,
     };
     Ok(())
@@ -24931,109 +25105,6 @@ fn is_dedicated_workspace_orchestrator(worker: &InternalWorkerSummary, workspace
         && worker.tags.iter().any(|tag| tag == "singleton")
 }
 
-async fn scoped_get_memory_document(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-) -> ApiResult<Json<MemoryDocumentResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            let document = api.authority.memory_document()?;
-            Ok(Json(MemoryDocumentResponse {
-                bytes: document.body_md.len(),
-                body_md: document.body_md,
-                created_at: document.created_at,
-                updated_at: document.updated_at,
-                record_source: document.record_source,
-            }))
-        })
-        .await
-}
-
-async fn scoped_reset_legacy_memory(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Extension(actor): Extension<RequestActor>,
-    Json(request): Json<server_api::LegacyMemoryResetRequest>,
-) -> ApiResult<Json<server_api::LegacyMemoryResetResponse>> {
-    require_workspace_owner(
-        &api,
-        &path.workspace_id,
-        &actor,
-        "Legacy Workspace Memory reset",
-    )
-    .await?;
-    let expected = format!("RESET LEGACY MEMORY {}", path.workspace_id);
-    if request.confirmation != expected {
-        return Err(Error::InvalidInput(format!(
-            "legacy Memory reset confirmation must exactly equal `{expected}`"
-        ))
-        .into());
-    }
-    api.store
-        .db_executor()
-        .run(move || {
-            let counts = api.store.reset_legacy_memory(&path.workspace_id)?;
-            Ok(Json(server_api::LegacyMemoryResetResponse {
-                workspace_id: path.workspace_id,
-                documents_deleted: counts.documents,
-                staging_records_deleted: counts.staging_records,
-                staging_resolutions_deleted: counts.staging_resolutions,
-            }))
-        })
-        .await
-}
-
-async fn scoped_list_memory_staging(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Query(query): Query<server_api::MemoryStagingQuery>,
-) -> ApiResult<Json<MemoryStagingListResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(list_memory_staging_from_authority(
-                &api.authority,
-                query.limit.map(usize::try_from).transpose().map_err(|_| {
-                    Error::InvalidInput(
-                        "Memory staging limit exceeds this host's usize range".to_string(),
-                    )
-                })?,
-            )?))
-        })
-        .await
-}
-
-async fn scoped_memory_backend_operation(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    _context: server_api::ServerRequestContext,
-    Json(operation): Json<MemoryBackendOperation>,
-) -> ApiResult<Json<MemoryBackendHttpResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            // The legacy memory document edit is a read/replace/write across store
-            // calls. Keep that resource atomic without serializing unrelated requests.
-            let _memory_guard = api
-                .memory_operation_lock
-                .lock()
-                .expect("Memory operation lock poisoned");
-            let result = execute_memory_backend_operation_with_authority(&api.authority, operation);
-            let response = match result {
-                Ok(result) => MemoryBackendHttpResponse::Ok { result },
-                Err(error) => MemoryBackendHttpResponse::Error {
-                    message: sanitize_backend_error(&error.to_string()),
-                },
-            };
-            Ok(Json(response))
-        })
-        .await
-}
-
 const SUBJEKTIV_SINGLETON_PREFIX: &str = crate::subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX;
 const SUBJEKTIV_CONSOLIDATION_SINGLETON_PREFIX: &str =
     crate::hosts::SUBJEKTIV_CONSOLIDATION_SINGLETON_PREFIX;
@@ -27642,9 +27713,6 @@ fn subjektiv_store_error(error: crate::subjektiv::SubjektivError) -> Error {
     }
 }
 
-const MEMORY_CONSOLIDATION_PROFILE: &str = "memory-consolidation";
-const MEMORY_CONSOLIDATION_SINGLETON_KEY: &str = "workspace-memory-consolidation";
-
 async fn scoped_subjektiv_memory_consolidation(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
@@ -27828,346 +27896,6 @@ async fn start_subjektiv_staging_consolidation(
             subjektiv_job::dispatch(&api, &subject, source_worker, candidate_count, total_bytes)
         })
         .await
-}
-
-async fn scoped_memory_consolidation(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    context: server_api::ServerRequestContext,
-    Json(operation): Json<MemoryConsolidateStagingOperation>,
-) -> ApiResult<Json<MemoryConsolidationOutput>> {
-    let headers =
-        contract_request_headers(&context).map_err(|error| Error::Config(error.message))?;
-    let requester = if let Some(source) = authenticated_ticket_worker_source(&headers, &context)? {
-        MemoryConsolidationRequester::Worker(source)
-    } else {
-        let actor = subject_authorization::administration_actor(&context)?.clone();
-        require_workspace_owner(
-            &api,
-            &path.workspace_id,
-            &actor,
-            "Workspace Memory consolidation",
-        )
-        .await?;
-        MemoryConsolidationRequester::Owner(actor.account_id)
-    };
-    api.host_executors
-        .host()?
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(start_memory_staging_consolidation(
-                api, operation, &requester,
-            )?))
-        })
-        .await
-}
-
-enum MemoryConsolidationRequester {
-    Owner(String),
-    Worker(RuntimeWorkerRef),
-}
-
-fn start_memory_staging_consolidation(
-    api: WorkspaceApi,
-    operation: MemoryConsolidateStagingOperation,
-    requester: &MemoryConsolidationRequester,
-) -> ApiResult<MemoryConsolidationOutput> {
-    let (source, owner_account_id) = match requester {
-        MemoryConsolidationRequester::Owner(account_id) => {
-            api.config_store.with_conn(|conn| {
-                crate::launch_policy::require_owner(conn, api.workspace_id(), account_id)
-            })?;
-            (None, Some(account_id.as_str()))
-        }
-        MemoryConsolidationRequester::Worker(worker) => {
-            subject_authorization::authorize(
-                &api,
-                worker,
-                &server_api::authorization::OperationAuthorizationRequest {
-                    operation: "memory.consolidation.request".into(),
-                    resource: server_api::authorization::PermissionResource::Workspace {
-                        workspace_id: api.workspace_id().into(),
-                    },
-                },
-            )?;
-            (Some(worker), None)
-        }
-    };
-    let backlog = memory_staging_backlog_from_authority(&api.authority)?;
-    let candidate_count = backlog.candidate_count;
-    let total_bytes = backlog.total_bytes;
-    if candidate_count == 0 {
-        return Ok(MemoryConsolidationOutput {
-            status: "skipped_empty".to_string(),
-            summary: "No Memory staging candidates are pending.".to_string(),
-            candidate_count,
-            total_bytes,
-        });
-    }
-    const CONSOLIDATION_THRESHOLD_FILES: usize = 5;
-    const CONSOLIDATION_THRESHOLD_BYTES: u64 = 50_000;
-    let reached_files = candidate_count >= CONSOLIDATION_THRESHOLD_FILES;
-    let reached_bytes = total_bytes >= CONSOLIDATION_THRESHOLD_BYTES;
-    if !operation.force && !reached_files && !reached_bytes {
-        return Ok(MemoryConsolidationOutput {
-            status: "skipped_below_threshold".to_string(),
-            summary: format!(
-                "Memory staging backlog has {candidate_count} candidate(s), {total_bytes} byte(s), below Backend policy threshold."
-            ),
-            candidate_count,
-            total_bytes,
-        });
-    }
-
-    let runtime_id = select_memory_consolidation_runtime(&api)?;
-    let input_content = memory_consolidation_input_content(candidate_count, total_bytes);
-    if let Some(output) = try_reuse_memory_consolidation_worker(
-        &api,
-        &runtime_id,
-        &input_content,
-        candidate_count,
-        total_bytes,
-    )? {
-        return Ok(output);
-    }
-
-    // This fixed internal consumer still needs an explicit ordinary-Worker
-    // grant. Never turn its Profile or singleton name into execution authority.
-    let profile = format!(
-        "builtin:{}",
-        MEMORY_CONSOLIDATION_PROFILE
-            .strip_prefix("builtin:")
-            .unwrap_or(MEMORY_CONSOLIDATION_PROFILE)
-    );
-    let profile_selector = ProfileSelector::Builtin(profile.clone());
-    let config = api.current_workspace_config()?;
-    let projection = crate::profile_settings::project_profiles_from_workspace_config(
-        api.workspace_id(),
-        &config,
-    )?;
-    let bundle = crate::profile_settings::build_virtual_profile_config_bundle(
-        &projection,
-        &config,
-        api.workspace_id(),
-        &api.config.workspace_created_at,
-        &profile,
-    )?
-    .ok_or_else(|| Error::Config("Memory consolidation Profile bundle is unavailable".into()))?;
-    let authorization = server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-        assignment: Some(feature_permissions::PermissionAssignment {
-            grants: vec![feature_permissions::PermissionReference::Namespace(
-                feature_permissions::NamespacePermissions {
-                    namespace: feature_permissions::NamespaceId::parse("memory")
-                        .map_err(Error::Config)?,
-                    keys: [
-                        "memory.query",
-                        "memory.resident.read",
-                        "memory.staging.list",
-                        "memory.staging.read",
-                        "memory.document.read",
-                        "memory.document.update",
-                        "memory.audit.append",
-                        "memory.staging.close",
-                    ]
-                    .into_iter()
-                    .map(feature_permissions::PermissionKey::parse)
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(Error::Config)?,
-                },
-            )],
-            ..Default::default()
-        }),
-    };
-    let creation = WorkerControlOperation {
-        operation_id: Uuid::now_v7().to_string(),
-        input_fingerprint: format!(
-            "sha256:{}",
-            Sha256::digest(
-                serde_json::to_vec(&(
-                    api.workspace_id(),
-                    &runtime_id,
-                    &profile,
-                    &authorization,
-                    &input_content
-                ))
-                .map_err(|error| Error::Store(error.to_string()))?
-            )
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-        ),
-    };
-    let grant = core_worker_creation::resolve_core_creation_grant(
-        &api,
-        source,
-        owner_account_id,
-        &authorization,
-        &runtime_id,
-        &profile,
-        &bundle,
-        &creation,
-    )?;
-    let initial_submit = vec![Segment::text(input_content)];
-    let result = api.spawn_workspace_worker(
-        &runtime_id,
-        WorkerSpawnRequest {
-            requested_worker_name: Some(MEMORY_CONSOLIDATION_PROFILE.to_string()),
-            singleton_key: Some(MEMORY_CONSOLIDATION_SINGLETON_KEY.to_string()),
-            intent: WorkerSpawnIntent::WorkspaceOrchestrator,
-            acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                expected_segments: 1,
-            },
-            profile: profile_selector,
-            initial_submit,
-            workdir_attachment_requests: Vec::new(),
-            resolved_workdir_attachment_requests: Vec::new(),
-            resolved_workdir_attachments: Vec::new(),
-            resolved_config_bundle: Some(bundle),
-            resolved_worker_observation_enabled: false,
-            resolved_worker_observation_grants: Vec::new(),
-            resolved_workspace_api: None,
-            resolved_memory_settings: None,
-            feature_connections: Default::default(),
-            resolved_feature_initialization: Default::default(),
-            resolved_control_operation: Some(creation),
-            resolved_execution_grant: None,
-            authorization: Some(authorization),
-            resolved_core_execution_grant: Some(grant),
-        },
-    )?;
-    if result.state != InternalWorkerOperationState::Accepted {
-        return Ok(MemoryConsolidationOutput {
-            status: "skipped_spawn_rejected".to_string(),
-            summary: "Runtime rejected Memory consolidater spawn.".to_string(),
-            candidate_count,
-            total_bytes,
-        });
-    }
-    let Some(worker) = result.worker else {
-        return Ok(MemoryConsolidationOutput {
-            status: "skipped_spawn_missing_worker".to_string(),
-            summary:
-                "Runtime accepted Memory consolidater spawn without returning a Worker summary."
-                    .to_string(),
-            candidate_count,
-            total_bytes,
-        });
-    };
-    Ok(MemoryConsolidationOutput {
-        status: "started".to_string(),
-        summary: format!(
-            "Started Memory consolidater '{}' for {candidate_count} staging candidate(s).",
-            worker.worker.worker_id
-        ),
-        candidate_count,
-        total_bytes,
-    })
-}
-
-fn try_reuse_memory_consolidation_worker(
-    api: &WorkspaceApi,
-    _runtime_id: &str,
-    input_content: &str,
-    candidate_count: usize,
-    total_bytes: u64,
-) -> ApiResult<Option<MemoryConsolidationOutput>> {
-    let Some(owner) = api.store.current_worker_singleton_owner(
-        &api.config.workspace_id,
-        MEMORY_CONSOLIDATION_SINGLETON_KEY,
-    )?
-    else {
-        return Ok(None);
-    };
-    let mut worker = api
-        .runtime
-        .worker(&owner.worker)
-        .map_err(|error| error.into_error())?;
-    worker.singleton_key = Some(owner.key);
-    if worker.state != "idle" {
-        return Ok(Some(MemoryConsolidationOutput {
-            status: "skipped_existing_not_idle".to_string(),
-            summary: format!(
-                "Existing Memory consolidater '{}' is '{}', not confirmed idle.",
-                worker.worker.worker_id, worker.state
-            ),
-            candidate_count,
-            total_bytes,
-        }));
-    }
-    subject_authorization::authorize(
-        api,
-        &worker.worker,
-        &server_api::authorization::OperationAuthorizationRequest {
-            operation: "memory.document.update".into(),
-            resource: server_api::authorization::PermissionResource::Workspace {
-                workspace_id: api.workspace_id().into(),
-            },
-        },
-    )?;
-    let input = api
-        .runtime
-        .send_input(
-            &worker.worker,
-            WorkerInputRequest {
-                source: None,
-                kind: WorkerInputKind::User,
-                content: input_content.to_string(),
-                submission_request_id: None,
-                segments: None,
-            },
-        )
-        .map_err(|err| err.into_error())?;
-    if input.state != InternalWorkerOperationState::Accepted {
-        return Ok(Some(MemoryConsolidationOutput {
-            status: "skipped_existing_input_rejected".to_string(),
-            summary: format!(
-                "Existing idle Memory consolidater '{}' rejected the new consolidation input.",
-                worker.worker.worker_id
-            ),
-            candidate_count,
-            total_bytes,
-        }));
-    }
-    Ok(Some(MemoryConsolidationOutput {
-        status: "reused".to_string(),
-        summary: format!(
-            "Reused Memory consolidater '{}' for {candidate_count} staging candidate(s).",
-            worker.worker.worker_id
-        ),
-        candidate_count,
-        total_bytes,
-    }))
-}
-
-fn memory_consolidation_input_content(candidate_count: usize, total_bytes: u64) -> String {
-    format!(
-        "Process pending Memory staging candidates through MemoryStagingList, MemoryStagingRead, Memory tools, and MemoryStagingClose. Current backlog: {candidate_count} candidate(s), {total_bytes} byte(s)."
-    )
-}
-
-fn select_memory_consolidation_runtime(api: &WorkspaceApi) -> ApiResult<String> {
-    let runtimes = api.runtime.list_runtimes(100);
-    if let Some(runtime) = runtimes
-        .items
-        .iter()
-        .find(|runtime| {
-            runtime.runtime_id == EMBEDDED_WORKER_RUNTIME_ID && runtime.worker_creation_available
-        })
-        .or_else(|| {
-            runtimes
-                .items
-                .iter()
-                .find(|runtime| runtime.worker_creation_available)
-        })
-    {
-        return Ok(runtime.runtime_id.clone());
-    }
-    Err(Error::RuntimeOperationFailed {
-        runtime_id: "memory-consolidation".to_string(),
-        code: "memory_consolidation_runtime_unavailable".to_string(),
-        message: "No runtime capable of spawning the Memory consolidater is available".to_string(),
-    }
-    .into())
 }
 
 async fn scoped_list_skills(
@@ -29932,7 +29660,7 @@ async fn scoped_start_workspace_orchestrator(
             resolved_worker_observation_enabled: true,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
-            resolved_memory_settings: None,
+            resolved_subjektiv_memory_settings: None,
             feature_connections: Default::default(),
             resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
@@ -30773,10 +30501,33 @@ async fn external_workdir_provider_upgrade(
         .on_upgrade(move |socket| serve_external_workdir_provider(api, grant, socket)))
 }
 
+async fn external_provider_membership(
+    api: &WorkspaceApi,
+    grant: &ExternalWorkdirGrantRecord,
+) -> Result<()> {
+    let store = api.store.clone();
+    let workspace = grant.workspace_id.clone();
+    let account = grant.created_by.clone();
+    if !api
+        .store
+        .db_executor()
+        .run(move || store.workspace_account_has_access(&workspace, &account))
+        .await?
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "External provider creator membership revoked".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn send_external_workdir_server_frame(
+    api: &WorkspaceApi,
+    grant: &ExternalWorkdirGrantRecord,
     socket: &mut WebSocket,
     frame: &ExternalWorkdirServerFrame,
 ) -> Result<()> {
+    external_provider_membership(api, grant).await?;
     let text = serde_json::to_string(frame).map_err(Error::ExternalWorkdirFrameEncoding)?;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -30855,6 +30606,12 @@ async fn serve_external_workdir_provider(
                 return;
             }
         };
+    if external_provider_membership(&api, &initial_grant)
+        .await
+        .is_err()
+    {
+        return;
+    }
     let registration_frame =
         match serde_json::from_str::<ExternalWorkdirProviderFrame>(&registration_text) {
             Ok(frame) => frame,
@@ -31150,7 +30907,9 @@ async fn serve_external_workdir_provider(
             heartbeat_interval_ms: 10_000,
             max_in_flight_operations: 16,
         });
-    if let Err(error) = send_external_workdir_server_frame(&mut socket, &registered).await {
+    if let Err(error) =
+        send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &registered).await
+    {
         let primary = Arc::new(error);
         let stage_primary = primary.clone();
         let stage_api = api.clone();
@@ -31221,7 +30980,7 @@ async fn serve_external_workdir_provider(
                     generation: connection.generation,
                     sequence: heartbeat_sequence,
                 });
-                if let Err(error) = send_external_workdir_server_frame(&mut socket, &frame).await {
+                if let Err(error) = send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &frame).await {
                     break ("offline", Closed::SendFailed, Some(error));
                 }
             }
@@ -31270,7 +31029,7 @@ async fn serve_external_workdir_provider(
                         operation,
                     });
                     pending.insert(id.clone(), response);
-                    if let Err(error) = send_external_workdir_server_frame(&mut socket, &frame).await {
+                    if let Err(error) = send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &frame).await {
                         pending.remove(&id);
                         break ("offline", Closed::SendFailed, Some(error));
                     }
@@ -31281,7 +31040,7 @@ async fn serve_external_workdir_provider(
                         generation: connection.generation,
                         operation_id,
                     });
-                    if let Err(error) = send_external_workdir_server_frame(&mut socket, &frame).await {
+                    if let Err(error) = send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &frame).await {
                         break ("offline", Closed::SendFailed, Some(error));
                     }
                 }
@@ -31294,7 +31053,7 @@ async fn serve_external_workdir_provider(
                         generation: connection.generation,
                         reason,
                     });
-                    if let Err(error) = send_external_workdir_server_frame(&mut socket, &frame).await {
+                    if let Err(error) = send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &frame).await {
                         break ("offline", Closed::SendFailed, Some(error));
                     }
                     revoking = true;
@@ -31303,7 +31062,11 @@ async fn serve_external_workdir_provider(
                     reason: Reason::GrantConnectionTransportFailed,
                 })),
             },
-            incoming = socket.next() => match incoming {
+            incoming = async {
+                let incoming = socket.next().await;
+                if external_provider_membership(&api, &initial_grant).await.is_err() { return None; }
+                incoming
+            } => match incoming {
                 Some(Ok(WsMessage::Text(text)))
                     if text.len() <= workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES => {
                     let frame = match serde_json::from_str::<ExternalWorkdirProviderFrame>(&text) {
@@ -34377,11 +34140,11 @@ fn passkey_owner_authority(
     headers: &HeaderMap,
     require_origin: bool,
 ) -> ApiResult<(UserRecord, PasskeyAuthenticationBinding)> {
-    let auth = auth_public_config(&api.config);
+    let cookie_name = auth_cookie_name(&api.config);
     let actor = crate::auth::resolve_request_actor_sync(
         api.store.as_ref(),
         crate::auth::parse_bearer(headers),
-        parse_cookie(headers, &auth.cookie_name),
+        parse_cookie(headers, cookie_name),
     )?
     .ok_or_else(|| {
         auth_error(
@@ -34391,7 +34154,9 @@ fn passkey_owner_authority(
     })?;
     let binding = match actor.auth_method {
         ActorAuthMethod::BrowserSession => {
-            if require_origin && request_origin(headers).as_deref() != Some(auth.origin.as_str()) {
+            if (require_origin || headers.contains_key(ORIGIN))
+                && !allowed_request_origin(&api.config, headers)
+            {
                 return Err(Error::WorkspacePermissionDenied(
                     "cookie-authenticated passkey addition requires the configured Browser origin"
                         .into(),
@@ -34399,7 +34164,7 @@ fn passkey_owner_authority(
                 .into());
             }
             PasskeyAuthenticationBinding::BrowserSession(token_hash(
-                &parse_cookie(headers, &auth.cookie_name)
+                &parse_cookie(headers, cookie_name)
                     .ok_or_else(|| auth_error("auth_required", "missing browser credential"))?,
             ))
         }
@@ -34421,6 +34186,44 @@ fn passkey_owner_authority(
         .into());
     }
     Ok((user, binding))
+}
+
+// This authority is deliberately browser-only even if a bearer is also supplied.
+fn addition_code_owner(
+    api: &ServerAuthApi,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> ApiResult<(UserRecord, PasskeyAuthenticationBinding)> {
+    let mut cookie_headers = headers.clone();
+    cookie_headers.remove(axum::http::header::AUTHORIZATION);
+    passkey_owner_authority(api, &cookie_headers, mutation)
+}
+
+fn require_addition_code_cookie_owner(
+    api: &ServerAuthApi,
+    headers: &HeaderMap,
+    user: &UserRecord,
+) -> ApiResult<()> {
+    if let Some(actor) = crate::auth::resolve_request_actor_sync(
+        api.store.as_ref(),
+        None,
+        parse_cookie(headers, auth_cookie_name(&api.config)),
+    )? {
+        if !allowed_request_origin(&api.config, headers) {
+            return Err(Error::WorkspacePermissionDenied(
+                "cookie-authenticated addition requires actual Origin".into(),
+            )
+            .into());
+        }
+        if actor.user_id != user.user_id || actor.account_id != user.account_id {
+            return Err(auth_error(
+                "passkey_authentication_changed",
+                "sign out of the other account before using this addition code",
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn require_expected_passkey_owner(
@@ -34452,7 +34255,8 @@ fn start_passkey_registration(
     let (user, exclude_credentials) = match &target {
         PasskeyRegistrationTarget::NewAccount { user }
         | PasskeyRegistrationTarget::Activation { user, .. } => (user, Vec::new()),
-        PasskeyRegistrationTarget::Addition { user, .. } => (
+        PasskeyRegistrationTarget::Addition { user, .. }
+        | PasskeyRegistrationTarget::AdditionCode { user, .. } => (
             user,
             passkeys_for_user(api, &user.user_id)?
                 .into_iter()
@@ -34460,8 +34264,7 @@ fn start_passkey_registration(
                 .collect(),
         ),
     };
-    let header_origin = request_origin(headers);
-    let auth = auth_config_for_origin(&api.config, browser_origin.or(header_origin.as_deref()))?;
+    let auth = auth_config_for_request(&api.config, headers, browser_origin)?;
     let webauthn = webauthn_for_auth(&auth)?;
     let (mut public_key, verifier) = webauthn
         .start_passkey_registration(
@@ -34492,6 +34295,7 @@ fn start_passkey_registration(
     let user_id = match &target {
         PasskeyRegistrationTarget::NewAccount { .. } => None,
         PasskeyRegistrationTarget::Addition { user, .. }
+        | PasskeyRegistrationTarget::AdditionCode { user, .. }
         | PasskeyRegistrationTarget::Activation { user, .. } => Some(user.user_id.clone()),
     };
     api.store.put_auth_challenge(&AuthChallengeRecord {
@@ -34535,8 +34339,9 @@ fn start_passkey_registration(
 fn complete_passkey_registration(
     api: &ServerAuthApi,
     request: PasskeyRegistrationCompleteRequest,
+    headers: &HeaderMap,
 ) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
-    complete_passkey_enrollment(api, request, EnrollmentCompletion::NewAccount)
+    complete_passkey_enrollment(api, request, EnrollmentCompletion::NewAccount, headers)
 }
 
 /// Completion endpoints select a purpose, not a caller-controlled body field.
@@ -34544,6 +34349,7 @@ fn complete_passkey_registration(
 enum EnrollmentCompletion<'a> {
     NewAccount,
     Addition(&'a HeaderMap),
+    AdditionCode,
     Activation,
 }
 
@@ -34551,6 +34357,7 @@ fn complete_passkey_enrollment(
     api: &ServerAuthApi,
     request: PasskeyRegistrationCompleteRequest,
     completion: EnrollmentCompletion<'_>,
+    headers: &HeaderMap,
 ) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
     let is_addition = matches!(&completion, EnrollmentCompletion::Addition(_));
     let authority = match completion {
@@ -34570,6 +34377,7 @@ fn complete_passkey_enrollment(
                 "passkey registration challenge is invalid or already consumed",
             )
         })?;
+    validate_challenge_request_origin(&api.config, &challenge, headers)?;
     if is_expired(&challenge.expires_at) {
         return Err(auth_error(
             "expired_passkey_challenge",
@@ -34622,6 +34430,22 @@ fn complete_passkey_enrollment(
             // issuance, code expiry and attempts before atomically activating it.
             user.clone()
         }
+        (
+            PasskeyRegistrationTarget::AdditionCode {
+                user,
+                target_origin,
+                rp_id,
+                ..
+            },
+            None,
+            EnrollmentCompletion::AdditionCode,
+        ) if challenge.user_id.as_deref() == Some(user.user_id.as_str())
+            && challenge.origin == *target_origin
+            && challenge.rp_id == *rp_id =>
+        {
+            require_addition_code_cookie_owner(api, headers, user)?;
+            user.clone()
+        }
         _ => {
             return Err(auth_error(
                 "passkey_registration_binding_mismatch",
@@ -34653,7 +34477,7 @@ fn complete_passkey_enrollment(
         },
         is_addition.then_some(request.challenge_id.as_str()),
     )?;
-    issue_browser_session(api, user)
+    issue_browser_session(api, user, &auth_for_challenge(&api.config, &challenge)?)
 }
 
 /// Normal login has no preselected identity. Explicit handle requests are the
@@ -34676,14 +34500,8 @@ async fn post_passkey_login_options(
     api.store
         .db_executor()
         .run(move || {
-            let header_origin = request_origin(&headers);
-            let auth = auth_config_for_origin(
-                &api.config,
-                request
-                    .browser_origin
-                    .as_deref()
-                    .or(header_origin.as_deref()),
-            )?;
+            let auth =
+                auth_config_for_request(&api.config, &headers, request.browser_origin.as_deref())?;
             let webauthn = webauthn_for_auth(&auth)?;
             let (public_key, state, user_id) =
                 if let Some(handle) = request.handle.as_deref() {
@@ -34756,6 +34574,7 @@ async fn post_passkey_login_options(
 fn complete_passkey_login(
     api: &ServerAuthApi,
     request: PasskeyLoginCompleteRequest,
+    headers: &HeaderMap,
 ) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
     let challenge = api
         .store
@@ -34770,6 +34589,7 @@ fn complete_passkey_login(
                 "passkey login challenge is invalid or already consumed",
             )
         })?;
+    validate_challenge_request_origin(&api.config, &challenge, headers)?;
     if is_expired(&challenge.expires_at) {
         return Err(auth_error(
             "expired_passkey_challenge",
@@ -34889,12 +34709,13 @@ fn complete_passkey_login(
         api.store
             .mark_passkey_normal_login_verified(&credential_id, &crate::auth::now_rfc3339())?;
     }
-    issue_browser_session(api, user)
+    issue_browser_session(api, user, &auth_for_challenge(&api.config, &challenge)?)
 }
 
 fn issue_browser_session(
     api: &ServerAuthApi,
     user: UserRecord,
+    auth: &AuthPublicConfig,
 ) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
     let session_token = mint_secret("yoi_sess");
     api.store.create_browser_session(&BrowserSessionRecord {
@@ -34905,7 +34726,6 @@ fn issue_browser_session(
         expires_at: rfc3339_after(Duration::seconds(crate::auth::BROWSER_SESSION_SECONDS)),
         revoked_at: None,
     })?;
-    let auth = auth_public_config(&api.config);
     let cookie = session_set_cookie(
         session_cookie_policy(&auth),
         &session_token,
@@ -34931,7 +34751,7 @@ async fn post_device_login_start(
         .run(move || {
             const MAX_CODE_ALLOCATION_ATTEMPTS: usize = 8;
 
-            let auth = auth_public_config(&api.config);
+            let auth = auth_public_config(&api.config)?;
             let verification_uri = format!(
                 "{}/login/device",
                 auth.public_base_url.trim_end_matches('/')
@@ -35091,8 +34911,9 @@ async fn post_device_login_poll(
 fn logout_browser_session(
     api: &ServerAuthApi,
     cookie: Option<String>,
+    request_headers: &HeaderMap,
 ) -> ApiResult<(LogoutResponse, server_api::SetCookieHeader)> {
-    let auth = auth_public_config(&api.config);
+    let auth = auth_config_for_request(&api.config, request_headers, None)?;
     let mut headers = HeaderMap::new();
     if let Some(cookie) = cookie {
         let value = cookie.parse::<HeaderValue>().map_err(|_| {
@@ -35102,6 +34923,14 @@ fn logout_browser_session(
             )
         })?;
         headers.insert(axum::http::header::COOKIE, value);
+    }
+    if parse_cookie(&headers, &auth.cookie_name).is_some()
+        && !allowed_request_origin(&api.config, request_headers)
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "cookie logout requires an allowed Browser origin".into(),
+        )
+        .into());
     }
     if let Some(session_token) = parse_cookie(&headers, &auth.cookie_name) {
         let _ = api
@@ -35135,44 +34964,155 @@ fn request_origin(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Browser configuration is an explicit origin allowlist, never a host allowlist.
+/// Reject URL components that cannot be represented in an Origin header.
+fn normalized_browser_origin(value: &str) -> ApiResult<Url> {
+    let url = Url::parse(value)
+        .map_err(|error| auth_error("invalid_webauthn_origin", &error.to_string()))?;
+    let local = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(host)) => host.is_loopback(),
+        Some(url::Host::Ipv6(host)) => host.is_loopback(),
+        None => false,
+    };
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && local))
+    {
+        return Err(auth_error(
+            "invalid_webauthn_origin",
+            "browser origin must be HTTPS (or HTTP loopback), without credentials, path, query or fragment",
+        ).into());
+    }
+    Ok(url)
+}
+
+fn auth_cookie_name(config: &ServerConfig) -> &str {
+    let AuthConfig::Passkey { cookie_name, .. } = &config.auth;
+    cookie_name
+}
+
 fn auth_config_for_origin(
     config: &ServerConfig,
     request_origin: Option<&str>,
 ) -> ApiResult<AuthPublicConfig> {
-    let mut auth = auth_public_config(config);
-    let Some(request_origin) = request_origin else {
-        return Ok(auth);
-    };
-    let origin = Url::parse(request_origin)
-        .map_err(|error| auth_error("invalid_webauthn_request_origin", &error.to_string()))?;
-    let host = origin.host_str().ok_or_else(|| {
+    let AuthConfig::Passkey {
+        public_urls,
+        cookie_name,
+    } = &config.auth;
+    let allowed = public_urls
+        .iter()
+        .map(|value| normalized_browser_origin(value))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let selected = match request_origin {
+        Some(value) => {
+            let requested = normalized_browser_origin(value)?;
+            allowed
+                .iter()
+                .find(|url| url.origin() == requested.origin())
+        }
+        None => allowed.first(),
+    }
+    .ok_or_else(|| {
         auth_error(
-            "invalid_webauthn_request_origin",
-            "request Origin header does not contain a host",
+            "webauthn_origin_not_allowed",
+            "browser origin is not explicitly configured",
         )
     })?;
-    if host != auth.rp_id {
+    let origin = selected.origin().ascii_serialization();
+    Ok(AuthPublicConfig {
+        rp_id: selected.host_str().expect("validated host").to_owned(),
+        public_base_url: origin.clone(),
+        origin,
+        cookie_name: cookie_name.clone(),
+    })
+}
+
+fn allowed_request_origin(config: &ServerConfig, headers: &HeaderMap) -> bool {
+    // Missing, malformed and duplicate transport headers must not select a default.
+    headers.get_all(ORIGIN).iter().count() == 1
+        && headers
+            .get(ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|origin| auth_config_for_origin(config, Some(origin)).is_ok())
+}
+
+fn auth_config_for_request(
+    config: &ServerConfig,
+    headers: &HeaderMap,
+    browser_origin: Option<&str>,
+) -> ApiResult<AuthPublicConfig> {
+    let transport = if headers.contains_key(ORIGIN) {
+        if !allowed_request_origin(config, headers) {
+            return Err(auth_error(
+                "webauthn_origin_not_allowed",
+                "request Origin is not allowed",
+            )
+            .into());
+        }
+        Some(auth_config_for_origin(
+            config,
+            request_origin(headers).as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let selected = auth_config_for_origin(
+        config,
+        browser_origin.or(transport.as_ref().map(|auth| auth.origin.as_str())),
+    )?;
+    if transport.is_some_and(|auth| auth.origin != selected.origin) {
         return Err(auth_error(
-            "webauthn_origin_rp_id_mismatch",
-            &format!(
-                "browser origin host {host} does not match configured RP ID {}",
-                auth.rp_id
-            ),
+            "webauthn_origin_mismatch",
+            "browser origin differs from request Origin",
         )
         .into());
     }
-    auth.origin = request_origin.to_string();
+    Ok(selected)
+}
+
+fn auth_for_challenge(
+    config: &ServerConfig,
+    challenge: &AuthChallengeRecord,
+) -> ApiResult<AuthPublicConfig> {
+    let auth = auth_config_for_origin(config, Some(&challenge.origin))?;
+    if auth.rp_id != challenge.rp_id {
+        return Err(auth_error(
+            "webauthn_origin_rp_id_mismatch",
+            "challenge RP no longer matches allowed origin",
+        )
+        .into());
+    }
     Ok(auth)
+}
+
+fn validate_challenge_request_origin(
+    config: &ServerConfig,
+    challenge: &AuthChallengeRecord,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    let auth = auth_for_challenge(config, challenge)?;
+    if headers.contains_key(ORIGIN)
+        && auth_config_for_request(config, headers, None)?.origin != auth.origin
+    {
+        return Err(auth_error(
+            "webauthn_origin_mismatch",
+            "completion Origin differs from challenge",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn webauthn_for_challenge(
     config: &ServerConfig,
     challenge: &AuthChallengeRecord,
 ) -> ApiResult<Webauthn> {
-    let mut auth = auth_public_config(config);
-    auth.rp_id = challenge.rp_id.clone();
-    auth.origin = challenge.origin.clone();
-    webauthn_for_auth(&auth)
+    webauthn_for_auth(&auth_for_challenge(config, challenge)?)
 }
 
 fn webauthn_for_auth(auth: &AuthPublicConfig) -> ApiResult<Webauthn> {
@@ -35223,20 +35163,8 @@ fn session_cookie_policy(auth: &AuthPublicConfig) -> SessionCookiePolicy<'_> {
     }
 }
 
-fn auth_public_config(config: &ServerConfig) -> AuthPublicConfig {
-    match &config.auth {
-        AuthConfig::Passkey {
-            rp_id,
-            origin,
-            public_base_url,
-            cookie_name,
-        } => AuthPublicConfig {
-            rp_id: rp_id.clone(),
-            origin: origin.clone(),
-            public_base_url: public_base_url.clone(),
-            cookie_name: cookie_name.clone(),
-        },
-    }
+fn auth_public_config(config: &ServerConfig) -> ApiResult<AuthPublicConfig> {
+    auth_config_for_origin(config, None)
 }
 
 fn allocate_new_user(
@@ -35279,8 +35207,8 @@ async fn resolve_actor(
     api: &ServerAuthApi,
     headers: &HeaderMap,
 ) -> ApiResult<Option<RequestActor>> {
-    let cookie_name = auth_public_config(&api.config).cookie_name;
-    Ok(resolve_request_actor(api.store.clone(), headers, &cookie_name).await?)
+    let cookie_name = auth_cookie_name(&api.config);
+    Ok(resolve_request_actor(api.store.clone(), headers, cookie_name).await?)
 }
 
 // Hosting endpoints re-resolve actual transport credentials, not actor-like headers,
@@ -35292,19 +35220,32 @@ fn live_hosting_actor(
     context: &server_api::ServerRequestContext,
     mutating: bool,
 ) -> ApiResult<RequestActor> {
+    live_transport_actor(api, context, mutating)?
+        .ok_or_else(|| auth_error("auth_required", "current authentication required").into())
+}
+
+// Endpoints retain their own unauthenticated HTTP contract. Current credentials
+// and browser Origin are checked here before any protected mutation.
+fn live_transport_actor(
+    api: &ServerAuthApi,
+    context: &server_api::ServerRequestContext,
+    mutating: bool,
+) -> ApiResult<Option<RequestActor>> {
     let headers = contract_request_headers(context)
         .map_err(|error| Error::WorkspacePermissionDenied(error.message))?;
-    let auth = auth_public_config(&api.config);
-    let actor = crate::auth::resolve_request_actor_sync(
+    let cookie_name = auth_cookie_name(&api.config);
+    let Some(actor) = crate::auth::resolve_request_actor_sync(
         api.store.as_ref(),
         crate::auth::parse_bearer(&headers),
-        parse_cookie(&headers, &auth.cookie_name),
+        parse_cookie(&headers, cookie_name),
     )?
-    .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+    else {
+        return Ok(None);
+    };
     let origin = request_origin(&headers);
     if mutating
         && (actor.auth_method == ActorAuthMethod::BrowserSession || origin.is_some())
-        && origin.as_deref() != Some(auth.origin.as_str())
+        && !allowed_request_origin(&api.config, &headers)
     {
         return Err(Error::WorkspacePermissionDenied(
             "hosting mutations require configured Browser origin when supplied, and for cookies"
@@ -35312,7 +35253,7 @@ fn live_hosting_actor(
         )
         .into());
     }
-    Ok(actor)
+    Ok(Some(actor))
 }
 
 fn require_hosting_admin(api: &ServerAuthApi, actor: &RequestActor) -> ApiResult<()> {
@@ -36459,6 +36400,7 @@ async fn create_workspace_worker_authenticated_on_host(
                 )
             })?;
             Ok(WorkingDirectoryAttachmentClaim {
+                provider: Default::default(),
                 alias,
                 working_directory_id: selection.working_directory_id,
                 relative_cwd: selection.relative_cwd,
@@ -36486,7 +36428,7 @@ async fn create_workspace_worker_authenticated_on_host(
         authorization: Some(authorization),
         resolved_core_execution_grant,
         resolved_workspace_api: None,
-        resolved_memory_settings: None,
+        resolved_subjektiv_memory_settings: None,
         feature_connections,
         resolved_feature_initialization: resolved_feature_initialization.clone(),
     };
@@ -39104,7 +39046,6 @@ fn runtime_connection_test_response(
             workspace_id: workspace_id.to_string(),
             runtime_id: runtime_id.to_string(),
             binding_id: String::new(),
-
             checked_at,
             status: RuntimeConnectionTestStatus::Compatible,
             failure_kind: None,
@@ -39155,7 +39096,6 @@ fn runtime_connection_test_failure(
         workspace_id: workspace_id.to_string(),
         runtime_id: runtime_id.to_string(),
         binding_id: String::new(),
-
         checked_at,
         status: RuntimeConnectionTestStatus::Failed,
         failure_kind: Some(failure_kind),
@@ -41689,6 +41629,7 @@ fn api_error_status(error: &Error) -> StatusCode {
         Error::RuntimeOperationFailed { runtime_id, .. } if runtime_id == "workspace-auth" => {
             StatusCode::BAD_REQUEST
         }
+        Error::WorkspaceMemberAccountNotFound => StatusCode::NOT_FOUND,
         Error::BrowserReopenConfirmationRequired | Error::WorkspacePermissionDenied(_) => {
             StatusCode::FORBIDDEN
         }
@@ -42557,11 +42498,10 @@ mod tests {
         WorkerSpawnIntent,
     };
     use crate::store::{
-        AccountRecord, ApiTokenRecord, BrowserSessionRecord, MemoryDocumentRecord,
-        MemoryStagingRecord, ObjectiveRecord, ObjectiveResourceRecord, ObjectiveTicketLinkRecord,
-        SqliteWorkspaceStore, UserRecord, WorkerRegistryObservationRecord,
-        WorkerRegistryProjectionRecord, WorkerRegistryRecord, WorkspaceRecord,
-        WorkspaceRuntimeBinding,
+        AccountRecord, ApiTokenRecord, BrowserSessionRecord, ObjectiveRecord,
+        ObjectiveResourceRecord, ObjectiveTicketLinkRecord, SqliteWorkspaceStore, UserRecord,
+        WorkerRegistryObservationRecord, WorkerRegistryProjectionRecord, WorkerRegistryRecord,
+        WorkspaceRecord, WorkspaceRuntimeBinding,
     };
 
     fn valid_gif_with_len(target_len: usize) -> Vec<u8> {
@@ -42601,22 +42541,22 @@ mod tests {
 
         assert_eq!(
             output.availability,
-            memory::backend::MemoryResidentSummaryAvailability::Ready
+            memory::subject::MemoryResidentSummaryAvailability::Ready
         );
         assert_eq!(output.content, None);
 
         for (surface, expected) in [
             (
                 crate::subjektiv::SurfaceAvailability::Ungenerated,
-                memory::backend::MemoryResidentSummaryAvailability::Ungenerated,
+                memory::subject::MemoryResidentSummaryAvailability::Ungenerated,
             ),
             (
                 crate::subjektiv::SurfaceAvailability::Stale,
-                memory::backend::MemoryResidentSummaryAvailability::Stale,
+                memory::subject::MemoryResidentSummaryAvailability::Stale,
             ),
             (
                 crate::subjektiv::SurfaceAvailability::Failed,
-                memory::backend::MemoryResidentSummaryAvailability::Failed,
+                memory::subject::MemoryResidentSummaryAvailability::Failed,
             ),
         ] {
             let output = resident_summary_output(crate::subjektiv::ResidentSurface {
@@ -43262,15 +43202,12 @@ mod tests {
                         output_collection: workdir::CommandOutputCollection::Complete,
                         status: workdir::CommandStatus::Cancelled,
                         exit_code: None,
-
                         stdout_bytes: 0,
 
                         stderr_bytes: 0,
-
                         stdout_delivered_bytes: 0,
 
                         stderr_delivered_bytes: 0,
-
                         truncation_reason: None,
                     }),
                 },
@@ -43369,15 +43306,12 @@ mod tests {
                         output_collection: workdir::CommandOutputCollection::Complete,
                         status: workdir::CommandStatus::Cancelled,
                         exit_code: None,
-
                         stdout_bytes: 0,
 
                         stderr_bytes: 0,
-
                         stdout_delivered_bytes: 0,
 
                         stderr_delivered_bytes: 0,
-
                         truncation_reason: None,
                     }),
                 },
@@ -44515,15 +44449,12 @@ mod tests {
                             output_collection: workdir::CommandOutputCollection::Complete,
                             status: workdir::CommandStatus::Cancelled,
                             exit_code: None,
-
                             stdout_bytes: 0,
 
                             stderr_bytes: 0,
-
                             stdout_delivered_bytes: 0,
 
                             stderr_delivered_bytes: 0,
-
                             truncation_reason: None,
                         }),
                     },
@@ -46985,10 +46916,10 @@ mod tests {
                 })
                 .unwrap();
             let AuthConfig::Passkey {
-                origin,
+                public_urls,
                 cookie_name,
-                ..
             } = &api.config.auth;
+            let origin = &public_urls[0];
             let cookie_context = |actual_origin: Option<&str>| {
                 let mut headers = HeaderMap::new();
                 headers.insert(
@@ -47108,10 +47039,14 @@ mod tests {
                             }
                             request.body(Body::empty()).unwrap()
                         };
-                        // Existing authenticated read-only projections remain accessible.
+                        // Hosting authority is not Workspace membership, including reads.
                         assert_eq!(
                             response(app.clone(), request(false)).await.0,
-                            StatusCode::OK
+                            if owns_workspace {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::FORBIDDEN
+                            }
                         );
                         assert_eq!(
                             response(app.clone(), request(true)).await.0,
@@ -47208,6 +47143,37 @@ mod tests {
                 3
             );
         }
+    }
+
+    include!("server_workspace_members_tests.rs");
+
+    async fn seed_test_workspace_member(api: &WorkspaceApi, suffix: &str) {
+        let owner = api
+            .store
+            .get_workspace(api.workspace_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_account_id;
+        let observation = api
+            .store
+            .workspace_members_list(
+                api.workspace_id(),
+                &owner,
+                &server_api::WorkspaceMemberListQuery::default(),
+            )
+            .unwrap();
+        api.store
+            .workspace_members_add(
+                api.workspace_id(),
+                &owner,
+                &server_api::WorkspaceMemberAddRequest {
+                    operation_key: format!("member-{suffix}"),
+                    account_handle: format!("user-{suffix}"),
+                    expected_membership_change_key: observation.membership_change_key,
+                },
+            )
+            .unwrap();
     }
 
     async fn seed_test_workspace_owner_token(
@@ -47500,14 +47466,6 @@ mod tests {
         WorkspaceApiRef {
             workspace_id: TEST_WORKSPACE_ID.to_string(),
             base_url: "http://127.0.0.1:8787".to_string(),
-        }
-    }
-
-    fn test_worker_memory_settings() -> manifest::WorkspaceMemorySettingsSnapshot {
-        manifest::WorkspaceMemorySettingsSnapshot {
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
-
-            language: "English".to_string(),
         }
     }
 
@@ -48265,7 +48223,7 @@ mod tests {
             resolved_worker_observation_enabled: false,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
-            resolved_memory_settings: None,
+            resolved_subjektiv_memory_settings: None,
             feature_connections: Default::default(),
             resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
@@ -50317,7 +50275,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -50549,143 +50507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_memory_reset_requires_owner_confirmation_and_preserves_subjektiv() {
-        let workspace = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(workspace.path());
-        let api = test_api(workspace.path()).await;
-        api.store
-            .upsert_memory_document(&crate::store::MemoryDocumentRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                body_md: "# Legacy Memory\n\nRetained until explicit reset.\n".to_string(),
-                created_at: "2026-10-02T00:00:00Z".to_string(),
-                updated_at: "2026-10-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        api.store
-            .upsert_memory_staging_record(&crate::store::MemoryStagingRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                candidate_id: "legacy-pending".to_string(),
-                raw_json: r#"{"claim":"pending"}"#.to_string(),
-                source_path: None,
-                imported_at: "2026-10-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        api.store
-            .insert_memory_staging_resolution(&crate::store::MemoryStagingResolutionRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                candidate_id: "legacy-resolved".to_string(),
-                action: "discarded".to_string(),
-                reason: "fixture".to_string(),
-                affected_refs_json: "[]".to_string(),
-                staging_raw_json: r#"{"claim":"resolved"}"#.to_string(),
-                source_path: None,
-                imported_at: "2026-10-02T00:00:00Z".to_string(),
-                resolved_at: "2026-10-02T00:01:00Z".to_string(),
-            })
-            .unwrap();
-
-        let subjektiv = open_subjektiv_store(&api).unwrap();
-        let subject = subjektiv
-            .create_subject(crate::subjektiv::SubjectRole::new("companion").unwrap())
-            .unwrap();
-        let memory = subjektiv
-            .create_memory(
-                &subject.id,
-                crate::subjektiv::MemoryDraft::active(
-                    memory::extract::CandidateKind::Decision,
-                    "Preserve feature Memory",
-                    "This record is outside the legacy reset scope.",
-                    "Proves reset isolation",
-                    "fixture",
-                ),
-            )
-            .unwrap();
-
-        let incorrect = scoped_reset_legacy_memory(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            Extension(test_owner_actor()),
-            Json(server_api::LegacyMemoryResetRequest {
-                confirmation: "RESET LEGACY MEMORY wrong-workspace".to_string(),
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(incorrect.into_response().status(), StatusCode::BAD_REQUEST);
-        assert!(
-            api.store
-                .get_memory_document(TEST_WORKSPACE_ID)
-                .unwrap()
-                .is_some()
-        );
-
-        let mut non_owner = test_owner_actor();
-        non_owner.account_id = "another-account".to_string();
-        let forbidden = scoped_reset_legacy_memory(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            Extension(non_owner),
-            Json(server_api::LegacyMemoryResetRequest {
-                confirmation: format!("RESET LEGACY MEMORY {TEST_WORKSPACE_ID}"),
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(forbidden.into_response().status(), StatusCode::FORBIDDEN);
-
-        let Json(reset) = scoped_reset_legacy_memory(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            Extension(test_owner_actor()),
-            Json(server_api::LegacyMemoryResetRequest {
-                confirmation: format!("RESET LEGACY MEMORY {TEST_WORKSPACE_ID}"),
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reset.documents_deleted, 1);
-        assert_eq!(reset.staging_records_deleted, 1);
-        assert_eq!(reset.staging_resolutions_deleted, 1);
-        assert!(
-            api.store
-                .get_memory_document(TEST_WORKSPACE_ID)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            subjektiv
-                .memory(&subject.id, &memory.id)
-                .unwrap()
-                .unwrap()
-                .change_id,
-            memory.change_id
-        );
-
-        let Json(repeated) = scoped_reset_legacy_memory(
-            State(api),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            Extension(test_owner_actor()),
-            Json(server_api::LegacyMemoryResetRequest {
-                confirmation: format!("RESET LEGACY MEMORY {TEST_WORKSPACE_ID}"),
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(repeated.documents_deleted, 0);
-        assert_eq!(repeated.staging_records_deleted, 0);
-        assert_eq!(repeated.staging_resolutions_deleted, 0);
-    }
-
-    #[tokio::test]
-    async fn subjektiv_browser_routes_enforce_router_auth_scope_and_owner_reset() {
+    async fn subjektiv_browser_routes_preserve_auth_scope_and_legacy_memory_routes_are_absent() {
         let workspace = tempfile::tempdir().unwrap();
         init_clean_git_workspace(workspace.path());
         let api = test_api(workspace.path()).await;
@@ -50706,14 +50528,6 @@ mod tests {
                     "fixture",
                 ),
             )
-            .unwrap();
-        api.store
-            .upsert_memory_document(&crate::store::MemoryDocumentRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                body_md: "# Legacy reset fixture\n".to_string(),
-                created_at: "2026-10-02T00:00:00Z".to_string(),
-                updated_at: "2026-10-02T00:00:00Z".to_string(),
-            })
             .unwrap();
         let app = build_router(api.clone());
         let subject_root = format!(
@@ -50900,35 +50714,49 @@ mod tests {
             StatusCode::NOT_FOUND,
         )
         .await;
-        request_json_authenticated(
-            app.clone(),
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/memory/reset"),
-            Some(serde_json::json!({
-                "confirmation": format!("RESET LEGACY MEMORY {TEST_WORKSPACE_ID}"),
-            })),
-            &non_owner_token,
-            StatusCode::FORBIDDEN,
-        )
-        .await;
-        assert!(
-            api.store
-                .get_memory_document(TEST_WORKSPACE_ID)
-                .unwrap()
-                .is_some()
-        );
-        let reset = request_json_authenticated(
-            app,
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/memory/reset"),
-            Some(serde_json::json!({
-                "confirmation": format!("RESET LEGACY MEMORY {TEST_WORKSPACE_ID}"),
-            })),
-            &owner_token,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(reset["documents_deleted"], 1);
+        for (token, owner) in [(&owner_token, true), (&non_owner_token, false)] {
+            for (method, suffix, body) in [
+                ("GET", "memory", None),
+                ("GET", "memory/staging?limit=1", None),
+                ("GET", "settings/memory", None),
+                (
+                    "PUT",
+                    "settings/memory",
+                    Some(serde_json::json!({"language":"en"})),
+                ),
+                (
+                    "POST",
+                    "memory/reset",
+                    Some(serde_json::json!({"confirmation":"RESET LEGACY MEMORY"})),
+                ),
+                ("POST", "memory/backend", Some(serde_json::json!({}))),
+                (
+                    "POST",
+                    "memory/consolidation",
+                    Some(serde_json::json!({"force":true})),
+                ),
+            ] {
+                // Missing GET routes reach the unchanged GET-only fallback;
+                // owner writes receive 405, while nonowner writes are denied
+                // by the existing mutation middleware before route dispatch.
+                let expected_status = if method == "GET" {
+                    StatusCode::NOT_FOUND
+                } else if owner {
+                    StatusCode::METHOD_NOT_ALLOWED
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                request_json_authenticated(
+                    app.clone(),
+                    method,
+                    &format!("/api/w/{TEST_WORKSPACE_ID}/{suffix}"),
+                    body,
+                    token,
+                    expected_status,
+                )
+                .await;
+            }
+        }
         assert_eq!(
             store
                 .scoped_memory(&subject.id, &memory.id)
@@ -52021,35 +51849,6 @@ mod tests {
             origin: None,
             transport_headers: Vec::new(),
         };
-        api.store
-            .upsert_memory_document(&MemoryDocumentRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                body_md: "# Legacy sentinel\n".to_string(),
-                created_at: "2026-10-02T00:00:00Z".to_string(),
-                updated_at: "2026-10-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        let Json(legacy_resident) = scoped_memory_backend_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            context.clone(),
-            Json(MemoryBackendOperation::ResidentSummary(Default::default())),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            legacy_resident,
-            MemoryBackendHttpResponse::Ok {
-                result: memory::backend::MemoryBackendOperationResult::ResidentSummary(
-                    memory::backend::MemoryResidentSummaryOutput {
-                        availability: memory::backend::MemoryResidentSummaryAvailability::Ready,
-                        content: Some(ref body),
-                    }
-                )
-            } if body == "# Legacy sentinel\n"
-        ));
         let Json(resident) = scoped_subjektiv_memory_backend(
             State(api.clone()),
             AxumPath(ScopedWorkspacePath {
@@ -52067,8 +51866,8 @@ mod tests {
         assert!(matches!(
             resident,
             server_api::SubjektivMemoryBackendResponse::ResidentSummary(
-                memory::backend::MemoryResidentSummaryOutput {
-                    availability: memory::backend::MemoryResidentSummaryAvailability::Ungenerated,
+                memory::subject::MemoryResidentSummaryOutput {
+                    availability: memory::subject::MemoryResidentSummaryAvailability::Ungenerated,
                     content: None,
                 }
             )
@@ -52092,8 +51891,8 @@ mod tests {
             server_api::SubjektivMemoryBackendResponse::ResidentContext(
                 server_api::SubjektivResidentContextOutput {
                     behavior_md,
-                    memory_surface: memory::backend::MemoryResidentSummaryOutput {
-                        availability: memory::backend::MemoryResidentSummaryAvailability::Ungenerated,
+                    memory_surface: memory::subject::MemoryResidentSummaryOutput {
+                        availability: memory::subject::MemoryResidentSummaryAvailability::Ungenerated,
                         content: None,
                     },
                 }
@@ -52150,7 +51949,7 @@ mod tests {
         .unwrap();
         assert_eq!(verified_legacy, recorded_session);
 
-        let operation = memory::backend::MemoryStageCandidateOperation {
+        let operation = memory::subject::MemoryStageCandidateOperation {
             source: memory::schema::SourceRef {
                 segment_id: "segment-1".to_string(),
                 range: [0, 0],
@@ -53153,7 +52952,7 @@ mod tests {
             resolved_worker_observation_enabled: false,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
-            resolved_memory_settings: None,
+            resolved_subjektiv_memory_settings: None,
             feature_connections: Default::default(),
             resolved_feature_initialization: Default::default(),
             resolved_execution_grant: None,
@@ -53204,10 +53003,6 @@ mod tests {
             feature_initialization::CreationAuthority::Ordinary,
         )
         .unwrap();
-        let memory = api
-            .config_store
-            .get_workspace_memory_settings(&api.config.workspace_id)
-            .unwrap();
         let pre_crash_reservation = api
             .config_store
             .reserve_worker_create_with_core(
@@ -53217,7 +53012,6 @@ mod tests {
                 &restart_fingerprint,
                 &restart_fingerprint,
                 restart_request.singleton_key.as_deref(),
-                &memory,
                 grant.as_ref().unwrap(),
                 bundle.as_ref().unwrap(),
             )
@@ -53496,7 +53290,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -53994,7 +53788,6 @@ mod tests {
                 },
                 display_name: Some("New label".to_string()),
                 endpoint: "https://8.8.4.4".to_string(),
-
                 expected_binding_id: Some(configured.binding_id.clone()),
             }),
         )
@@ -54032,7 +53825,6 @@ mod tests {
             },
             display_name: Some("Configured Runtime".to_string()),
             endpoint: "https://8.8.8.8".to_string(),
-
             expected_binding_id: None,
         };
         let mut non_owner = actor.clone();
@@ -54148,7 +53940,6 @@ mod tests {
                 },
                 display_name: None,
                 endpoint: "https://8.8.4.4".to_string(),
-
                 expected_binding_id: Some("binding-missing".to_string()),
             }),
         )
@@ -54192,7 +53983,6 @@ mod tests {
             },
             display_name: None,
             endpoint: "http://127.0.0.1:1".to_string(),
-
             expected_binding_id: None,
         };
         let (_, Json(created)) = create_remote_runtime(
@@ -54264,7 +54054,6 @@ mod tests {
             },
             display_name: Some("Team Runtime".to_string()),
             endpoint: "https://8.8.8.8".to_string(),
-
             expected_binding_id: None,
         };
         assert!(validate_runtime_connection_request(&ok).await.is_ok());
@@ -55543,6 +55332,10 @@ mod tests {
         let store_root = workspace_root.join(".test-embedded-runtime-store");
         let mut config = ServerConfig::local_dev(workspace_root.clone(), test_workspace())
             .with_embedded_runtime_store_root(store_root);
+        config.auth = AuthConfig::Passkey {
+            public_urls: vec!["http://localhost:5173".into()],
+            cookie_name: "yoi_workspace_session".into(),
+        };
         config.database_path = workspace_root.join(".test-yoi-server.db");
         config.data_root = workspace_root.join(".test-yoi-data");
         config.backend_base_url = Some("http://127.0.0.1:8787".to_string());
@@ -55647,7 +55440,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -57252,11 +57045,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut config = test_server_config(temp.path());
         config.backend_base_url = Some("https://backend.example.test".to_string());
-        let AuthConfig::Passkey {
-            origin: expected_origin,
-            ..
-        } = &config.auth;
-        let expected_origin = expected_origin.clone();
+        let AuthConfig::Passkey { public_urls, .. } = &mut config.auth;
+        public_urls.push("https://workspace.test".into());
+        let expected_origin = public_urls[0].clone();
         let store = Arc::new(SqliteWorkspaceStore::open_for_test(&config.database_path).unwrap());
         store
             .upsert_account(&AccountRecord {
@@ -57468,31 +57259,63 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{path} must reject a cookie-authenticated cross-site mutation"
             );
-            let same_origin = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(path)
-                        .header(
-                            axum::http::header::COOKIE,
-                            "yoi_workspace_session=browser-session-auth",
-                        )
-                        .header(ORIGIN, expected_origin.as_str())
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from("{}"))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_ne!(
-                same_origin.status(),
-                StatusCode::FORBIDDEN,
-                "{path} must accept the configured Browser origin"
-            );
+            for allowed_origin in [expected_origin.as_str(), "https://workspace.test"] {
+                let same_origin = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(path)
+                            .header(
+                                axum::http::header::COOKIE,
+                                "yoi_workspace_session=browser-session-auth",
+                            )
+                            .header(ORIGIN, allowed_origin)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    same_origin.status(),
+                    StatusCode::FORBIDDEN,
+                    "{path} must accept the configured Browser origin"
+                );
+            }
         }
 
         let ws_uri = format!("/api/w/{}/protocol/ws", workspace.workspace.workspace_id);
+        for (origin, allowed) in [
+            (None, false),
+            (Some("https://workspace.test:444"), false),
+            (Some("http://localhost:5174"), false),
+            (Some(expected_origin.as_str()), true),
+            (Some("https://WORKSPACE.TEST:443"), true),
+        ] {
+            let mut request = Request::builder()
+                .uri(&ws_uri)
+                .header(
+                    axum::http::header::COOKIE,
+                    "yoi_workspace_session=browser-session-auth",
+                )
+                .header(axum::http::header::UPGRADE, "websocket");
+            if let Some(origin) = origin {
+                request = request.header(ORIGIN, origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            // A missing real HTTP upgrade extension may reject after admission;
+            // foreign/missing origins must be rejected before the WS handler.
+            assert_eq!(
+                response.status() == StatusCode::FORBIDDEN,
+                !allowed,
+                "{origin:?}"
+            );
+        }
         let anonymous_ws = app
             .clone()
             .oneshot(Request::builder().uri(&ws_uri).body(Body::empty()).unwrap())
@@ -58171,10 +57994,10 @@ mod tests {
             })
             .unwrap();
         let AuthConfig::Passkey {
-            origin,
+            public_urls,
             cookie_name,
-            ..
         } = &api.config.auth;
+        let origin = &public_urls[0];
         let origin = origin.clone();
         let cookie = format!("{cookie_name}=direct-browser-session");
         let app = build_router(api.clone());
@@ -58223,6 +58046,7 @@ mod tests {
         include!("server_activation_tests.rs");
         include!("server_discoverable_tests.rs");
         include!("server_passkey_results_tests.rs");
+        include!("server_passkey_addition_code_tests.rs");
 
         const ORIGIN_URL: &str = "https://workspace.test";
         type Authenticator = ResidentAuthenticator;
@@ -58238,15 +58062,8 @@ mod tests {
                 let root = tempfile::tempdir().unwrap();
                 let mut api = test_api(root.path()).await;
                 enable_test_self_registration(&api);
-                let AuthConfig::Passkey {
-                    rp_id,
-                    origin,
-                    public_base_url,
-                    ..
-                } = &mut api.config.auth;
-                *rp_id = "workspace.test".into();
-                *origin = ORIGIN_URL.into();
-                *public_base_url = ORIGIN_URL.into();
+                let AuthConfig::Passkey { public_urls, .. } = &mut api.config.auth;
+                *public_urls = vec![ORIGIN_URL.into()];
                 let app = generated_auth_contract_router(ServerApiContractService::Workspace(
                     api.clone(),
                 ));
@@ -59520,7 +59337,7 @@ mod tests {
                 updated_at: now.clone(),
             };
             api.store.upsert_user(&user).unwrap();
-            let webauthn = webauthn_for_auth(&auth_public_config(&api.config)).unwrap();
+            let webauthn = webauthn_for_auth(&auth_public_config(&api.config).unwrap()).unwrap();
             let (options, bare_state) = webauthn
                 .start_passkey_registration(
                     Uuid::now_v7(),
@@ -59679,7 +59496,8 @@ mod tests {
                 let user = allocate_new_user(&api, "legacy", None).unwrap();
                 let random_handle = Uuid::now_v7();
                 assert_ne!(random_handle, passkey_user_handle(&user.account_id));
-                let webauthn = webauthn_for_auth(&auth_public_config(&api.config)).unwrap();
+                let webauthn =
+                    webauthn_for_auth(&auth_public_config(&api.config).unwrap()).unwrap();
                 let (mut options, state) = webauthn
                     .start_passkey_registration(
                         random_handle,
@@ -59824,15 +59642,11 @@ mod tests {
         let mut api = test_api(workspace.path()).await;
         enable_test_self_registration(&api);
         let AuthConfig::Passkey {
-            rp_id,
-            origin,
-            public_base_url,
+            public_urls,
             cookie_name,
         } = &mut api.config.auth;
-        *rp_id = "workspace.test".to_string();
-        *origin = "https://workspace.test".to_string();
-        *public_base_url = origin.clone();
-        let origin = origin.clone();
+        *public_urls = vec!["https://workspace.test".into()];
+        let origin = public_urls[0].clone();
         let cookie_name = cookie_name.clone();
         let app = generated_auth_contract_router(ServerApiContractService::Workspace(api));
         let mut authenticator = ResidentAuthenticator::new(true);
@@ -60039,6 +59853,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/auth/logout")
                     .header(axum::http::header::COOKIE, &login_cookie_pair)
+                    .header(ORIGIN, &origin)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -60081,7 +59896,7 @@ mod tests {
         let api = test_api(workspace.path()).await;
         seed_test_api_token(api.store.as_ref(), "expiry-router");
         let user = api.store.get_user("user-expiry-router").unwrap().unwrap();
-        let auth = auth_public_config(&api.config);
+        let auth = auth_public_config(&api.config).unwrap();
         let cookie_name = auth.cookie_name;
         let hash = token_hash("expired-router-secret");
         api.store
@@ -60242,13 +60057,8 @@ mod tests {
         for (scheme, secure) in [("http", false), ("https", true)] {
             let workspace = tempfile::tempdir().unwrap();
             let mut api = test_api(workspace.path()).await;
-            let AuthConfig::Passkey {
-                origin,
-                public_base_url,
-                ..
-            } = &mut api.config.auth;
-            *origin = format!("{scheme}://workspace.test");
-            *public_base_url = format!("{scheme}://workspace.test");
+            let AuthConfig::Passkey { public_urls, .. } = &mut api.config.auth;
+            *public_urls = vec![format!("{scheme}://localhost")];
             seed_test_api_token(api.store.as_ref(), &format!("cookie-{scheme}"));
             let user = api
                 .store
@@ -60257,7 +60067,12 @@ mod tests {
                 .unwrap();
             let auth_api = ServerAuthApi::from(&api);
 
-            let (_, login) = issue_browser_session(&auth_api, user).unwrap();
+            let (_, login) = issue_browser_session(
+                &auth_api,
+                user,
+                &auth_public_config(&auth_api.config).unwrap(),
+            )
+            .unwrap();
             let login_cookie = login.expose();
             assert_eq!(login_cookie.contains("; Secure"), secure, "{scheme}");
             assert!(login_cookie.contains("; HttpOnly; SameSite=Lax"));
@@ -60269,6 +60084,7 @@ mod tests {
                         .method(Method::POST)
                         .uri("/api/auth/logout")
                         .header(axum::http::header::COOKIE, login_cookie)
+                        .header(ORIGIN, format!("{scheme}://localhost"))
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -60497,276 +60313,6 @@ mod tests {
         );
         assert_eq!(scoped_workspace_id("/api/workspaces"), None);
         assert_eq!(scoped_workspace_id("/api/workspace"), None);
-    }
-
-    fn memory_staging_record_json(id: &str, claim: &str) -> String {
-        json!({
-            "schema_version": 1,
-            "id": id,
-            "extract_run_id": "extract-run-1",
-            "source": {
-                "segment_id": "segment-1",
-                "range": [0, 10],
-            },
-            "kind": "working_assumption",
-            "claim": claim,
-            "why_useful": "useful for future work",
-            "staleness": null,
-            "evidence": [],
-            "source_refs": [],
-        })
-        .to_string()
-    }
-
-    #[tokio::test]
-    async fn memory_consolidation_backlog_ignores_legacy_filesystem_staging() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let legacy_staging_dir = dir.path().join(".yoi/memory/_staging");
-        fs::create_dir_all(&legacy_staging_dir).unwrap();
-        fs::write(
-            legacy_staging_dir.join("00000000001J4.json"),
-            memory_staging_record_json("00000000001J4", "legacy filesystem candidate"),
-        )
-        .unwrap();
-
-        let output = match start_memory_staging_consolidation(
-            api,
-            MemoryConsolidateStagingOperation { force: true },
-            &MemoryConsolidationRequester::Owner(test_owner_actor().account_id),
-        ) {
-            Ok(output) => output,
-            Err(_) => panic!("unexpected ApiError from memory consolidation trigger"),
-        };
-
-        assert_eq!(output.status, "skipped_empty");
-        assert_eq!(output.candidate_count, 0);
-        assert_eq!(output.total_bytes, 0);
-    }
-
-    #[tokio::test]
-    async fn workspace_memory_consolidation_checks_owner_at_the_http_boundary() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let owner = seed_test_workspace_owner_token(api.store.as_ref(), "memory-owner").await;
-        let reader = seed_test_api_token(api.store.as_ref(), "memory-reader");
-        let app = build_router(api.clone());
-        let path = format!("/api/w/{TEST_WORKSPACE_ID}/memory/consolidation");
-        request_json_authenticated(
-            app.clone(),
-            "POST",
-            &path,
-            Some(json!({"force":true})),
-            &reader,
-            StatusCode::FORBIDDEN,
-        )
-        .await;
-        let accepted = request_json_authenticated(
-            app.clone(),
-            "POST",
-            &path,
-            Some(json!({"force":true})),
-            &owner,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(accepted["status"], "skipped_empty");
-        assert!(
-            api.store
-                .current_worker_singleton_owner(
-                    api.workspace_id(),
-                    MEMORY_CONSOLIDATION_SINGLETON_KEY
-                )
-                .unwrap()
-                .is_none()
-        );
-        api.authority
-            .upsert_memory_staging_record(
-                "00000000000000000000000001",
-                &memory_staging_record_json("00000000000000000000000001", "HTTP candidate"),
-                None,
-            )
-            .unwrap();
-        let started = request_json_authenticated(
-            app,
-            "POST",
-            &path,
-            Some(json!({"force":true})),
-            &owner,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(started["status"], "started");
-    }
-
-    #[tokio::test]
-    async fn memory_consolidation_reuses_existing_idle_worker() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        api.authority
-            .upsert_memory_staging_record(
-                "00000000000000000000000001",
-                &memory_staging_record_json("00000000000000000000000001", "first candidate"),
-                None,
-            )
-            .unwrap();
-
-        let below_threshold = start_memory_staging_consolidation(
-            api.clone(),
-            MemoryConsolidateStagingOperation { force: false },
-            &MemoryConsolidationRequester::Owner(test_owner_actor().account_id),
-        )
-        .unwrap();
-        assert_eq!(below_threshold.status, "skipped_below_threshold");
-        assert_eq!(below_threshold.candidate_count, 1);
-        assert!(below_threshold.summary.contains("Backend policy threshold"));
-
-        let resolved_config_bundle = Some(test_internal_builtin_profile_bundle(
-            &api,
-            MEMORY_CONSOLIDATION_PROFILE,
-        ));
-        let existing = spawn_workspace_worker_as_owner(
-            &api,
-            EMBEDDED_WORKER_RUNTIME_ID,
-            WorkerSpawnRequest {
-                requested_worker_name: Some(MEMORY_CONSOLIDATION_PROFILE.to_string()),
-                intent: WorkerSpawnIntent::WorkspaceOrchestrator,
-                singleton_key: Some(MEMORY_CONSOLIDATION_SINGLETON_KEY.to_string()),
-                acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                    expected_segments: 0,
-                },
-                profile: ProfileSelector::Builtin(MEMORY_CONSOLIDATION_PROFILE.to_string()),
-                initial_submit: Vec::new(),
-                workdir_attachment_requests: Vec::new(),
-                resolved_workdir_attachment_requests: Vec::new(),
-                resolved_workdir_attachments: Vec::new(),
-                resolved_config_bundle,
-                resolved_worker_observation_enabled: false,
-                resolved_worker_observation_grants: Vec::new(),
-                resolved_workspace_api: Some(test_worker_workspace_api(EMBEDDED_WORKER_RUNTIME_ID)),
-                resolved_memory_settings: Some(test_worker_memory_settings()),
-                feature_connections: Default::default(),
-                resolved_feature_initialization: Default::default(),
-                resolved_control_operation: None,
-                resolved_execution_grant: None,
-                authorization: None,
-                resolved_core_execution_grant: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            existing.state,
-            InternalWorkerOperationState::Accepted,
-            "diagnostics: {:?}",
-            existing.diagnostics
-        );
-        let worker_id = existing.worker.unwrap().worker.worker_id;
-        let worker = api
-            .runtime
-            .worker(&RuntimeWorkerRef::new(
-                EMBEDDED_WORKER_RUNTIME_ID,
-                &worker_id,
-            ))
-            .unwrap();
-        assert_eq!(worker.state, "idle");
-        assert_eq!(worker.display_name, "Memory Consolidation");
-        assert_eq!(
-            worker.singleton_key.as_deref(),
-            Some(MEMORY_CONSOLIDATION_SINGLETON_KEY)
-        );
-        assert!(worker.tags.iter().any(|tag| tag == "memory"));
-        assert!(worker.tags.iter().any(|tag| tag == "consolidation"));
-
-        let second = match start_memory_staging_consolidation(
-            api.clone(),
-            MemoryConsolidateStagingOperation { force: true },
-            &MemoryConsolidationRequester::Worker(RuntimeWorkerRef::new(
-                EMBEDDED_WORKER_RUNTIME_ID,
-                &worker_id,
-            )),
-        ) {
-            Ok(output) => output,
-            Err(_) => panic!("unexpected ApiError from second memory consolidation trigger"),
-        };
-        assert_eq!(second.status, "reused");
-        assert!(second.summary.contains(&worker_id));
-        let workers_after_second = api
-            .runtime
-            .list_workers_for_runtime(EMBEDDED_WORKER_RUNTIME_ID, 20)
-            .unwrap();
-        let consolidaters_after_second = workers_after_second
-            .items
-            .iter()
-            .filter(|worker| {
-                worker.singleton_key.as_deref() == Some(MEMORY_CONSOLIDATION_SINGLETON_KEY)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(consolidaters_after_second.len(), 1);
-        assert_eq!(consolidaters_after_second[0].worker.worker_id, worker_id);
-
-        let singleton_worker = RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, &worker_id);
-        let stopped = api
-            .runtime
-            .stop_worker(
-                &singleton_worker,
-                WorkerLifecycleRequest {
-                    stop_intent: None,
-                    reason: Some("replace completed Memory singleton".to_string()),
-                    ticket_assignment: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(stopped.state, InternalWorkerOperationState::Accepted);
-        let removed = api.runtime.delete_worker(&singleton_worker).unwrap();
-        assert!(removed.deleted);
-        api.store
-            .delete_worker_registry(&api.config.workspace_id, &singleton_worker)
-            .unwrap();
-        let replacement = start_memory_staging_consolidation(
-            api.clone(),
-            MemoryConsolidateStagingOperation { force: true },
-            &MemoryConsolidationRequester::Owner(test_owner_actor().account_id),
-        )
-        .unwrap();
-        assert_eq!(replacement.status, "started");
-        let owner = api
-            .store
-            .current_worker_singleton_owner(api.workspace_id(), MEMORY_CONSOLIDATION_SINGLETON_KEY)
-            .unwrap()
-            .unwrap();
-        for (operation, allowed) in [("memory.document.update", true), ("ticket.create", false)] {
-            let result = subject_authorization::authorize(
-                &api,
-                &owner.worker,
-                &server_api::authorization::OperationAuthorizationRequest {
-                    operation: operation.into(),
-                    resource: server_api::authorization::PermissionResource::Workspace {
-                        workspace_id: api.workspace_id().into(),
-                    },
-                },
-            );
-            assert_eq!(result.is_ok(), allowed, "{operation}: {result:?}");
-        }
-        assert!(
-            start_memory_staging_consolidation(
-                api.clone(),
-                MemoryConsolidateStagingOperation { force: true },
-                &MemoryConsolidationRequester::Owner("not-the-owner".into())
-            )
-            .is_err()
-        );
-        let replacement_owner = api
-            .store
-            .current_worker_singleton_owner(
-                &api.config.workspace_id,
-                MEMORY_CONSOLIDATION_SINGLETON_KEY,
-            )
-            .unwrap()
-            .unwrap();
-        assert_ne!(
-            replacement_owner.worker.worker_id, worker_id,
-            "removed singleton generation must be replaceable"
-        );
     }
 
     fn init_clean_git_workspace(path: &std::path::Path) {
@@ -62418,7 +61964,7 @@ mod tests {
                     resolved_workspace_api: Some(test_worker_workspace_api(
                         EMBEDDED_WORKER_RUNTIME_ID,
                     )),
-                    resolved_memory_settings: Some(test_worker_memory_settings()),
+                    resolved_subjektiv_memory_settings: None,
                     feature_connections: Default::default(),
                     resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
@@ -62521,7 +62067,7 @@ mod tests {
             resolved_worker_observation_enabled: false,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: Some(test_worker_workspace_api(EMBEDDED_WORKER_RUNTIME_ID)),
-            resolved_memory_settings: Some(test_worker_memory_settings()),
+            resolved_subjektiv_memory_settings: None,
             feature_connections: Default::default(),
             resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
@@ -63076,7 +62622,7 @@ mod tests {
                     resolved_workspace_api: Some(test_worker_workspace_api(
                         EMBEDDED_WORKER_RUNTIME_ID,
                     )),
-                    resolved_memory_settings: Some(test_worker_memory_settings()),
+                    resolved_subjektiv_memory_settings: None,
                     feature_connections: Default::default(),
                     resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
@@ -63144,7 +62690,7 @@ mod tests {
                     resolved_workspace_api: Some(test_worker_workspace_api(
                         EMBEDDED_WORKER_RUNTIME_ID,
                     )),
-                    resolved_memory_settings: Some(test_worker_memory_settings()),
+                    resolved_subjektiv_memory_settings: None,
                     feature_connections: Default::default(),
                     resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
@@ -64767,7 +64313,7 @@ mod tests {
                 resolved_worker_observation_enabled: true,
                 resolved_worker_observation_grants: vec![],
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -65163,32 +64709,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_settings_handlers_reject_foreign_workspace_path_scope() {
-        let temp = tempfile::tempdir().unwrap();
-        let api = test_api(temp.path()).await;
-        assert!(
-            scoped_get_workspace_memory_settings(
-                State(api.clone()),
-                AxumPath("workspace-foreign".to_string()),
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            scoped_update_workspace_memory_settings(
-                State(api),
-                AxumPath("workspace-foreign".to_string()),
-                Json(server_api::UpdateWorkspaceMemorySettingsRequest {
-                    expected_language: "English".to_string(),
-                    language: "English".to_string(),
-                }),
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn destructive_worker_remove_rejects_browser_and_legacy_source_headers() {
         let headers = HeaderMap::new();
         assert!(matches!(
@@ -65377,7 +64897,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -65454,7 +64974,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -65598,7 +65118,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -69427,7 +68947,7 @@ mod tests {
                 resolved_worker_observation_enabled: false,
                 resolved_worker_observation_grants: Vec::new(),
                 resolved_workspace_api: None,
-                resolved_memory_settings: None,
+                resolved_subjektiv_memory_settings: None,
                 feature_connections: Default::default(),
                 resolved_feature_initialization: Default::default(),
                 resolved_control_operation: None,
@@ -70032,9 +69552,6 @@ mod tests {
             worker_runtime::auth::RuntimeIdentityMaterial::generate("runtime-test").unwrap();
         configure_runtime_request_auth(&mut api, &identity, "runtime-test");
         let store = SqliteWorkspaceStore::open_for_test(&api.config.database_path).unwrap();
-        let memory_settings = store
-            .get_workspace_memory_settings(TEST_WORKSPACE_ID)
-            .unwrap();
         let reserved = store
             .reserve_worker_create(
                 TEST_WORKSPACE_ID,
@@ -70042,7 +69559,6 @@ mod tests {
                 "spawn-flow-race",
                 &"f".repeat(64),
                 None,
-                &memory_settings,
             )
             .unwrap();
         let worker_id = reserved.worker_id.to_string();
@@ -70629,8 +70145,6 @@ mod tests {
 
     fn runtime_create_request() -> worker_runtime::catalog::CreateWorkerRequest {
         let bundle = runtime_test_bundle();
-        let mut memory_settings = test_worker_memory_settings();
-        memory_settings.workspace_id = "local".to_owned();
         worker_runtime::catalog::CreateWorkerRequest {
             plugin_execution: None,
             worker_id: WorkerId::now_v7(),
@@ -70657,7 +70171,7 @@ mod tests {
             worker_observation_enabled: false,
             worker_observation_grants: Vec::new(),
             workspace_api: None,
-            memory_settings: Some(memory_settings),
+            memory_settings: None,
             feature_initialization: Default::default(),
             backend_job: None,
         }
@@ -72788,30 +72302,6 @@ mod tests {
                 updated_at: "2026-01-02T00:00:00Z".to_string(),
             })
             .unwrap();
-        sqlite_store
-            .upsert_memory_document(&MemoryDocumentRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                body_md: "# Memory\n\n## Project facts\n\n- Frontend can read this document.\n"
-                    .to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        sqlite_store
-            .upsert_memory_staging_record(&MemoryStagingRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                candidate_id: "00000000001J4".to_string(),
-                raw_json: memory_staging_record_json("00000000001J4", "SQLite memory candidate"),
-                source_path: None,
-                imported_at: "2026-01-01T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        assert_eq!(
-            sqlite_store
-                .count_memory_staging_records(TEST_WORKSPACE_ID)
-                .unwrap(),
-            1
-        );
         write_objective(
             dir.path(),
             "00000000001J5",
@@ -72986,39 +72476,6 @@ mod tests {
         .await;
         assert_eq!(shown_objective["linked_tickets"][0], ticket_id);
         assert!(shown_objective["event_page"]["returned"].is_number());
-
-        let memory_document =
-            get_json(app.clone(), &format!("/api/w/{TEST_WORKSPACE_ID}/memory")).await;
-        let _: server_api::MemoryDocumentResponse =
-            serde_json::from_value(memory_document.clone()).unwrap();
-        assert_eq!(memory_document["created_at"], "2026-01-01T00:00:00Z");
-        assert_eq!(memory_document["updated_at"], "2026-01-02T00:00:00Z");
-        assert_eq!(memory_document["bytes"], 63);
-        assert_eq!(memory_document["record_source"], "workspace-sqlite");
-        assert!(
-            memory_document["body_md"]
-                .as_str()
-                .unwrap()
-                .contains("Frontend can read this document.")
-        );
-
-        let memory_staging = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/memory/staging?limit=10"),
-        )
-        .await;
-        let _: server_api::MemoryStagingListResponse =
-            serde_json::from_value(memory_staging.clone()).unwrap();
-        assert_eq!(
-            memory_staging["record_authority"],
-            "sqlite_workspace_authority.memory_staging"
-        );
-        assert_eq!(memory_staging["total_valid_count"], 1);
-        assert_eq!(memory_staging["invalid_count"], 0);
-        assert_eq!(
-            memory_staging["items"][0]["record"]["claim"],
-            "SQLite memory candidate"
-        );
 
         let repositories = get_json(app.clone(), "/api/repositories").await;
         let typed_repositories: server_api::RepositoryListResponse =
@@ -73354,7 +72811,7 @@ mod tests {
                     resolved_workspace_api: Some(test_worker_workspace_api(
                         "embedded-worker-runtime",
                     )),
-                    resolved_memory_settings: Some(test_worker_memory_settings()),
+                    resolved_subjektiv_memory_settings: None,
                     feature_connections: Default::default(),
                     resolved_feature_initialization: Default::default(),
                     resolved_control_operation: None,
@@ -74787,7 +74244,7 @@ mod tests {
             resolved_worker_observation_enabled: false,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
-            resolved_memory_settings: None,
+            resolved_subjektiv_memory_settings: None,
             feature_connections: Default::default(),
             resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,
@@ -75683,7 +75140,7 @@ VALUES ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', 3);
             resolved_worker_observation_enabled: false,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
-            resolved_memory_settings: None,
+            resolved_subjektiv_memory_settings: None,
             feature_connections: Default::default(),
             resolved_feature_initialization: Default::default(),
             resolved_control_operation: None,

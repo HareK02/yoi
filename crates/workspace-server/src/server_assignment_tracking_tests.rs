@@ -1761,10 +1761,10 @@ async fn catalog_assignment_routes_apply_cookie_workspace_auth_and_origin_to_bro
         })
         .unwrap();
     let AuthConfig::Passkey {
-        origin,
+        public_urls,
         cookie_name,
-        ..
     } = &api.config.auth;
+    let origin = &public_urls[0];
     let cookie = format!("{cookie_name}=assignment-browser-session");
     let catalog = WorkspaceServerApi::new(api.config.clone(), api.store.clone());
     catalog

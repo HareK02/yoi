@@ -25,7 +25,9 @@ pub(super) struct RecoveryOwners {
     // Already accepted owners take fair turns before entering the finite Host
     // lane. Immediate rejection plus independent retry timers otherwise lets
     // earlier reservations monopolize every slot after a large reopen.
-    step_admission: tokio::sync::Mutex<()>,
+    pub(super) step_admission: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(super) recording_before_admission: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) storage_probe_started: tokio::sync::Notify,
     #[cfg(test)]
@@ -1447,7 +1449,8 @@ impl WorkspaceApi {
             resolved_worker_observation_enabled: false,
             resolved_worker_observation_grants: Vec::new(),
             resolved_workspace_api: None,
-            resolved_memory_settings: None,
+            resolved_subjektiv_memory_settings: None,
+
             // Journal Jobs use their independent frozen Job Host grant, not the
             // main-Subject/Memory attachment or its resident/extraction policy.
             feature_connections: Default::default(),

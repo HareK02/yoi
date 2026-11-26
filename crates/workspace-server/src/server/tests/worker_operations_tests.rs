@@ -72,6 +72,7 @@ fn operation_cleanup_candidate(identity: &RuntimeWorkerRef) -> CleanupWorkerCand
 
 async fn browser_operation_context(api: &WorkspaceApi) -> (WorkerOperationContext, String) {
     seed_test_api_token(api.store.as_ref(), "worker-operation-browser");
+    seed_test_workspace_member(api, "worker-operation-browser").await;
     let token = "worker-operation-browser-session";
     api.store
         .create_browser_session(&BrowserSessionRecord {
@@ -84,10 +85,10 @@ async fn browser_operation_context(api: &WorkspaceApi) -> (WorkerOperationContex
         })
         .unwrap();
     let AuthConfig::Passkey {
+        public_urls,
         cookie_name,
-        origin,
-        ..
     } = &api.config.auth;
+    let origin = &public_urls[0];
     let mut headers = HeaderMap::new();
     headers.insert(ORIGIN, origin.parse().unwrap());
     headers.insert(
@@ -613,53 +614,77 @@ async fn browser_protocol_sender_rejects_job_input_and_all_live_methods() {
 }
 
 #[tokio::test]
-async fn connected_browser_sender_rechecks_revoked_credentials_before_each_method() {
-    let workspace = tempfile::tempdir().unwrap();
-    let (api, execution) = test_api_with_recording_backend(workspace.path()).await;
-    let identity = spawn_ticket_check_source(&api, "operation-browser-revocation");
-    let handle = WorkspaceWorker::resolve(&api, &identity.runtime_id, &identity.worker_id).unwrap();
-    let (context, token_hash) = browser_operation_context(&api).await;
-    let mut connection = handle.connect_protocol(&context).await.unwrap();
-    assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), connection.events.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        protocol::Event::Snapshot { .. }
-    ));
-    // Prove these credentials were usable before revocation, then keep the same sender.
-    handle.set_pinned(&context, true).await.unwrap();
-    assert!(
-        api.store
-            .revoke_browser_session(&token_hash, &now_registry_timestamp())
-            .unwrap()
-    );
-    assert!(matches!(
-        handle.connect_protocol(&context).await,
-        Err(Error::WorkspacePermissionDenied(_))
-    ));
-    for method in browser_operation_methods() {
+async fn connected_browser_sender_rechecks_revoked_credentials_or_membership_before_each_method() {
+    for revoke_membership in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let (api, execution) = test_api_with_recording_backend(workspace.path()).await;
+        let identity = spawn_ticket_check_source(&api, "operation-browser-revocation");
+        let handle =
+            WorkspaceWorker::resolve(&api, &identity.runtime_id, &identity.worker_id).unwrap();
+        let (context, token_hash) = browser_operation_context(&api).await;
+        let mut connection = handle.connect_protocol(&context).await.unwrap();
         assert!(matches!(
-            connection.sender.send(&context, method).await,
+            tokio::time::timeout(std::time::Duration::from_secs(2), connection.events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            protocol::Event::Snapshot { .. }
+        ));
+        // Prove these credentials were usable before revocation, then keep the same sender.
+        handle.set_pinned(&context, true).await.unwrap();
+        if revoke_membership {
+            let owner = api
+                .store
+                .get_workspace(TEST_WORKSPACE_ID)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_account_id;
+            api.store
+                .workspace_members_remove(
+                    TEST_WORKSPACE_ID,
+                    &owner,
+                    "account-worker-operation-browser",
+                    &server_api::WorkspaceMemberRemoveRequest {
+                        operation_key: "remove-browser".into(),
+                        expected_membership_key: "member-worker-operation-browser".into(),
+                    },
+                )
+                .unwrap();
+        } else {
+            assert!(
+                api.store
+                    .revoke_browser_session(&token_hash, &now_registry_timestamp())
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            handle.connect_protocol(&context).await,
             Err(Error::WorkspacePermissionDenied(_))
         ));
+        for method in browser_operation_methods() {
+            assert!(matches!(
+                connection.sender.send(&context, method).await,
+                Err(Error::WorkspacePermissionDenied(_))
+            ));
+        }
+        assert!(matches!(
+            handle.set_pinned(&context, false).await.unwrap_err().error,
+            Error::WorkspacePermissionDenied(_)
+        ));
+        assert!(
+            execution.protocol_methods().is_empty(),
+            "revoked credentials must not reach the execution channel"
+        );
+        assert_eq!(
+            api.store
+                .get_worker_registry(TEST_WORKSPACE_ID, &identity)
+                .unwrap()
+                .unwrap()
+                .retention_state,
+            "pinned"
+        );
     }
-    assert!(matches!(
-        handle.set_pinned(&context, false).await.unwrap_err().error,
-        Error::WorkspacePermissionDenied(_)
-    ));
-    assert!(
-        execution.protocol_methods().is_empty(),
-        "revoked credentials must not reach the execution channel"
-    );
-    assert_eq!(
-        api.store
-            .get_worker_registry(TEST_WORKSPACE_ID, &identity)
-            .unwrap()
-            .unwrap()
-            .retention_state,
-        "pinned"
-    );
 }
 
 fn operation_request_context(
@@ -1848,4 +1873,51 @@ fn command_evidence_lifecycle_api_projection_retains_rejection_snapshot_as_obser
     let received: server_api::RuntimeWorkerLifecycleResult = serde_json::from_value(wire).unwrap();
     assert_eq!(received.command, Some(command));
     assert_eq!(received.state, server_api::WorkerOperationState::Rejected);
+}
+
+#[tokio::test]
+async fn browser_worker_operations_and_connections_recheck_exact_multiple_origin_allowlist() {
+    let root = tempfile::tempdir().unwrap();
+    let mut api = test_api(root.path()).await;
+    let AuthConfig::Passkey { public_urls, .. } = &mut api.config.auth;
+    public_urls.push("https://workspace.test".into());
+    let (context, _) = browser_operation_context(&api).await;
+    for (origin, allowed) in [
+        (None, false),
+        (Some("http://localhost:5173"), true),
+        (Some("https://WORKSPACE.TEST:443"), true),
+        (Some("https://workspace.test:8443"), false),
+        (Some("http://workspace.test"), false),
+        (Some("http://localhost:5174"), false),
+        (Some("https://workspace.test/path"), false),
+    ] {
+        let WorkerOperationContext::Browser { headers, source } = &context else {
+            unreachable!()
+        };
+        let mut headers = headers.clone();
+        headers.remove(ORIGIN);
+        if let Some(origin) = origin {
+            headers.insert(ORIGIN, origin.parse().unwrap());
+        }
+        let request = WorkerOperationContext::Browser {
+            headers,
+            source: source.clone(),
+        };
+        assert_eq!(
+            request.authorize_workspace(&api).await.is_ok(),
+            allowed,
+            "mutation/connection {origin:?}"
+        );
+        assert_eq!(
+            request.authorize_workspace_read(&api).await.is_ok(),
+            allowed || origin.is_none(),
+            "read {origin:?}"
+        );
+    }
+    let AuthConfig::Passkey { public_urls, .. } = &mut api.config.auth;
+    public_urls.clear();
+    assert!(
+        context.authorize_workspace(&api).await.is_err(),
+        "existing connection must not retain a removed origin"
+    );
 }

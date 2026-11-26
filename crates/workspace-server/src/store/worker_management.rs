@@ -64,9 +64,9 @@ END;
 "#;
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 143 || !conn.is_autocommit() {
+    if current_schema_version(conn)? != 145 || !conn.is_autocommit() {
         return Err(Error::Store(
-            "Management continuity migration requires schema 143".into(),
+            "Management continuity migration requires schema 145".into(),
         ));
     }
     let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
@@ -109,7 +109,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             ));
         }
         tx.execute(
-            "INSERT INTO __yoi_schema_migrations(version,name) VALUES(144,?1)",
+            "INSERT INTO __yoi_schema_migrations(version,name) VALUES(146,?1)",
             [MIGRATION_NAME],
         )?;
         tx.commit()?;

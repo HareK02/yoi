@@ -293,6 +293,7 @@ mod tests {
             logical_workdir_attachments: Vec::new(),
             workdir_attachments: BTreeMap::new(),
             deferred_workdir_sessions: BTreeMap::new(),
+            deferred_workdir_scope: Arc::new(std::sync::OnceLock::new()),
             config_bundle: None,
         };
         let result = backend.preflight_restore(&request).unwrap_err();

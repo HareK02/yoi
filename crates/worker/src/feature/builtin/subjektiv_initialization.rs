@@ -59,6 +59,9 @@ fn validate_binding(
             return Err("Subjektiv settings Workspace mismatch".into());
         }
     }
+    if resolved.is_none() && context.memory_settings.is_some() {
+        return Err("Memory settings require an explicit Subjektiv connection".into());
+    }
     Ok(resolved)
 }
 
@@ -87,6 +90,12 @@ where
         FeatureDescriptor::builtin("subjektiv", "Subjektiv initialization")
     }
     fn validate_transport(&self, context: &InitializationContext<'_>) -> Result<(), String> {
+        if let Some(binding) = context.backend_job {
+            binding.validate().map_err(str::to_owned)?;
+            if context.workspace_id.is_none() {
+                return Err("Backend Job capability requires Workspace authority".into());
+            }
+        }
         validate_binding(context).map(|_| ())
     }
     fn bind_manifest(
@@ -142,6 +151,56 @@ where
     fn validate_saved_state(&self, worker: &Worker<C, St>) -> Result<(), WorkerError> {
         worker.validate_saved_subjektiv_attribution()
     }
+    fn prepare_restored_host(
+        &self,
+        worker: &Worker<C, St>,
+        data: &FeatureInitializations,
+    ) -> Result<(), WorkerError> {
+        worker.validate_saved_subjektiv_attribution()?;
+        let Some(resolved) = connection(data).map_err(WorkerError::FeatureLifecycle)? else {
+            return Ok(());
+        };
+        // Bind a local client from the saved configuration, not from a current
+        // Backend response. This does not authorize any protected operation.
+        if worker.workspace_client().workspace_id() != Some(resolved.workspace_id.as_str()) {
+            return Err(binding_mismatch(&resolved));
+        }
+        let metadata = worker
+            .store()
+            .read_by_name(&worker.manifest().worker.name)?;
+        let metadata = metadata.ok_or_else(|| binding_mismatch(&resolved))?;
+        if metadata.worker_name != worker.manifest().worker.name
+            || metadata.workspace_id.as_deref() != Some(resolved.workspace_id.as_str())
+            || metadata.active.as_ref().map(|active| active.session_id) != Some(worker.session_id())
+        {
+            return Err(binding_mismatch(&resolved));
+        }
+        match resolved.kind {
+            WorkerConnectionKind::SubjectBody => match metadata.subjektiv_session_attribution {
+                Some(SubjektivSessionAttributionState::Confirmed { subject_id, .. })
+                    if resolved.subject_id.as_deref() == Some(subject_id.as_str()) => {}
+                _ => return Err(binding_mismatch(&resolved)),
+            },
+            WorkerConnectionKind::MemoryConsolidation
+                if metadata.subjektiv_session_attribution.is_some() =>
+            {
+                return Err(WorkerError::SubjektivSessionAttribution {
+                    state: "job_attribution_forbidden",
+                    message: "Subject maintenance Job execution must not carry subject-body Session attribution".into(),
+                });
+            }
+            WorkerConnectionKind::MemoryConsolidation => {}
+        }
+        worker
+            .subjektiv_host_connection()
+            .map_err(|error| WorkerError::FeatureLifecycle(error.to_string()))?
+            .ok_or_else(|| {
+                WorkerError::FeatureLifecycle(
+                    "Subjektiv initialization requires its Host capability".into(),
+                )
+            })?;
+        Ok(())
+    }
     fn prepare_host(
         &self,
         worker: &Worker<C, St>,
@@ -196,7 +255,8 @@ where
             // endpoint to turn a create reservation into execution authority.
             // The Backend binds the accepted identity before supplying input;
             // the Job input hook and retained-input guard then reauthorize every
-            // protected model dispatch. Restore takes the current-Host path.
+            // protected model dispatch. Restore also binds locally and leaves
+            // current Job authorization to those operation-time boundaries.
             let resolved = connection(data)
                 .map_err(WorkerError::FeatureLifecycle)?
                 .expect("checked consolidation connection");
@@ -217,7 +277,9 @@ where
             return Ok(());
         }
         if phase == InitializationPhase::Restored {
-            return self.prepare_host(worker, data);
+            // Both preparation and effects reconstruct saved state only. Live
+            // verification is reserved for New/Recovery and protected operations.
+            return self.prepare_restored_host(worker, data);
         }
         // Observe the same Worker/Session before the Host boundary. Never adopt a
         // replacement owner or a newly read attribution after a failed call.
@@ -252,6 +314,9 @@ where
         data: &FeatureInitializations,
         phase: InitializationPhase,
     ) -> Result<(), WorkerError> {
+        if phase == InitializationPhase::Restored {
+            self.prepare_restored_host(worker, data)?;
+        }
         let resolved = connection(data).map_err(WorkerError::FeatureLifecycle)?;
         worker.finalize_subjektiv_connection(resolved.as_ref(), phase)
     }
@@ -448,6 +513,9 @@ where
             .profile
             .consolidation_tools
     {
+        if phase == InitializationPhase::Restored {
+            return worker.finalize_restored_subjektiv_session_attribution(true);
+        }
         let lifecycle = match phase {
             InitializationPhase::New => SubjektivSessionAttributionLifecycle::NewSession,
             InitializationPhase::Restored | InitializationPhase::Recovery => {
@@ -613,9 +681,9 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_memory_job_has_no_subjektiv_initialization_or_subject_fallback() {
+    fn ordinary_job_has_no_subjektiv_initialization_or_subject_fallback() {
         let binding = crate::BackendJobExecutionBinding {
-            job_id: "ordinary-memory-job".into(),
+            job_id: "ordinary-job".into(),
             attempt_id: "attempt".into(),
             input_digest: Some("input".into()),
             subjektiv_consolidation: false,
@@ -638,6 +706,26 @@ mod tests {
     }
 
     #[test]
+    fn memory_settings_without_a_subject_connection_are_rejected() {
+        let data = FeatureInitializations::default();
+        let settings = manifest::SubjektivMemorySettingsSnapshot {
+            workspace_id: "workspace-a".into(),
+            language: "English".into(),
+        };
+        let context = InitializationContext {
+            data: &data,
+            workspace_id: Some("workspace-a"),
+            memory_settings: Some(&settings),
+            backend_job: None,
+        };
+        assert!(
+            validate_binding(&context)
+                .unwrap_err()
+                .contains("explicit Subjektiv connection")
+        );
+    }
+
+    #[test]
     fn consolidation_payload_requires_the_independent_job_binding_and_never_body_identity() {
         use protocol::feature_initialization::FeatureInitialization;
         let binding = crate::BackendJobExecutionBinding {
@@ -647,7 +735,7 @@ mod tests {
             subjektiv_consolidation: true,
             subjektiv_journal: false,
         };
-        let settings = manifest::WorkspaceMemorySettingsSnapshot {
+        let settings = manifest::SubjektivMemorySettingsSnapshot {
             workspace_id: "workspace-a".into(),
             language: "English".into(),
         };
