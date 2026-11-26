@@ -76,13 +76,7 @@ impl Fixture {
         let lease = reserved.singleton.unwrap();
         let parent = lease.worker.clone();
         let child_reserved = store
-            .reserve_worker_create(
-                "workspace",
-                "runtime",
-                "child-create",
-                "child-intent",
-                None,
-            )
+            .reserve_worker_create("workspace", "runtime", "child-create", "child-intent", None)
             .unwrap();
         let child = RuntimeWorkerRef::new("runtime", child_reserved.worker_id.to_string());
         Self::register(&store, &parent);
