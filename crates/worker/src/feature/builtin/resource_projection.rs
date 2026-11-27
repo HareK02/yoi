@@ -106,6 +106,10 @@ struct ModelTicketTagChange {
 struct ModelTicketEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     tag_changes: Option<ModelTicketTagChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective_origin: Option<ModelObjectiveEventOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_source: Option<ModelMigrationSource>,
     sequence: usize,
     event_ref: String,
     is_initial: bool,
@@ -118,6 +122,29 @@ struct ModelTicketEvent {
     created_at: Option<String>,
     edited_at: Option<String>,
     edited_by: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ModelObjectiveEventOrigin {
+    objective_id: String,
+    event_id: String,
+    kind: String,
+    created_at: String,
+    body_was_null: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ModelMigrationSource {
+    Resource {
+        resource_path: String,
+        media_type: Option<String>,
+        created_at: String,
+        updated_at: String,
+    },
+    Association {
+        source_kind: String,
+    },
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -458,8 +485,57 @@ fn project_ticket_event(value: &Value) -> Result<ModelTicketEvent, String> {
     } else {
         None
     };
+    let metadata = |key: &str| -> Result<Option<Value>, String> {
+        event
+            .get("attributes")
+            .and_then(|attributes| attributes.get(key))
+            .map(|value| {
+                let encoded = value.as_str().ok_or("invalid migration attribute")?;
+                let decoded: Value = serde_json::from_str(encoded)
+                    .map_err(|_| "invalid migration attribute JSON")?;
+                object(&decoded, "migration attribute")?;
+                Ok(decoded)
+            })
+            .transpose()
+    };
+    let objective_origin = metadata("objective_origin")?
+        .map(|value| {
+            let origin = object(&value, "Objective event origin")?;
+            let body_was_null = match origin.get("body_md") {
+                Some(Value::Null) => true,
+                Some(Value::String(_)) => false,
+                _ => return Err("invalid Objective event origin body".to_string()),
+            };
+            Ok(ModelObjectiveEventOrigin {
+                objective_id: string_field(origin, "objective_id")?,
+                event_id: string_field(origin, "event_id")?,
+                kind: string_field(origin, "kind")?,
+                created_at: string_field(origin, "created_at")?,
+                body_was_null,
+            })
+        })
+        .transpose()?;
+    let migration_source = metadata("migration_source")?
+        .map(|value| -> Result<ModelMigrationSource, String> {
+            let source = object(&value, "migration source")?;
+            if source.contains_key("source_kind") {
+                Ok(ModelMigrationSource::Association {
+                    source_kind: string_field(source, "source_kind")?,
+                })
+            } else {
+                Ok(ModelMigrationSource::Resource {
+                    resource_path: string_field(source, "resource_path")?,
+                    media_type: optional_string(source, "media_type")?,
+                    created_at: string_field(source, "created_at")?,
+                    updated_at: string_field(source, "updated_at")?,
+                })
+            }
+        })
+        .transpose()?;
     Ok(ModelTicketEvent {
         tag_changes,
+        objective_origin,
+        migration_source,
         sequence: usize_field(event, "sequence")?,
         event_ref: string_field(event, "event_ref")?,
         is_initial: bool_field(event, "is_initial")?,
@@ -1510,6 +1586,60 @@ mod tests {
         assert_eq!(project_ticket_post(full.clone()).unwrap()["body"], huge);
         full["body_truncated"] = json!(true);
         assert!(project_ticket_post(full).is_err());
+    }
+
+    #[test]
+    fn migrated_event_views_preserve_provenance_without_duplicating_full_bodies() {
+        let huge = "元本文\r\n".repeat(20_000);
+        for original_body in [Value::Null, json!(""), json!(&huge)] {
+            let mut event = post_fixture(false, "bounded excerpt");
+            event["author"] = Value::Null;
+            event["body_truncated"] = json!(true);
+            event["attributes"] = json!({
+                "objective_origin": json!({"workspace_id":"internal-workspace", "objective_id":"old-objective", "event_id":"old-event", "kind":"updated", "body_md":original_body, "created_at":"old-time"}).to_string(),
+                "unrelated_private_attribute": "must not leak"
+            });
+            let history = project_ticket_history(json!({"resource_key":"T-888", "events":[event.clone()], "event_page":{"next_cursor":null, "has_more":false}})).unwrap();
+            let projected = &history["thread"][0];
+            assert_eq!(projected["objective_origin"]["event_id"], "old-event");
+            assert_eq!(
+                projected["objective_origin"]["body_was_null"],
+                original_body.is_null()
+            );
+            assert!(projected["author"].is_null());
+            assert!(projected["objective_origin"].get("body_md").is_none());
+            assert!(!history.to_string().contains("must not leak"));
+            assert!(!history.to_string().contains(&huge));
+            event["body"] = json!(&huge);
+            event["body_truncated"] = json!(false);
+            let post = project_ticket_post(event).unwrap();
+            assert_eq!(post["body"], huge);
+            assert_eq!(post["objective_origin"], projected["objective_origin"]);
+        }
+        let body = "# 添付資料\r\nそのまま\r\n";
+        let mut resource = post_fixture(false, body);
+        resource["kind"] = json!("migration_resource");
+        resource["author"] = Value::Null;
+        resource["attributes"] = json!({"migration_source":json!({"resource_path":"資料/original.md", "media_type":"text/markdown", "created_at":"old-created", "updated_at":"old-updated"}).to_string()});
+        let projected = project_ticket_post(resource.clone()).unwrap();
+        assert_eq!(projected["body"], body);
+        assert_eq!(
+            projected["migration_source"]["resource_path"],
+            "資料/original.md"
+        );
+        assert_eq!(projected["migration_source"]["updated_at"], "old-updated");
+        for kind in ["objective_membership", "objective_artifact"] {
+            resource["attributes"] =
+                json!({"migration_source":json!({"source_kind":kind}).to_string()});
+            assert_eq!(
+                project_ticket_post(resource.clone()).unwrap()["migration_source"]["source_kind"],
+                kind
+            );
+        }
+        for invalid in [json!(42), json!("not JSON"), json!("[]"), json!("{}")] {
+            resource["attributes"] = json!({"migration_source":invalid});
+            assert!(project_ticket_post(resource.clone()).is_err());
+        }
     }
 
     #[test]

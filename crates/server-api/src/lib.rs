@@ -15752,6 +15752,7 @@ mod openapi_artifact_tests {
             "worker_observation_sessions",
             "subjektiv_stage_candidate",
             "subjektiv_record_session",
+            "subjektiv_worker_connection",
             "chat_worker_operation",
             "subjektiv_memory_backend",
             "subjektiv_session_backend",
