@@ -188,7 +188,7 @@ mod objective_retirement_contract {
     fn objective_internal_id_collision_preserves_both_ticket_identities_after_146_upgrade() {
         let (_dir, path, conn) = fixture();
         populate(&conn);
-        conn.execute_batch("INSERT INTO objectives VALUES('w','single','Colliding Objective','Original Objective bytes 日本語','paused','old-created','old-updated');
+        conn.execute_batch("INSERT INTO objectives(workspace_id,objective_id,title,state,body_md,created_at,updated_at) VALUES('w','single','Colliding Objective','paused','Original Objective bytes 日本語','old-created','old-updated');
             INSERT INTO workspace_resource_keys VALUES('w','objective','single',43,'O-43','old-allocation');
             UPDATE workspace_resource_key_counters SET next_sequence=44 WHERE workspace_id='w' AND resource_kind='objective';").unwrap();
         assert_eq!(current_schema_version(&conn).unwrap(), 146);
