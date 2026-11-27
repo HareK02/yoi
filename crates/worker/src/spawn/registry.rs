@@ -958,11 +958,18 @@ impl SpawnedWorkerRegistry {
             &protocol_terminal,
             &published,
         );
+        let defer_terminal = record.durable_id.is_some();
         let task = tokio::spawn(async move {
             loop {
                 match child_rx.recv().await {
                     Ok(event) => {
                         let shutdown = matches!(event, Event::Shutdown);
+                        // Durable terminal publication belongs to confirmed
+                        // registry cleanup: freeze descendant history before
+                        // closing the ancestor's observation fence.
+                        if shutdown && defer_terminal {
+                            break;
+                        }
                         let _emit_guard = protocol_emit_lock
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
@@ -1189,9 +1196,9 @@ impl SpawnedWorkerRegistry {
             // to subscribe or start, only a frozen committed observation.
             let mut snapshot = record.published.snapshot.lock().unwrap().snapshot.clone();
             snapshot.worker.parent_session_id = Some(parent_session_id);
-            if let Some(event) = internal_worker_live_snapshot(snapshot.clone()) {
+            for event in retained_terminal_events(&snapshot) {
                 let _ = parent_tx.send(Event::InternalWorker {
-                    worker: snapshot.worker,
+                    worker: snapshot.worker.clone(),
                     event: Box::new(event),
                 });
             }
@@ -1228,13 +1235,63 @@ impl SpawnedWorkerRegistry {
         if record.session.session_id_string() != session_id {
             return Ok(false);
         }
+        let _stop_guard = record.stop_lock.lock().await;
+        if !self
+            .get_internal(name)
+            .is_some_and(|current| Arc::ptr_eq(&current.published, &record.published))
+        {
+            return Ok(false);
+        }
+        // Drain the ancestor's paired stream through its terminal event before
+        // fencing it. Every admitted descendant's initial publication precedes
+        // that terminal; cleanup must not turn those identities into removals.
+        let forwarding = record.forwarding.lock().unwrap().clone();
+        if let Some((_, terminated)) = forwarding {
+            terminated.await;
+        }
+        {
+            let _publication_guard = self.protocol_snapshot_publish_guard();
+            record.protocol_terminal.store(true, Ordering::Release);
+        }
         Box::pin(record.child_registry.shutdown_internal()).await?;
         record
             .workdir_tool_scope
             .close()
             .await
             .map_err(|error| io::Error::other(error.to_string()))?;
-        self.reclaim_record_scope(&record)
+        let reclaimed = self.reclaim_record_scope(&record)?;
+        if let (Some(persistence), Some(id)) = (self.persistence(), record.durable_id) {
+            let mut retained = super::retained::child(
+                &persistence.retained_view(),
+                id,
+                record.session.protocol_snapshot().error,
+            )?;
+            retained.stop_lock = record.stop_lock.clone();
+            let _publication_guard = self.protocol_snapshot_publish_guard();
+            let mut records = self.internal_records.lock().unwrap();
+            if !self.internal_shutting_down.load(Ordering::Acquire) {
+                if let Some(slot) = records
+                    .iter_mut()
+                    .find(|current| Arc::ptr_eq(&current.published, &record.published))
+                {
+                    *slot = retained.clone();
+                    drop(records);
+                    if let Some((parent_tx, parent_id)) =
+                        self.parent_protocol.lock().unwrap().clone()
+                    {
+                        let worker = retained.protocol_ref(Some(parent_id));
+                        let snapshot = retained.published.snapshot.lock().unwrap().snapshot.clone();
+                        for event in retained_terminal_events(&snapshot) {
+                            let _ = parent_tx.send(Event::InternalWorker {
+                                worker: worker.clone(),
+                                event: Box::new(event),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(reclaimed)
     }
 
     pub(crate) async fn shutdown_internal(&self) -> io::Result<()> {
@@ -1459,6 +1516,31 @@ fn publish_initial_internal_snapshot(
         worker: worker.clone(),
         event: Box::new(event),
     });
+}
+
+// Retained publication replaces committed history and ends already-published
+// identities; it never manufactures a live WorkerState or a runnable Snapshot.
+fn retained_terminal_events(snapshot: &InternalWorkerSnapshot) -> Vec<Event> {
+    let mut events = Vec::new();
+    for child in &snapshot.internal_workers {
+        events.extend(retained_terminal_events(child).into_iter().map(|event| {
+            Event::InternalWorker {
+                worker: child.worker.clone(),
+                event: Box::new(event),
+            }
+        }));
+    }
+    events.push(Event::SegmentRotated {
+        session: snapshot.session.clone(),
+    });
+    if let Some(message) = &snapshot.error {
+        events.push(Event::Error {
+            code: protocol::ErrorCode::Internal,
+            message: message.clone(),
+        });
+    }
+    events.push(Event::Shutdown);
+    events
 }
 
 fn internal_worker_live_snapshot(snapshot: InternalWorkerSnapshot) -> Option<Event> {

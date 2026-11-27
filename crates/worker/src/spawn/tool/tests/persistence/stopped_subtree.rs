@@ -481,6 +481,15 @@ async fn stopped_subtree_retains_nested_history_live_and_across_two_full_reopens
 
 #[tokio::test]
 async fn failed_ancestor_retains_stopped_leaf_history_across_two_full_reopens() {
+    failed_ancestor_subtree(true).await;
+}
+
+#[tokio::test]
+async fn live_failed_ancestor_retains_idle_leaf_without_owner_restart() {
+    failed_ancestor_subtree(false).await;
+}
+
+async fn failed_ancestor_subtree(stop_leaf: bool) {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let fixture = PersistenceFixture::new();
         let model = SubtreeModel {
@@ -489,6 +498,10 @@ async fn failed_ancestor_retains_stopped_leaf_history_across_two_full_reopens() 
         };
         let (a, b, calls) = {
             let parent = open_subtree(&fixture, &model);
+            let (events, mut received) = tokio::sync::broadcast::channel(512);
+            parent
+                .registry
+                .attach_parent_protocol(events, "retained-parent-session".into());
             parent.spawn("failed-subtree-A", false).await.unwrap();
             idle(&parent).await;
             let a_record = parent.registry.get_internal("child").unwrap();
@@ -504,9 +517,11 @@ async fn failed_ancestor_retains_stopped_leaf_history_across_two_full_reopens() 
                 .await
                 .unwrap();
             let target = list["items"][0]["target"].clone();
-            observation_call(&leaf_tools, "WorkerStop", json!({"target":target}))
-                .await
-                .unwrap();
+            if stop_leaf {
+                observation_call(&leaf_tools, "WorkerStop", json!({"target":target}))
+                    .await
+                    .unwrap();
+            }
             drop(leaf_tools);
             drop(b_record);
             // The real actor's Worker commits the canonical Compaction terminal;
@@ -541,7 +556,109 @@ async fn failed_ancestor_retains_stopped_leaf_history_across_two_full_reopens() 
             let nested = view.child(a_id).unwrap();
             let b_id = nested.rows().unwrap()[0].id;
             assert!(!view.row(a_id).unwrap().stop_requested);
-            assert!(nested.row(b_id).unwrap().stop_requested);
+            assert_eq!(nested.row(b_id).unwrap().stop_requested, stop_leaf);
+            // Consume the actual root stream from the initial publication,
+            // using the production reducer, until cleanup publishes its frozen
+            // history followed by Shutdown. No sleep or test-side cleanup call.
+            let mut client = None;
+            let mut frozen = false;
+            loop {
+                let protocol::Event::InternalWorker { worker, event } =
+                    received.recv().await.unwrap()
+                else {
+                    continue;
+                };
+                if worker.session_id != a_record.session.session_id_string() {
+                    continue;
+                }
+                if client.is_none() {
+                    if let protocol::Event::Snapshot {
+                        session,
+                        greeting,
+                        state,
+                        in_flight,
+                        internal_workers,
+                        sub_worker_restore_diagnostics,
+                    } = event.as_ref()
+                    {
+                        client = Some(crate::spawn::published::PublishedSnapshot::new(
+                            protocol::InternalWorkerSnapshot {
+                                worker,
+                                session: session.clone(),
+                                greeting: Some(greeting.clone()),
+                                status: state.catalog_status(),
+                                state: Some(state.clone()),
+                                error: None,
+                                in_flight: in_flight.clone(),
+                                internal_workers: internal_workers.clone(),
+                                sub_worker_restore_diagnostics: sub_worker_restore_diagnostics
+                                    .clone(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                let projection = client.as_mut().unwrap();
+                crate::spawn::published::apply(projection, &event, &a_record.session);
+                frozen |= matches!(event.as_ref(), protocol::Event::SegmentRotated { .. });
+                if frozen && matches!(event.as_ref(), protocol::Event::Shutdown) {
+                    break;
+                }
+            }
+            let client = client.unwrap().snapshot;
+            let live = parent.registry.internal_worker_snapshots();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].internal_workers.len(), 1);
+            assert_eq!(client.internal_workers.len(), 1);
+            let published_leaf = &client.internal_workers[0];
+            let canonical_leaf = &live[0].internal_workers[0];
+            assert_eq!(
+                published_leaf.worker.session_id,
+                stored_session(&nested, b_id).session_id
+            );
+            assert_eq!(
+                published_leaf.worker.parent_session_id.as_deref(),
+                Some(a_record.session.session_id_string().as_str())
+            );
+            assert_eq!(published_leaf.session, canonical_leaf.session);
+            assert_eq!(published_leaf.status, protocol::WorkerStatus::Stopped);
+            assert!(published_leaf.state.is_none());
+            assert!(client.state.is_none() && client.error.is_some());
+            let retained = parent.registry.get_internal("child").unwrap();
+            assert!(retained.installed_tools.is_empty());
+            assert!(retained.child_registry.list_internal().is_empty());
+            assert!(retained.workdir_tool_scope.session_router().is_empty());
+            assert!(
+                retained
+                    .session
+                    .send("must not revive A live")
+                    .await
+                    .is_err()
+            );
+            let tools = observation_tools_for_registry(retained.child_registry.clone());
+            let leaf_list = observation_call(&tools, "WorkerList", json!({}))
+                .await
+                .unwrap();
+            let leaf_target = leaf_list["items"][0]["target"].clone();
+            assert!(
+                observation_call(
+                    &tools,
+                    "WorkerSendInput",
+                    json!({"target":leaf_target,"content":"must not revive B live"})
+                )
+                .await
+                .is_err()
+            );
+            let found = observation_call(
+                &tools,
+                "SearchSessionEntries",
+                json!({"target":leaf_target,"query":RESULT}),
+            )
+            .await
+            .unwrap();
+            assert!(!found["entries"].as_array().unwrap().is_empty());
+            drop(tools);
+            drop(retained);
             let a = stored_session(&view, a_id);
             let b = stored_session(&nested, b_id);
             assert_eq!((a.inputs, b.inputs, b.runs), (1, 1, 1));
@@ -654,7 +771,10 @@ async fn failed_ancestor_retains_stopped_leaf_history_across_two_full_reopens() 
                 assert_eq!(list["items"].as_array().unwrap().len(), 1);
                 let target = list["items"][0]["target"].clone();
                 assert_eq!(target["session_id"], b.session_id);
-                assert_eq!(list["items"][0]["state"], "stopped");
+                assert_eq!(
+                    list["items"][0]["state"],
+                    if stop_leaf { "stopped" } else { "failed" }
+                );
                 assert!(
                     observation_call(&root_tools, "ViewSessionOverview", json!({"target":target}))
                         .await
