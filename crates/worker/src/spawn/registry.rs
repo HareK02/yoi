@@ -1265,7 +1265,8 @@ impl SpawnedWorkerRegistry {
                 &persistence.retained_view(),
                 id,
                 record.session.protocol_snapshot().error,
-            )?;
+            )
+            .inspect_err(|_| self.publish_terminal_unavailable(&record))?;
             retained.stop_lock = record.stop_lock.clone();
             let _publication_guard = self.protocol_snapshot_publish_guard();
             let mut records = self.internal_records.lock().unwrap();
@@ -1292,6 +1293,44 @@ impl SpawnedWorkerRegistry {
             }
         }
         Ok(reclaimed)
+    }
+
+    fn publish_terminal_unavailable(&self, record: &InternalSpawnedWorkerRecord) {
+        let _publication_guard = self.protocol_snapshot_publish_guard();
+        if !self
+            .get_internal(&record.worker_name)
+            .is_some_and(|current| Arc::ptr_eq(&current.published, &record.published))
+        {
+            return;
+        }
+        let reason = "Saved child metadata, Session or history could not be read after execution ended; retained history is unavailable and execution remains disabled.";
+        if let Some(id) = record.durable_id {
+            self.record_sub_worker_restore_diagnostic(id, &record.worker_name, reason);
+        }
+        record.protocol_terminal.store(true, Ordering::Release);
+        let events = [
+            Event::Error {
+                code: protocol::ErrorCode::Internal,
+                message: reason.into(),
+            },
+            Event::Shutdown,
+        ];
+        {
+            let mut published = record.published.snapshot.lock().unwrap();
+            for event in &events {
+                super::published::apply(&mut published, event, &record.session);
+            }
+        }
+        if let Some((parent_tx, parent_id)) = self.parent_protocol.lock().unwrap().clone() {
+            let worker = record.protocol_ref(Some(parent_id));
+            for event in events {
+                let _ = parent_tx.send(Event::InternalWorker {
+                    worker: worker.clone(),
+                    event: Box::new(event),
+                });
+            }
+            let _ = parent_tx.send(Event::InternalWorkerObservationUnavailable { worker });
+        }
     }
 
     pub(crate) async fn shutdown_internal(&self) -> io::Result<()> {
@@ -1407,11 +1446,10 @@ impl SpawnedWorkerRegistry {
                 let persistence = self
                     .persistence()
                     .ok_or_else(|| io::Error::other("durable SubWorker owner is unavailable"))?;
-                Some(super::retained::child(
-                    &persistence.retained_view(),
-                    id,
-                    None,
-                )?)
+                Some(
+                    super::retained::child(&persistence.retained_view(), id, None)
+                        .inspect_err(|_| self.publish_terminal_unavailable(&record))?,
+                )
             } else {
                 None
             }

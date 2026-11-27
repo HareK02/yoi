@@ -3,6 +3,147 @@
 //! not replacement registries or Sessions.
 use super::*;
 
+#[tokio::test]
+async fn live_terminal_read_failure_is_unavailable_until_safe_owner_reopen() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fixture = PersistenceFixture::new();
+        let old = {
+            let parent = fixture.open();
+            let (events, mut received) = tokio::sync::broadcast::channel(512);
+            parent
+                .registry
+                .attach_parent_protocol(events, "retained-parent-session".into());
+            parent
+                .spawn("live-freeze-read-failure", true)
+                .await
+                .unwrap();
+            idle(&parent).await;
+            let old = committed(&parent);
+            let record = parent.registry.get_internal("child").unwrap();
+            let metadata = fixture
+                .namespace()
+                .join("children")
+                .join(old.child_id.to_string())
+                .join("metadata.json");
+            let held = metadata.with_extension("fault-held");
+            std::fs::rename(&metadata, &held).unwrap();
+            std::fs::create_dir(&metadata).unwrap();
+            record
+                .session
+                .fail_compaction_for_test("terminal before retained read failure")
+                .await
+                .unwrap();
+            assert!(matches!(
+                record.session.wait_for_turn_outcome().await,
+                Some(crate::internal_worker::InternalWorkerTurnOutcome::Failed { .. })
+            ));
+            let mut terminal = false;
+            let mut reason = None;
+            loop {
+                match received.recv().await.unwrap() {
+                    protocol::Event::InternalWorker { worker, event }
+                        if worker.session_id == old.session_id =>
+                    {
+                        match event.as_ref() {
+                            protocol::Event::Shutdown => terminal = true,
+                            protocol::Event::Error { message, .. }
+                                if message.contains("retained history is unavailable") =>
+                            {
+                                reason = Some(message.clone())
+                            }
+                            _ => {}
+                        }
+                    }
+                    protocol::Event::InternalWorkerObservationUnavailable { worker }
+                        if worker.session_id == old.session_id =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(terminal);
+            let reconnect = parent.registry.internal_worker_snapshots().pop().unwrap();
+            assert!(reconnect.state.is_none());
+            assert_eq!(reconnect.status, protocol::WorkerStatus::Stopped);
+            assert!(reconnect.in_flight.blocks.is_empty());
+            assert_eq!(reconnect.error, reason);
+            assert!(reconnect.error.is_some());
+            assert_eq!(reconnect.worker.session_id, old.session_id);
+            assert!(!record.workdir_tool_scope.is_active());
+            assert!(record.session.send("must remain disabled").await.is_err());
+            let tools = observation_tools(&parent);
+            let list = observation_call(&tools, "WorkerList", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(
+                list["sub_worker_restore_diagnostics"][0]["child_id"],
+                old.child_id.to_string()
+            );
+            assert!(
+                list["sub_worker_restore_diagnostics"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("execution remains disabled")
+            );
+            let target = json!({"kind":"sub_worker","name":"child","session_id":old.session_id});
+            assert!(
+                observation_call(
+                    &tools,
+                    "WorkerSendInput",
+                    json!({"target":target,"content":"must not revive"})
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                parent
+                    .spawn("replacement-during-freeze-fault", true)
+                    .await
+                    .is_err()
+            );
+            let calls = fixture.calls();
+            std::fs::remove_dir(&metadata).unwrap();
+            std::fs::rename(&held, &metadata).unwrap();
+            parent.tool.restore_children().await.unwrap();
+            assert!(
+                parent.registry.internal_worker_snapshots()[0]
+                    .state
+                    .is_none()
+            );
+            assert_eq!(fixture.calls(), calls);
+            drop(tools);
+            drop(record);
+            parent.shutdown().await;
+            old
+        };
+        for _ in 0..2 {
+            let parent = fixture.open();
+            parent.tool.restore_children().await.unwrap();
+            let record = parent.registry.get_internal("child").unwrap();
+            assert_eq!(record.session.session_id_string(), old.session_id);
+            assert_eq!(record.session.status(), InternalWorkerSessionStatus::Failed);
+            assert!(record.workdir_tool_scope.session_router().is_empty());
+            assert!(
+                record
+                    .session
+                    .send("must not replay after repair")
+                    .await
+                    .is_err()
+            );
+            assert!(parent.registry.sub_worker_restore_diagnostics().is_empty());
+            let now = committed(&parent);
+            assert_eq!(now.inputs, old.inputs);
+            assert_eq!(now.child_id, old.child_id);
+            assert_eq!(fixture.child_directories(), vec![old.child_id.to_string()]);
+            drop(record);
+            parent.shutdown().await;
+        }
+    })
+    .await
+    .expect("live terminal read failure must publish within the finite test timeout");
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Damage {
     MissingMetadata,
