@@ -644,6 +644,7 @@ impl_openapi_schema!(
     TicketDependencyCheckResponse,
     TicketDetail,
     TicketMigrationOrigin,
+    TicketMigrationTarget,
     TicketEventDetail,
     TicketPostEditRequest,
     TicketCaseUpdateRequest,
@@ -4185,6 +4186,14 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketRelationRemoveRequest,
     ) -> Result<TicketRelationRecord, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/migration-origins/objective/{reference}", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_migrated_objective_resolve(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] reference: String,
+    ) -> Result<TicketMigrationTarget, RepositoryApiError>;
+
     #[get("/api/w/{workspace_id}/tickets/{id}", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_get(
         &self,
@@ -8801,6 +8810,15 @@ pub struct TicketShowRequest {
     #[schemars(range(min = 0, max = 1000))]
     pub event_limit: Option<usize>,
     pub event_cursor: Option<String>,
+}
+
+/// Body-free compatibility target, disclosed only after ordinary Ticket read
+/// authorization. The legacy kind belongs to its route, never a Ticket string.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMigrationTarget {
+    pub ticket_id: String,
 }
 
 /// Immutable provenance of a retired Objective moved into an ordinary Ticket.

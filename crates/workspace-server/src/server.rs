@@ -8689,6 +8689,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_relation_remove(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::ticket_migrated_objective_resolve(service.clone()))
         .merge(server_api::server_api_axum::ticket_get(service.clone()))
         .merge(server_api::server_api_axum::ticket_edit(service.clone()))
         .merge(server_api::server_api_axum::ticket_post_get(
@@ -14041,6 +14042,37 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(server_api::TicketRelationRecord(response))
+    }
+
+    async fn ticket_migrated_objective_resolve(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        reference: String,
+    ) -> std::result::Result<server_api::TicketMigrationTarget, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        let headers = contract_request_headers(&context)?;
+        api.host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                validate_workspace_scope(&api, &workspace_id)?;
+                let ticket_id = browser_ticket_backend(&api)?
+                    .resolve_migrated_objective(&reference)
+                    .map_err(Error::from)?;
+                authorize_ticket_assignment_operation(
+                    &api,
+                    &headers,
+                    &context,
+                    &ticket_id,
+                    "ticket.read",
+                )?;
+                Ok::<_, ApiError>(server_api::TicketMigrationTarget { ticket_id })
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn ticket_get(
@@ -74215,13 +74247,15 @@ mod tests {
             .unwrap()
             .create(ticket::NewTicket::new("Ordinary Ticket remains available"))
             .unwrap();
-        let plain = browser_ticket_backend(&api)
-            .unwrap()
-            .create(ticket::NewTicket::new("No migration metadata"))
-            .unwrap();
+        let mut input = ticket::NewTicket::new("No migration metadata");
+        input.slug = Some("objective:alpha".into());
+        let plain = browser_ticket_backend(&api).unwrap().create(input).unwrap();
+        let mut input = ticket::NewTicket::new("Existing O-key slug");
+        input.slug = Some("O-779".into());
+        let key_collision = browser_ticket_backend(&api).unwrap().create(input).unwrap();
         rusqlite::Connection::open(&api.config.database_path).unwrap().execute(
             "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
-            rusqlite::params![TEST_WORKSPACE_ID, &plain.id, &ticket.id, "O-779", TEST_CREATED_AT],
+            rusqlite::params![TEST_WORKSPACE_ID, "alpha", &ticket.id, "O-779", TEST_CREATED_AT],
         ).unwrap();
         let app = build_inner_router(api.clone());
         for prefix in [
@@ -74271,7 +74305,7 @@ mod tests {
         .await;
         assert_eq!(detail["title"], "Ordinary Ticket remains available");
         let origin = json!({
-            "objective_id":plain.id, "resource_key":"O-779", "state":"active",
+            "objective_id":"alpha", "resource_key":"O-779", "state":"active",
             "created_at":TEST_CREATED_AT, "updated_at":TEST_CREATED_AT
         });
         assert_eq!(detail["migration_origin"], origin);
@@ -74294,14 +74328,14 @@ mod tests {
         );
         let alias_detail = get_json(
             app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/O-779"),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id),
         )
         .await;
         assert_eq!(alias_detail["migration_origin"], origin);
         let shown = request_json(
             app.clone(),
             "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/O-779/show"),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}/show", ticket.id),
             Some(json!({})),
             StatusCode::OK,
         )
@@ -74371,8 +74405,8 @@ mod tests {
         let secured = workspace_server_router(catalog);
         for (reference, expected) in [
             (plain.id.clone(), plain.id.clone()),
-            (format!("objective%3A{}", plain.id), ticket.id.clone()),
-            ("objective%3AO-779".into(), ticket.id.clone()),
+            ("objective%3Aalpha".into(), plain.id.clone()),
+            ("O-779".into(), key_collision.id.clone()),
         ] {
             let uri = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}");
             let result = get_json_authenticated(secured.clone(), &uri, &owner).await;
@@ -74388,6 +74422,44 @@ mod tests {
             ));
             let body = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
             assert!(!String::from_utf8_lossy(&body).contains("Ordinary Ticket remains available"));
+        }
+        for reference in ["%61lpha", "O-779"] {
+            let uri = format!(
+                "/api/w/{TEST_WORKSPACE_ID}/tickets/migration-origins/objective/{reference}"
+            );
+            let result = get_json_authenticated(secured.clone(), &uri, &owner).await;
+            assert_eq!(result, json!({"ticket_id":ticket.id}));
+            let denied = secured
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(
+                denied.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ));
+            let body = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(&ticket.id));
+        }
+        for uri in [
+            format!("/api/w/{TEST_WORKSPACE_ID}/tickets/migration-origins/objective/missing"),
+            "/api/w/foreign-workspace/tickets/migration-origins/objective/alpha".into(),
+        ] {
+            let result = secured
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {owner}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                result.status(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+            ));
         }
     }
 

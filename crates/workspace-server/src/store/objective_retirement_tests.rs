@@ -188,47 +188,131 @@ mod objective_retirement_contract {
     fn objective_internal_id_collision_preserves_both_ticket_identities_after_146_upgrade() {
         let (_dir, path, conn) = fixture();
         populate(&conn);
-        conn.execute_batch("INSERT INTO objectives(workspace_id,objective_id,title,state,body_md,created_at,updated_at) VALUES('w','single','Colliding Objective','paused','Original Objective bytes 日本語','old-created','old-updated');
+        // populate gives both Workspaces single/T-10 and multiple/T-11, and
+        // active/O-42. Add collisions only in w, using unused Objective keys.
+        assert_eq!(rows(&conn, "SELECT count(*) FROM workspace_resource_keys WHERE workspace_id='w' AND resource_kind='objective' AND (sequence IN (43,44) OR resource_key IN ('O-43','O-44'))"), vec![vec![Value::Integer(0)]]);
+        conn.execute_batch("UPDATE typed_tickets SET slug='objective:alpha' WHERE workspace_id='w' AND ticket_id='single';
+            UPDATE typed_tickets SET slug='O-43' WHERE workspace_id='w' AND ticket_id='multiple';
+            INSERT INTO objectives(workspace_id,objective_id,title,state,body_md,created_at,updated_at) VALUES
+                ('w','single','Colliding Objective','paused','Original Objective bytes 日本語','old-created','old-updated'),
+                ('w','alpha','Slug collision Objective','done','Alpha Objective bytes 日本語','alpha-created','alpha-updated');
             INSERT INTO workspace_resource_keys VALUES('w','objective','single',43,'O-43','old-allocation');
-            UPDATE workspace_resource_key_counters SET next_sequence=44 WHERE workspace_id='w' AND resource_kind='objective';").unwrap();
+            INSERT INTO workspace_resource_keys VALUES('w','objective','alpha',44,'O-44','alpha-allocation');
+            UPDATE workspace_resource_key_counters SET next_sequence=45 WHERE workspace_id='w' AND resource_kind='objective';").unwrap();
         assert_eq!(current_schema_version(&conn).unwrap(), 146);
+        let before = snapshot(&conn);
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        let migrated = store.with_conn(|c| Ok(mapped(c, "w", "single"))).unwrap();
-        assert_ne!(migrated, "single");
-        let backend = ticket::SqliteTicketBackend::open_verified(&path, "w").unwrap();
-        for (reference, expected, body) in [
-            ("single", "single", "Existing body bytes 日本語"),
-            ("T-10", "single", "Existing body bytes 日本語"),
-            ("objective:single", migrated.as_str(), "Original Objective bytes 日本語"),
-            ("objective:O-43", migrated.as_str(), "Original Objective bytes 日本語"),
-            ("O-43", migrated.as_str(), "Original Objective bytes 日本語"),
-        ] {
-            let shown = ticket::TicketBackend::show(&backend, reference.into()).unwrap();
-            assert_eq!(shown.meta.id, expected);
-            assert_eq!(shown.document.body.as_str(), body);
-            assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
-            let foreign = store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap();
-            if reference == "single" || reference == "T-10" {
-                assert_eq!(foreign.as_deref(), Some("single"));
-            } else {
-                // O-* numbers may be legitimately reused in another Workspace.
-                assert_ne!(foreign.as_deref(), Some(migrated.as_str()));
-            }
+        // A=single, D=multiple are retained Tickets; B/C are the distinct
+        // migrated Objectives alpha/single, never alternate identities of A/D.
+        let (b, c) = store.with_conn(|conn| {
+            Ok((mapped(conn, "w", "alpha"), mapped(conn, "w", "single")))
+        }).unwrap();
+        assert_ne!(b, c);
+        for id in [&b, &c] {
+            assert_ne!(id, "single");
+            assert_ne!(id, "multiple");
         }
-        let other = ticket::SqliteTicketBackend::open_verified(&path, "other").unwrap();
-        assert!(matches!(ticket::TicketBackend::show(&other, "objective:single".into()), Err(ticket::TicketError::NotFound(_))));
-        let after = store.with_conn(|c| Ok(snapshot(c))).unwrap();
-        drop(backend);
-        drop(other);
+        let assert_identities = |store: &SqliteWorkspaceStore| {
+            store.with_conn(|conn| {
+                assert_eq!(current_schema_version(conn)?, 147);
+                assert_eq!(mapped(conn, "w", "alpha"), b);
+                assert_eq!(mapped(conn, "w", "single"), c);
+                // Preserve every old Ticket row/event (including the slugs),
+                // and Objective title/body/state/timestamps in both Workspaces.
+                assert_eq!(rows(conn,"SELECT * FROM typed_tickets WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id"), before["typed_tickets"]);
+                assert_eq!(rows(conn,"SELECT * FROM typed_ticket_events WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id,event_index"), before["typed_ticket_events"]);
+                assert_eq!(rows(conn,"SELECT o.workspace_id,o.objective_id,t.title,o.state,e.body,t.created_at,t.updated_at FROM ticket_objective_origins o JOIN typed_tickets t USING(workspace_id,ticket_id) JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE e.event_index=-1 ORDER BY o.workspace_id,o.objective_id"), before["objectives"]);
+                assert_eq!(rows(conn,"SELECT o.objective_id,o.resource_key,t.workflow_state FROM ticket_objective_origins o JOIN typed_tickets t USING(workspace_id,ticket_id) WHERE o.workspace_id='w' AND o.objective_id IN ('alpha','single') ORDER BY o.objective_id"), vec![
+                    vec![Value::Text("alpha".into()),Value::Text("O-44".into()),Value::Text("closed".into())],
+                    vec![Value::Text("single".into()),Value::Text("O-43".into()),Value::Text("open".into())],
+                ]);
+                assert_eq!(rows(conn,"SELECT count(*) FROM pragma_foreign_key_check"), vec![vec![Value::Integer(0)]]);
+                Ok(())
+            }).unwrap();
+            let backend = ticket::SqliteTicketBackend::open_verified(&path, "w").unwrap();
+            for (reference, expected, body) in [
+                ("single", "single", "Existing body bytes 日本語"),
+                ("T-10", "single", "Existing body bytes 日本語"),
+                ("objective:alpha", "single", "Existing body bytes 日本語"),
+                ("multiple", "multiple", "Existing body bytes 日本語"),
+                ("T-11", "multiple", "Existing body bytes 日本語"),
+                ("O-43", "multiple", "Existing body bytes 日本語"),
+                (b.as_str(), b.as_str(), "Alpha Objective bytes 日本語"),
+                (c.as_str(), c.as_str(), "Original Objective bytes 日本語"),
+                // With no ordinary Ticket collision, legacy O-key fallback works.
+                ("O-44", b.as_str(), "Alpha Objective bytes 日本語"),
+            ] {
+                let shown = ticket::TicketBackend::show(&backend, reference.into()).unwrap();
+                assert_eq!(shown.meta.id, expected, "ordinary {reference}");
+                assert_eq!(shown.document.body.as_str(), body);
+                assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
+            }
+            for (reference, expected, body) in [
+                ("alpha", b.as_str(), "Alpha Objective bytes 日本語"),
+                ("O-44", b.as_str(), "Alpha Objective bytes 日本語"),
+                ("single", c.as_str(), "Original Objective bytes 日本語"),
+                ("O-43", c.as_str(), "Original Objective bytes 日本語"),
+            ] {
+                // Legacy kind is an API choice, not a magic Ticket/grant string.
+                let resolved = backend.resolve_migrated_objective(reference).unwrap();
+                assert_eq!(resolved, expected, "kinded {reference}");
+                let shown = ticket::TicketBackend::show(&backend, resolved.into()).unwrap();
+                assert_eq!(shown.meta.id, expected);
+                assert_eq!(shown.document.body.as_str(), body);
+            }
+            for id in [&b, &c] {
+                let key = store.resource_key("w", WorkspaceResourceKind::Ticket, id).unwrap().unwrap();
+                assert_eq!(ticket::TicketBackend::show(&backend, key.clone().into()).unwrap().meta.id, *id);
+                assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, &key).unwrap().as_deref(), Some(id.as_str()));
+            }
+            for reference in ["alpha", "objective:single", "objective:O-43"] {
+                assert!(matches!(ticket::TicketBackend::show(&backend, reference.into()), Err(ticket::TicketError::NotFound(_))), "ordinary {reference} must not imply legacy kind");
+                assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap(), None);
+            }
+            let other = ticket::SqliteTicketBackend::open_verified(&path, "other").unwrap();
+            for (reference, expected) in [
+                ("single", "single"), ("T-10", "single"),
+                ("multiple", "multiple"), ("T-11", "multiple"),
+            ] {
+                assert_eq!(ticket::TicketBackend::show(&other, reference.into()).unwrap().meta.id, expected);
+                assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
+            }
+            for reference in ["objective:alpha", "alpha", b.as_str(), c.as_str()] {
+                assert!(matches!(ticket::TicketBackend::show(&other, reference.into()), Err(ticket::TicketError::NotFound(_))));
+                assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap(), None);
+            }
+            for reference in ["alpha", "single"] {
+                assert!(matches!(other.resolve_migrated_objective(reference), Err(ticket::TicketError::NotFound(_))));
+            }
+            for reference in ["O-43", "O-44"] {
+                // Other's migration legitimately allocates these O-keys too.
+                // Assert its own origin, not NotFound or w's mapped identity.
+                let local: String = store.with_conn(|conn| {
+                    Ok(conn.query_row("SELECT ticket_id FROM ticket_objective_origins WHERE workspace_id='other' AND resource_key=?1", [reference], |r| r.get(0))?)
+                }).unwrap();
+                assert_ne!(local, b);
+                assert_ne!(local, c);
+                assert_eq!(other.resolve_migrated_objective(reference).unwrap(), local);
+                assert_eq!(ticket::TicketBackend::show(&other, reference.into()).unwrap().meta.id, local);
+                assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap(), Some(local));
+            }
+        };
+        assert_identities(&store);
+        let after = store.with_conn(|conn| {
+            let after = snapshot(conn);
+            apply_migrations(conn)?;
+            assert_eq!(snapshot(conn), after, "second application changed identities or contents");
+            Ok(after)
+        }).unwrap();
+        assert_identities(&store);
         drop(store);
         let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        reopened.with_conn(|c| {
-            assert_eq!(snapshot(c), after, "reopen/reapply changed identities or contents");
+        reopened.with_conn(|conn| {
+            assert_eq!(snapshot(conn), after, "reopen/reapply changed identities or contents");
             Ok(())
         }).unwrap();
-        assert_eq!(reopened.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "single").unwrap().as_deref(), Some("single"));
-        assert_eq!(reopened.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "objective:single").unwrap(), Some(migrated));
+        assert_identities(&reopened);
     }
 
     #[test]
@@ -324,7 +408,7 @@ mod objective_retirement_contract {
             store
                 .resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "objective:active")
                 .unwrap(),
-            Some(id.clone())
+            None
         );
         assert_eq!(
             store
@@ -335,6 +419,8 @@ mod objective_retirement_contract {
         // Representative production caller-to-result path: normal Ticket reads,
         // parent navigation and authoring after the persistence migration.
         let backend = ticket::SqliteTicketBackend::open_verified(&path, "w").unwrap();
+        assert_eq!(backend.resolve_migrated_objective("active").unwrap(), id);
+        assert_eq!(backend.resolve_migrated_objective("O-42").unwrap(), id);
         let shown = ticket::TicketBackend::show(&backend, id.clone().into()).unwrap();
         assert_eq!(shown.meta.title, "Title 日本語 active");
         assert_eq!(shown.document.body.as_str().as_bytes(), long.as_bytes());

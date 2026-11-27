@@ -1,14 +1,53 @@
-import { redirect } from "@sveltejs/kit";
+import { error, redirect } from "@sveltejs/kit";
+import type { TicketMigrationTarget } from "#lib/generated/ticket-api.ts";
+import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
+import { TICKET_BROWSER_API_LOAD_POLICY } from "#lib/workspace/api/ticket-browser.ts";
 import { browserUrlSuffix } from "#lib/workspace/auth/routes.ts";
 import { resourceKey } from "#lib/workspace/resource-links.ts";
 import type { PageLoad } from "./$types";
 
-// 旧URLは参照だけを引き継ぐ。移行先と認可は通常Ticketのresolverが確定する。
-export const load: PageLoad = ({ params, url }) => {
+function parseMigrationOrigin(value: unknown): TicketMigrationTarget {
+  if (
+    typeof value !== "object" || value === null || Array.isArray(value) ||
+    !("ticket_id" in value) || typeof value.ticket_id !== "string" ||
+    value.ticket_id.length === 0
+  ) {
+    throw new Error("Invalid migration origin response");
+  }
+  return { ticket_id: value.ticket_id };
+}
+
+// 旧Objective由来の解決は専用経路で行い、通常Ticketの任意slugへ意味を追加しない。
+export const load = async (
+  { fetch, params, url, parent }: Parameters<PageLoad>[0],
+) => {
+  await parent();
+  const origin = await loadJson(
+    fetch,
+    workspaceApiPath(
+      params.workspaceId,
+      `/tickets/migration-origins/objective/${
+        encodeURIComponent(resourceKey(params.objectiveId))
+      }`,
+    ),
+    undefined,
+    parseMigrationOrigin,
+    TICKET_BROWSER_API_LOAD_POLICY,
+  );
+  if (!origin.data) {
+    const message = origin.error ?? "Migration origin could not be loaded";
+    if (
+      origin.status !== undefined && origin.status >= 400 &&
+      origin.status <= 599
+    ) {
+      error(origin.status, message);
+    }
+    throw new Error(message);
+  }
   redirect(
     308,
     `/w/${encodeURIComponent(params.workspaceId)}/tickets/${
-      encodeURIComponent(`objective:${resourceKey(params.objectiveId)}`)
+      encodeURIComponent(origin.data.ticket_id)
     }${browserUrlSuffix(url)}`,
   );
 };

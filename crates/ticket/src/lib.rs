@@ -354,33 +354,36 @@ impl TicketIdOrSlug {
     }
 }
 
-/// Resolve identity only, shared by Ticket reads and authorization. Legacy
-/// Objective URLs carry `objective:` so cross-kind internal IDs never compete
-/// with canonical Ticket IDs. No body or policy is loaded by this resolver.
+/// Resolve ordinary Ticket references without reinterpreting any existing slug.
+/// Only body-free identity metadata is shared with authorization. Legacy O-keys
+/// are fallback aliases; internal Objective IDs require the separate kinded path.
 pub fn resolve_ticket_identity(
     conn: &Connection,
     workspace_id: &str,
     reference: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    let legacy = reference.strip_prefix("objective:");
-    let query = legacy.unwrap_or(reference);
-    let lookup = |sql: &str| -> rusqlite::Result<Vec<String>> {
-        conn.prepare(sql)?
-            .query_map(params![workspace_id, query], |row| row.get(0))?
-            .collect()
-    };
-    if legacy.is_none() {
-        let tickets = lookup(
+    let tickets = conn
+        .prepare(
             "SELECT ticket_id FROM typed_tickets
-             WHERE workspace_id=?1 AND (ticket_id=?2 OR slug=?2)
-             UNION SELECT resource_id FROM workspace_resource_keys
-             WHERE workspace_id=?1 AND resource_kind='ticket' AND resource_key=?2
-             ORDER BY 1",
-        )?;
-        if !tickets.is_empty() {
-            return Ok(tickets);
-        }
+         WHERE workspace_id=?1 AND (ticket_id=?2 OR slug=?2)
+         UNION SELECT resource_id FROM workspace_resource_keys
+         WHERE workspace_id=?1 AND resource_kind='ticket' AND resource_key=?2
+         ORDER BY 1",
+        )?
+        .query_map(params![workspace_id, reference], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !tickets.is_empty() {
+        return Ok(tickets);
     }
+    resolve_objective_origin_identity(conn, workspace_id, reference, false)
+}
+
+fn resolve_objective_origin_identity(
+    conn: &Connection,
+    workspace_id: &str,
+    reference: &str,
+    allow_internal_id: bool,
+) -> rusqlite::Result<Vec<String>> {
     // Standalone Ticket stores do not own Workspace migration evidence.
     let has_origins: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ticket_objective_origins')",
@@ -390,12 +393,17 @@ pub fn resolve_ticket_identity(
     if !has_origins {
         return Ok(Vec::new());
     }
-    // Preserve the old Objective resolver's resource-key-before-internal-ID rule.
+    let lookup = |sql: &str| -> rusqlite::Result<Vec<String>> {
+        conn.prepare(sql)?
+            .query_map(params![workspace_id, reference], |row| row.get(0))?
+            .collect()
+    };
+    // The explicit legacy path retains resource-key-before-internal-ID semantics.
     let keys = lookup(
         "SELECT ticket_id FROM ticket_objective_origins
          WHERE workspace_id=?1 AND resource_key=?2 ORDER BY 1",
     )?;
-    if !keys.is_empty() || legacy.is_none() {
+    if !keys.is_empty() || !allow_internal_id {
         return Ok(keys);
     }
     lookup(
@@ -2062,6 +2070,25 @@ impl fmt::Debug for SqliteTicketBackend {
 }
 
 impl SqliteTicketBackend {
+    /// Resolve an explicitly kinded legacy reference using immutable identity
+    /// metadata only. Callers must authorize the resulting ordinary Ticket before
+    /// disclosing even this identity; no Ticket grant string is reinterpreted.
+    pub fn resolve_migrated_objective(&self, reference: &str) -> Result<String> {
+        self.with_read(|conn| {
+            let matches =
+                resolve_objective_origin_identity(conn, &self.workspace_id, reference, true)
+                    .map_err(sqlite_err)?;
+            match matches.as_slice() {
+                [one] => Ok(one.clone()),
+                [] => Err(TicketError::NotFound(reference.to_owned())),
+                _ => Err(TicketError::Ambiguous {
+                    query: reference.to_owned(),
+                    matches: matches.into_iter().map(PathBuf::from).collect(),
+                }),
+            }
+        })
+    }
+
     fn configured(db_path: impl Into<PathBuf>, workspace_id: impl Into<String>) -> Self {
         Self {
             db_path: db_path.into(),
@@ -4925,7 +4952,23 @@ mod tests {
         let path = tmp.path().join("aliases.db");
         let backend = SqliteTicketBackend::open(&path, "workspace-a").unwrap();
         let original = backend.create(NewTicket::new("Migrated content")).unwrap();
-        let collision = backend.create(NewTicket::new("Existing content")).unwrap();
+        let mut input = NewTicket::new("Existing content");
+        input.slug = Some("objective:alpha".into());
+        let collision = backend.create(input).unwrap();
+        let mut input = NewTicket::new("Existing O-key slug");
+        input.slug = Some("O-17".into());
+        let key_collision = backend.create(input).unwrap();
+        // Even without origin evidence, ordinary unrestricted slugs remain valid.
+        for reference in [
+            &collision.id,
+            &collision.slug,
+            collision.resource_key.as_ref().unwrap(),
+        ] {
+            assert_eq!(
+                backend.show(reference.as_str().into()).unwrap().meta.id,
+                collision.id
+            );
+        }
         let conn = Connection::open(&path).unwrap();
         // Only the identity projection of the host-owned immutable migration
         // evidence is needed here; full conversion is tested by its owner.
@@ -4936,37 +4979,48 @@ mod tests {
             PRIMARY KEY(workspace_id, objective_id));",
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO ticket_objective_origins VALUES (?1,?2,?3,?4)",
-            params!["workspace-a", "old-objective", original.id, "O-17"],
-        )
-        .unwrap();
-        for reference in ["O-17", "objective:old-objective", "objective:O-17"] {
-            assert_eq!(backend.show(reference.into()).unwrap().meta.id, original.id);
+        for (old_id, key) in [("alpha", "O-17"), (collision.id.as_str(), "O-18")] {
+            conn.execute(
+                "INSERT INTO ticket_objective_origins VALUES (?1,?2,?3,?4)",
+                params!["workspace-a", old_id, original.id, key],
+            )
+            .unwrap();
+            assert_eq!(
+                backend.resolve_migrated_objective(old_id).unwrap(),
+                original.id
+            );
+            assert_eq!(
+                backend.resolve_migrated_objective(key).unwrap(),
+                original.id
+            );
         }
-        let other = SqliteTicketBackend::open(&path, "workspace-b").unwrap();
-        assert!(matches!(
-            other.show("O-17".into()),
-            Err(TicketError::NotFound(_))
-        ));
-        conn.execute(
-            "INSERT INTO ticket_objective_origins VALUES (?1,?2,?3,?4)",
-            params!["workspace-a", collision.id, original.id, "O-18"],
-        )
-        .unwrap();
+        for reference in [
+            &collision.id,
+            &collision.slug,
+            collision.resource_key.as_ref().unwrap(),
+        ] {
+            assert_eq!(
+                backend.show(reference.as_str().into()).unwrap().meta.id,
+                collision.id
+            );
+        }
         assert_eq!(
-            backend.show(collision.id.clone().into()).unwrap().meta.id,
-            collision.id
-        );
-        assert_eq!(
-            backend
-                .show(format!("objective:{}", collision.id).into())
-                .unwrap()
-                .meta
-                .id,
-            original.id
+            backend.show("O-17".into()).unwrap().meta.id,
+            key_collision.id
         );
         assert_eq!(backend.show("O-18".into()).unwrap().meta.id, original.id);
+        // Literal prefix text is never a second kind syntax.
+        assert!(matches!(
+            backend.show("objective:O-18".into()),
+            Err(TicketError::NotFound(_))
+        ));
+        let other = SqliteTicketBackend::open(&path, "workspace-b").unwrap();
+        for reference in ["alpha", "O-17", collision.id.as_str()] {
+            assert!(matches!(
+                other.resolve_migrated_objective(reference),
+                Err(TicketError::NotFound(_))
+            ));
+        }
     }
 
     #[test]

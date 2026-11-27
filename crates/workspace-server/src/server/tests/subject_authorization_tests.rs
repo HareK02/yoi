@@ -1957,17 +1957,13 @@ fn ticket_read_permission(reference: &str) -> ScopedPermission {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only() {
     let f = Fixture::new().await;
-    let mut a = seed_resource_ticket(&f, "Allowed resource A", "resource-a-slug").to_vec();
-    let b = seed_resource_ticket(&f, "Denied resource B", "resource-b-slug");
+    let a = seed_resource_ticket(&f, "Allowed resource A", "resource-a-slug").to_vec();
+    let b = seed_resource_ticket(&f, "Denied resource B", "objective:alpha");
+    let c = seed_resource_ticket(&f, "Existing O-key slug", "O-777");
     rusqlite::Connection::open(&f.api.config.database_path).unwrap().execute(
-        "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
-        rusqlite::params![TEST_WORKSPACE_ID, &b[0], &a[0], "O-777", TEST_CREATED_AT],
+        "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,'alpha',?2,'O-777','active',?3,?3)",
+        rusqlite::params![TEST_WORKSPACE_ID, &a[0], TEST_CREATED_AT],
     ).unwrap();
-    a.extend([
-        "O-777".into(),
-        format!("objective:{}", b[0]),
-        "objective:O-777".into(),
-    ]);
     for granted in &a {
         f.assign(vec![ticket_read_permission(granted)], vec![])
             .await;
@@ -1992,7 +1988,7 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
             )
             .await;
         assert_eq!(absent.0, StatusCode::FORBIDDEN);
-        for requested in &b {
+        for requested in b.iter().chain(&c) {
             assert_eq!(
                 f.check(&f.source, &ticket_read_permission(requested)).await,
                 absent,
@@ -2031,7 +2027,7 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
             );
         }
     }
-    let saved = ticket_read_permission(&b[0]);
+    let saved = ticket_read_permission(&b[2]);
     f.seed_saved_policy(vec![saved.clone()], vec![saved]);
     for reference in &b {
         assert_eq!(
@@ -2049,6 +2045,74 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
             f.check(&f.source, &ticket_read_permission(reference)).await,
             absent,
             "a saved canonical Ticket grant must not authorize the colliding Objective"
+        );
+    }
+    let legacy_path = |reference: &str| {
+        format!("/api/w/{TEST_WORKSPACE_ID}/tickets/migration-origins/objective/{reference}")
+    };
+    for granted in [&b[2], &c[2]] {
+        let saved = ticket_read_permission(granted);
+        f.seed_saved_policy(vec![saved.clone()], vec![saved]);
+        for reference in [&b[0], &b[1], &b[2]] {
+            assert_eq!(
+                f.check(&f.source, &ticket_read_permission(reference))
+                    .await
+                    .0,
+                if granted == &b[2] {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+        }
+        for reference in [&c[0], &c[1], &c[2]] {
+            assert_eq!(
+                f.check(&f.source, &ticket_read_permission(reference))
+                    .await
+                    .0,
+                if granted == &c[2] {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+        }
+        for reference in ["alpha", "O-777"] {
+            let (status, body) = response(
+                &f.api,
+                runtime_source_request(
+                    &f.identity,
+                    Some(&f.source.worker_id),
+                    "GET",
+                    &legacy_path(reference),
+                    Vec::new(),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(!body.to_string().contains(&a[0]));
+            assert!(!body.to_string().contains("PRIVATE_AUTHORIZATION_BODY"));
+        }
+    }
+    let saved = ticket_read_permission(&a[0]);
+    f.seed_saved_policy(vec![saved.clone()], vec![saved]);
+    for reference in ["alpha", "O-777"] {
+        let (status, body) = response(
+            &f.api,
+            runtime_source_request(
+                &f.identity,
+                Some(&f.source.worker_id),
+                "GET",
+                &legacy_path(reference),
+                Vec::new(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"ticket_id":a[0]}),
+            "only identity, never protected content"
         );
     }
     f.assign(vec![], vec![]).await;
@@ -2098,6 +2162,20 @@ async fn saved_objective_grants_do_not_authorize_migrated_tickets() {
                 .contains("PRIVATE_AUTHORIZATION_BODY_MUST_NOT_BE_RETURNED")
         );
     }
+    let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/migration-origins/objective/O-778");
+    let (status, body) = response(
+        &f.api,
+        runtime_source_request(
+            &f.identity,
+            Some(&f.source.worker_id),
+            "GET",
+            &path,
+            Vec::new(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(!body.to_string().contains(&target[0]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

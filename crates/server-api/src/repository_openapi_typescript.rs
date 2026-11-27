@@ -536,6 +536,14 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/migration-origins/objective/{reference}",
+            method: "get",
+            operation_id: "ticket_migrated_objective_resolve",
+            request: None,
+            successes: &[("200", "TicketMigrationTarget")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/tickets/{id}",
             method: "get",
             operation_id: "ticket_get",
