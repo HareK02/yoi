@@ -74215,15 +74215,15 @@ mod tests {
             .unwrap()
             .create(ticket::NewTicket::new("Ordinary Ticket remains available"))
             .unwrap();
-        rusqlite::Connection::open(&api.config.database_path).unwrap().execute(
-            "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
-            rusqlite::params![TEST_WORKSPACE_ID, "legacy-objective-http", &ticket.id, "O-779", TEST_CREATED_AT],
-        ).unwrap();
         let plain = browser_ticket_backend(&api)
             .unwrap()
             .create(ticket::NewTicket::new("No migration metadata"))
             .unwrap();
-        let app = build_inner_router(api);
+        rusqlite::Connection::open(&api.config.database_path).unwrap().execute(
+            "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
+            rusqlite::params![TEST_WORKSPACE_ID, &plain.id, &ticket.id, "O-779", TEST_CREATED_AT],
+        ).unwrap();
+        let app = build_inner_router(api.clone());
         for prefix in [
             "/api".to_string(),
             format!("/api/w/{TEST_WORKSPACE_ID}"),
@@ -74271,7 +74271,7 @@ mod tests {
         .await;
         assert_eq!(detail["title"], "Ordinary Ticket remains available");
         let origin = json!({
-            "objective_id":"legacy-objective-http", "resource_key":"O-779", "state":"active",
+            "objective_id":plain.id, "resource_key":"O-779", "state":"active",
             "created_at":TEST_CREATED_AT, "updated_at":TEST_CREATED_AT
         });
         assert_eq!(detail["migration_origin"], origin);
@@ -74353,6 +74353,41 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        }
+        // The browser entry uses the real catalog authentication/membership
+        // boundary before the URI-decoded reference reaches the shared resolver.
+        let owner = seed_test_workspace_owner_token(api.store.as_ref(), "legacy-url-owner").await;
+        let catalog = WorkspaceServerApi::new(api.config.clone(), api.store.clone());
+        catalog
+            .apis
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), api.clone());
+        catalog
+            .routers
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), build_inner_router(api));
+        let secured = workspace_server_router(catalog);
+        for (reference, expected) in [
+            (plain.id.clone(), plain.id.clone()),
+            (format!("objective%3A{}", plain.id), ticket.id.clone()),
+            ("objective%3AO-779".into(), ticket.id.clone()),
+        ] {
+            let uri = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}");
+            let result = get_json_authenticated(secured.clone(), &uri, &owner).await;
+            assert_eq!(result["id"], expected);
+            let denied = secured
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(
+                denied.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ));
+            let body = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("Ordinary Ticket remains available"));
         }
     }
 
