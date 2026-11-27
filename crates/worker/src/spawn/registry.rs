@@ -38,6 +38,25 @@ use crate::runtime::worker_allocation;
 const STOP_SUMMARY_TOOL_LIMIT: usize = 16;
 const STOP_SUMMARY_TOOL_NAME_LIMIT: usize = 64;
 
+#[derive(Clone, Copy)]
+enum TerminalObservationFailure {
+    CleanupUnconfirmed,
+    RetainedUnreadable,
+}
+
+impl TerminalObservationFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::CleanupUnconfirmed => {
+                "Child execution ended, but descendant or command/scope cleanup remains unconfirmed; cleanup ownership and write fences are preserved and execution remains disabled."
+            }
+            Self::RetainedUnreadable => {
+                "Saved child metadata, Session or history could not be read after execution ended; retained history is unavailable and execution remains disabled."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SubWorkerFinalOutcome {
@@ -1253,20 +1272,19 @@ impl SpawnedWorkerRegistry {
             let _publication_guard = self.protocol_snapshot_publish_guard();
             record.protocol_terminal.store(true, Ordering::Release);
         }
-        Box::pin(record.child_registry.shutdown_internal()).await?;
-        record
-            .workdir_tool_scope
-            .close()
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let reclaimed = self.reclaim_record_scope(&record)?;
+        let reclaimed = self.cleanup_record_scope(&record).await?;
         if let (Some(persistence), Some(id)) = (self.persistence(), record.durable_id) {
             let mut retained = super::retained::child(
                 &persistence.retained_view(),
                 id,
                 record.session.protocol_snapshot().error,
             )
-            .inspect_err(|_| self.publish_terminal_unavailable(&record))?;
+            .inspect_err(|_| {
+                self.publish_terminal_unavailable(
+                    &record,
+                    TerminalObservationFailure::RetainedUnreadable,
+                )
+            })?;
             retained.stop_lock = record.stop_lock.clone();
             let _publication_guard = self.protocol_snapshot_publish_guard();
             let mut records = self.internal_records.lock().unwrap();
@@ -1276,6 +1294,7 @@ impl SpawnedWorkerRegistry {
                     .find(|current| Arc::ptr_eq(&current.published, &record.published))
                 {
                     *slot = retained.clone();
+                    self.clear_sub_worker_restore_diagnostic(id);
                     drop(records);
                     if let Some((parent_tx, parent_id)) =
                         self.parent_protocol.lock().unwrap().clone()
@@ -1295,7 +1314,30 @@ impl SpawnedWorkerRegistry {
         Ok(reclaimed)
     }
 
-    fn publish_terminal_unavailable(&self, record: &InternalSpawnedWorkerRecord) {
+    async fn cleanup_record_scope(&self, record: &InternalSpawnedWorkerRecord) -> io::Result<bool> {
+        let result = async {
+            Box::pin(record.child_registry.shutdown_internal()).await?;
+            record
+                .workdir_tool_scope
+                .close()
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            self.reclaim_record_scope(record)
+        }
+        .await;
+        result.inspect_err(|_| {
+            self.publish_terminal_unavailable(
+                record,
+                TerminalObservationFailure::CleanupUnconfirmed,
+            );
+        })
+    }
+
+    fn publish_terminal_unavailable(
+        &self,
+        record: &InternalSpawnedWorkerRecord,
+        failure: TerminalObservationFailure,
+    ) {
         let _publication_guard = self.protocol_snapshot_publish_guard();
         if !self
             .get_internal(&record.worker_name)
@@ -1303,7 +1345,7 @@ impl SpawnedWorkerRegistry {
         {
             return;
         }
-        let reason = "Saved child metadata, Session or history could not be read after execution ended; retained history is unavailable and execution remains disabled.";
+        let reason = failure.reason();
         if let Some(id) = record.durable_id {
             self.record_sub_worker_restore_diagnostic(id, &record.worker_name, reason);
         }
@@ -1433,22 +1475,22 @@ impl SpawnedWorkerRegistry {
             .stop()
             .await
             .map_err(|error| io::Error::other(error.to_string()))?;
-        Box::pin(record.child_registry.shutdown_internal()).await?;
-        record
-            .workdir_tool_scope
-            .close()
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        self.cleanup_record_scope(&record).await?;
         let summary = record.stop_summary();
-        self.reclaim_record_scope(&record)?;
         let retained = if explicit_stop {
             if let Some(id) = record.durable_id {
                 let persistence = self
                     .persistence()
                     .ok_or_else(|| io::Error::other("durable SubWorker owner is unavailable"))?;
                 Some(
-                    super::retained::child(&persistence.retained_view(), id, None)
-                        .inspect_err(|_| self.publish_terminal_unavailable(&record))?,
+                    super::retained::child(&persistence.retained_view(), id, None).inspect_err(
+                        |_| {
+                            self.publish_terminal_unavailable(
+                                &record,
+                                TerminalObservationFailure::RetainedUnreadable,
+                            )
+                        },
+                    )?,
                 )
             } else {
                 None
@@ -1484,6 +1526,9 @@ impl SpawnedWorkerRegistry {
                     // Fence the former live publisher before publishing the
                     // complete stopped tree, reconstructed with no execution leases.
                     record.protocol_terminal.store(true, Ordering::Release);
+                    if let Some(id) = record.durable_id {
+                        self.clear_sub_worker_restore_diagnostic(id);
+                    }
                     self.retain_internal_observation_locked(retained);
                 } else {
                     self.publish_internal_removal(&publication_guard, &record);

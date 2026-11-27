@@ -922,6 +922,15 @@ impl InternalWorkerSessionHandle {
 
     pub(crate) async fn stop(&self) -> Result<(), InternalWorkerSessionError> {
         let _guard = self.stop_lock.lock().await;
+        if self.status() == InternalWorkerSessionStatus::Failed && !self.retained_only {
+            // Only an already-confirmed actor exit permits cleanup retry. A
+            // Failed admission projection can still have a live actor; waiting
+            // for its exit here would block the explicit caller indefinitely.
+            return match &self.termination {
+                Some(termination) if termination.clone().now_or_never() == Some(true) => Ok(()),
+                _ => Err(InternalWorkerSessionError::Unavailable),
+            };
+        }
         self.request_stop().await?;
         if let Some(termination) = &self.termination {
             if !termination.clone().await {

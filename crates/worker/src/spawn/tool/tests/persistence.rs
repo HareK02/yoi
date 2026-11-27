@@ -7,6 +7,7 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use super::*;
+mod cleanup_failure;
 mod notification_recovery;
 mod pending_recovery;
 mod stopped_subtree;
