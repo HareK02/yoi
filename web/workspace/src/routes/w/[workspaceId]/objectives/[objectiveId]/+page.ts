@@ -4,7 +4,7 @@ import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import { TICKET_BROWSER_API_LOAD_POLICY } from "#lib/workspace/api/ticket-browser.ts";
 import { browserUrlSuffix } from "#lib/workspace/auth/routes.ts";
 import { resourceKey } from "#lib/workspace/resource-links.ts";
-import type { PageLoad } from "./$types";
+import type { LoadEvent } from "@sveltejs/kit";
 
 function parseMigrationOrigin(value: unknown): TicketMigrationTarget {
   if (
@@ -19,7 +19,7 @@ function parseMigrationOrigin(value: unknown): TicketMigrationTarget {
 
 // 旧Objective由来の解決は専用経路で行い、通常Ticketの任意slugへ意味を追加しない。
 export const load = async (
-  { fetch, params, url, parent }: Parameters<PageLoad>[0],
+  { fetch, params, url, parent }: LoadEvent<{ workspaceId: string; objectiveId: string }>,
 ) => {
   await parent();
   const origin = await loadJson(
