@@ -55,7 +55,9 @@ fn compose_sub_worker(registry: &mut FeatureRegistryBuilder, enabled: bool, cont
         Arc::new(arc_swap::ArcSwap::from(
             crate::prompt::catalog::PromptCatalog::builtins_only().unwrap(),
         )),
-    );
+        None,
+    )
+    .unwrap();
     assert_eq!(provider.is_some(), enabled);
 }
 fn install(

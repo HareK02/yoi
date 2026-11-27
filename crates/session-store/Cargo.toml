@@ -5,6 +5,11 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Explicit owned-boundary fault injection; never enabled by product defaults.
+test-support = []
+
 [dependencies]
 error-contract.workspace = true
 base64.workspace = true

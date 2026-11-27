@@ -911,6 +911,17 @@ pub struct InternalWorkerRef {
     pub kind: InternalWorkerKind,
 }
 
+/// A known Feature-owned child whose saved Session cannot be restored.
+/// `child_id` is a stable registry identity, not a Session or executable target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct SubWorkerRestoreDiagnostic {
+    pub child_id: String,
+    pub name: String,
+    pub error: String,
+}
+
 /// Reconnect state for one visible Internal Worker. The parent serializes
 /// snapshot publication and subsequent live events on the same ordered stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -935,6 +946,8 @@ pub struct InternalWorkerSnapshot {
     pub in_flight: InFlightSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internal_workers: Vec<InternalWorkerSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_worker_restore_diagnostics: Vec<SubWorkerRestoreDiagnostic>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1486,6 +1499,10 @@ pub enum Event {
         /// Service-private Internal Workers are deliberately excluded.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         internal_workers: Vec<InternalWorkerSnapshot>,
+        /// Unrestorable children remain diagnostics on their accessible parent;
+        /// they do not create Session identities or control targets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sub_worker_restore_diagnostics: Vec<SubWorkerRestoreDiagnostic>,
     },
     /// A live event from a parent-owned Internal Worker. The payload reuses the
     /// normal Worker event vocabulary while the wrapper carries stable origin
@@ -2818,6 +2835,7 @@ mod tests {
             },
             state: WorkerStatus::Paused.into(),
             in_flight: InFlightSnapshot::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -2951,6 +2969,7 @@ mod tests {
                     trigger: CompactionTrigger::Manual,
                 }),
             },
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -3649,6 +3668,48 @@ mod tests {
     }
 
     #[test]
+    fn restore_diagnostic_wire_is_not_a_session_or_control_target() {
+        let diagnostic = SubWorkerRestoreDiagnostic {
+            child_id: "stable-registry-child".into(),
+            name: "unavailable".into(),
+            error: "saved metadata is unreadable".into(),
+        };
+        let value = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "child_id": "stable-registry-child",
+                "name": "unavailable",
+                "error": "saved metadata is unreadable",
+            })
+        );
+        let decoded: SubWorkerRestoreDiagnostic = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, diagnostic);
+        let mut child: InternalWorkerSnapshot = serde_json::from_value(serde_json::json!({
+            "worker": {
+                "session_id": "readable-parent-session", "name": "parent", "kind": "sub_worker"
+            },
+            "session": { "entries": [] }
+        }))
+        .unwrap();
+        assert!(child.sub_worker_restore_diagnostics.is_empty());
+        assert!(
+            serde_json::to_value(&child)
+                .unwrap()
+                .get("sub_worker_restore_diagnostics")
+                .is_none()
+        );
+        child
+            .sub_worker_restore_diagnostics
+            .push(diagnostic.clone());
+        let decoded: InternalWorkerSnapshot =
+            serde_json::from_value(serde_json::to_value(child).unwrap()).unwrap();
+        assert_eq!(decoded.sub_worker_restore_diagnostics, vec![diagnostic]);
+        assert!(decoded.internal_workers.is_empty());
+        assert!(decoded.session.entries.is_empty());
+    }
+
+    #[test]
     fn snapshot_defaults_internal_workers_to_empty() {
         let snapshot: Event = serde_json::from_value(serde_json::json!({
             "event": "snapshot",
@@ -3672,7 +3733,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             snapshot,
-            Event::Snapshot { internal_workers, .. } if internal_workers.is_empty()
+            Event::Snapshot { internal_workers, sub_worker_restore_diagnostics, .. }
+                if internal_workers.is_empty() && sub_worker_restore_diagnostics.is_empty()
         ));
     }
 

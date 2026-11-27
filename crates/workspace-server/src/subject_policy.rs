@@ -62,7 +62,7 @@ fn require_host(workspace: &str, host: &PermissionHost) -> Result<()> {
     Ok(())
 }
 
-fn current(
+pub(crate) fn current(
     connection: &Connection,
     workspace: &str,
     subject: &str,
@@ -128,7 +128,7 @@ fn save(
 
 // Resolve only shared configuration in the same transaction as the Subject write.
 // Calling the store-level configured_permission_host here would reenter its lock.
-fn configured_host(
+pub(crate) fn configured_host(
     connection: &Connection,
     workspace: &str,
     host: &PermissionHost,

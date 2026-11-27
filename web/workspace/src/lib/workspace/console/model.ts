@@ -19,6 +19,7 @@ import type {
   Segment,
   SessionSnapshotEntry,
   SessionToolAttachment,
+  SubWorkerRestoreDiagnostic,
   WorkerState,
   WorkerStateSnapshot,
   WorkerStatus,
@@ -983,6 +984,25 @@ function retainSnapshotAlerts(
   };
 }
 
+function appendSubWorkerRestoreDiagnostics(
+  projection: ConsoleProjection,
+  diagnostics: SubWorkerRestoreDiagnostic[],
+  eventId: string,
+): void {
+  for (const [index, diagnostic] of diagnostics.entries()) {
+    // 親snapshotの現在診断。alert履歴として保持せず、Sessionや操作対象も作らない。
+    projection.lines.push({
+      id: `${eventId}:sub-worker-restore:${index}`,
+      kind: "error",
+      title: "SubWorker restore unavailable",
+      body: `${diagnostic.name} (${diagnostic.child_id}) — Not runnable; Session history and controls unavailable.\n${diagnostic.error}`,
+      eventId,
+      source: "event",
+      error: true,
+    });
+  }
+}
+
 function projectInternalWorkerSnapshot(
   snapshot: InternalWorkerSnapshot,
   eventId: string,
@@ -1036,6 +1056,11 @@ function projectInternalWorkerSnapshot(
       error: true,
     });
   }
+  appendSubWorkerRestoreDiagnostics(
+    console,
+    snapshot.sub_worker_restore_diagnostics ?? [],
+    `${eventId}:internal:${snapshot.worker.session_id}`,
+  );
   console.internalWorkers = (snapshot.internal_workers ?? []).map((child) =>
     projectInternalWorkerSnapshot(
       child,
@@ -1396,6 +1421,11 @@ export function applyProtocolEvent(
         next,
         event.data.in_flight?.commands ?? [],
         `${envelope.eventId}:snapshot-command`,
+      );
+      appendSubWorkerRestoreDiagnostics(
+        next,
+        event.data.sub_worker_restore_diagnostics ?? [],
+        envelope.eventId,
       );
       next.internalWorkers = (event.data.internal_workers ?? []).map((worker) =>
         projectInternalWorkerSnapshot(

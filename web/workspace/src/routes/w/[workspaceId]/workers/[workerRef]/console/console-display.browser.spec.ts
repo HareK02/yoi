@@ -785,6 +785,42 @@ function mockLiveSessionFetch() {
   )));
 }
 
+test("restore diagnostics render only in their accessible parent without Session tabs or controls", async () => {
+  mockLiveSessionFetch();
+  render(ConsolePage, { data: pageData() });
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
+  latestListener().onFrame(subscribedFrame());
+  const snapshot = snapshotEvent(sessionWithUserMessage("parent question")) as Extract<ProtocolEvent, { event: "snapshot" }>;
+  snapshot.data.sub_worker_restore_diagnostics = [{
+    child_id: "unreadable-child-registry-id", name: "unavailable-child", error: "metadata corrupt",
+  }];
+  snapshot.data.internal_workers = [{
+    worker: { session_id: "readable-child-session", name: "healthy", kind: "sub_worker" },
+    session: emptySession(), status: "idle",
+    sub_worker_restore_diagnostics: [{
+      child_id: "unreadable-grandchild-id", name: "unavailable-grandchild", error: "manifest missing",
+    }],
+  }];
+  protocolEvent(snapshot);
+  expect(await screen.findByText(/unavailable-child \(unreadable-child-registry-id\)/)).toBeTruthy();
+  expect(screen.getByText(/Not runnable; Session history and controls unavailable/)).toBeTruthy();
+  expect(screen.queryByText(/unreadable-grandchild-id/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "unavailable-child" })).toBeNull();
+  const selector = await screen.findByRole("group", { name: "Worker transcript view" });
+  await fireEvent.click(within(selector).getByRole("button", { name: "healthy" }));
+  expect(await screen.findByText(/unavailable-grandchild \(unreadable-grandchild-id\)/)).toBeTruthy();
+  expect(screen.queryByText(/unreadable-child-registry-id/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "unavailable-grandchild" })).toBeNull();
+  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+
+  snapshot.data.sub_worker_restore_diagnostics = [];
+  snapshot.data.internal_workers[0].sub_worker_restore_diagnostics = [];
+  protocolEvent(snapshot);
+  await waitFor(() => expect(screen.queryByText(/unreadable-grandchild-id/)).toBeNull());
+  await fireEvent.click(within(selector).getByRole("button", { name: "main" }));
+  expect(screen.queryByText(/unreadable-child-registry-id/)).toBeNull();
+});
+
 test("switching to a SubWorker after snapshot/commit overlap renders each entry once in both modes", async () => {
   mockLiveSessionFetch();
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(2000);

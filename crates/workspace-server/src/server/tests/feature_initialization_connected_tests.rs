@@ -785,3 +785,103 @@ async fn policy_denied_during_real_job_creation_prevents_initial_protected_submi
     );
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_connection_job_hints_select_transport_without_issuing_body_authority() {
+    use worker_runtime::workspace_request::EmbeddedWorkspaceRequestDispatcher;
+    let mut f = ConnectedJob::new().await;
+    let (created, _) = f.running().await;
+    let path = format!("/api/w/{TEST_WORKSPACE_ID}/subjektiv/worker-connection");
+    let audience = embedded_runtime_request_audience(&f.api.config).unwrap();
+    let headers = || {
+        let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(
+            &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        )
+        .issue(
+            &audience,
+            TEST_WORKSPACE_ID,
+            Some(&created.worker.worker_id),
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            "GET",
+            &path,
+            b"",
+            i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap(),
+            30,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+            proof.parse().unwrap(),
+        );
+        headers.insert(
+            "x-yoi-runtime-id",
+            EMBEDDED_WORKER_RUNTIME_ID.parse().unwrap(),
+        );
+        headers.insert("x-yoi-worker-id", created.worker.worker_id.parse().unwrap());
+        headers
+    };
+    let dispatcher = subjektiv_worker_initialization::EmbeddedConnectionDispatcher::new(
+        f.api.config.clone(),
+        f.api.store.clone(),
+    );
+    let first = headers();
+    assert!(
+        bounded(dispatcher.dispatch("GET", &path, b"", &first))
+            .await
+            .is_none()
+    );
+    // Declining the Job route must not consume the JTI: the exact signed request
+    // still passes the ordinary HTTP attempt/policy boundary, not a body check.
+    let response = bounded(
+        reqwest::Client::new()
+            .get(format!("{audience}{path}"))
+            .headers(first)
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let connection: subjektiv_api::worker_initialization::ResolvedWorkerConnection =
+        response.json().await.unwrap();
+    assert_eq!(
+        connection.kind,
+        subjektiv_api::worker_initialization::WorkerConnectionKind::MemoryConsolidation
+    );
+    set_test_subject_policy_as_owner(
+        &f.api,
+        &f.subject,
+        test_operation_assignment(&f.api, &[]),
+        Default::default(),
+    );
+    let next = headers();
+    assert!(
+        bounded(dispatcher.dispatch("GET", &path, b"", &next))
+            .await
+            .is_none()
+    );
+    let response = bounded(
+        reqwest::Client::new()
+            .get(format!("{audience}{path}"))
+            .headers(next)
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut spoof = headers();
+    spoof.insert(
+        "x-yoi-worker-id",
+        f.source.as_ref().unwrap().worker_id.parse().unwrap(),
+    );
+    assert_eq!(
+        bounded(dispatcher.dispatch("GET", &path, b"", &spoof))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        403
+    );
+    f.stop(&created.worker).await;
+    f.close().await;
+}

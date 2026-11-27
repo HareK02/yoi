@@ -25,6 +25,7 @@ const EXIT_WAIT: Duration = Duration::from_secs(5);
 const SETUP_WAIT: Duration = Duration::from_secs(15);
 const HTTP_WAIT_STEP: Duration = Duration::from_millis(50);
 const MAX_PROCESS_LOG_BYTES: usize = 256 * 1024;
+const LOG_TRUNCATION_MARKER: &[u8] = b"\n<bounded log truncated>\n";
 const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 static WORKER_ENV_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -260,6 +261,9 @@ pub struct WorkerE2eEnvironment {
     server: Option<ManagedProcess>,
     runtime: Option<ManagedProcess>,
     command_host_environment: Option<(std::ffi::OsString, std::ffi::OsString)>,
+    server_debug_targets: Vec<String>,
+    server_diagnostic_file_deadline: Option<Instant>,
+    runtime_diagnostics: Option<(Vec<String>, Instant)>,
     runtime_shutdown: WorkerProcessShutdownOutcome,
     server_shutdown: WorkerProcessShutdownOutcome,
     shutdown_error: Option<String>,
@@ -331,6 +335,9 @@ impl WorkerE2eEnvironment {
             server: None,
             runtime: None,
             command_host_environment: None,
+            server_debug_targets: Vec::new(),
+            server_diagnostic_file_deadline: None,
+            runtime_diagnostics: None,
             runtime_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             server_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             shutdown_error: None,
@@ -411,19 +418,22 @@ impl WorkerE2eEnvironment {
         self.start_server_process()
     }
 
-    /// 同じ隔離DB・設定でBackendを再起動する。Runtime付きfixtureには使わない。
+    /// Restart only the Server on the same endpoint; any owned Remote Runtime stays alive.
     pub fn restart_backend(&mut self) -> Result<()> {
-        if self.runtime.is_some() || self.server.is_none() {
+        if self.server.is_none() {
             return Err(HarnessError::Protocol(
-                "Backend-only restart requires a running Server and no Runtime".to_string(),
+                "Backend restart requires a running Server".to_string(),
             ));
         }
+        // Saved Worker reconstruction binds its original Workspace API URL.
+        // Reuse this fixture's owned endpoint after reap, never a newly chosen port.
+        let listen = format!("127.0.0.1:{}", self.server_port()?);
         shutdown_process(&mut self.server, &mut self.server_shutdown);
         if let WorkerProcessShutdownOutcome::Failed { error } = &self.server_shutdown {
             return Err(HarnessError::Protocol(error.clone()));
         }
         self.server_url = None;
-        self.start_server_process()
+        self.start_server_process_at(&listen)
     }
 
     /// host CLIだけで管理者を明示設定する。初回bearerはartifactへ保存しない。
@@ -444,7 +454,127 @@ impl WorkerE2eEnvironment {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    /// Select explicit target-only DEBUG directives for the owned Server child.
+    /// Parent environment, credentials and other product processes stay isolated.
+    pub fn set_server_debug_targets(&mut self, targets: &[&str]) -> Result<()> {
+        if self.server.is_some()
+            || (targets.is_empty() && self.server_diagnostic_file_deadline.is_some())
+            || targets.len() > 8
+            || targets.iter().any(|target| {
+                target.is_empty()
+                    || target.len() > 128
+                    || !target
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_:-.".contains(&byte))
+            })
+        {
+            return Err(HarnessError::Protocol(
+                "invalid or late Server logging selection".into(),
+            ));
+        }
+        self.server_debug_targets = targets.iter().map(|target| (*target).to_owned()).collect();
+        Ok(())
+    }
+
+    /// Stream diagnostic Server files until the finite trial deadline, while
+    /// retaining ordinary bounded memory. Disk pressure or I/O failure stops the
+    /// owned child and fails capture rather than silently discarding later logs.
+    /// Streaming requires Linux pidfd support; unsupported hosts refuse safely.
+    pub fn stream_server_diagnostic_files_until(&mut self, deadline: Instant) -> Result<()> {
+        if self.server.is_some()
+            || self.server_debug_targets.is_empty()
+            || deadline <= Instant::now()
+        {
+            return Err(HarnessError::Protocol(
+                "invalid or late diagnostic file deadline".into(),
+            ));
+        }
+        self.server_diagnostic_file_deadline = Some(deadline);
+        Ok(())
+    }
+
+    /// Opt the owned Remote Runtime process into bounded-memory diagnostic streaming.
+    /// CLI/setup children keep ordinary capture and never inherit these directives.
+    pub fn stream_runtime_diagnostics_until(
+        &mut self,
+        targets: &[&str],
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.runtime.is_some()
+            || targets.is_empty()
+            || targets.len() > 8
+            || deadline <= Instant::now()
+            || targets.iter().any(|target| {
+                target.is_empty()
+                    || target.len() > 128
+                    || !target
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_:-.".contains(&byte))
+            })
+        {
+            return Err(HarnessError::Protocol(
+                "invalid or late Runtime diagnostics".into(),
+            ));
+        }
+        self.runtime_diagnostics =
+            Some((targets.iter().map(|s| (*s).to_owned()).collect(), deadline));
+        Ok(())
+    }
+
+    fn runtime_capture_limits(&self) -> CaptureLimits {
+        CaptureLimits {
+            memory: MAX_PROCESS_LOG_BYTES,
+            file: self.runtime_diagnostics.as_ref().map_or(
+                FileCapture::Bounded(MAX_PROCESS_LOG_BYTES),
+                |(_, deadline)| FileCapture::DiagnosticUntil(*deadline),
+            ),
+        }
+    }
+
+    fn runtime_server_command(&self, binary: &Path) -> Command {
+        let mut command = self.runtime_command(binary);
+        if let Some((targets, _)) = &self.runtime_diagnostics {
+            let filter = std::iter::once("warn".to_string())
+                .chain(targets.iter().map(|t| format!("{t}=debug")))
+                .collect::<Vec<_>>()
+                .join(",");
+            command.env("RUST_LOG", filter);
+        }
+        command
+    }
+
+    fn server_capture_limits(&self) -> CaptureLimits {
+        CaptureLimits {
+            memory: MAX_PROCESS_LOG_BYTES,
+            file: self
+                .server_diagnostic_file_deadline
+                .map_or(FileCapture::Bounded(MAX_PROCESS_LOG_BYTES), |deadline| {
+                    FileCapture::DiagnosticUntil(deadline)
+                }),
+        }
+    }
+
+    fn server_command(&self, binary: &Path) -> Command {
+        let mut command = self.isolated_command(binary);
+        if !self.server_debug_targets.is_empty() {
+            let filter = std::iter::once("warn".to_string())
+                .chain(
+                    self.server_debug_targets
+                        .iter()
+                        .map(|target| format!("{target}=debug")),
+                )
+                .collect::<Vec<_>>()
+                .join(",");
+            command.env("RUST_LOG", filter);
+        }
+        command
+    }
+
     fn start_server_process(&mut self) -> Result<()> {
+        self.start_server_process_at("127.0.0.1:0")
+    }
+
+    fn start_server_process_at(&mut self, listen: &str) -> Result<()> {
         if self.server.is_some() {
             return Err(HarnessError::Protocol(
                 "Server is already running".to_string(),
@@ -452,19 +582,20 @@ impl WorkerE2eEnvironment {
         }
         let started = Instant::now();
         let server_binary = self.binaries.binary("yoi-server")?;
-        let mut command = self.isolated_command(&server_binary);
+        let mut command = self.server_command(&server_binary);
         command.args([
             "serve",
             "--listen",
-            "127.0.0.1:0",
+            listen,
             "--config",
             self.server_config.to_string_lossy().as_ref(),
         ]);
-        let server = ManagedProcess::spawn(
+        let server = ManagedProcess::spawn_captured(
             "server",
             command,
-            &self.artifacts_dir.join("server.stdout.log"),
-            &self.artifacts_dir.join("server.stderr.log"),
+            Some(self.artifacts_dir.join("server.stdout.log")),
+            Some(self.artifacts_dir.join("server.stderr.log")),
+            self.server_capture_limits(),
         )?;
         let server_addr = server.wait_for_address("on http://", STARTUP_WAIT)?;
         let listening = started.elapsed();
@@ -713,7 +844,7 @@ impl WorkerE2eEnvironment {
             .ok_or_else(|| HarnessError::Protocol("Runtime identity is not initialized".into()))?;
         let server_url = self.required_server_url()?.to_string();
         let workspace_id = self.required_workspace_id()?.to_string();
-        let mut command = self.runtime_command(&runtime_binary);
+        let mut command = self.runtime_server_command(&runtime_binary);
         command.args([
             "--bind",
             "127.0.0.1:0",
@@ -728,11 +859,12 @@ impl WorkerE2eEnvironment {
         if let Some(config) = self.restore_checkpoint_config.take() {
             command.arg("--test-restore-checkpoint").arg(config);
         }
-        let runtime = ManagedProcess::spawn(
+        let runtime = ManagedProcess::spawn_captured(
             "runtime",
             command,
-            &self.artifacts_dir.join("runtime.stdout.log"),
-            &self.artifacts_dir.join("runtime.stderr.log"),
+            Some(self.artifacts_dir.join("runtime.stdout.log")),
+            Some(self.artifacts_dir.join("runtime.stderr.log")),
+            self.runtime_capture_limits(),
         )?;
         let runtime_addr = runtime.wait_for_address("listening on ", STARTUP_WAIT)?;
         let runtime_url = format!("http://{runtime_addr}");
@@ -1337,7 +1469,7 @@ impl WorkerE2eEnvironment {
             command,
             None,
             None,
-            MAX_COMMAND_OUTPUT_BYTES + 1,
+            CaptureLimits::command_output(),
         )?;
         let result = process.collect_output(timeout);
         let output = result.as_ref().ok();
@@ -1511,6 +1643,18 @@ impl WorkerE2eEnvironment {
                 "server_pid": self.server_pid(),
                 "runtime_pid": self.runtime_pid(),
                 "env_clear": true,
+                "runtime_log_budget": {
+                    "memory_bytes_per_stream": MAX_PROCESS_LOG_BYTES,
+                    "file_mode": if self.runtime_diagnostics.is_some() { "stream_until_trial_deadline" } else { "bounded_prefix" },
+                    "file_payload_limit": self.runtime_diagnostics.is_none().then_some(MAX_PROCESS_LOG_BYTES),
+                },
+                "server_log_budget": {
+                    "memory_bytes_per_stream": MAX_PROCESS_LOG_BYTES,
+                    "file_mode": if self.server_diagnostic_file_deadline.is_some() { "stream_until_trial_deadline" } else { "bounded_prefix" },
+                    "file_payload_limit": self.server_diagnostic_file_deadline.is_none().then_some(MAX_PROCESS_LOG_BYTES),
+                    "file_deadline_remaining_ms": self.server_diagnostic_file_deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis()),
+                    "ordinary_file_marker_bytes": LOG_TRUNCATION_MARKER.len(),
+                },
                 "command_isolation": self.command_host_environment.as_ref().map(|_| serde_json::json!({
                     "mode": "systemd", "memory_max": 33554432_u64, "parallel": 2,
                     "user_bus_explicit": true,
@@ -1572,6 +1716,104 @@ fn shutdown_process(
     }
 }
 
+/// 同じtest binaryの明示選択helperを既存のprocess監督下で実行するfixture。
+/// 製品binaryのbuildやBackend/Runtimeの起動を要求しない。
+pub struct ProcessFixture {
+    allocation: FixtureAllocation,
+}
+
+impl ProcessFixture {
+    pub fn new(kind: &str) -> Result<Self> {
+        Ok(Self {
+            allocation: allocate_fixture(kind)?,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.allocation.root
+    }
+
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.allocation.artifacts_dir
+    }
+
+    pub fn cleanup(self) -> Result<()> {
+        let root = self.allocation.root.clone();
+        let artifacts = self.allocation.artifacts_dir.clone();
+        let result = self.allocation.temp_root.close();
+        fs::write(
+            artifacts.join("cleanup.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "fixture_root":root, "cleanup_success":result.is_ok() && !root.exists(),
+                "fixture_root_exists_after":root.exists(),
+            }))?,
+        )?;
+        result?;
+        if root.exists() {
+            return Err(HarnessError::Protocol(
+                "process fixture root survived cleanup".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// fixtureはargvで渡す。環境は共有harnessが隔離したHOME/XDGだけを供給する。
+    /// 戻る前にexitと出力readerの回収を確認し、timeoutでも所有childを回収する。
+    pub fn run_test_helper(
+        &self,
+        binary: &Path,
+        test: &str,
+        fixture: &Path,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<u32> {
+        let args = vec![
+            "--ignored".to_owned(),
+            "--exact".to_owned(),
+            test.to_owned(),
+            "--nocapture".to_owned(),
+            format!("fixture={}", fixture.display()),
+        ];
+        let mut command = Command::new(binary);
+        command
+            .args(&args)
+            .env_clear()
+            .current_dir(self.root())
+            .env("HOME", &self.allocation.home)
+            .env("XDG_DATA_HOME", &self.allocation.xdg_data_home)
+            .env("XDG_STATE_HOME", &self.allocation.xdg_state_home)
+            .env("XDG_CONFIG_HOME", &self.allocation.xdg_config_home)
+            .env("XDG_RUNTIME_DIR", &self.allocation.xdg_runtime_dir)
+            .stdin(Stdio::null());
+        let mut process = ManagedProcess::spawn(
+            label,
+            command,
+            &self.artifacts_dir().join(format!("{label}.stdout")),
+            &self.artifacts_dir().join(format!("{label}.stderr")),
+        )?;
+        let pid = process.id();
+        let output = process.collect_output(timeout)?;
+        fs::write(
+            self.artifacts_dir().join(format!("{label}.process.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "binary": binary, "args": args, "pid": pid,
+                "success": output.status.success(), "exit_code": output.status.code(),
+                "env_clear": true, "timeout_ms": timeout.as_millis(),
+            }))?,
+        )?;
+        if !output.status.success() {
+            return Err(HarnessError::CommandFailed {
+                program: binary.to_owned(),
+                args,
+                status: output.status,
+                stdout: bounded_text(&output.stdout, MAX_COMMAND_OUTPUT_BYTES),
+                stderr: bounded_text(&output.stderr, MAX_COMMAND_OUTPUT_BYTES),
+            });
+        }
+        Ok(pid)
+    }
+}
+
 /// An owned foreground CLI, with the same drop/timeout cleanup as other products.
 #[derive(Debug)]
 pub struct ProductCliProcess(ManagedProcess);
@@ -1591,8 +1833,37 @@ impl ProductCliProcess {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FileCapture {
+    Bounded(usize),
+    DiagnosticUntil(Instant),
+}
+
+#[derive(Clone, Copy)]
+struct CaptureLimits {
+    memory: usize,
+    file: FileCapture,
+}
+
+impl CaptureLimits {
+    const fn uniform(bytes: usize) -> Self {
+        Self {
+            memory: bytes,
+            file: FileCapture::Bounded(bytes),
+        }
+    }
+
+    const fn command_output() -> Self {
+        Self {
+            memory: MAX_COMMAND_OUTPUT_BYTES + 1,
+            file: FileCapture::Bounded(MAX_PROCESS_LOG_BYTES),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ManagedProcess {
+    diagnostic_files: bool,
     name: String,
     child: Child,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -1607,7 +1878,7 @@ impl ManagedProcess {
             command,
             Some(stdout_path.to_path_buf()),
             Some(stderr_path.to_path_buf()),
-            MAX_PROCESS_LOG_BYTES,
+            CaptureLimits::uniform(MAX_PROCESS_LOG_BYTES),
         )
     }
 
@@ -1616,7 +1887,7 @@ impl ManagedProcess {
         mut command: Command,
         stdout_path: Option<PathBuf>,
         stderr_path: Option<PathBuf>,
-        capture_limit: usize,
+        limits: CaptureLimits,
     ) -> Result<Self> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn()?;
@@ -1628,13 +1899,46 @@ impl ManagedProcess {
             .stderr
             .take()
             .ok_or_else(|| HarnessError::Protocol(format!("{name} stderr was not piped")))?;
+        let stop_owned = if matches!(limits.file, FileCapture::DiagnosticUntil(_)) {
+            // A pidfd cannot target an unrelated process after PID reuse.
+            use std::os::fd::FromRawFd;
+            #[cfg(target_os = "linux")]
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
+            #[cfg(not(target_os = "linux"))]
+            let fd: libc::c_long = -1;
+            if fd < 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HarnessError::Protocol(
+                    "diagnostic capture cannot bind owned process".into(),
+                ));
+            }
+            Some(Arc::new(unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(fd as i32)
+            }))
+        } else {
+            None
+        };
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let readers = vec![
-            capture_stream(stdout_pipe, stdout_path, Arc::clone(&stdout), capture_limit),
-            capture_stream(stderr_pipe, stderr_path, Arc::clone(&stderr), capture_limit),
+            capture_stream(
+                stdout_pipe,
+                stdout_path,
+                Arc::clone(&stdout),
+                limits,
+                stop_owned.clone(),
+            ),
+            capture_stream(
+                stderr_pipe,
+                stderr_path,
+                Arc::clone(&stderr),
+                limits,
+                stop_owned,
+            ),
         ];
         Ok(Self {
+            diagnostic_files: matches!(limits.file, FileCapture::DiagnosticUntil(_)),
             name: name.to_string(),
             child,
             stdout,
@@ -1835,8 +2139,13 @@ impl ManagedProcess {
         }
         if failed {
             return Err(HarnessError::Protocol(format!(
-                "{} output reader failed",
-                self.name
+                "{} {}",
+                self.name,
+                if self.diagnostic_files {
+                    "diagnostic capture incomplete"
+                } else {
+                    "output reader failed"
+                }
             )));
         }
         Ok(())
@@ -1850,44 +2159,138 @@ impl Drop for ManagedProcess {
     }
 }
 
+fn diagnostic_required_space(
+    written: u64,
+    elapsed: Duration,
+    remaining: Duration,
+    next: usize,
+) -> u128 {
+    // Forecast from observed output, not an arbitrary byte cap. Include the next
+    // write and conservatively use the observed average through the deadline.
+    let observed = u128::from(written).saturating_add(next as u128);
+    (next as u128)
+        .saturating_add(observed.saturating_mul(remaining.as_nanos()) / elapsed.as_nanos().max(1))
+}
+
+fn available_file_space(file: &File) -> std::io::Result<u128> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::other(
+            "diagnostic capture incomplete: capacity query failed",
+        ));
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok(u128::from(stat.f_bavail) * u128::from(stat.f_frsize))
+}
+
 fn capture_stream(
     mut stream: impl Read + Send + 'static,
     path: Option<PathBuf>,
     shared: Arc<Mutex<Vec<u8>>>,
-    capture_limit: usize,
+    limits: CaptureLimits,
+    stop_owned: Option<Arc<std::os::fd::OwnedFd>>,
 ) -> JoinHandle<std::io::Result<()>> {
     thread::spawn(move || {
-        let mut file = path.and_then(|path| File::create(path).ok());
-        let mut written = 0usize;
-        let mut truncated = false;
-        let mut buffer = [0u8; 4096];
-        loop {
-            let count = match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+        let result = (|| {
+            let mut file = match (path, limits.file) {
+                (Some(path), FileCapture::DiagnosticUntil(_)) => Some(
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|_| {
+                            std::io::Error::other("diagnostic capture incomplete: file open failed")
+                        })?,
+                ),
+                (path, FileCapture::Bounded(_)) => path.and_then(|path| File::create(path).ok()),
+                (None, FileCapture::DiagnosticUntil(_)) => {
+                    return Err(std::io::Error::other(
+                        "diagnostic capture incomplete: no file",
+                    ));
+                }
             };
-            if let Ok(mut captured) = shared.lock()
-                && captured.len() < capture_limit
-            {
-                let remaining = capture_limit - captured.len();
-                captured.extend_from_slice(&buffer[..count.min(remaining)]);
+            let started = Instant::now();
+            let mut written = 0u64;
+            let mut truncated = false;
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count = match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        return Err(std::io::Error::other(
+                            "process capture incomplete: pipe read failed",
+                        ));
+                    }
+                };
+                if let Ok(mut captured) = shared.lock()
+                    && captured.len() < limits.memory
+                {
+                    let keep = count.min(limits.memory - captured.len());
+                    captured.extend_from_slice(&buffer[..keep]);
+                }
+                if let Some(file) = file.as_mut() {
+                    match limits.file {
+                        FileCapture::Bounded(limit) => {
+                            let keep = count.min(limit.saturating_sub(written as usize));
+                            if keep > 0 {
+                                let _ = file.write_all(&buffer[..keep]);
+                                written += keep as u64;
+                            }
+                            if keep < count && !truncated {
+                                let _ = file.write_all(LOG_TRUNCATION_MARKER);
+                                truncated = true;
+                            }
+                        }
+                        FileCapture::DiagnosticUntil(deadline) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Err(std::io::Error::other(
+                                    "diagnostic capture incomplete: trial deadline reached",
+                                ));
+                            }
+                            if available_file_space(file)?
+                                < diagnostic_required_space(
+                                    written,
+                                    now.duration_since(started),
+                                    deadline - now,
+                                    count,
+                                )
+                            {
+                                return Err(std::io::Error::other(
+                                    "diagnostic capture incomplete: observed output forecast exceeds free space",
+                                ));
+                            }
+                            file.write_all(&buffer[..count]).map_err(|_| {
+                                std::io::Error::other(
+                                    "diagnostic capture incomplete: file write failed",
+                                )
+                            })?;
+                            written += count as u64;
+                        }
+                    }
+                }
             }
-            if let Some(file) = file.as_mut() {
-                let remaining = MAX_PROCESS_LOG_BYTES.saturating_sub(written);
-                let keep = count.min(remaining);
-                if keep > 0 {
-                    let _ = file.write_all(&buffer[..keep]);
-                    written += keep;
-                }
-                if keep < count && !truncated {
-                    let _ = file.write_all(b"\n<bounded log truncated>\n");
-                    truncated = true;
-                }
+            Ok(())
+        })();
+        if result.is_err()
+            && let Some(pidfd) = stop_owned
+        {
+            use std::os::fd::AsRawFd;
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    libc::SIGTERM,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
             }
         }
-        Ok(())
+        result
     })
 }
 
@@ -1998,6 +2401,336 @@ fn io_error(operation: &str, error: std::io::Error) -> HarnessError {
 mod startup_address_tests {
     use super::*;
 
+    #[test]
+    fn remote_diagnostics_are_explicit_finite_and_process_only() -> Result<()> {
+        let artifacts = tempfile::tempdir()?;
+        let mut e = synthetic_environment(artifacts.path())?;
+        assert!(e.restart_backend().is_err());
+        assert!(matches!(
+            e.runtime_capture_limits().file,
+            FileCapture::Bounded(MAX_PROCESS_LOG_BYTES)
+        ));
+        assert!(
+            e.stream_runtime_diagnostics_until(&[], Instant::now() + EXIT_WAIT)
+                .is_err()
+        );
+        assert!(
+            e.stream_runtime_diagnostics_until(&["target=trace"], Instant::now() + EXIT_WAIT)
+                .is_err()
+        );
+        assert!(
+            e.stream_runtime_diagnostics_until(&["safe"], Instant::now())
+                .is_err()
+        );
+        e.stream_runtime_diagnostics_until(
+            &["yoi::workspace_request_timing"],
+            Instant::now() + EXIT_WAIT,
+        )?;
+        assert!(matches!(
+            e.runtime_capture_limits().file,
+            FileCapture::DiagnosticUntil(_)
+        ));
+        assert_eq!(e.runtime_capture_limits().memory, MAX_PROCESS_LOG_BYTES);
+        for command in [
+            e.runtime_command(Path::new("/bin/sh")),
+            e.server_command(Path::new("/bin/sh")),
+        ] {
+            assert!(!command.get_envs().any(|(k, _)| k == "RUST_LOG"));
+        }
+        let output = e
+            .runtime_server_command(Path::new("/bin/sh"))
+            .args(["-c", "printf '%s' \"$RUST_LOG\""])
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "warn,yoi::workspace_request_timing=debug"
+        );
+        e.write_metadata("remote-diagnostics")?;
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(artifacts.path().join("worker-environment.json"))?)?;
+        assert_eq!(
+            metadata["runtime_log_budget"]["file_mode"],
+            "stream_until_trial_deadline"
+        );
+        assert!(metadata["runtime_log_budget"]["file_payload_limit"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_files_require_explicit_targets_and_finite_trial_deadline() -> Result<()> {
+        let artifacts = tempfile::tempdir()?;
+        let mut e = synthetic_environment(artifacts.path())?;
+        assert!(matches!(
+            e.server_capture_limits().file,
+            FileCapture::Bounded(MAX_PROCESS_LOG_BYTES)
+        ));
+        assert!(
+            e.stream_server_diagnostic_files_until(Instant::now() + EXIT_WAIT)
+                .is_err()
+        );
+        e.set_server_debug_targets(&["yoi::bound_authorization"])?;
+        assert!(
+            e.stream_server_diagnostic_files_until(Instant::now())
+                .is_err()
+        );
+        e.stream_server_diagnostic_files_until(Instant::now() + EXIT_WAIT)?;
+        assert_eq!(e.server_capture_limits().memory, MAX_PROCESS_LOG_BYTES);
+        assert!(matches!(
+            e.server_capture_limits().file,
+            FileCapture::DiagnosticUntil(_)
+        ));
+        assert!(e.set_server_debug_targets(&[]).is_err());
+        e.write_metadata("diagnostic-configured")?;
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(artifacts.path().join("worker-environment.json"))?)?;
+        assert_eq!(
+            metadata["server_log_budget"]["file_mode"],
+            "stream_until_trial_deadline"
+        );
+        assert!(metadata["server_log_budget"]["file_payload_limit"].is_null());
+        assert_eq!(
+            metadata["server_log_budget"]["memory_bytes_per_stream"],
+            MAX_PROCESS_LOG_BYTES
+        );
+        let mut process = synthetic_process(&e.root, "server", "exit 0")?;
+        assert!(
+            process
+                .wait_until(Instant::now() + EXIT_WAIT)?
+                .unwrap()
+                .success()
+        );
+        e.server = Some(process);
+        assert!(
+            e.stream_server_diagnostic_files_until(Instant::now() + EXIT_WAIT)
+                .is_err()
+        );
+        assert!(e.cleanup()?.cleanup_success);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_files_keep_exact_prefix_marker_and_drain_to_eof() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        struct ObservedReader {
+            input: std::io::Cursor<Vec<u8>>,
+            read: Arc<AtomicUsize>,
+        }
+        impl Read for ObservedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.input.read(buffer)?;
+                self.read.fetch_add(count, Ordering::Relaxed);
+                Ok(count)
+            }
+        }
+        let root = tempfile::tempdir()?;
+        for size in [
+            MAX_PROCESS_LOG_BYTES - 1,
+            MAX_PROCESS_LOG_BYTES,
+            MAX_PROCESS_LOG_BYTES + 1,
+            MAX_PROCESS_LOG_BYTES * 2,
+        ] {
+            let path = root.path().join(size.to_string());
+            let count = Arc::new(AtomicUsize::new(0));
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            let reader = ObservedReader {
+                input: std::io::Cursor::new(vec![b'x'; size]),
+                read: count.clone(),
+            };
+            capture_stream(
+                reader,
+                Some(path.clone()),
+                shared.clone(),
+                CaptureLimits::uniform(MAX_PROCESS_LOG_BYTES),
+                None,
+            )
+            .join()
+            .map_err(|_| std::io::Error::other("capture thread panicked"))??;
+            assert_eq!(count.load(Ordering::Relaxed), size);
+            assert_eq!(
+                shared.lock().unwrap().len(),
+                size.min(MAX_PROCESS_LOG_BYTES)
+            );
+            let mut expected = vec![b'x'; size.min(MAX_PROCESS_LOG_BYTES)];
+            if size > MAX_PROCESS_LOG_BYTES {
+                expected.extend_from_slice(LOG_TRUNCATION_MARKER);
+            }
+            assert_eq!(fs::read(path)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_disk_forecast_uses_observed_rate_and_trial_remaining_time() -> Result<()> {
+        assert_eq!(
+            diagnostic_required_space(100, Duration::from_secs(2), Duration::from_secs(8), 100),
+            900
+        );
+        assert_eq!(
+            diagnostic_required_space(100, Duration::from_secs(2), Duration::ZERO, 100),
+            100
+        );
+        assert_eq!(
+            diagnostic_required_space(100, Duration::from_secs(4), Duration::from_secs(8), 100),
+            500
+        );
+        let file = tempfile::tempfile()?;
+        assert!(available_file_space(&file)? > 0);
+        assert!(
+            diagnostic_required_space(u64::MAX, Duration::from_nanos(1), EXIT_WAIT, 4096)
+                > available_file_space(&file)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn diagnostic_files_append_past_memory_limit_while_ordinary_files_remain_bounded() -> Result<()>
+    {
+        for diagnostic in [false, true] {
+            let artifacts = tempfile::tempdir()?;
+            let mut e = synthetic_environment(artifacts.path())?;
+            e.set_server_debug_targets(&["yoi::bound_authorization"])?;
+            e.stream_server_diagnostic_files_until(Instant::now() + SETUP_WAIT)?;
+            let out = artifacts.path().join("stdout.log");
+            let err = artifacts.path().join("stderr.log");
+            if diagnostic {
+                fs::write(&out, "previous-process\n")?;
+            }
+            let mut command = e.server_command(Path::new("/bin/sh"));
+            command.args(["-c", "printf 'on http://127.0.0.1:12345\\n'; i=0; while [ \"$i\" -lt 257 ]; do printf '%4096s' ''; printf '%4096s' '' >&2; i=$((i+1)); done"]);
+            let mut process = if diagnostic {
+                ManagedProcess::spawn_captured(
+                    "server",
+                    command,
+                    Some(out.clone()),
+                    Some(err.clone()),
+                    e.server_capture_limits(),
+                )?
+            } else {
+                ManagedProcess::spawn("ordinary", command, &out, &err)?
+            };
+            assert_eq!(
+                process.wait_for_address("on http://", EXIT_WAIT)?,
+                "127.0.0.1:12345"
+            );
+            assert!(
+                process
+                    .wait_until(Instant::now() + EXIT_WAIT)?
+                    .unwrap()
+                    .success()
+            );
+            process.join_readers_until(Instant::now() + EXIT_WAIT)?;
+            assert_eq!(process.stdout.lock().unwrap().len(), MAX_PROCESS_LOG_BYTES);
+            assert_eq!(process.stderr.lock().unwrap().len(), MAX_PROCESS_LOG_BYTES);
+            let stdout = fs::read(&out)?;
+            let stderr = fs::read(&err)?;
+            if diagnostic {
+                assert!(stdout.starts_with(b"previous-process\non http://127.0.0.1:12345\n"));
+                assert_eq!(stderr.len(), 257 * 4096);
+                assert!(stdout.len() > MAX_PROCESS_LOG_BYTES);
+                assert!(!stdout.ends_with(LOG_TRUNCATION_MARKER));
+                assert!(!stderr.ends_with(LOG_TRUNCATION_MARKER));
+            } else {
+                assert_eq!(
+                    stdout.len(),
+                    MAX_PROCESS_LOG_BYTES + LOG_TRUNCATION_MARKER.len()
+                );
+                assert_eq!(
+                    stderr.len(),
+                    MAX_PROCESS_LOG_BYTES + LOG_TRUNCATION_MARKER.len()
+                );
+                assert!(
+                    stdout.ends_with(LOG_TRUNCATION_MARKER)
+                        && stderr.ends_with(LOG_TRUNCATION_MARKER)
+                );
+            }
+            e.server = Some(process);
+            assert!(e.cleanup()?.cleanup_success);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn diagnostic_capture_deadline_stops_owned_child_and_reports_incomplete() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .env_clear()
+            .current_dir(root.path())
+            .args(["-c", "printf 'diagnostic'; while :; do :; done"]);
+        let mut process = ManagedProcess::spawn_captured(
+            "diagnostic",
+            command,
+            Some(root.path().join("stdout.log")),
+            Some(root.path().join("stderr.log")),
+            CaptureLimits {
+                memory: MAX_PROCESS_LOG_BYTES,
+                file: FileCapture::DiagnosticUntil(Instant::now()),
+            },
+        )?;
+        let status = process
+            .wait_until(Instant::now() + EXIT_WAIT)?
+            .expect("capture failure must stop the owned child");
+        assert!(!status.success());
+        let error = process
+            .join_readers_until(Instant::now() + EXIT_WAIT)
+            .unwrap_err();
+        assert!(error.to_string().contains("diagnostic capture incomplete"));
+        assert!(process.readers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn server_debug_targets_are_explicit_child_only_and_reject_filter_syntax() -> Result<()> {
+        let artifacts = tempfile::tempdir()?;
+        let mut environment = synthetic_environment(artifacts.path())?;
+        assert!(
+            !environment
+                .server_command(Path::new("/bin/sh"))
+                .get_envs()
+                .any(|(key, _)| key == "RUST_LOG")
+        );
+        environment.set_server_debug_targets(&["yoi::bound_authorization"])?;
+        for invalid in [
+            "",
+            "warn,other",
+            "target=trace",
+            "target[field]",
+            "target\n",
+            "target value",
+        ] {
+            assert!(environment.set_server_debug_targets(&[invalid]).is_err());
+        }
+        let mut command = environment.server_command(Path::new("/bin/sh"));
+        let keys: Vec<_> = command
+            .get_envs()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "HOME",
+                "RUST_LOG",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_RUNTIME_DIR",
+                "XDG_STATE_HOME"
+            ]
+        );
+        let child = command.args(["-c", "printf '%s' \"$RUST_LOG\""]).output()?;
+        assert!(child.status.success());
+        assert_eq!(child.stdout, b"warn,yoi::bound_authorization=debug");
+        assert!(
+            !environment
+                .runtime_command(Path::new("/bin/sh"))
+                .get_envs()
+                .any(|(key, _)| key == "RUST_LOG")
+        );
+        Ok(())
+    }
+
     // 製品binary providerを呼ばず、同じ所有・収集・cleanup経路へ合成childだけを接続する。
     fn synthetic_environment(artifacts_dir: &Path) -> Result<WorkerE2eEnvironment> {
         let temp_root = tempfile::tempdir()?;
@@ -2022,6 +2755,9 @@ mod startup_address_tests {
             server: None,
             runtime: None,
             command_host_environment: None,
+            server_debug_targets: Vec::new(),
+            server_diagnostic_file_deadline: None,
+            runtime_diagnostics: None,
             runtime_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             server_shutdown: WorkerProcessShutdownOutcome::NotStarted,
             shutdown_error: None,
@@ -2048,7 +2784,7 @@ mod startup_address_tests {
             .current_dir(root)
             .stdin(Stdio::null())
             .args(["-c", script]);
-        ManagedProcess::spawn_captured(name, command, None, None, MAX_COMMAND_OUTPUT_BYTES + 1)
+        ManagedProcess::spawn_captured(name, command, None, None, CaptureLimits::command_output())
     }
 
     fn assert_secret_free(diagnostic: impl std::fmt::Debug) {
@@ -2249,7 +2985,8 @@ mod startup_address_tests {
             FailedReader,
             None,
             Arc::new(Mutex::new(Vec::new())),
-            MAX_COMMAND_OUTPUT_BYTES + 1,
+            CaptureLimits::command_output(),
+            None,
         ));
         let error = process.collect_output(SETUP_WAIT).unwrap_err();
         assert!(error.to_string().contains("output reader failed"));

@@ -38,6 +38,7 @@ fn worker(id: &str, sequence: u64, status: WorkerStatus) -> InternalWorkerSnapsh
         error: None,
         in_flight: Default::default(),
         internal_workers: vec![],
+        sub_worker_restore_diagnostics: Vec::new(),
     }
 }
 
@@ -48,6 +49,7 @@ fn snapshot_event(snapshot: &InternalWorkerSnapshot) -> Event {
         state: snapshot.state.clone().unwrap(),
         in_flight: snapshot.in_flight.clone(),
         internal_workers: snapshot.internal_workers.clone(),
+        sub_worker_restore_diagnostics: snapshot.sub_worker_restore_diagnostics.clone(),
     }
 }
 

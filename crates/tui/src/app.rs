@@ -2065,11 +2065,13 @@ impl App {
                 state,
                 in_flight,
                 internal_workers,
+                sub_worker_restore_diagnostics,
             } => {
                 self.rewind_refresh_fence = false;
                 self.pending_submissions = session.pending_submissions.clone();
                 self.apply_worker_state_snapshot(&state);
                 self.restore_snapshot(&session, greeting, in_flight);
+                self.append_sub_worker_restore_diagnostics(sub_worker_restore_diagnostics);
                 self.replace_internal_worker_snapshots(internal_workers);
                 return self.refresh_completion();
             }
@@ -2928,6 +2930,24 @@ impl App {
         }
     }
 
+    fn append_sub_worker_restore_diagnostics(
+        &mut self,
+        diagnostics: Vec<protocol::SubWorkerRestoreDiagnostic>,
+    ) {
+        // Snapshot-owned notices are replaced with the parent's blocks on reconnect.
+        // Registry child IDs are not Session identities or runnable tab targets.
+        for diagnostic in diagnostics {
+            self.blocks.push(Block::Alert {
+                level: AlertLevel::Error,
+                source: AlertSource::Worker,
+                message: format!(
+                    "SubWorker restore unavailable: {} ({}) — Not runnable; Session history and controls unavailable.\n{}",
+                    diagnostic.name, diagnostic.child_id, diagnostic.error,
+                ),
+            });
+        }
+    }
+
     fn internal_worker_view_from_snapshot(
         snapshot: InternalWorkerSnapshot,
         mode: Mode,
@@ -2951,6 +2971,7 @@ impl App {
                 message: error,
             });
         }
+        app.append_sub_worker_restore_diagnostics(snapshot.sub_worker_restore_diagnostics);
         app.replace_internal_worker_snapshots(snapshot.internal_workers);
         if app.worker_observation_unavailable {
             app.invalidate_worker_observation();
@@ -4533,6 +4554,7 @@ mod completion_flow_tests {
             session: public_session(vec![session_start_value]),
             state: test_worker_state(WorkerStatus::Running),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
 
@@ -4712,6 +4734,7 @@ mod completion_flow_tests {
             session: public_session(vec![serde_json::to_value(run_errored).unwrap()]),
             state: test_worker_state(WorkerStatus::Idle),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
 
@@ -4841,6 +4864,7 @@ mod completion_flow_tests {
                 commands: Vec::new(),
                 compaction: None,
             },
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
 
@@ -4927,6 +4951,7 @@ mod completion_flow_tests {
             },
             in_flight: protocol::InFlightSnapshot::default(),
             error: None,
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         }
     }
@@ -4951,8 +4976,75 @@ mod completion_flow_tests {
             },
             state: sequenced_worker_state(WorkerStatus::Idle, sequence, None),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: children,
         }
+    }
+
+    #[test]
+    fn restore_diagnostics_replace_clear_and_stay_on_their_parent() {
+        let blocks_contain = |app: &App, needle: &str| {
+            app.blocks.iter().any(
+                |block| matches!(block, Block::Alert { message, .. } if message.contains(needle)),
+            )
+        };
+        let diagnostic = |id: &str, error: &str| protocol::SubWorkerRestoreDiagnostic {
+            child_id: id.into(),
+            name: "unavailable-child".into(),
+            error: error.into(),
+        };
+        let mut app = App::new("parent".into());
+        let mut child = test_internal_worker_snapshot("readable-child-session", "healthy");
+        child.sub_worker_restore_diagnostics =
+            vec![diagnostic("grandchild-id", "manifest missing")];
+        let mut initial = parent_snapshot(1, vec![child.clone()]);
+        if let Event::Snapshot {
+            sub_worker_restore_diagnostics,
+            ..
+        } = &mut initial
+        {
+            *sub_worker_restore_diagnostics = vec![diagnostic("child-id", "metadata corrupt")];
+        }
+        app.handle_worker_event(initial);
+        assert!(blocks_contain(&app, "child-id"));
+        assert!(blocks_contain(&app, "metadata corrupt"));
+        assert!(blocks_contain(
+            &app,
+            "Not runnable; Session history and controls unavailable"
+        ));
+        assert!(!blocks_contain(&app, "grandchild-id"));
+        assert_eq!(app.internal_workers.len(), 1);
+        assert_eq!(
+            app.internal_workers[0].worker.session_id,
+            "readable-child-session"
+        );
+        assert!(blocks_contain(
+            &app.internal_workers[0].app,
+            "grandchild-id"
+        ));
+        assert!(app.internal_workers[0].app.internal_workers.is_empty());
+        assert!(app.selected_internal_worker_session_id.is_none());
+
+        let mut replacement = parent_snapshot(2, vec![child.clone()]);
+        if let Event::Snapshot {
+            sub_worker_restore_diagnostics,
+            ..
+        } = &mut replacement
+        {
+            *sub_worker_restore_diagnostics =
+                vec![diagnostic("child-id", "metadata still missing")];
+        }
+        app.handle_worker_event(replacement);
+        assert!(!blocks_contain(&app, "metadata corrupt"));
+        assert!(blocks_contain(&app, "metadata still missing"));
+        child.sub_worker_restore_diagnostics.clear();
+        app.handle_worker_event(parent_snapshot(3, vec![child]));
+        assert!(!blocks_contain(&app, "SubWorker restore unavailable"));
+        assert!(!blocks_contain(
+            &app.internal_workers[0].app,
+            "grandchild-id"
+        ));
+        assert_eq!(app.internal_workers.len(), 1);
     }
 
     #[test]
@@ -5342,6 +5434,7 @@ mod completion_flow_tests {
                 greeting,
                 state: WorkerStatus::Running.into(),
                 in_flight: Default::default(),
+                sub_worker_restore_diagnostics: Vec::new(),
                 internal_workers: Vec::new(),
             }),
         });
@@ -5571,6 +5664,7 @@ mod completion_flow_tests {
             },
             state: test_worker_state(WorkerStatus::Idle),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
         assert!(app.internal_workers.is_empty());
@@ -5617,6 +5711,7 @@ mod completion_flow_tests {
             },
             state: test_worker_state(WorkerStatus::Idle),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: vec![InternalWorkerSnapshot {
                 worker: InternalWorkerRef {
                     session_id: "replacement".into(),
@@ -5633,6 +5728,7 @@ mod completion_flow_tests {
                 state: Some(test_worker_state(WorkerStatus::Running)),
                 error: None,
                 in_flight: Default::default(),
+                sub_worker_restore_diagnostics: Vec::new(),
                 internal_workers: Vec::new(),
             }],
         });
@@ -5813,6 +5909,7 @@ mod completion_flow_tests {
                 }),
                 ..InFlightSnapshot::default()
             },
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
         assert_eq!(compact_block_count(&app), 0);
@@ -5889,6 +5986,7 @@ mod completion_flow_tests {
             greeting,
             state: test_worker_state(WorkerStatus::Idle),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
 
@@ -5915,6 +6013,7 @@ mod completion_flow_tests {
             greeting,
             state: test_worker_state(WorkerStatus::Idle),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
 
@@ -6150,6 +6249,7 @@ mod completion_flow_tests {
             session: public_session(assistant_item_entries),
             state: test_worker_state(WorkerStatus::Running),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
 
@@ -6393,6 +6493,7 @@ mod completion_correlation_tests {
             },
             state: protocol::WorkerStateSnapshot::from(WorkerStatus::Idle),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: vec![],
         }
     }

@@ -12,6 +12,9 @@
 //! Workspace/SubWorker implementation. Acquiring a handle does not grant authority: providers
 //! must revalidate current authority, Workspace ownership and direct-child constraints at each
 //! operation. Observation tools bound public projections; providers reauthorize every capture.
+//! SubWorker targets bind a parent-local name to its existing SessionID. Providers must compare
+//! both against the current registry record before access or effects; name reuse must not retarget
+//! an earlier observation, and restore of the same Session must preserve its identity.
 //! These Rust contracts are not a Plugin/guest ABI; an external boundary needs an explicit adapter.
 
 use async_trait::async_trait;
@@ -39,8 +42,11 @@ pub(crate) fn validate_launch_selection(
     server_api::launch_policy::validate_canonical_profile(profile)
 }
 
+mod management_continuity;
+pub use management_continuity::*;
+
 pub const WORKER_CONTROL_SERVICE_ID: &str = "worker.control";
-pub const WORKER_CONTROL_SERVICE_VERSION: &str = "2";
+pub const WORKER_CONTROL_SERVICE_VERSION: &str = "3";
 pub const WORKER_LIFECYCLE_SERVICE_ID: &str = "worker.lifecycle";
 pub const WORKER_LIFECYCLE_SERVICE_VERSION: &str = "1";
 
@@ -52,6 +58,7 @@ pub enum WorkerControlSubject {
     },
     SubWorker {
         name: String,
+        session_id: String,
     },
 }
 
@@ -166,6 +173,7 @@ pub enum WorkerObservationSubjectRef {
     },
     SubWorker {
         name: String,
+        session_id: String,
     },
 }
 

@@ -10680,6 +10680,7 @@ pub enum WorkerObservationSubjectRef {
     },
     SubWorker {
         name: String,
+        session_id: String,
     },
 }
 

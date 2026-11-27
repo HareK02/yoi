@@ -469,6 +469,19 @@ impl StandaloneWorkerStore {
         self.worker_dir(id).join(WORKER_DIR)
     }
 
+    /// Host-owned namespace moves and is deleted with the Worker aggregate, not
+    /// with a controller generation or the operator's working directory.
+    pub(crate) fn sub_worker_storage(
+        &self,
+        id: WorkerId,
+        parent_session: SessionId,
+    ) -> std::io::Result<session_store::external_storage::FeatureExternalStorage> {
+        session_store::external_storage::FeatureExternalStorage::open(
+            self.worker_dir(id).join("external/builtin.sub-worker"),
+        )
+        .map(|storage| storage.with_parent_retention(session_retention(&self.root), parent_session))
+    }
+
     #[must_use]
     pub(crate) fn jobs_path(&self, id: WorkerId) -> PathBuf {
         self.worker_dir(id).join("jobs.sqlite3")

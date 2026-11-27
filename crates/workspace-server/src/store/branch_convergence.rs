@@ -58,22 +58,23 @@ pub(super) fn hare_history(conn: &Connection, current: i64) -> Result<bool> {
 }
 
 pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static str)>> {
-    if hare_history(conn, current)? {
-        Ok(vec![
+    let mut tail = if hare_history(conn, current)? {
+        vec![
             (142, passkey_addition_code::MIGRATION_NAME),
             (143, workspace_members::MIGRATION_NAME),
             (145, HARE_NAME),
-            (146, objective_retirement::MIGRATION_NAME),
-        ])
+        ]
     } else {
-        Ok(vec![
+        vec![
             (142, feature_initialization::MIGRATION_NAME),
             (143, feature_worker_launch::MIGRATION_NAME),
             (144, memory_retirement::MIGRATION_NAME),
             (145, DEVELOP_NAME),
-            (146, objective_retirement::MIGRATION_NAME),
-        ])
-    }
+        ]
+    };
+    tail.push((146, worker_management::MIGRATION_NAME));
+    tail.push((147, objective_retirement::MIGRATION_NAME));
+    Ok(tail)
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {

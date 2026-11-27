@@ -1004,10 +1004,18 @@ impl<C: LlmClient, S: EngineState, A: Send + Sync> Engine<C, S, A> {
             return request;
         }
 
-        let callbacks = self.lifecycle_trace_cbs.clone();
+        // A transport may retain a request after its Engine has stopped. Trace
+        // observation must not extend the owner's Store/writer lifetime.
+        let callbacks = self
+            .lifecycle_trace_cbs
+            .iter()
+            .map(Arc::downgrade)
+            .collect::<Vec<_>>();
         request.transport_trace(move |label, data| {
             for cb in &callbacks {
-                cb(turn, llm_call, label, &data);
+                if let Some(cb) = cb.upgrade() {
+                    cb(turn, llm_call, label, &data);
+                }
             }
         })
     }

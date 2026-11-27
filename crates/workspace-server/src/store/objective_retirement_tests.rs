@@ -8,7 +8,7 @@ mod objective_retirement_contract {
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("objective-retirement.db");
-        prepare_retained_schema(&path, 145);
+        prepare_retained_schema(&path, 146);
         let conn = Connection::open(&path).unwrap();
         configure_sqlite(&conn).unwrap();
         (dir, path, conn)
@@ -194,16 +194,16 @@ mod objective_retirement_contract {
         assert_eq!(
             plan.migrations,
             vec![WorkspaceSchemaMigrationStep {
-                version: 146,
+                version: 147,
                 name: objective_retirement::MIGRATION_NAME.into()
             }]
         );
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         store.with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?,146);
+            assert_eq!(current_schema_version(conn)?,147);
             assert_eq!(rows(conn,"SELECT count(*) FROM ticket_objective_origins"),vec![vec![Value::Integer(14)]]);
-            assert_eq!(rows(conn,"SELECT * FROM __yoi_schema_migrations WHERE version<146 ORDER BY version"),before["__yoi_schema_migrations"]);
+            assert_eq!(rows(conn,"SELECT * FROM __yoi_schema_migrations WHERE version<147 ORDER BY version"),before["__yoi_schema_migrations"]);
             assert_eq!(rows(conn,"SELECT o.workspace_id,o.objective_id,t.title,o.state,e.body,t.created_at,t.updated_at FROM ticket_objective_origins o JOIN typed_tickets t USING(workspace_id,ticket_id) JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE e.event_index=-1 ORDER BY o.workspace_id,o.objective_id"),before["objectives"]);
             assert_eq!(rows(conn,"SELECT workspace_id,objective_id,ticket_id,kind,created_at FROM ticket_objective_link_origins ORDER BY workspace_id,objective_id,ticket_id,kind"),before["objective_ticket_links"]);
             assert_eq!(rows(conn,"SELECT r.workspace_id,o.objective_id,r.resource_path,r.body,r.media_type,r.created_at,r.updated_at FROM typed_ticket_resources r JOIN ticket_objective_origins o USING(workspace_id,ticket_id) ORDER BY r.workspace_id,o.objective_id,r.resource_path"),before["objective_resources"]);
@@ -236,7 +236,7 @@ mod objective_retirement_contract {
                 let judgment:Option<String>=conn.query_row("SELECT judgment_json FROM typed_ticket_case_history WHERE workspace_id='w' AND ticket_id=?1",[&id],|r|r.get(0)).optional()?;
                 if let Some(judgment)=judgment {
                     let judgment:ticket::TicketCaseHistoryEntry=serde_json::from_str(&judgment).unwrap();
-                    assert_eq!(judgment.author,"objective-retirement-migration-v146");
+                    assert_eq!(judgment.author,"objective-retirement-migration-v147");
                     assert!(judgment.explanation.contains("historical judgment author was not recorded"));
                     assert_eq!(judgment.action,ticket::TicketCaseAction::Close {reason:if state=="done" {ticket::TicketClosureReason::Completed} else {ticket::TicketClosureReason::Unknown}});
                 } else { assert!(!matches!(state,"done"|"archived")); }
@@ -360,7 +360,7 @@ mod objective_retirement_contract {
         let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         reopened
             .with_conn(|c| {
-                storage_formats::verify_history(c, 146)?;
+                storage_formats::verify_history(c, 147)?;
                 Ok(())
             })
             .unwrap();
@@ -370,15 +370,15 @@ mod objective_retirement_contract {
     fn receipt_failure_rolls_back_even_source_drops_then_reopens_and_retries_exactly_once() {
         let (_dir, path, conn) = fixture();
         populate(&conn);
-        conn.execute_batch("CREATE TRIGGER reject_objective_retirement BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=146 BEGIN SELECT RAISE(ABORT,'injected v146 receipt failure'); END;").unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_objective_retirement BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=147 BEGIN SELECT RAISE(ABORT,'injected v147 receipt failure'); END;").unwrap();
         let before = snapshot(&conn);
         let error = objective_retirement::migrate(&conn).unwrap_err();
         assert!(
-            error.to_string().contains("injected v146 receipt failure"),
+            error.to_string().contains("injected v147 receipt failure"),
             "{error}"
         );
         assert_eq!(snapshot(&conn), before);
-        assert_eq!(current_schema_version(&conn).unwrap(), 145);
+        assert_eq!(current_schema_version(&conn).unwrap(), 146);
         drop(conn);
         assert!(SqliteWorkspaceStore::open_for_test(&path).is_err());
         let conn = Connection::open(&path).unwrap();
@@ -397,7 +397,7 @@ mod objective_retirement_contract {
                 assert_eq!(
                     rows(
                         c,
-                        "SELECT count(*) FROM __yoi_schema_migrations WHERE version=146"
+                        "SELECT count(*) FROM __yoi_schema_migrations WHERE version=147"
                     ),
                     vec![vec![Value::Integer(1)]]
                 );
@@ -427,13 +427,57 @@ mod objective_retirement_contract {
     }
 
     #[test]
+    fn published_145_upgrades_through_unchanged_management_receipt_before_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("published-145.db");
+        prepare_retained_schema(&path, 145);
+        let conn = Connection::open(&path).unwrap();
+        configure_sqlite(&conn).unwrap();
+        let original_body = populate(&conn);
+        let receipts = rows(
+            &conn,
+            "SELECT * FROM __yoi_schema_migrations ORDER BY version",
+        );
+        let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
+        assert_eq!(
+            plan.migrations,
+            vec![
+                WorkspaceSchemaMigrationStep {
+                    version: 146,
+                    name: worker_management::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 147,
+                    name: objective_retirement::MIGRATION_NAME.into()
+                },
+            ]
+        );
+        drop(conn);
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        store.with_conn(|conn| {
+            storage_formats::verify_history(conn, 147)?;
+            assert_eq!(rows(conn, "SELECT * FROM __yoi_schema_migrations WHERE version<=145 ORDER BY version"), receipts);
+            assert_eq!(rows(conn, "SELECT name FROM __yoi_schema_migrations WHERE version=146"), vec![vec![Value::Text(worker_management::MIGRATION_NAME.into())]]);
+            assert!(column_exists(conn, "worker_control_grants", "continuation_key")?);
+            let body: String = conn.query_row("SELECT e.body FROM ticket_objective_origins o JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE o.workspace_id='w' AND o.objective_id='active' AND e.event_index=-1", [], |r| r.get(0))?;
+            assert_eq!(body.as_bytes(), original_body.as_bytes());
+            let after = snapshot(conn);
+            apply_migrations(conn)?;
+            assert_eq!(snapshot(conn), after);
+            Ok(())
+        }).unwrap();
+        drop(store);
+        SqliteWorkspaceStore::open_for_test(&path).unwrap();
+    }
+
+    #[test]
     fn fresh_and_migrated_shapes_match_and_original_baseline_receipts_are_untouched() {
         let (_dir, _path, conn) = fixture();
-        // Model a real schema145 fresh baseline with its original receipt time.
+        // Model a real schema146 fresh baseline with its original receipt time.
         conn.execute_batch("DELETE FROM __yoi_schema_migrations;")
             .unwrap();
-        conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(145,?1,'original-baseline-time')",[SCHEMA_BASELINE_NAME]).unwrap();
-        storage_formats::verify_history(&conn, 145).unwrap();
+        conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(146,?1,'original-baseline-time')",[SCHEMA_BASELINE_NAME]).unwrap();
+        storage_formats::verify_history(&conn, 146).unwrap();
         let before = rows(
             &conn,
             "SELECT version,name,applied_at FROM __yoi_schema_migrations",
@@ -442,7 +486,7 @@ mod objective_retirement_contract {
         assert_eq!(
             rows(
                 &conn,
-                "SELECT version,name,applied_at FROM __yoi_schema_migrations WHERE version=145"
+                "SELECT version,name,applied_at FROM __yoi_schema_migrations WHERE version=146"
             ),
             before
         );
@@ -465,11 +509,11 @@ mod objective_retirement_contract {
         assert_eq!(select(&conn), fresh.with_conn(|c| Ok(select(c))).unwrap());
         fresh
             .with_conn(|c| {
-                objective_retirement::verify_shape(c, 146)?;
+                objective_retirement::verify_shape(c, 147)?;
                 assert_eq!(
                     rows(c, "SELECT version,name FROM __yoi_schema_migrations"),
                     vec![vec![
-                        Value::Integer(146),
+                        Value::Integer(147),
                         Value::Text(SCHEMA_BASELINE_NAME.into())
                     ]]
                 );

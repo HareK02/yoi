@@ -1,10 +1,10 @@
-//! Objective retirement is one IMMEDIATE transaction, including its v146 receipt.
+//! Objective retirement is one IMMEDIATE transaction, including its v147 receipt.
 //!
 //! Operations: stop old writers, take a consistent SQLite backup (including WAL via
 //! the backup API), run the normal read-only migration preflight, then open/apply
 //! with the new server. Preflight runs this same migration on an isolated copy.
 //! Never edit receipts or delete source rows to work around a failure. A failed
-//! transaction leaves v145 intact; repair the reported consistency problem on a
+//! transaction leaves v146 intact; repair the reported consistency problem on a
 //! backed-up copy and retry normal open. After success, rollback means restoring
 //! the complete backup with the old binary, not reverse-DDL on the migrated DB.
 //!
@@ -115,11 +115,11 @@ fn new_ticket_id(conn: &Connection) -> Result<String> {
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !conn.is_autocommit() || current_schema_version(conn)? != 145 {
-        return Err(invalid("requires schema 145 and its own transaction"));
+    if !conn.is_autocommit() || current_schema_version(conn)? != 146 {
+        return Err(invalid("requires schema 146 and its own transaction"));
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    storage_formats::verify_history(&tx, 145)?;
+    storage_formats::verify_history(&tx, 146)?;
     validate_workspace_resource_references(&tx)?;
     require_zero(
         &tx,
@@ -165,7 +165,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         tx.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,author,at,body) VALUES(?1,?2,-1,?2 || ':-1','comment',NULL,?3,?4)",params![workspace,id,created,body])?;
         tx.execute("INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![workspace,objective,id,old_key,state,created,updated])?;
         if closed {
-            let operation = format!("objective-retirement-v146:{id}");
+            let operation = format!("objective-retirement-v147:{id}");
             let judgment = ticket::TicketCaseHistoryEntry {
                 operation_key: operation.clone(),
                 previous_closure_operation_key: None,
@@ -177,17 +177,17 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                     },
                 },
                 explanation: format!(
-                    "Schema 146 imports the original Objective {state} state, last recorded at {updated}; historical judgment author was not recorded. This is migration provenance, not a new fulfillment judgment."
+                    "Schema 147 imports the original Objective {state} state, last recorded at {updated}; historical judgment author was not recorded. This is migration provenance, not a new fulfillment judgment."
                 ),
                 references: vec![ticket::TicketReference {
                     kind: "objective_origin".into(),
                     target: objective.clone(),
                 }],
-                author: "objective-retirement-migration-v146".into(),
+                author: "objective-retirement-migration-v147".into(),
                 at: chrono::Utc::now().to_rfc3339(),
             };
             let json = serde_json::to_string(&judgment).map_err(|e| Error::Store(e.to_string()))?;
-            tx.execute("INSERT INTO typed_ticket_case_history(workspace_id,ticket_id,ordinal,operation_key,request_fingerprint,judgment_json) VALUES(?1,?2,0,?3,'objective-retirement-v146',?4)",params![workspace,id,operation,json])?;
+            tx.execute("INSERT INTO typed_ticket_case_history(workspace_id,ticket_id,ordinal,operation_key,request_fingerprint,judgment_json) VALUES(?1,?2,0,?3,'objective-retirement-v147',?4)",params![workspace,id,operation,json])?;
             tx.execute("INSERT INTO typed_ticket_case_metadata(workspace_id,ticket_id,closure_operation_key) VALUES(?1,?2,?3)",params![workspace,id,operation])?;
         }
     }
@@ -214,10 +214,10 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         "post-copy foreign-key check failed",
     )?;
     tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(146,?1)",
+        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(147,?1)",
         [MIGRATION_NAME],
     )?;
-    storage_formats::verify_history(&tx, 146)?;
+    storage_formats::verify_history(&tx, 147)?;
     verify_workspace_resource_constraints(&tx)?;
     tx.commit()?;
     Ok(())
@@ -270,10 +270,10 @@ fn copy_links(conn: &Connection) -> Result<()> {
     let imported_at = chrono::Utc::now().to_rfc3339();
     for (workspace, child, parent, decision, _original_at) in links {
         if decision == "parent" {
-            let operation = format!("objective-retirement-v146:{}", Uuid::now_v7());
+            let operation = format!("objective-retirement-v147:{}", Uuid::now_v7());
             conn.execute("INSERT INTO typed_ticket_parent_links(workspace_id,ticket_id,parent_ticket_id,last_operation_key) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,ticket_id) DO UPDATE SET parent_ticket_id=excluded.parent_ticket_id,last_operation_key=excluded.last_operation_key WHERE typed_ticket_parent_links.parent_ticket_id IS NULL",params![workspace,child,parent,operation])?;
         } else {
-            conn.execute("INSERT INTO typed_ticket_relations(workspace_id,ticket_id,kind,target,note,author,at) VALUES(?1,?2,'related',?3,'Objective membership imported; original kind/time and decision retained in ticket_objective_link_origins','objective-retirement-migration-v146',?4)",params![workspace,parent,child,imported_at])?;
+            conn.execute("INSERT INTO typed_ticket_relations(workspace_id,ticket_id,kind,target,note,author,at) VALUES(?1,?2,'related',?3,'Objective membership imported; original kind/time and decision retained in ticket_objective_link_origins','objective-retirement-migration-v147',?4)",params![workspace,parent,child,imported_at])?;
         }
     }
     Ok(())
@@ -421,7 +421,7 @@ fn rebuild_artifacts(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_shape(conn: &Connection, current: i64) -> Result<()> {
-    let retired = current >= 146;
+    let retired = current >= 147;
     for table in OLD_TABLES {
         if table_exists(conn, table)? == retired {
             return Err(invalid("legacy Objective table/receipt mismatch"));

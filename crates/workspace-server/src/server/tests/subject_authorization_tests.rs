@@ -595,7 +595,68 @@ impl Fixture {
             worker: worker.clone(),
             handle: tokio::runtime::Handle::current(),
             requests: Mutex::new(vec![]),
+            authorization_requests: Mutex::new(vec![]),
         })
+    }
+    fn management_admission(
+        &self,
+        child: &RuntimeWorkerRef,
+        operation: Option<&str>,
+    ) -> Result<()> {
+        let owner = self
+            .api
+            .config_store
+            .management_owner_connection(
+                TEST_WORKSPACE_ID,
+                &format!(
+                    "{}{}",
+                    subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX,
+                    self.subject
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        let forward = self
+            .api
+            .store
+            .get_active_worker_control_grant(TEST_WORKSPACE_ID, &self.source, &child)
+            .unwrap()
+            .unwrap();
+        let registry = subject_authorization::management_permission_registry(&self.api).unwrap();
+        self.api.config_store.with_conn(|connection| {
+            subject_authorization::authorize_management_connection(
+                &self.api,
+                &self.subject,
+                connection,
+                &worker::feature::contracts::WorkerManagementConnection {
+                    allocation_key: owner.allocation_key,
+                    owner_key: owner.owner_key,
+                    owner_generation: owner.owner_generation,
+                    controller: owner.controller,
+                    spawn_grant_id: forward.grant_id,
+                },
+                &registry,
+                operation,
+            )
+        })
+    }
+    fn assert_management_list_denied(&self) {
+        let grant = self
+            .api
+            .store
+            .list_active_worker_control_grants(TEST_WORKSPACE_ID, &self.source, 500)
+            .unwrap()
+            .into_iter()
+            .find(|grant| grant.relation == "spawned")
+            .unwrap();
+        let error = self
+            .management_admission(&grant.subject, Some("worker.list"))
+            .unwrap_err();
+        assert!(matches!(error, Error::WorkspacePermissionDenied(ref reason)
+            if reason == "Current Subject policy denies management connection"));
+        eprintln!(
+            "OWNER_ADMISSION_FACTS old list-use admission reaches current policy denial; owner binding must not use this operation gate"
+        );
     }
     fn child_request(&self, operation: &str, permissions: Vec<ScopedPermission>) -> Value {
         // Current issuance selects operation keys, not resource capabilities. Never
@@ -700,15 +761,41 @@ impl Fixture {
         summary.profile = Some("builtin:coder".into());
         summary.singleton_key = None;
         self.runtime.workers.lock().unwrap().push(summary);
-        core_worker_creation::persist_spawn_control(
+        // Retained relations predate the current creation connection. Use their
+        // owner Store, not spawn completion (which requires core provenance).
+        subject_authorization::persist_reply_grant(
             &self.api,
             &self.source,
             &child,
-            &format!("fixture-retained:{operation}"),
             &child.worker_id,
-            false,
         )
         .unwrap();
+        self.api
+            .store
+            .create_worker_control_grant(&WorkerControlGrantRecord {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                grant_id: new_id("wcg"),
+                controller: self.source.clone(),
+                subject: child.clone(),
+                relation: "spawned".into(),
+                origin: "worker_spawn".into(),
+                permissions: [
+                    "send_input",
+                    "notify",
+                    "cancel",
+                    "stop",
+                    "restore",
+                    "remove",
+                    "observe",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                operation_id: format!("fixture-retained:{operation}"),
+                created_at: now_registry_timestamp(),
+                revoked_at: None,
+            })
+            .unwrap();
         assert!(
             self.api
                 .config_store
@@ -845,6 +932,7 @@ struct RouterClient {
     worker: RuntimeWorkerRef,
     handle: tokio::runtime::Handle,
     requests: Mutex<Vec<(String, String)>>,
+    authorization_requests: Mutex<Vec<server_api::authorization::OperationAuthorizationRequest>>,
 }
 impl std::fmt::Debug for RouterClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -878,6 +966,12 @@ impl WorkspaceClient for RouterClient {
             .lock()
             .unwrap()
             .push((method.into(), request.path.clone()));
+        if request.path == authorization_path() {
+            self.authorization_requests
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
+        }
         let request = runtime_source_request(
             &self.identity,
             Some(&self.worker.worker_id),
@@ -994,6 +1088,18 @@ async fn fixture_retained_child_preserves_exact_scope_without_current_api_issuan
     assert!(saved.redelegation.is_empty());
     assert_eq!(saved.source_change_id, policy.change_id);
     assert_eq!(store.subject_permissions(&f.subject).unwrap(), Some(policy));
+
+    // Historical control is usable under its exact ceilings, but is not proof
+    // of a current spawn. Exercise the admission that the old fixture called.
+    let admission = f.management_admission(&child, Some("worker.create"));
+    assert!(matches!(
+        admission,
+        Err(Error::WorkspacePermissionDenied(ref reason))
+            if reason == "Management spawn provenance is unavailable"
+    ));
+    eprintln!(
+        "RETAINED_FIXTURE_FACTS current admission denied at missing core spawn provenance; historical exact scope and control remain separate"
+    );
     assert_eq!(f.check(&child, &permission).await.0, StatusCode::OK);
     assert_eq!(
         f.check(&child, &ticket_read_permission(&other[0])).await.0,
@@ -3939,6 +4045,17 @@ async fn connected_authorization_post(
     path: &str,
     body: &Value,
 ) -> (StatusCode, Value) {
+    connected_worker_request(base_url, identity, source, "POST", path, body).await
+}
+
+async fn connected_worker_request(
+    base_url: &str,
+    identity: &RuntimeIdentityMaterial,
+    source: &RuntimeWorkerRef,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
     let bytes = serde_json::to_vec(body).unwrap();
     let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(identity)
         .issue(
@@ -3946,7 +4063,7 @@ async fn connected_authorization_post(
             TEST_WORKSPACE_ID,
             Some(&source.worker_id),
             worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
-            "POST",
+            method,
             path,
             &bytes,
             i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap(),
@@ -3957,7 +4074,10 @@ async fn connected_authorization_post(
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .unwrap()
-        .post(format!("{base_url}{path}"))
+        .request(
+            method.parse::<reqwest::Method>().unwrap(),
+            format!("{base_url}{path}"),
+        )
         .header(CONTENT_TYPE, "application/json")
         .header(
             worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
@@ -4242,6 +4362,23 @@ impl ConnectedWorkerHarness {
         app_layer: impl FnOnce(Router) -> Router,
         prepare: impl FnOnce(&ServerConfig),
     ) -> Self {
+        Self::start_prepared_layers(
+            model,
+            plugin_https_transport,
+            app_layer,
+            |config| prepare(config),
+            |r| r,
+        )
+        .await
+    }
+
+    async fn start_prepared_layers<M: agen::llm_client::LlmClient + Clone + 'static>(
+        model: M,
+        plugin_https_transport: Option<Arc<crate::plugin_https::HttpsTransport>>,
+        app_layer: impl FnOnce(Router) -> Router,
+        prepare: impl FnOnce(&mut ServerConfig),
+        runtime_layer: impl FnOnce(Router) -> Router,
+    ) -> Self {
         const RUNTIME: &str = CONNECTED_RUNTIME;
         let dir = tempfile::tempdir().unwrap();
         init_clean_git_workspace(dir.path());
@@ -4257,7 +4394,7 @@ impl ConnectedWorkerHarness {
 
         let mut config = test_server_config(dir.path());
         config.backend_base_url = Some(backend_url.clone());
-        prepare(&config);
+        prepare(&mut config);
         // The embedded Runtime is unused. Connected Workers execute on the real
         // Runtime assembled below, not on this Host fixture's embedded backend.
         let control = Arc::new(test_control_store(&config));
@@ -4389,7 +4526,7 @@ impl ConnectedWorkerHarness {
         let captured_startup_failures = runtime_startup_failures.clone();
         let runtime_server = ConnectedRuntimeServer::start(
             runtime_listener,
-            worker_runtime::http_server::runtime_http_router_with_workspace_auth(
+            runtime_layer(worker_runtime::http_server::runtime_http_router_with_workspace_auth(
                 runtime.clone(),
                 None,
                 worker_runtime::http_server::WorkspaceRuntimeHttpAuth {
@@ -4482,7 +4619,7 @@ impl ConnectedWorkerHarness {
                         Response::from_parts(parts, Body::from(bytes))
                     }
                 },
-            )),
+            ))),
         );
         api.runtime.register_or_replace(
             RemoteWorkerRuntime::new(

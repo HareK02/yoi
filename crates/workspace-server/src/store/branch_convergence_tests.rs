@@ -80,8 +80,16 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
             "public preflight changed source receipts"
         );
         assert_eq!(
-            plan.migrations.last().unwrap().name,
-            objective_retirement::MIGRATION_NAME
+            plan.migrations
+                .iter()
+                .find(|m| m.version == 145)
+                .unwrap()
+                .name,
+            if hare {
+                branch_convergence::HARE_NAME
+            } else {
+                branch_convergence::DEVELOP_NAME
+            }
         );
         if hare {
             assert!(!plan.migrations.iter().any(|m| m.version == 144));
@@ -336,13 +344,27 @@ fn develop_convergence_failure_rolls_back_missing_branch_and_preserves_current_d
         .unwrap();
     branch_convergence::migrate(&conn).unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 145);
-    // Convergence itself remains v145; the new retirement is a separate step.
+    let pending = workspace_schema_migration_plan(&conn).unwrap();
+    assert_eq!(pending.migrations.len(), 2);
+    assert_eq!(pending.migrations[0].version, 146);
     assert_eq!(
-        workspace_schema_migration_plan(&conn).unwrap().migrations,
-        vec![WorkspaceSchemaMigrationStep {
-            version: 146,
-            name: objective_retirement::MIGRATION_NAME.into()
-        }]
+        pending.migrations[0].name,
+        worker_management::MIGRATION_NAME
+    );
+    assert_eq!(pending.migrations[1].version, 147);
+    assert_eq!(
+        pending.migrations[1].name,
+        objective_retirement::MIGRATION_NAME
+    );
+    apply_migrations(&conn).unwrap();
+    assert_eq!(
+        current_schema_version(&conn).unwrap(),
+        LATEST_SCHEMA_VERSION
+    );
+    assert!(
+        !workspace_schema_migration_plan(&conn)
+            .unwrap()
+            .migration_required()
     );
 }
 

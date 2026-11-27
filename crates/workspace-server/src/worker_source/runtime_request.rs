@@ -152,18 +152,7 @@ impl From<crate::Error> for RuntimeRequestProofError {
     }
 }
 
-/// Domain-separated fixed-length fingerprints, not raw request-derived IDs.
-/// Operators can correlate a known ID by applying this same function.
-pub fn diagnostic_id_hash(id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"yoi-runtime-proof-diagnostic-id-v1\0");
-    hash.update(id.as_bytes());
-    hash.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+pub use worker_runtime::auth::runtime_request_diagnostic_id_hash as diagnostic_id_hash;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_runtime_request_source_proof(
@@ -228,6 +217,17 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     let unverified = decode_runtime_request_source_claims(proof)
         .map_err(|error| RuntimeRequestProofError::undecoded().auth_error(error))?;
     let diagnostic = RuntimeRequestProofError::decoded(&unverified);
+    let started = std::time::Instant::now();
+    let timed = path
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/authorization/bound-check"));
+    let progress = |stage: &'static str, verification: &'static str| {
+        if timed {
+            tracing::debug!(target: "yoi::bound_authorization", stage, verification, token_id_hash = ?diagnostic.token_id_hash, elapsed_ms = started.elapsed().as_millis());
+        }
+    };
+    progress("proof_decoded", "unverified");
     let audience = remote_audience(config, workspace_id).map_err(|_| {
         diagnostic
             .clone()
@@ -247,6 +247,7 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
                 .clone()
                 .reason("runtime_trust_missing_or_revoked")
         })?;
+    progress("proof_trust_loaded", "unverified");
     let expected = RuntimeRequestSourceExpectation {
         identity_id: &unverified.iss,
         audience,
@@ -268,6 +269,7 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
             };
             diagnostic.clone().auth_error(error)
         })?;
+    progress("proof_signature_checked", "request_verified");
     let diagnostic = RuntimeRequestProofError {
         verification: "request_verified",
         ..diagnostic
@@ -295,6 +297,9 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     {
         return Err(diagnostic.reason("replay"));
     }
+    if timed {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "proof_jti_consumed", verification = "request_verified", token_id_hash = ?diagnostic.token_id_hash, elapsed_ms = started.elapsed().as_millis());
+    }
     if let Some(worker_id) = claims.worker_id.as_deref() {
         let worker = worker_runtime::identity::RuntimeWorkerRef {
             runtime_id: claims.iss.clone(),
@@ -307,6 +312,9 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
         // and JTI async wrappers above already offload through the executor.
         executor
             .run(move || {
+                if timed {
+                    tracing::debug!(target: "yoi::bound_authorization", stage = "proof_catalog_started", verification = "request_verified", token_id_hash = ?stage_diagnostic.token_id_hash, elapsed_ms = started.elapsed().as_millis());
+                }
                 let member = store
                     .get_worker_registry(&workspace_id, &worker)
                     .map_err(|_| {
@@ -579,6 +587,12 @@ mod tests {
             .unwrap();
         assert_eq!(source.runtime_id, "runtime-auth");
         assert_eq!(source.authentication_binding_id, binding_id);
+        let expected_token_hash =
+            diagnostic_id_hash(&decode_runtime_request_source_claims(&proof).unwrap().jti);
+        assert_eq!(
+            source.token_id_hash.as_deref(),
+            Some(expected_token_hash.as_str())
+        );
         let replay = verify_runtime_request_source_proof_with_clock(
             store,
             &config,
@@ -593,6 +607,10 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(replay.reason, "replay");
+        assert_eq!(
+            replay.token_id_hash.as_deref(),
+            Some(expected_token_hash.as_str())
+        );
         assert!(!replay.is_availability_error());
     }
 

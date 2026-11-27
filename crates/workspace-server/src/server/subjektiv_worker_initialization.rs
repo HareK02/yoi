@@ -45,8 +45,23 @@ pub(super) fn current_connection(
         )
         .into());
     }
-    let scope = subjektiv_worker_scope_from_store(api, workspace, context)?;
-    if !matches!(scope.authority, SubjektivStoredScopeAuthority::Subject) {
+    current_subject_connection(api.store.as_ref(), workspace, &worker)
+}
+
+fn current_subject_connection(
+    store: &dyn ControlPlaneStore,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> ApiResult<ResolvedWorkerConnection> {
+    let lease = store
+        .require_current_worker_singleton_owner(workspace, worker)?
+        .ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "current Worker has no keyed singleton ownership".into(),
+            )
+        })?;
+    let (subject_id, authority) = subjektiv_scope_from_singleton_key(&lease.key)?;
+    if !matches!(authority, SubjektivWorkerAuthority::Subject) {
         return Err(Error::WorkspacePermissionDenied(
             "legacy consolidator has no versioned connection".into(),
         )
@@ -54,9 +69,145 @@ pub(super) fn current_connection(
     }
     Ok(ResolvedWorkerConnection {
         workspace_id: workspace.into(),
-        subject_id: Some(scope.subject_id),
+        subject_id: Some(subject_id.into()),
         kind: WorkerConnectionKind::SubjectBody,
     })
+}
+
+/// Store-only connection inspection for embedded Subject bodies. The same proof,
+/// current Runtime trust, catalog membership and singleton checks as HTTP run on
+/// every call. No API or Runtime is retained, and no restore guard is bypassed.
+/// Jobs keep their existing HTTP operation/policy boundary; this adapter does not
+/// turn their independent attempt grant into Subject-body authority.
+#[derive(Clone)]
+pub(super) struct EmbeddedConnectionDispatcher {
+    config: ServerConfig,
+    store: Arc<dyn ControlPlaneStore>,
+}
+
+impl std::fmt::Debug for EmbeddedConnectionDispatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EmbeddedConnectionDispatcher")
+    }
+}
+
+impl EmbeddedConnectionDispatcher {
+    pub(super) fn new(config: ServerConfig, store: Arc<dyn ControlPlaneStore>) -> Self {
+        Self { config, store }
+    }
+}
+
+#[async_trait::async_trait]
+impl worker_runtime::workspace_request::EmbeddedWorkspaceRequestDispatcher
+    for EmbeddedConnectionDispatcher
+{
+    async fn dispatch(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &axum::http::HeaderMap,
+    ) -> Option<std::result::Result<worker::WorkspaceResponse, String>> {
+        let expected_path = format!(
+            "/api/w/{}/subjektiv/worker-connection",
+            encode_path_segment(&self.config.workspace_id)
+        );
+        if method != "GET" || path != expected_path {
+            return None;
+        }
+        // Hints only select the Job transport. They never establish authority.
+        // No proof has been consumed when declining the route.
+        if let (Some(runtime), Some(worker)) = (
+            headers
+                .get("x-yoi-runtime-id")
+                .and_then(|h| h.to_str().ok()),
+            headers.get("x-yoi-worker-id").and_then(|h| h.to_str().ok()),
+        ) {
+            let store = self.store.clone();
+            let workspace = self.config.workspace_id.clone();
+            let worker = RuntimeWorkerRef::new(runtime, worker);
+            match self
+                .store
+                .db_executor()
+                .run(move || store.worker_registry_projection(&workspace, &worker))
+                .await
+            {
+                Ok(Some(projection)) if projection.job.is_some() => return None,
+                Err(_) => return Some(Err("connection authority unavailable".into())),
+                _ => {}
+            }
+        }
+        let Some(proof) = headers
+            .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+            .and_then(|h| h.to_str().ok())
+        else {
+            return Some(Ok(connection_rejected()));
+        };
+        let verified = match crate::worker_source::verify_runtime_request_source_proof_with_store(
+            self.store.clone(),
+            &self.config,
+            proof,
+            &self.config.workspace_id,
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            method,
+            path,
+            &worker_runtime::auth::request_body_digest(body),
+        )
+        .await
+        {
+            Ok(verified) => verified,
+            Err(error) if error.is_availability_error() => {
+                return Some(Err("connection authority unavailable".into()));
+            }
+            Err(_) => return Some(Ok(connection_rejected())),
+        };
+        let Some(worker) = verified.worker_id else {
+            return Some(Ok(connection_rejected()));
+        };
+        if let Err(response) =
+            require_active_scoped_workspace(self.store.as_ref(), &self.config.workspace_id, path)
+                .await
+        {
+            return Some(Ok(worker::WorkspaceResponse {
+                status: response.status().as_u16(),
+                content_type: None,
+                body: String::new(),
+            }));
+        }
+        let store = self.store.clone();
+        let workspace = self.config.workspace_id.clone();
+        Some(
+            self.store
+                .db_executor()
+                .run(move || {
+                    let worker = RuntimeWorkerRef::new(verified.runtime_id, worker);
+                    match current_subject_connection(store.as_ref(), &workspace, &worker) {
+                        Ok(connection) => serde_json::to_string(&connection)
+                            .map(|body| worker::WorkspaceResponse {
+                                status: 200,
+                                content_type: Some("application/json".into()),
+                                body,
+                            })
+                            .map_err(|_| Error::Store("connection encoding unavailable".into())),
+                        Err(error) => Ok(worker::WorkspaceResponse {
+                            status: error.into_response().status().as_u16(),
+                            content_type: None,
+                            body: String::new(),
+                        }),
+                    }
+                })
+                .await
+                .map_err(|_: Error| "connection authority unavailable".into()),
+        )
+    }
+}
+
+fn connection_rejected() -> worker::WorkspaceResponse {
+    worker::WorkspaceResponse {
+        status: 403,
+        content_type: None,
+        body: String::new(),
+    }
 }
 
 pub(super) struct SubjektivBackendAdapter;
@@ -372,8 +523,44 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
                 )
                 .into());
             }
-            // The saved connection, stable operation and reserved Worker identity
-            // are the Service handoff boundary. Reservation alone grants nothing.
+            // A new public operation may alias an existing singleton allocation.
+            // Use its canonical saved allocation, not the replay's operation key.
+            let owner = context
+                .api
+                .config_store
+                .management_owner_connection(context.api.workspace_id(), &attachment_key)?
+                .filter(|owner| {
+                    owner.controller == *context.worker
+                        && owner.owner_generation
+                            == context
+                                .reservation
+                                .singleton
+                                .as_ref()
+                                .expect("checked lease")
+                                .generation
+                })
+                .ok_or_else(|| {
+                    Error::WorkspacePermissionDenied(
+                        "Reserved management owner was superseded".into(),
+                    )
+                })?;
+            connect_management(context.api, subject, Some(owner), None)?;
+        }
+        Ok(())
+    }
+
+    fn spawned(
+        &self,
+        api: &WorkspaceApi,
+        _controller: &RuntimeWorkerRef,
+        spawn_grant_id: &str,
+        record: &FeatureInitialization,
+    ) -> ApiResult<()> {
+        let connection = decode(record, api)?;
+        if connection.kind == WorkerConnectionKind::SubjectBody {
+            if let Some(subject) = connection.subject_id.as_deref() {
+                connect_management(api, subject, None, Some(spawn_grant_id))?;
+            }
         }
         Ok(())
     }
@@ -396,4 +583,105 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
         }
         Ok(result)
     }
+}
+
+struct SubjectManagementAdmission<'a> {
+    api: &'a WorkspaceApi,
+    subject: &'a str,
+    operation: Option<&'static str>,
+    registry: worker::feature::permissions::FeaturePermissionRegistry,
+}
+impl worker_management::CurrentManagementOwner for SubjectManagementAdmission<'_> {
+    fn authorize_owner(
+        &self,
+        connection: &rusqlite::Connection,
+        workspace: &str,
+        owner: &worker::feature::contracts::WorkerManagementOwnerConnection,
+    ) -> Result<()> {
+        if workspace != self.api.workspace_id() {
+            return Err(Error::WorkspaceIdMismatch);
+        }
+        subject_authorization::authorize_management_owner(
+            self.api,
+            self.subject,
+            connection,
+            &owner.owner_key,
+            &owner.controller,
+        )
+        .map_err(|error| error.error)
+    }
+    fn authorize(
+        &self,
+        connection: &rusqlite::Connection,
+        workspace: &str,
+        request: &worker::feature::contracts::WorkerManagementConnection,
+    ) -> Result<()> {
+        if workspace != self.api.workspace_id() {
+            return Err(Error::WorkspaceIdMismatch);
+        }
+        subject_authorization::authorize_management_connection(
+            self.api,
+            self.subject,
+            connection,
+            request,
+            &self.registry,
+            self.operation,
+        )
+    }
+}
+
+fn connect_management(
+    api: &WorkspaceApi,
+    subject: &str,
+    owner: Option<worker::feature::contracts::WorkerManagementOwnerConnection>,
+    spawn_grant_id: Option<&str>,
+) -> ApiResult<()> {
+    use worker::feature::contracts::WorkerManagementContinuityService;
+    let gate = subjektiv_journal::lifecycle_lock(api, subject)?;
+    let _guard = gate
+        .lock()
+        .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
+    subjektiv_deletion::require_available(api, subject)?;
+    let registry = subject_authorization::management_permission_registry(api)?;
+    let owner = match owner {
+        Some(owner) => owner,
+        None => {
+            let key = format!("{}{}", subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX, subject);
+            let Some(owner) = api
+                .config_store
+                .management_owner_connection(api.workspace_id(), &key)?
+            else {
+                return Err(Error::WorkspacePermissionDenied(
+                    "Management owner has no current live allocation".into(),
+                )
+                .into());
+            };
+            owner
+        }
+    };
+    let service = worker_management::BackendWorkerManagementService::new(
+        api.config_store.clone(),
+        api.workspace_id().into(),
+        SubjectManagementAdmission {
+            api,
+            subject,
+            // Binding a legitimate owner is not public collection use. Current
+            // operation policy remains mandatory at every public control/read.
+            operation: spawn_grant_id.map(|_| "worker.create"),
+            registry,
+        },
+    );
+    let result = match spawn_grant_id {
+        Some(grant_id) => {
+            service.connect_spawned(&worker::feature::contracts::WorkerManagementConnection {
+                allocation_key: owner.allocation_key,
+                owner_key: owner.owner_key,
+                owner_generation: owner.owner_generation,
+                controller: owner.controller,
+                spawn_grant_id: grant_id.into(),
+            })
+        }
+        None => service.connect_owner(&owner),
+    };
+    result.map_err(|error| Error::Store(format!("Subject management connection: {error}")).into())
 }

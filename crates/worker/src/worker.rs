@@ -4333,6 +4333,18 @@ where
         Ok(())
     }
 
+    /// Bind a Host-owned storage capability before activation without exposing
+    /// execution or reopening a candidate whose cleanup has begun.
+    pub fn bind_feature_external_storage(
+        &mut self,
+        namespace: impl Into<String>,
+        storage: session_store::external_storage::FeatureExternalStorage,
+    ) -> Result<(), WorkerError> {
+        self.worker_mut()?
+            .bind_feature_external_storage(namespace, storage);
+        Ok(())
+    }
+
     /// Retain the same Workdir resource owner for explicit cleanup, including
     /// after discard fails. This does not grant Worker input or execution access.
     pub fn workdir_cleanup(&self) -> RestoreCandidateWorkdirCleanup {
@@ -4410,6 +4422,30 @@ where
             )?)
         })
         .await
+    }
+
+    /// Activate an Internal session under its owning Host/Feature writer lock.
+    /// Its scoped Workdir lease, not the top-level allocation registry, owns delegation.
+    pub(crate) async fn activate_internal(
+        mut self,
+    ) -> Result<Worker<Box<dyn LlmClient>, St>, WorkerError> {
+        let mut worker = self
+            .worker
+            .take()
+            .ok_or(WorkerError::RestoreCandidateClosing)?;
+        if self.closing {
+            return Err(worker.construction_failure(WorkerError::RestoreCandidateClosing));
+        }
+        self.revalidate(&worker)
+            .map_err(|error| worker.construction_failure(error))?;
+        worker.disable_manifest_lifecycle_features();
+        worker
+            .finish_restored_construction_in_place(false)
+            .await
+            .map_err(|source| WorkerError::RestoreActivationEffects {
+                source: Box::new(source),
+            })?;
+        Ok(worker)
     }
 
     async fn activate_with_allocation(
@@ -4605,6 +4641,8 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// Parent-owned projection/control boundary for observable Internal service Workers.
     /// Service Workers are never exposed through the model-facing SubWorker control surface.
     internal_worker_registry: Option<Arc<crate::spawn::registry::SpawnedWorkerRegistry>>,
+    feature_external_storage:
+        HashMap<String, session_store::external_storage::FeatureExternalStorage>,
     /// Cleanup authority survives cancellation of an individual compaction future.
     pending_compaction_cleanup: Mutex<Option<PendingCompactionCleanup>>,
     in_flight: Option<InFlightEvents>,
@@ -5010,6 +5048,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             alerter: None,
             working_event_tx: None,
             internal_worker_registry: None,
+            feature_external_storage: HashMap::new(),
             pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
@@ -6039,6 +6078,24 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         );
         registry.attach_parent_protocol(working_event_tx.clone(), session_id);
         self.working_event_tx = Some(working_event_tx);
+    }
+
+    /// Bind a Host-allocated Feature namespace before Feature installation.
+    /// This process-owned capability is never a manifest field or filesystem grant.
+    pub fn bind_feature_external_storage(
+        &mut self,
+        namespace: impl Into<String>,
+        storage: session_store::external_storage::FeatureExternalStorage,
+    ) {
+        self.feature_external_storage
+            .insert(namespace.into(), storage);
+    }
+
+    pub(crate) fn feature_external_storage(
+        &self,
+        namespace: &str,
+    ) -> Option<session_store::external_storage::FeatureExternalStorage> {
+        self.feature_external_storage.get(namespace).cloned()
     }
 
     pub(crate) fn attach_internal_worker_registry(
@@ -7992,6 +8049,16 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         }
     }
 
+    // Exercise the owning Worker's real terminal commit without requiring a
+    // model-driven compaction scenario in lifecycle/store recovery tests.
+    #[cfg(test)]
+    pub(crate) fn persist_test_compaction_run_failure(
+        &mut self,
+        message: String,
+    ) -> Result<(), WorkerError> {
+        self.persist_compaction_run_failure(message)
+    }
+
     fn persist_compaction_run_failure(&mut self, message: String) -> Result<(), WorkerError> {
         // The Store is the terminal authority. Only a successful append can be
         // marked as already delivered to clients through the session-log sink.
@@ -9707,6 +9774,7 @@ where
             alerter: None,
             working_event_tx: None,
             internal_worker_registry: None,
+            feature_external_storage: HashMap::new(),
             pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
@@ -9744,7 +9812,7 @@ where
         Ok(self)
     }
 
-    /// Build an in-process Internal Worker without machine-wide allocation or durable Worker metadata.
+    /// Build an Internal Worker without machine-wide allocation; the injected store owns metadata.
     pub(crate) async fn from_internal_manifest_with_context(
         manifest: WorkerManifest,
         store: St,
@@ -9775,16 +9843,20 @@ where
         let scope = SharedScope::new(common.scope);
         let workdir_sessions =
             workdir_sessions_from_authority(&common.filesystem_authority, &scope)?;
-        let mut worker = Self {
+        let worker_metadata_writer = Some(worker_metadata_writer_for_store(&store));
+        let worker_metadata_segment_cas = Some(worker_metadata_segment_cas_for_store(&store));
+        let worker = Self {
             backend_job: std::sync::OnceLock::new(),
             manifest,
             engine: Some(engine),
             session: WorkerSession::new(session_id, Vec::new()),
             last_run_interrupted: false,
             store,
-            worker_metadata_writer: None,
-            persist_restored_manifest: false,
-            worker_metadata_segment_cas: None,
+            worker_metadata_writer,
+            // Restore metadata describes the exact supplied configuration even
+            // for memory-only callers; the injected Store chooses durability.
+            persist_restored_manifest: true,
+            worker_metadata_segment_cas,
             segment_state: SegmentState::new(session_id, segment_id, 0),
             filesystem_authority: common.filesystem_authority,
             workdir_sessions,
@@ -9813,6 +9885,7 @@ where
             alerter: None,
             working_event_tx: None,
             internal_worker_registry: None,
+            feature_external_storage: HashMap::new(),
             pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
@@ -9841,8 +9914,7 @@ where
             notification_committer: None,
         };
 
-        worker.apply_prune_from_manifest();
-        Ok(worker)
+        worker.finish_pending_construction()
     }
 
     /// Restore a Worker by resolving its name-keyed metadata to an active
@@ -10281,6 +10353,7 @@ where
             alerter: None,
             working_event_tx: None,
             internal_worker_registry: None,
+            feature_external_storage: HashMap::new(),
             pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),

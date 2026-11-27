@@ -74,6 +74,35 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    /// Install the storage-owned post-sync/pre-rename interruption seam for tests.
+    #[cfg(feature = "test-support")]
+    pub fn after_sub_worker_registry_temp_sync(
+        &self,
+        hook: impl FnOnce(&std::path::Path) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<(), String> {
+        self.spawned_registry
+            .persistence()
+            .ok_or_else(|| "SubWorker persistence is unavailable".to_owned())?
+            .after_registry_temp_sync(hook)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Install one owned-boundary fault before the next child creation-fence
+    /// publication. The hook may damage the real store; it never replaces the
+    /// publisher or recovery logic. Only explicit test-support builds expose it.
+    #[cfg(feature = "test-support")]
+    pub fn before_sub_worker_creation_publication(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        let persistence = self
+            .spawned_registry
+            .persistence()
+            .ok_or_else(|| "SubWorker persistence is unavailable".to_owned())?;
+        persistence.before_creation_publication(hook);
+        Ok(())
+    }
+
     /// Reserve the actual routed sessions, including already-issued tool handles.
     pub async fn reserve_workdir_publication(
         &self,
@@ -282,6 +311,7 @@ impl WorkerHandle {
             state: self.shared_state.snapshot(),
             in_flight,
             internal_workers: self.spawned_registry.internal_worker_snapshots(),
+            sub_worker_restore_diagnostics: self.spawned_registry.sub_worker_restore_diagnostics(),
         };
         (event, entry_rx)
     }
@@ -1091,6 +1121,12 @@ where
         if loaded_registry.reclaimed_unreachable {
             self.worker.push_notify("Restored Worker state contained unreachable delegated child Workers; their delegated write scopes were reclaimed before resume.".to_string());
         }
+        // Feature-owned child recovery follows the Host's restore decision, but
+        // precedes exposure; generic model-visible restore hooks remain deferred.
+        loaded_registry
+            .registry
+            .restore_sub_workers_before_publication()
+            .await?;
         let command_observer = self
             .command_events
             .take()
@@ -1934,7 +1970,8 @@ where
             workdir_tool_broker,
             spawned_registry,
             prompts,
-        ) {
+            worker.feature_external_storage("builtin.sub-worker"),
+        )? {
             observation_providers.push(provider);
         }
         // A scoped Backend provider belongs to the Worker Feature's composition,

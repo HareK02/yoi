@@ -19,10 +19,11 @@ use crate::{
     ScopeRule, Segment, SessionContentPart, SessionConversationTurn, SessionEntryProvenance,
     SessionEntryUsePolicy, SessionHistoryLineageBoundary, SessionHistoryPage, SessionMessageRole,
     SessionSnapshot, SessionSnapshotEntry, SessionSnapshotEntryData, SessionToolAttachment,
-    SubmissionDisposition, SymlinkPolicy, ToolResultDisposition, TurnResult,
-    UploadedFileAvailability, UploadedFileRef, WorkerBusyState, WorkerCommandAcknowledgement,
-    WorkerCommandDisposition, WorkerCommandEnvelope, WorkerCommandKind, WorkerEvent,
-    WorkerMaintenanceState, WorkerRunState, WorkerState, WorkerStateSnapshot, WorkerStatus,
+    SubWorkerRestoreDiagnostic, SubmissionDisposition, SymlinkPolicy, ToolResultDisposition,
+    TurnResult, UploadedFileAvailability, UploadedFileRef, WorkerBusyState,
+    WorkerCommandAcknowledgement, WorkerCommandDisposition, WorkerCommandEnvelope,
+    WorkerCommandKind, WorkerEvent, WorkerMaintenanceState, WorkerRunState, WorkerState,
+    WorkerStateSnapshot, WorkerStatus,
     subscription::{
         EventSubscriptionSelector, MAX_CORRELATION_ID_BYTES, MAX_REJECTION_MESSAGE_BYTES,
         MAX_RESOURCE_ID_BYTES, MAX_SUBSCRIPTION_COLLECTION_ITEMS,
@@ -168,6 +169,7 @@ pub fn generated_protocol_types() -> String {
     push_decl::<Greeting>(&cfg, &mut output);
     push_decl::<InternalWorkerKind>(&cfg, &mut output);
     push_decl::<InternalWorkerRef>(&cfg, &mut output);
+    push_decl::<SubWorkerRestoreDiagnostic>(&cfg, &mut output);
     push_decl::<InternalWorkerSnapshot>(&cfg, &mut output);
     push_decl::<Alert>(&cfg, &mut output);
     push_decl::<MemoryWorkerEvent>(&cfg, &mut output);
@@ -383,6 +385,11 @@ fn rust_serialized_subscription_frame_fixtures() -> Vec<SubscriptionFrame> {
                     greeting: greeting.clone(),
                     state: WorkerStateSnapshot::initial(),
                     in_flight: InFlightSnapshot::default(),
+                    sub_worker_restore_diagnostics: vec![SubWorkerRestoreDiagnostic {
+                        child_id: "unreadable-root-child".into(),
+                        name: "unavailable-root-child".into(),
+                        error: "saved metadata is unreadable".into(),
+                    }],
                     internal_workers: vec![InternalWorkerSnapshot {
                         worker: InternalWorkerRef {
                             session_id: "fixture-child-session".into(),
@@ -399,6 +406,11 @@ fn rust_serialized_subscription_frame_fixtures() -> Vec<SubscriptionFrame> {
                         status: WorkerStatus::Idle,
                         error: None,
                         in_flight: InFlightSnapshot::default(),
+                        sub_worker_restore_diagnostics: vec![SubWorkerRestoreDiagnostic {
+                            child_id: "unreadable-grandchild".into(),
+                            name: "unavailable-grandchild".into(),
+                            error: "saved Session is unreadable".into(),
+                        }],
                         internal_workers: Vec::new(),
                     }],
                 },

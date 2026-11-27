@@ -1,4 +1,4 @@
--- Frozen schema146 artifact shape. Keep all original metadata and associations.
+-- Frozen schema147 artifact shape. Keep all original metadata and associations.
 CREATE TABLE "artifacts" (
     workspace_id TEXT NOT NULL,
     artifact_id TEXT NOT NULL,
