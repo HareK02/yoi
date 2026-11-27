@@ -251,6 +251,19 @@ pub struct RuntimeRequestSourceExpectation<'a> {
     pub now_unix: i64,
 }
 
+/// Domain-separated fixed-length fingerprints, not raw request-derived IDs.
+/// Operators can correlate a known ID by applying this same function.
+pub fn runtime_request_diagnostic_id_hash(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"yoi-runtime-proof-diagnostic-id-v1\0");
+    hash.update(id.as_bytes());
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 pub fn request_body_digest(body: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(body))
 }

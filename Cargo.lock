@@ -7577,6 +7577,7 @@ dependencies = [
  "manifest",
  "protocol",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "server-api",

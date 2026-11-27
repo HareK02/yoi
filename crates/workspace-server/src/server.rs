@@ -44,6 +44,7 @@ mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
 mod worker_lifecycle_notifications;
+mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;
@@ -3905,6 +3906,18 @@ fn is_workspace_config_editor_path(path: &str) -> bool {
         || resource.starts_with("settings/profiles/")
 }
 
+fn bound_request_token_hint(request: &Request) -> Option<String> {
+    if !tracing::enabled!(target: "yoi::bound_authorization", tracing::Level::DEBUG) {
+        return None;
+    }
+    request
+        .headers()
+        .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|proof| worker_runtime::auth::decode_runtime_request_source_claims(proof).ok())
+        .map(|claims| crate::worker_source::diagnostic_id_hash(&claims.jti))
+}
+
 fn is_workspace_members_path(path: &str) -> bool {
     path.strip_prefix("/api/w/")
         .and_then(|p| p.split_once('/'))
@@ -3992,6 +4005,16 @@ async fn authorize_scoped_workspace_request(
     request: &mut Request,
 ) -> std::result::Result<(), Response> {
     let request_path = request.uri().path().to_owned();
+    let bound_check = request_path.ends_with("/authorization/bound-check");
+    let auth_started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_received", ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
+    }
     let proof = request
         .headers()
         .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
@@ -4043,6 +4066,13 @@ async fn authorize_scoped_workspace_request(
         .map_err(|error| {
             runtime_request_proof_rejection(&method, &request_path, workspace_id, &error)
         })?;
+        if bound_check {
+            let worker_hash = source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash);
+            tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_proof_verified", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, token_id_hash = ?source.token_id_hash);
+        }
         if is_workspace_members_path(&request_path)
             || is_workspace_config_editor_path(&request_path)
             || plugin::is_catalog_path(&request_path)
@@ -4053,8 +4083,22 @@ async fn authorize_scoped_workspace_request(
                 "Runtime user-management access denied",
             ));
         }
+        let worker_hash = if bound_check {
+            source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash)
+        } else {
+            None
+        };
+        let token_id_hash = source.token_id_hash.clone();
         request.extensions_mut().insert(source);
-        return require_active_scoped_workspace(api, workspace_id, &request_path).await;
+        let result =
+            require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path).await;
+        if bound_check {
+            tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_authorized", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, ?token_id_hash, success = result.is_ok());
+        }
+        return result;
     }
 
     let actor = resolve_server_actor(api, request.headers())
@@ -4095,16 +4139,15 @@ async fn authorize_scoped_workspace_request(
     )
     .await?;
     request.extensions_mut().insert(actor);
-    require_active_scoped_workspace(api, workspace_id, &request_path).await
+    require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path).await
 }
 
 async fn require_active_scoped_workspace(
-    api: &WorkspaceServerApi,
+    store: &dyn ControlPlaneStore,
     workspace_id: &str,
     path: &str,
 ) -> std::result::Result<(), Response> {
-    match api
-        .store
+    match store
         .get_workspace(workspace_id)
         .await
         .map_err(server_error_response)?
@@ -4134,6 +4177,16 @@ async fn authorize_workspace_api_request(
         return next.run(request).await;
     }
     let request_path = request.uri().path().to_owned();
+    let bound_check = request_path.ends_with("/authorization/bound-check");
+    let auth_started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "received", ?worker_hint_hash);
+    }
     let public_server_api = is_server_global_forward(request.uri().path());
     let workspace_id = api.workspace_id().to_owned();
     let proof = request
@@ -4200,6 +4253,13 @@ async fn authorize_workspace_api_request(
                 StatusCode::FORBIDDEN,
                 "Runtime user-management access denied",
             );
+        }
+        if bound_check {
+            let worker_hash = source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash);
+            tracing::debug!(target: "yoi::bound_authorization", stage = "proof_verified", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, token_id_hash = ?source.token_id_hash);
         }
         request.extensions_mut().insert(source);
         if !matches!(
@@ -4288,6 +4348,16 @@ async fn enforce_server_cookie_mutation_origin(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let bound_check = request.uri().path().ends_with("/authorization/bound-check");
+    let started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_received", ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
+    }
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -4299,6 +4369,14 @@ async fn enforce_server_cookie_mutation_origin(
         Ok(actor) => actor,
         Err(error) => return server_error_response(error),
     };
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_checked", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
+    }
     if actor
         .as_ref()
         .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
@@ -4379,6 +4457,17 @@ async fn dispatch_admitted_workspace_request(
     mut request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
+    let bound_check = path.ends_with("/authorization/bound-check");
+    let started = std::time::Instant::now();
+    let worker_hint_hash = if bound_check {
+        request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash)
+    } else {
+        None
+    };
     let workspace_id = scoped_workspace_id(&path);
     if let Some(workspace_id) = workspace_id
         && (path.starts_with("/api/w/")
@@ -4388,6 +4477,13 @@ async fn dispatch_admitted_workspace_request(
             authorize_scoped_workspace_request(&api, workspace_id, &mut request).await
     {
         return response;
+    }
+    let token_id_hash = request
+        .extensions()
+        .get::<crate::worker_source::VerifiedRuntimeRequestSource>()
+        .and_then(|source| source.token_id_hash.clone());
+    if bound_check {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_queued", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash);
     }
     let router = if let Some(workspace_id) = workspace_id {
         match api.router_for_workspace(workspace_id).await {
@@ -4437,10 +4533,24 @@ async fn dispatch_admitted_workspace_request(
     let Some(router) = router else {
         return repository_api_rejection(&path, StatusCode::NOT_FOUND, "workspace was not found");
     };
-    match router.oneshot(request).await {
+    if bound_check {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_selected", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash);
+    }
+    // The executor retains the current span across its owned DB thread. Keep
+    // diagnostic correlation out of the public authority context and raw headers.
+    let span = if bound_check && token_id_hash.is_some() {
+        tracing::debug_span!(target: "yoi::bound_authorization", "verified_bound_request", ?token_id_hash)
+    } else {
+        tracing::Span::none()
+    };
+    let response = match tracing::Instrument::instrument(router.oneshot(request), span).await {
         Ok(response) => response,
         Err(error) => match error {},
+    };
+    if bound_check {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_response", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash, status = response.status().as_u16());
     }
+    response
 }
 
 fn is_server_global_forward(path: &str) -> bool {
@@ -4818,7 +4928,13 @@ impl WorkspaceApi {
                         embedded_request_audience.clone(),
                         EMBEDDED_RUNTIME_ID,
                     )
-                    .with_runtime_request_source(&embedded_identity, embedded_request_audience),
+                    .with_runtime_request_source(&embedded_identity, embedded_request_audience)
+                    .with_embedded_dispatcher(Arc::new(
+                        subjektiv_worker_initialization::EmbeddedConnectionDispatcher::new(
+                            config.clone(),
+                            store.clone(),
+                        ),
+                    )),
                 )
                 .with_runtime_store_dir(config.embedded_runtime_store_root.clone())
                 .with_resource_client(Arc::new(resource_broker.clone())),
@@ -10655,9 +10771,18 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
-        api.store
+        let started = std::time::Instant::now();
+        let worker_hash = context
+            .runtime_source
+            .as_ref()
+            .and_then(|source| source.worker_id.as_deref())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "domain_queued", ?worker_hash);
+        let queued_worker_hash = worker_hash.clone();
+        let result = api.store
             .db_executor()
             .run(move || {
+                tracing::debug!(target: "yoi::bound_authorization", stage = "domain_started", elapsed_ms = started.elapsed().as_millis(), worker_hash = ?queued_worker_hash);
                 use server_api::authorization::{
                     BoundAuthorizationTarget, OperationAuthorizationRequest,
                     OperationAuthorizationResponse, PermissionResource,
@@ -10755,8 +10880,9 @@ impl server_api::ServerApi for ServerApiContractService {
                 };
                 Ok(OperationAuthorizationResponse { scope })
             })
-            .await
-            .map_err(ApiError::into_repository_api_error)
+            .await;
+        tracing::debug!(target: "yoi::bound_authorization", stage = "domain_finished", elapsed_ms = started.elapsed().as_millis(), ?worker_hash, success = result.is_ok());
+        result.map_err(ApiError::into_repository_api_error)
     }
 
     async fn subjektiv_subject_policy_get(
@@ -41944,6 +42070,7 @@ mod tests {
     mod drive_api_tests;
     mod drive_tests;
     mod drive_web_roundtrip_tests;
+    mod embedded_connection_tests;
     mod embedded_owned_execution_tests;
     mod external_checkout_tests;
     mod feature_initialization_connected_tests;
@@ -51158,6 +51285,180 @@ mod tests {
         .unwrap();
         assert_eq!(restored.worker_id, first.worker_id);
         assert_eq!(restored.worker.state, "idle");
+    }
+
+    // API integration: real Feature initialization, Host policy, management Service,
+    // SQLite and Controller. The shared Recording backend substitutes execution;
+    // legacy test headers are not signed Runtime/HTTP authentication coverage.
+    #[tokio::test]
+    async fn management_continuity_public_spawn_connects_and_current_policy_denies_replay() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let (api, _) = test_api_with_recording_backend(workspace.path()).await;
+        let subject = open_subjektiv_store(&api)
+            .unwrap()
+            .create_subject(crate::subjektiv::SubjectRole::new("management-api").unwrap())
+            .unwrap();
+        let server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+            assignment: Some(assignment),
+        } = test_worker_operation_authorization(&[(
+            "worker",
+            &["worker.list", "worker.create", "worker.observe"],
+        )])
+        else {
+            unreachable!()
+        };
+        replace_test_subject_policy_as_owner(
+            &api,
+            &subject.id,
+            assignment.clone(),
+            assignment.clone(),
+        )
+        .await;
+        let parent_request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Management body".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: subjektiv_worker_initialization::subject_connection(
+                subject.id.clone(),
+            )
+            .unwrap(),
+            control_operation_id: Some("management-parent".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        };
+        let first = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let parent = RuntimeWorkerRef::new(&first.runtime_id, &first.worker_id);
+        let child_request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Managed child".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: Default::default(),
+            control_operation_id: Some("management-child".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: Some(Default::default()),
+            },
+        };
+        let child = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let child_ref = RuntimeWorkerRef::new(&child.runtime_id, &child.worker_id);
+        let original = api
+            .store
+            .get_active_worker_control_grant(api.workspace_id(), &parent, &child_ref)
+            .unwrap()
+            .unwrap();
+        let saved=api.config_store.with_conn(|connection| Ok(connection.query_row(
+            "SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+            rusqlite::params![api.workspace_id(),original.grant_id],|r|r.get::<_,String>(0))?)).unwrap();
+        let binding: worker::feature::contracts::WorkerManagementConnection =
+            serde_json::from_str(&saved).unwrap();
+        assert_eq!(binding.controller, parent);
+        assert_eq!(binding.owner_key, format!("subjektiv:{}", subject.id));
+        let replay = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(replay.worker_id, child.worker_id);
+        let same = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(same.worker_id, first.worker_id);
+        assert_eq!(
+            api.store
+                .get_active_worker_control_grant(api.workspace_id(), &parent, &child_ref)
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            original.grant_id
+        );
+        let listed = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(
+            listed
+                .items
+                .iter()
+                .any(|item| item.subject.worker_id == child.worker_id)
+        );
+        replace_test_subject_policy_as_owner(
+            &api,
+            &subject.id,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
+        let denied = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        assert!(
+            create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(parent_request)
+            )
+            .await
+            .is_err()
+        );
+        let after = api
+            .store
+            .get_worker_control_grant(api.workspace_id(), &original.grant_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, original);
+        api.config_store.with_conn(|connection| {
+            assert_eq!(connection.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+                rusqlite::params![api.workspace_id(),original.grant_id],|r|r.get::<_,String>(0))?,saved);
+            Ok(())
+        }).unwrap();
     }
 
     #[tokio::test]

@@ -1635,12 +1635,16 @@ pub(super) async fn recording_route(
     source: Option<axum::Extension<crate::worker_source::VerifiedRuntimeRequestSource>>,
     Json(_request): Json<JournalRecordingRequest>,
 ) -> ApiResult<Json<JournalRecordingResponse>> {
-    // RunCommitted/restore may arrive while the parent holds Host. Admission uses the
-    // independent lane, never queues recursively behind the waiting Runtime caller.
+    // RunCommitted/restore may arrive while the parent holds Host. Waiting for the
+    // Subject lifecycle gate must occupy neither Host nor the policy SQL lane.
     let (source, worker) = verified_source(source)?;
-    api.store
-        .db_executor()
+    api.host_executors
+        .feature()?
         .run(move || {
+            #[cfg(test)]
+            if let Some(observe) = &api.journal_before_effect {
+                observe("journal.recording.admission");
+            }
             validate_workspace_scope(&api, &path.workspace_id)?;
             let lease = api
                 .store
@@ -1713,8 +1717,10 @@ pub(super) async fn job_route(
     Json(request): Json<JournalJobRequest>,
 ) -> ApiResult<Json<JournalJobResponse>> {
     let (source, worker) = verified_source(source)?;
-    api.store
-        .db_executor()
+    // A Job can call back before dispatch acceptance releases its Subject gate.
+    // Keep that wait off the policy SQL lane used by independent signed requests.
+    api.host_executors
+        .feature()?
         .run(move || {
             #[cfg(test)]
             if let Some(observe) = &api.journal_before_effect {
@@ -2447,9 +2453,13 @@ pub(super) async fn finish_route(
     Json(_request): Json<Empty>,
 ) -> ApiResult<Json<JournalJobCompletion>> {
     let (source, worker) = verified_source(source)?;
-    api.store
-        .db_executor()
+    api.host_executors
+        .feature()?
         .run(move || {
+            #[cfg(test)]
+            if let Some(observe) = &api.journal_before_effect {
+                observe("journal.finish.admission");
+            }
             validate_workspace_scope(&api, &path.workspace_id)?;
             finish_for(&api, &worker, JournalCaller::Signed(&source))
                 .map(Json)

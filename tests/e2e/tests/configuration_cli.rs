@@ -151,8 +151,13 @@ fn source_edit_push_repull_and_no_change_survive_backend_restart() -> Result {
     assert!(preview.contains("changed_paths=[]"));
     config(&environment, &binary, "push", &second, 0)?;
 
+    let origin = environment.server_url.clone();
     environment.restart_backend()?;
-    // Backend may bind a new ephemeral port. Store credentials for its new origin.
+    assert_eq!(
+        environment.server_url, origin,
+        "saved Worker API identity requires a stable restart endpoint"
+    );
+    // Reinstall through the normal credential path for the restarted Server.
     environment.install_backend_token(&environment.xdg_config_home)?;
     let restarted = environment.root.join("after restart");
     config(&environment, &binary, "pull", &restarted, 0)?;

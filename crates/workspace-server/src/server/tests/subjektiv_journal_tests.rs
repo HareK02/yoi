@@ -1,7 +1,8 @@
 //! Backend/Job/Subjektiv integration with real SQLite. RuntimeFixture also connects
 //! the embedded Runtime, canonical source reader, pin/archive/Purge and real Session files.
 //! Controller execution is deterministic; first-generation fixtures supply public bytes.
-//! Tool-result persistence is a fixture boundary; no signed remote HTTP or model evaluation.
+//! Tool-result persistence is a fixture boundary. Lifecycle tests also exercise signed HTTP
+//! admission; no external Runtime process or model evaluation.
 use super::*;
 use crate::backend_job::{BackendJobGrants, SubjektivJournalGrant, journal_serialization_key};
 use feature_storage::FeatureStorageError;
@@ -13,7 +14,7 @@ use subjektiv::journal::*;
 mod application;
 
 #[path = "subjektiv_journal_connected_tests.rs"]
-mod connected;
+pub(super) mod connected;
 
 #[path = "journal_removal_tests.rs"]
 mod removal;
@@ -7319,6 +7320,204 @@ mod lifecycle_barrier {
             f.store.read_journal(&f.host, &f.id).unwrap().process_order,
             0
         );
+    }
+
+    struct AcceptanceRelease(Option<Sender<()>>);
+    impl AcceptanceRelease {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl Drop for AcceptanceRelease {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    // Real dispatch holds the Subject gate before Runtime acceptance. Signed HTTP
+    // admission, not an execute_for shortcut, must leave policy DB callbacks free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn signed_journal_callbacks_wait_without_blocking_bound_authorization() {
+        for case in ["state", "write", "finish", "recording", "revoked-write"] {
+            let f = RuntimeFixture::new().await;
+            let (entered, release) = acceptance_barrier(&f);
+            let mut release = AcceptanceRelease(Some(release));
+            let dispatch = dispatch(&f);
+            let worker = entered
+                .recv_timeout(DEADLINE)
+                .expect("real dispatch reached acceptance cut");
+            let subject = &f
+                .request
+                .grants
+                .subjektiv_journal
+                .as_ref()
+                .unwrap()
+                .subject_id;
+            let gate = subjektiv_journal::lifecycle_lock(&f.api, subject).unwrap();
+            assert!(matches!(
+                gate.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert_no_preaccept_attestation(&f);
+            let op = operation(&f);
+            let mut api = f.api.clone();
+            let identity =
+                worker_runtime::auth::RuntimeIdentityMaterial::generate(&worker.runtime_id)
+                    .unwrap();
+            configure_runtime_request_auth(&mut api, &identity, &worker.runtime_id);
+            let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+            let admitted_tx = std::sync::Mutex::new(Some(admitted_tx));
+            let expected_stage = match case {
+                "finish" => "journal.finish.admission",
+                "recording" => "journal.recording.admission",
+                _ => "journal.job.admission",
+            };
+            api.journal_before_effect = Some(Arc::new(move |stage| {
+                if stage == expected_stage {
+                    if let Some(tx) = admitted_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }));
+            let (suffix, caller, body) = match case {
+                "finish" => ("job/finish", &worker, b"{}".to_vec()),
+                "recording" => (
+                    "recording",
+                    &f.source,
+                    serde_json::to_vec(&JournalRecordingRequest {
+                        reason: JournalRecordingReason::RunCommitted,
+                    })
+                    .unwrap(),
+                ),
+                "state" => (
+                    "job",
+                    &worker,
+                    serde_json::to_vec(&JournalJobRequest::ReadState).unwrap(),
+                ),
+                _ => (
+                    "job",
+                    &worker,
+                    serde_json::to_vec(&JournalJobRequest::Execute {
+                        operation: op.clone(),
+                    })
+                    .unwrap(),
+                ),
+            };
+            let request = runtime_source_request(
+                &identity,
+                Some(&caller.worker_id),
+                "POST",
+                &format!("/api/w/{TEST_WORKSPACE_ID}/subjektiv/journal/{suffix}"),
+                body,
+            );
+            let app = build_router(api.clone());
+            let request_app = app.clone();
+            let pending = tokio::spawn(async move { request_app.oneshot(request).await.unwrap() });
+            tokio::time::timeout(DEADLINE, admitted_rx)
+                .await
+                .expect("signed callback must reach owned admission")
+                .unwrap();
+            // Admission has completed proof/current binding validation. The actual
+            // gate is still held, so this callback cannot yet produce a receipt.
+            assert!(!pending.is_finished());
+            assert!(
+                f.store
+                    .query_journal_operation(&f.host, &f.id, &op.request_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_no_preaccept_attestation(&f);
+            let bound = runtime_source_request(
+                &identity,
+                Some(&worker.worker_id),
+                "POST",
+                &format!("/api/w/{TEST_WORKSPACE_ID}/authorization/bound-check"),
+                serde_json::to_vec(
+                    &json!({"operation":"journal.job.input.supply","target":{"kind":"subject"}}),
+                )
+                .unwrap(),
+            );
+            let mut query = tokio::spawn(async move { app.oneshot(bound).await.unwrap() });
+            let progress = tokio::time::timeout(Duration::from_secs(1), &mut query).await;
+            let progressed_while_held = progress.is_ok();
+            let early_status = progress.ok().map(|result| result.unwrap().status());
+            if case == "revoked-write" {
+                set_test_subject_policy_as_owner(
+                    &api,
+                    subject,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+            // Always release and join before asserting baseline failure. Drop also
+            // releases on any earlier panic, never stranding the dispatch owner.
+            release.release();
+            let dispatched = joined(dispatch);
+            let response = tokio::time::timeout(DEADLINE, pending)
+                .await
+                .unwrap()
+                .unwrap();
+            let bound_status = match early_status {
+                Some(status) => status,
+                None => tokio::time::timeout(DEADLINE, query)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+            };
+            assert!(
+                progressed_while_held,
+                "signed Journal callback occupied the DB lane while dispatch held its gate: {case}"
+            );
+            assert_eq!(
+                bound_status,
+                StatusCode::OK,
+                "independent signed bound query: {case}"
+            );
+            if case == "revoked-write" {
+                assert!(
+                    dispatched.is_err(),
+                    "delivery attestation must observe current revoked authority"
+                );
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert!(
+                    f.store
+                        .query_journal_operation(&f.host, &f.id, &op.request_id)
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                let dispatched = dispatched.unwrap();
+                assert_eq!(dispatched.attempt.worker.as_ref(), Some(&worker));
+                assert_eq!(
+                    dispatched.attempt.input_digest,
+                    f.reserved.attempt.input_digest
+                );
+                if case == "finish" {
+                    assert_ne!(
+                        response.status(),
+                        StatusCode::OK,
+                        "no checkpoint exists to finish"
+                    );
+                } else {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "callback after acceptance: {case}"
+                    );
+                }
+                if case == "write" {
+                    let saved = f
+                        .store
+                        .query_journal_operation(&f.host, &f.id, &op.request_id)
+                        .unwrap()
+                        .expect("same operation saved only after attestation");
+                    assert_eq!(saved.request_id, op.request_id);
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

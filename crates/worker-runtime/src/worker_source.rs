@@ -491,6 +491,8 @@ impl RuntimeOwnedWorkspaceClient {
             );
         }
         let request_label = format!("{method} {}", request.path);
+        let started = std::time::Instant::now();
+        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
         let response = self
             .request_client
             .execute_blocking(RuntimeWorkspaceRequest {
@@ -504,8 +506,24 @@ impl RuntimeOwnedWorkspaceClient {
                 max_response_bytes: 8 * 1024 * 1024,
             })
             .map_err(|error| {
+                // Keep transport classification before the legacy text conversion.
+                // No URL, proof, response body, or source error enters this event.
+                let kind = match &error {
+                    RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
+                    RuntimeWorkspaceRequestError::Sign(_) => "signing",
+                    RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
+                    RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
+                    RuntimeWorkspaceRequestError::Transport { .. } => "transport",
+                };
+                tracing::warn!(
+                    stage = "text_request",
+                    kind,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Runtime Workspace request failed"
+                );
                 WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
             })?;
+        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
         let content_type = response_content_type(&response.headers);
         let body = String::from_utf8(response.body)
             .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;

@@ -480,6 +480,36 @@ fn restore_worker_cause(error: &WorkerError) -> &'static str {
         WorkerError::Store(_) => "saved segment read failed",
         WorkerError::WorkerStore(_) => "Worker metadata read failed",
         WorkerError::Provider(_) => "saved model provider initialization failed",
+        WorkerError::SessionRegistration { source } => {
+            use protocol::session_failure::SessionRegistrationReason;
+            match source.session_registration_cause().reason {
+                SessionRegistrationReason::PermissionDenied => {
+                    "restored Session registration permission denied"
+                }
+                SessionRegistrationReason::AttributionMissing => {
+                    "restored Session attribution missing"
+                }
+                SessionRegistrationReason::BindingMismatch => "restored Session binding mismatch",
+                SessionRegistrationReason::Transport => {
+                    "restored Session registration transport failed"
+                }
+                SessionRegistrationReason::OutcomeUnknown => {
+                    "restored Session registration outcome unknown"
+                }
+                SessionRegistrationReason::InvalidResponse => {
+                    "restored Session registration invalid response"
+                }
+            }
+        }
+        WorkerError::WorkspacePromptProjection { .. } => {
+            "restored Workspace Prompt projection failed"
+        }
+        WorkerError::WorkerMetadataManifestSnapshot { .. } => "saved manifest snapshot invalid",
+        WorkerError::ManifestParse(_) => "saved manifest parse failed",
+        WorkerError::ManifestResolve(_) => "saved manifest resolution failed",
+        WorkerError::Engine(_) => "restored engine initialization failed",
+        WorkerError::Scope(_) => "restored scope validation failed",
+        WorkerError::InvalidState(_) => "saved Worker state invalid",
         WorkerError::SubjektivSessionAttribution { .. } => "restored attribution failed",
         WorkerError::FeatureInstall(_) | WorkerError::FeatureLifecycle(_) => {
             "restored Feature installation failed"
