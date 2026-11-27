@@ -4093,7 +4093,8 @@ async fn authorize_scoped_workspace_request(
         };
         let token_id_hash = source.token_id_hash.clone();
         request.extensions_mut().insert(source);
-        let result = require_active_scoped_workspace(api, workspace_id, &request_path).await;
+        let result =
+            require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path).await;
         if bound_check {
             tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_authorized", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, ?token_id_hash, success = result.is_ok());
         }
@@ -4138,16 +4139,15 @@ async fn authorize_scoped_workspace_request(
     )
     .await?;
     request.extensions_mut().insert(actor);
-    require_active_scoped_workspace(api, workspace_id, &request_path).await
+    require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path).await
 }
 
 async fn require_active_scoped_workspace(
-    api: &WorkspaceServerApi,
+    store: &dyn ControlPlaneStore,
     workspace_id: &str,
     path: &str,
 ) -> std::result::Result<(), Response> {
-    match api
-        .store
+    match store
         .get_workspace(workspace_id)
         .await
         .map_err(server_error_response)?

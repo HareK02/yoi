@@ -110,7 +110,18 @@ impl Fixture {
         .expect("authority available")
     }
     async fn http(&self, headers: HeaderMap) -> StatusCode {
-        build_router(self.api.clone())
+        let server =
+            WorkspaceServerApi::new_for_test(self.api.config.clone(), self.api.store.clone());
+        server
+            .apis
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), self.api.clone());
+        server.routers.lock().await.insert(
+            TEST_WORKSPACE_ID.into(),
+            build_inner_router(self.api.clone()),
+        );
+        workspace_server_router(server)
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -290,4 +301,106 @@ async fn local_connection_fences_a_terminal_body_lease() {
         .unwrap();
     assert_eq!(f.local(&f.headers("valid")).await.status, 403);
     assert!(!f.http(f.headers("valid")).await.is_success());
+}
+
+#[tokio::test]
+async fn local_connection_rejects_reserved_workspace_deletion_like_catalog_http() {
+    use crate::workspace_deletion::WorkspaceDeletionStore;
+    let f = Fixture::new().await;
+    seed_worker_source_member(&f.api, RUNTIME, &f.worker.worker_id);
+    f.api
+        .config_store
+        .complete_worker_create_reservation(TEST_WORKSPACE_ID, f.worker.worker_id.parse().unwrap())
+        .unwrap();
+    let lease = f
+        .api
+        .store
+        .require_current_worker_singleton_owner(TEST_WORKSPACE_ID, &f.worker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.local(&f.headers("valid")).await.status, 200);
+    assert_eq!(f.http(f.headers("valid")).await, StatusCode::OK);
+    let workspace = f
+        .api
+        .store
+        .get_workspace(TEST_WORKSPACE_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    f.api
+        .store
+        .upsert_workspace(&WorkspaceRecord {
+            workspace_id: "retained-connection-workspace".into(),
+            display_name: "Retain".into(),
+            ..workspace.clone()
+        })
+        .await
+        .unwrap();
+    f.api
+        .config_store
+        .reserve_workspace_deletion(
+            &workspace.owner_account_id,
+            TEST_WORKSPACE_ID,
+            &server_api::WorkspaceDeletionRequest {
+                operation_id: "reserve-connection-workspace-deletion".into(),
+                expected_workspace_updated_at: workspace.updated_at,
+                confirmation: workspace.display_name,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        f.api
+            .store
+            .get_workspace(TEST_WORKSPACE_ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "deleting"
+    );
+    assert!(
+        f.api
+            .store
+            .worker_registry_projection(TEST_WORKSPACE_ID, &f.worker)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        f.api
+            .store
+            .require_current_worker_singleton_owner(TEST_WORKSPACE_ID, &f.worker)
+            .unwrap(),
+        Some(lease.clone())
+    );
+    // Retained trust/registry/lease cannot replace current Workspace admission.
+    let headers = f.headers("valid");
+    assert_eq!(f.local(&headers).await.status, 409);
+    assert_eq!(
+        f.local(&headers).await.status,
+        403,
+        "rejected request still consumes its proof"
+    );
+    let headers = f.headers("valid");
+    assert_eq!(f.http(headers.clone()).await, StatusCode::CONFLICT);
+    assert_eq!(
+        f.http(headers).await,
+        StatusCode::FORBIDDEN,
+        "catalog replay"
+    );
+    assert_eq!(f.local(&f.headers("signature")).await.status, 403);
+    assert_eq!(f.http(f.headers("signature")).await, StatusCode::FORBIDDEN);
+    assert!(
+        f.api
+            .store
+            .worker_registry_projection(TEST_WORKSPACE_ID, &f.worker)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        f.api
+            .store
+            .require_current_worker_singleton_owner(TEST_WORKSPACE_ID, &f.worker)
+            .unwrap(),
+        Some(lease)
+    );
 }

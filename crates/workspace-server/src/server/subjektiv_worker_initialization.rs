@@ -164,6 +164,16 @@ impl worker_runtime::workspace_request::EmbeddedWorkspaceRequestDispatcher
         let Some(worker) = verified.worker_id else {
             return Some(Ok(connection_rejected()));
         };
+        if let Err(response) =
+            require_active_scoped_workspace(self.store.as_ref(), &self.config.workspace_id, path)
+                .await
+        {
+            return Some(Ok(worker::WorkspaceResponse {
+                status: response.status().as_u16(),
+                content_type: None,
+                body: String::new(),
+            }));
+        }
         let store = self.store.clone();
         let workspace = self.config.workspace_id.clone();
         Some(
