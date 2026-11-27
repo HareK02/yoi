@@ -559,6 +559,25 @@ impl SubWorkerSpawnTool {
         } else {
             InternalSessionRecovery::Idle
         };
+        if let InternalSessionRecovery::Failed(error) = &recovery {
+            if let Some(persistence) = self.registry.persistence() {
+                let row = persistence
+                    .get(&child_name)
+                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
+                    .ok_or_else(|| {
+                        ToolError::ExecutionFailed("missing child reservation".into())
+                    })?;
+                // Terminal history is observable without materializing Features
+                // or recursively restoring executable descendants. Reuse the
+                // same qualified readers as explicit Stop and failed admission.
+                workdir_scope.close().await.map_err(|error| {
+                    ToolError::ExecutionFailed(format!(
+                        "close terminal restored child scope: {error}"
+                    ))
+                })?;
+                return self.retained_child(&persistence, &row, Some(error.clone()));
+            }
+        }
         let child_workdir_tool_broker = workdir_scope.broker_router();
         let filesystem_authority = WorkerFilesystemAuthority::None;
         let mut child = if restore {

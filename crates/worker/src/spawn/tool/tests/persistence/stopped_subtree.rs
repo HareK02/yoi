@@ -478,3 +478,255 @@ async fn stopped_subtree_retains_nested_history_live_and_across_two_full_reopens
     .await
     .expect("stopped subtree observation must finish within the finite test timeout");
 }
+
+#[tokio::test]
+async fn failed_ancestor_retains_stopped_leaf_history_across_two_full_reopens() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fixture = PersistenceFixture::new();
+        let model = SubtreeModel {
+            audit: fixture.model.clone(),
+            spawned_leaf: Arc::default(),
+        };
+        let (a, b, calls) = {
+            let parent = open_subtree(&fixture, &model);
+            parent.spawn("failed-subtree-A", false).await.unwrap();
+            idle(&parent).await;
+            let a_record = parent.registry.get_internal("child").unwrap();
+            let b_record = a_record.child_registry.get_internal("leaf").unwrap();
+            assert_eq!(
+                b_record.session.wait_until_idle().await,
+                InternalWorkerSessionStatus::Idle
+            );
+            let a_store = a_record.session.store_drop_witness();
+            let b_store = b_record.session.store_drop_witness();
+            let leaf_tools = observation_tools_for_registry(a_record.child_registry.clone());
+            let list = observation_call(&leaf_tools, "WorkerList", json!({}))
+                .await
+                .unwrap();
+            let target = list["items"][0]["target"].clone();
+            observation_call(&leaf_tools, "WorkerStop", json!({"target":target}))
+                .await
+                .unwrap();
+            drop(leaf_tools);
+            drop(b_record);
+            // The real actor's Worker commits the canonical Compaction terminal;
+            // no test-side Session/registry row or lifecycle source is inserted.
+            a_record
+                .session
+                .fail_compaction_for_test("nested ancestor compaction failure")
+                .await
+                .unwrap();
+            assert!(matches!(
+                a_record.session.wait_for_turn_outcome().await,
+                Some(crate::internal_worker::InternalWorkerTurnOutcome::Failed { .. })
+            ));
+            assert_eq!(
+                a_record
+                    .session
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(
+                        entry,
+                        LogEntry::RunErrored {
+                            interrupted: false,
+                            failure: Some(protocol::RunFailureKind::Compaction),
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            let view = parent.persistence.retained_view();
+            let a_id = a_record.durable_id.unwrap();
+            let nested = view.child(a_id).unwrap();
+            let b_id = nested.rows().unwrap()[0].id;
+            assert!(!view.row(a_id).unwrap().stop_requested);
+            assert!(nested.row(b_id).unwrap().stop_requested);
+            let a = stored_session(&view, a_id);
+            let b = stored_session(&nested, b_id);
+            assert_eq!((a.inputs, b.inputs, b.runs), (1, 1, 1));
+            assert!(
+                a.runs >= 2,
+                "A may also finish the ordinary B-stop notification before failing"
+            );
+            let calls = fixture.calls();
+            drop(nested);
+            drop(view);
+            drop(a_record);
+            parent.shutdown().await;
+            assert_eq!(a_store.strong_count(), 0);
+            assert_eq!(b_store.strong_count(), 0);
+            (a, b, calls)
+        };
+        let directories = fixture.child_directories();
+        let mut entry_ref = None;
+        for _ in 0..2 {
+            let parent = open_subtree(&fixture, &model);
+            for _ in 0..2 {
+                parent.tool.restore_children().await.unwrap();
+                assert_canonical_subtree(&parent, &a, &b);
+                let snapshots = parent.registry.internal_worker_snapshots();
+                assert_eq!(snapshots.len(), 1);
+                let ancestor = &snapshots[0];
+                assert_eq!(ancestor.worker.session_id, a.session_id);
+                assert_eq!(ancestor.status, protocol::WorkerStatus::Stopped);
+                assert!(
+                    ancestor
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("failed"))
+                );
+                assert_eq!(
+                    ancestor.internal_workers.len(),
+                    1,
+                    "Failed is not descendant deletion"
+                );
+                let leaf = &ancestor.internal_workers[0];
+                assert_eq!(leaf.worker.session_id, b.session_id);
+                assert_eq!(
+                    leaf.worker.parent_session_id.as_deref(),
+                    Some(a.session_id.as_str())
+                );
+                assert_eq!(leaf.status, protocol::WorkerStatus::Stopped);
+                let history = serde_json::to_string(&leaf.session).unwrap();
+                assert!(history.contains(LEAF_INPUT) && history.contains(RESULT));
+                let retained = parent.registry.get_internal("child").unwrap();
+                assert_eq!(retained.durable_id, Some(a.child_id));
+                assert_eq!(
+                    retained.session.status(),
+                    InternalWorkerSessionStatus::Failed
+                );
+                assert!(retained.workdir_tool_scope.session_router().is_empty());
+                assert!(retained.scope_delegated.is_empty());
+                assert!(
+                    retained.installed_tools.is_empty(),
+                    "terminal restore must not materialize Features or actors"
+                );
+                assert!(
+                    retained
+                        .session
+                        .send("must not revive failed A")
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    retained
+                        .session
+                        .fail_compaction_for_test("no actor")
+                        .await
+                        .is_err()
+                );
+                assert!(retained.child_registry.list_internal().is_empty());
+                let stopped = retained
+                    .child_registry
+                    .get_internal_observation("leaf", &b.session_id)
+                    .unwrap();
+                assert_eq!(stopped.durable_id, Some(b.child_id));
+                assert!(stopped.workdir_tool_scope.session_router().is_empty());
+                assert!(stopped.scope_delegated.is_empty());
+                assert!(
+                    stopped
+                        .session
+                        .send("must not revive stopped B")
+                        .await
+                        .is_err()
+                );
+                let root_tools = observation_tools(&parent);
+                let root_list = observation_call(&root_tools, "WorkerList", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(root_list["items"].as_array().unwrap().len(), 1);
+                assert_eq!(root_list["items"][0]["state"], "failed");
+                assert!(
+                    observation_call(
+                        &root_tools,
+                        "WorkerSendInput",
+                        json!({
+                    "target":root_list["items"][0]["target"], "content":"must not admit"})
+                    )
+                    .await
+                    .is_err()
+                );
+                let tools = observation_tools_for_registry(retained.child_registry.clone());
+                let list = observation_call(&tools, "WorkerList", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(list["items"].as_array().unwrap().len(), 1);
+                let target = list["items"][0]["target"].clone();
+                assert_eq!(target["session_id"], b.session_id);
+                assert_eq!(list["items"][0]["state"], "stopped");
+                assert!(
+                    observation_call(&root_tools, "ViewSessionOverview", json!({"target":target}))
+                        .await
+                        .is_err()
+                );
+                let search = observation_call(
+                    &tools,
+                    "SearchSessionEntries",
+                    json!({"target":target,"query":RESULT}),
+                )
+                .await
+                .unwrap();
+                let current = search["entries"][0]["entry_ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                if let Some(previous) = &entry_ref {
+                    assert_eq!(previous, &current);
+                }
+                entry_ref = Some(current.clone());
+                let read = observation_call(
+                    &tools,
+                    "ReadSessionEntry",
+                    json!({"target":target,"entry_ref":current}),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    read["entries"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains(RESULT)
+                );
+                for (name, input) in [
+                    (
+                        "WorkerSendInput",
+                        json!({"target":target,"content":"must not run"}),
+                    ),
+                    ("WorkerStop", json!({"target":target})),
+                ] {
+                    assert!(observation_call(&tools, name, input).await.is_err());
+                }
+                let spawn = SubWorkerSpawnTool::new(
+                    "child".into(),
+                    parent.tool.workspace_context.clone(),
+                    ParentNotificationTarget::Durable(Arc::new(|_| Ok(()))),
+                    parent.tool.runtime_base.clone(),
+                    parent.tool.workspace_root.clone(),
+                    Some(retained.workdir_tool_scope.broker_router()),
+                    retained.child_registry.clone(),
+                    parent.tool.spawner_manifest.clone(),
+                    parent.tool.prompt_loader.clone(),
+                    parent.tool.available_profiles.clone(),
+                );
+                assert!(
+                    spawn
+                        .execute(
+                            &json!({"name":"leaf", "task":"must not replace old B",
+                    "scope":[{"target_workdir":"checkout","target":".","permission":"read"}]})
+                            .to_string(),
+                            agen::tool::ToolExecutionContext::direct()
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(fixture.calls(), calls);
+                assert_eq!(fixture.child_directories(), directories);
+                assert_canonical_subtree(&parent, &a, &b);
+            }
+            parent.shutdown().await;
+        }
+    })
+    .await
+    .expect("failed ancestor retained hierarchy must finish within the finite timeout");
+}
