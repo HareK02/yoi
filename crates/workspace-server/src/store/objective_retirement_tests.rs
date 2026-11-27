@@ -208,8 +208,13 @@ mod objective_retirement_contract {
             assert_eq!(shown.meta.id, expected);
             assert_eq!(shown.document.body.as_str(), body);
             assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
-            assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(),
-                if reference == "single" || reference == "T-10" { Some("single") } else { None });
+            let foreign = store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap();
+            if reference == "single" || reference == "T-10" {
+                assert_eq!(foreign.as_deref(), Some("single"));
+            } else {
+                // O-* numbers may be legitimately reused in another Workspace.
+                assert_ne!(foreign.as_deref(), Some(migrated.as_str()));
+            }
         }
         let other = ticket::SqliteTicketBackend::open_verified(&path, "other").unwrap();
         assert!(matches!(ticket::TicketBackend::show(&other, "objective:single".into()), Err(ticket::TicketError::NotFound(_))));
