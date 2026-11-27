@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Duration;
 
-use client::{BackendWorkspaceProductClient, ObjectiveSummary};
+use client::BackendWorkspaceProductClient;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -15,19 +15,10 @@ use ticket::{TicketListQuery, TicketSummary};
 
 use crate::console::{enter_dashboard_fullscreen, leave_dashboard_fullscreen};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Focus {
-    Tickets,
-    Objectives,
-}
-
 struct BackendDashboard {
     workspace_id: String,
     tickets: Vec<TicketSummary>,
-    objectives: Vec<ObjectiveSummary>,
-    focus: Focus,
     selected_ticket: usize,
-    selected_objective: usize,
     status: String,
 }
 
@@ -36,15 +27,12 @@ pub async fn launch(
     workspace_id: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = BackendWorkspaceProductClient::new(base_url, workspace_id.clone())?;
-    let (tickets, objectives) = load(&client).await?;
+    let tickets = load(&client).await?;
     let mut app = BackendDashboard {
         workspace_id,
         tickets,
-        objectives,
-        focus: Focus::Tickets,
         selected_ticket: 0,
-        selected_objective: 0,
-        status: "Backend Ticket and Objective authority selected".to_string(),
+        status: "Backend Ticket authority selected".to_string(),
     };
 
     let mut terminal = enter_dashboard_fullscreen()?;
@@ -57,17 +45,13 @@ pub async fn launch(
 
 async fn load(
     client: &BackendWorkspaceProductClient,
-) -> Result<(Vec<TicketSummary>, Vec<ObjectiveSummary>), Box<dyn std::error::Error>> {
+) -> Result<Vec<TicketSummary>, Box<dyn std::error::Error>> {
     let client = client.clone();
     tokio::task::spawn_blocking(move || {
         let tickets = client
             .list_tickets(&TicketListQuery::active())
             .map_err(|error| error.to_string())?;
-        let objectives = client
-            .list_objectives(BackendWorkspaceProductClient::default_product_list_limit())
-            .map_err(|error| error.to_string())?
-            .items;
-        Ok::<_, String>((tickets, objectives))
+        Ok::<_, String>(tickets)
     })
     .await
     .map_err(|error| format!("Backend dashboard loading task failed: {error}"))?
@@ -127,14 +111,6 @@ async fn run_loop(
                 );
                 return Ok(());
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                app.focus = match app.focus {
-                    Focus::Tickets => Focus::Objectives,
-                    Focus::Objectives => Focus::Tickets,
-                };
-                #[cfg(feature = "e2e-test")]
-                emit_e2e_snapshot(app, "backend_dashboard_selection_changed");
-            }
             KeyCode::Down | KeyCode::Char('j') => {
                 app.select_next();
                 #[cfg(feature = "e2e-test")]
@@ -146,9 +122,8 @@ async fn run_loop(
                 emit_e2e_snapshot(app, "backend_dashboard_selection_changed");
             }
             KeyCode::Char('r') => match load(&client).await {
-                Ok((tickets, objectives)) => {
+                Ok(tickets) => {
                     app.tickets = tickets;
-                    app.objectives = objectives;
                     app.clamp_selection();
                     app.status = "Reloaded from Backend authority".to_string();
                     #[cfg(feature = "e2e-test")]
@@ -156,7 +131,7 @@ async fn run_loop(
                 }
                 Err(error) => app.status = format!("Backend reload failed: {error}"),
             },
-            KeyCode::Char('i') if app.focus == Focus::Tickets => {
+            KeyCode::Char('i') => {
                 let Some(ticket_id) = app.selected_ticket_id() else {
                     app.status = "Select a Ticket before launching Intake".to_string();
                     continue;
@@ -193,10 +168,6 @@ async fn run_loop(
 
 #[cfg(feature = "e2e-test")]
 fn emit_e2e_snapshot(app: &BackendDashboard, event: &'static str) {
-    let focus = match app.focus {
-        Focus::Tickets => "tickets",
-        Focus::Objectives => "objectives",
-    };
     let tickets = app
         .tickets
         .iter()
@@ -209,28 +180,14 @@ fn emit_e2e_snapshot(app: &BackendDashboard, event: &'static str) {
             })
         })
         .collect::<Vec<_>>();
-    let objectives = app
-        .objectives
-        .iter()
-        .map(|objective| {
-            serde_json::json!({
-                "id": objective.id,
-                "resource_key": objective.resource_key,
-                "title": objective.title,
-                "state": objective.state,
-            })
-        })
-        .collect::<Vec<_>>();
     crate::e2e_observer::emit(
         "backend_dashboard",
         event,
         serde_json::json!({
             "workspace_id": app.workspace_id,
-            "focus": focus,
+            "focus": "tickets",
             "selected_ticket_id": app.selected_ticket_id(),
-            "selected_objective_id": app.objectives.get(app.selected_objective).map(|objective| &objective.id),
             "tickets": tickets,
-            "objectives": objectives,
             "status": app.status,
         }),
     );
@@ -238,25 +195,11 @@ fn emit_e2e_snapshot(app: &BackendDashboard, event: &'static str) {
 
 impl BackendDashboard {
     fn select_next(&mut self) {
-        match self.focus {
-            Focus::Tickets if !self.tickets.is_empty() => {
-                self.selected_ticket = (self.selected_ticket + 1).min(self.tickets.len() - 1);
-            }
-            Focus::Objectives if !self.objectives.is_empty() => {
-                self.selected_objective =
-                    (self.selected_objective + 1).min(self.objectives.len() - 1);
-            }
-            _ => {}
-        }
+        self.selected_ticket = (self.selected_ticket + 1).min(self.tickets.len().saturating_sub(1));
     }
 
     fn select_previous(&mut self) {
-        match self.focus {
-            Focus::Tickets => self.selected_ticket = self.selected_ticket.saturating_sub(1),
-            Focus::Objectives => {
-                self.selected_objective = self.selected_objective.saturating_sub(1)
-            }
-        }
+        self.selected_ticket = self.selected_ticket.saturating_sub(1);
     }
 
     fn selected_ticket_id(&self) -> Option<String> {
@@ -269,9 +212,6 @@ impl BackendDashboard {
         self.selected_ticket = self
             .selected_ticket
             .min(self.tickets.len().saturating_sub(1));
-        self.selected_objective = self
-            .selected_objective
-            .min(self.objectives.len().saturating_sub(1));
     }
 }
 
@@ -293,16 +233,11 @@ fn draw(frame: &mut Frame<'_>, app: &BackendDashboard) {
         areas[0],
     );
 
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(areas[1]);
-    draw_tickets(frame, columns[0], app);
-    draw_objectives(frame, columns[1], app);
+    draw_tickets(frame, areas[1], app);
 
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from("Tab switch · j/k move · r reload · i Intake · o Orchestrator · q quit"),
+            Line::from("j/k move · r reload · i Intake · o Orchestrator · q quit"),
             Line::from(app.status.as_str()),
         ])
         .wrap(Wrap { trim: true })
@@ -325,37 +260,13 @@ fn draw_tickets(frame: &mut Frame<'_>, area: Rect, app: &BackendDashboard) {
             ticket.title
         ))
     });
-    let style = focus_style(app.focus == Focus::Tickets);
+    let style = focus_style(true);
     frame.render_widget(
         List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(style)
                 .title(format!("Tickets ({})", app.tickets.len())),
-        ),
-        area,
-    );
-}
-
-fn draw_objectives(frame: &mut Frame<'_>, area: Rect, app: &BackendDashboard) {
-    let items = app.objectives.iter().enumerate().map(|(index, objective)| {
-        let marker = if index == app.selected_objective {
-            ">"
-        } else {
-            " "
-        };
-        ListItem::new(format!(
-            "{marker} {} [{}] {}",
-            objective.resource_key, objective.state, objective.title
-        ))
-    });
-    let style = focus_style(app.focus == Focus::Objectives);
-    frame.render_widget(
-        List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(style)
-                .title(format!("Objectives ({})", app.objectives.len())),
         ),
         area,
     );
@@ -380,15 +291,11 @@ mod tests {
         let mut app = BackendDashboard {
             workspace_id: "workspace-a".to_string(),
             tickets: Vec::new(),
-            objectives: Vec::new(),
-            focus: Focus::Tickets,
             selected_ticket: 0,
-            selected_objective: 0,
             status: String::new(),
         };
         app.select_next();
         app.select_previous();
         assert_eq!(app.selected_ticket, 0);
-        assert_eq!(app.selected_objective, 0);
     }
 }

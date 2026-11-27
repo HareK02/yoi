@@ -78,7 +78,6 @@ pub struct Case {
 pub enum ReferenceKind {
     Ticket,
     MergeRequest,
-    Objective,
 }
 
 /// Exact collection routes allocated by the caller's current namespace registry.
@@ -87,7 +86,6 @@ pub enum ReferenceKind {
 pub struct ReferenceRoots<'a> {
     pub ticket: &'a str,
     pub merge_request: &'a str,
-    pub objective: &'a str,
 }
 
 impl Contract {
@@ -159,7 +157,6 @@ impl Shape {
                 let name = match kind {
                     ReferenceKind::Ticket => "Ticket",
                     ReferenceKind::MergeRequest => "Merge Request",
-                    ReferenceKind::Objective => "Objective",
                 };
                 let root = kind.root(roots);
                 if root.is_empty() {
@@ -169,10 +166,7 @@ impl Shape {
                 } else {
                     let leaf = match kind {
                         ReferenceKind::Ticket => {
-                            "T- followed by decimal digits, or an 8–128 character ASCII alphanumeric canonical ID"
-                        }
-                        ReferenceKind::Objective => {
-                            "O- followed by decimal digits, or an 8–128 character ASCII alphanumeric canonical ID"
+                            "T- followed by decimal digits, a migrated O- alias, or an 8–128 character ASCII alphanumeric canonical ID"
                         }
                         ReferenceKind::MergeRequest => {
                             "1–128 ASCII alphanumeric or -_.~ characters, excluding . and .."
@@ -380,7 +374,6 @@ impl ReferenceKind {
         match self {
             Self::Ticket => roots.ticket,
             Self::MergeRequest => roots.merge_request,
-            Self::Objective => roots.objective,
         }
     }
 
@@ -400,16 +393,14 @@ impl ReferenceKind {
         // Keep the dynamic resolvers' route-leaf grammar, without accepting bare identities,
         // encoded separators, descendants, prefix siblings, or cross-namespace references.
         let valid = match self {
-            Self::Ticket | Self::Objective => {
-                let prefix = if matches!(self, Self::Ticket) {
-                    "T-"
-                } else {
-                    "O-"
-                };
-                leaf.strip_prefix(prefix).is_some_and(|sequence| {
-                    !sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit())
-                }) || ((8..=128).contains(&leaf.len())
-                    && leaf.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            Self::Ticket => {
+                leaf.strip_prefix("T-")
+                    .or_else(|| leaf.strip_prefix("O-"))
+                    .is_some_and(|sequence| {
+                        !sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                    || ((8..=128).contains(&leaf.len())
+                        && leaf.bytes().all(|byte| byte.is_ascii_alphanumeric()))
             }
             Self::MergeRequest => {
                 !leaf.is_empty()
@@ -443,7 +434,6 @@ mod tests {
     const ROOTS: ReferenceRoots<'_> = ReferenceRoots {
         ticket: "/workspace/cases",
         merge_request: "/workspace/changes",
-        objective: "/workspace/goals",
     };
 
     fn field(name: &'static str, required: bool, ty: Shape) -> Input {
@@ -767,69 +757,6 @@ mod tests {
     }
 
     #[test]
-    fn objective_entries_use_exact_configured_collection_and_route_leaf_grammar() {
-        let contract = contract(vec![field(
-            "linked",
-            true,
-            Shape::Reference(ReferenceKind::Objective),
-        )]);
-        let parameter = &contract.declaration(&ROOTS).parameters[0];
-        assert_eq!(parameter.r#type, TypeExpr::Entry);
-        assert!(
-            parameter
-                .documentation
-                .as_ref()
-                .unwrap()
-                .summary
-                .contains("8–128")
-        );
-        for identity in ["O-42", "00001M60CK1PM"] {
-            assert_eq!(
-                contract
-                    .convert(
-                        &fields([("linked", text(&format!("{}/{identity}", ROOTS.objective)))]),
-                        &ROOTS
-                    )
-                    .unwrap_or_else(failed),
-                json!({"linked": identity})
-            );
-        }
-        for bad in [
-            "/workspace/cases/O-42",
-            "/workspace/changes/O-42",
-            "/other/goals/O-42",
-            "/workspace/goals-extra/O-42",
-            "/workspace/goals/O-42/child",
-            "/workspace/goals/O-42/",
-            "/workspace/goals//O-42",
-            "/workspace/goals/%4f-42",
-            "/workspace/goals/O-no",
-            "/workspace/goals/T-42",
-            "/workspace/goals/short",
-            "/workspace/goals/..",
-            "/workspace/goals",
-            "O-42",
-        ] {
-            rejected(&contract, fields([("linked", text(bad))]));
-        }
-        let moved = ReferenceRoots {
-            objective: "/moved/goals",
-            ..ROOTS
-        };
-        assert!(
-            contract
-                .convert(&fields([("linked", text("/workspace/goals/O-42"))]), &moved)
-                .is_err()
-        );
-        assert_eq!(
-            contract
-                .convert(&fields([("linked", text("/moved/goals/O-42"))]), &moved)
-                .unwrap_or_else(failed),
-            json!({"linked": "O-42"})
-        );
-    }
-
-    #[test]
     fn entry_references_require_exact_caller_namespace_collection_and_valid_leaf() {
         let contract = contract(vec![
             field("ticket", true, Shape::Reference(ReferenceKind::Ticket)),
@@ -875,7 +802,6 @@ mod tests {
         let moved_roots = ReferenceRoots {
             ticket: "/moved/cases",
             merge_request: ROOTS.merge_request,
-            objective: ROOTS.objective,
         };
         assert!(contract.convert(&arguments, &moved_roots).is_err());
         let mut moved = arguments;

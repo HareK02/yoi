@@ -63,6 +63,7 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
             (142, passkey_addition_code::MIGRATION_NAME),
             (143, workspace_members::MIGRATION_NAME),
             (145, HARE_NAME),
+            (146, objective_retirement::MIGRATION_NAME),
         ])
     } else {
         Ok(vec![
@@ -70,6 +71,7 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
             (143, feature_worker_launch::MIGRATION_NAME),
             (144, memory_retirement::MIGRATION_NAME),
             (145, DEVELOP_NAME),
+            (146, objective_retirement::MIGRATION_NAME),
         ])
     }
 }

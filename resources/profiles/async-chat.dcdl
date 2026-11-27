@@ -26,7 +26,6 @@
         flow = { enabled = false; };
         worker = { enabled = true; direct_spawn = true; };
         workspace_worker_discovery = { enabled = true; };
-        objective = { enabled = true; };
         manage_workdir = { enabled = true; };
         workdir_catalog = { enabled = false; };
         workspace_config = { enabled = false; };

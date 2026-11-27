@@ -153,8 +153,12 @@ pub struct FeatureConfig {
     /// source proof remains required for every listing operation.
     #[serde(default)]
     pub workspace_worker_discovery: FeatureFlagConfig,
-    #[serde(default)]
-    pub objective: FeatureFlagConfig,
+    /// Opaque compatibility evidence in frozen Manifest/Profile snapshots. It
+    /// round-trips only when present, preserving saved fingerprint inputs; normal
+    /// authoring cannot set it and composition never consults it.
+    #[doc(hidden)]
+    #[serde(default, rename = "objective", skip_serializing_if = "Option::is_none")]
+    pub legacy_objective: Option<serde_json::Value>,
     #[serde(default)]
     pub manage_workdir: FeatureFlagConfig,
     /// Read-only Repository/Workdir/attachment reference discovery. Defaults
@@ -233,7 +237,7 @@ impl Default for FeatureConfig {
             flow: FeatureFlagConfig::disabled(),
             worker: WorkerFeatureConfig::disabled(),
             workspace_worker_discovery: FeatureFlagConfig::disabled(),
-            objective: FeatureFlagConfig::disabled(),
+            legacy_objective: None,
             manage_workdir: FeatureFlagConfig::disabled(),
             workdir_catalog: default_workdir_catalog(),
             workspace_config: FeatureFlagConfig::disabled(),
@@ -1267,6 +1271,33 @@ model_id = "claude-sonnet-4-20250514"
 target = "/abs/scope"
 permission = "write"
 "#;
+
+    #[test]
+    fn frozen_objective_setting_roundtrips_without_widening_features() {
+        let manifest = WorkerManifest::from_toml(MINIMAL_REQUIRED).unwrap();
+        let mut snapshot = write_persisted_worker_manifest_snapshot(&manifest).unwrap();
+        snapshot["manifest"]["feature"]["objective"] = serde_json::json!({"enabled": true});
+        let before = snapshot.clone();
+        let restored = read_persisted_worker_manifest_snapshot(snapshot.clone()).unwrap();
+        assert_eq!(
+            restored.feature.legacy_objective,
+            Some(serde_json::json!({"enabled": true}))
+        );
+        assert_eq!(restored.feature.ticket, manifest.feature.ticket);
+        validate_profile_execution_target(&restored, ProfileExecutionTarget::Standalone).unwrap();
+        let current = write_persisted_worker_manifest_snapshot(&restored).unwrap();
+        assert_eq!(
+            current, before,
+            "frozen fingerprint inputs must round-trip unchanged"
+        );
+        assert_eq!(
+            snapshot, before,
+            "decoding must not rewrite the retained input"
+        );
+        let authoring = format!("{MINIMAL_REQUIRED}\n[feature.objective]\nenabled=true\n");
+        assert!(WorkerManifest::from_toml(&authoring).is_err());
+        assert!(WorkerManifestConfig::from_toml(&authoring).is_err());
+    }
 
     #[test]
     fn persisted_readiness_flag_migration_preserves_other_manifest_constraints() {

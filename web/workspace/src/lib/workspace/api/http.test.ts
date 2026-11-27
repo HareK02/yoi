@@ -31,8 +31,8 @@ function assert(condition: unknown, message: string): asserts condition {
 Deno.test("workspace route helpers scope browser routes and API by immutable workspace id", () => {
   assertEquals(workspaceRoute("workspace 1"), "/w/workspace%201");
   assertEquals(
-    workspaceRoute("workspace 1", "/objectives"),
-    "/w/workspace%201/objectives",
+    workspaceRoute("workspace 1", "/tickets"),
+    "/w/workspace%201/tickets",
   );
   assertEquals(
     workspaceApiPath("workspace 1", "/repositories/repo-a"),

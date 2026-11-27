@@ -10453,7 +10453,6 @@ mod tests {
         assert_eq!(native_profile["source"]["kind"], "registry");
         assert!(default_from_archive.feature.sub_worker.enabled);
         assert!(!default_from_archive.feature.ticket.enabled);
-        assert!(!default_from_archive.feature.objective.enabled);
 
         let coder = archive
             .resolve_profile("builtin:coder", root.path(), "embedded-test-coder")

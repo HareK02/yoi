@@ -81,11 +81,7 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
         );
         assert_eq!(
             plan.migrations.last().unwrap().name,
-            if hare {
-                branch_convergence::HARE_NAME
-            } else {
-                branch_convergence::DEVELOP_NAME
-            }
+            objective_retirement::MIGRATION_NAME
         );
         if hare {
             assert!(!plan.migrations.iter().any(|m| m.version == 144));
@@ -103,7 +99,10 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(&after[..before.len()], before.as_slice());
-        assert_eq!(current_schema_version(&conn).unwrap(), 145);
+        assert_eq!(
+            current_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
         assert!(
             !workspace_schema_migration_plan(&conn)
                 .unwrap()
@@ -111,7 +110,7 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
         );
         assert_eq!(
             conn.query_row(
-                "SELECT body_md FROM objectives WHERE objective_id='keep'",
+                "SELECT e.body FROM ticket_objective_origins o JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE o.objective_id='keep' AND e.event_index=-1",
                 [],
                 |r| r.get::<_, String>(0)
             )
@@ -337,10 +336,13 @@ fn develop_convergence_failure_rolls_back_missing_branch_and_preserves_current_d
         .unwrap();
     branch_convergence::migrate(&conn).unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 145);
-    assert!(
-        !workspace_schema_migration_plan(&conn)
-            .unwrap()
-            .migration_required()
+    // Convergence itself remains v145; the new retirement is a separate step.
+    assert_eq!(
+        workspace_schema_migration_plan(&conn).unwrap().migrations,
+        vec![WorkspaceSchemaMigrationStep {
+            version: 146,
+            name: objective_retirement::MIGRATION_NAME.into()
+        }]
     );
 }
 

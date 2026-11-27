@@ -55,7 +55,7 @@
       "label": "Empty Workspace owner",
       "path": "/w/home-empty",
       "goal": "Use Home and Sidebar without any repositories or work records.",
-      "dataState": "Owner permissions; zero repositories, Workers, tickets, Objectives, and Merge Requests.",
+      "dataState": "Owner permissions; zero repositories, Workers, Tickets, and Merge Requests.",
       "ready": {
         "kind": "selector",
         "selector": ".workspace-home:has([data-feed-ready='home-attention']):has([data-feed-ready='home-active']):has([data-feed-ready='home-recent'])"

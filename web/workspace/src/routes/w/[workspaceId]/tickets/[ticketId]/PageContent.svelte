@@ -801,6 +801,17 @@
           {/each}
         </details>
       {/if}
+      {#if ticket.migration_origin}
+        <BevelLine decorative />
+        <details class="ticket-control-card"><summary>Migration origin</summary>
+          <p>{ticket.migration_origin.resource_key} · Original state: {ticket.migration_origin.state}</p>
+          <dl class="ticket-metadata">
+            <dt>Original ID</dt><dd>{ticket.migration_origin.objective_id}</dd>
+            <dt>Created</dt><dd>{prettyDate(ticket.migration_origin.created_at)}</dd>
+            <dt>Updated</dt><dd>{prettyDate(ticket.migration_origin.updated_at)}</dd>
+          </dl>
+        </details>
+      {/if}
       {#if ticket.legacy_handoff}
         <BevelLine decorative />
         <details class="ticket-control-card"><summary>Legacy routing handoff</summary>

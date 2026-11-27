@@ -138,7 +138,6 @@ pub enum WorkspaceAuthorityRequirement {
     ManageWorkdir,
     Subjektiv,
     MergeRequest,
-    Objective,
     Orchestration,
     Ticket,
     Worker,
@@ -151,7 +150,6 @@ impl fmt::Display for WorkspaceAuthorityRequirement {
             Self::ManageWorkdir => formatter.write_str("feature.manage_workdir"),
             Self::Subjektiv => formatter.write_str("feature.subjektiv"),
             Self::MergeRequest => formatter.write_str("feature.merge_request"),
-            Self::Objective => formatter.write_str("feature.objective"),
             Self::Orchestration => formatter.write_str("feature.orchestration"),
             Self::Ticket => formatter.write_str("feature.ticket"),
             Self::Worker => formatter.write_str("feature.worker"),
@@ -184,9 +182,6 @@ pub fn validate_profile_execution_target(
     }
     if feature.merge_request.any() {
         requirements.insert(WorkspaceAuthorityRequirement::MergeRequest);
-    }
-    if feature.objective.enabled {
-        requirements.insert(WorkspaceAuthorityRequirement::Objective);
     }
     if feature.orchestration.enabled {
         requirements.insert(WorkspaceAuthorityRequirement::Orchestration);
@@ -1245,6 +1240,28 @@ mod tests {
     }
 
     #[test]
+    fn profile_rejects_retired_objective_feature() {
+        let tmp = TempDir::new().unwrap();
+        let error = resolve_profile_artifact_value(
+            serde_json::json!({"feature": {"objective": {"enabled": true}}}),
+            ProfileSource::Registry {
+                source: ProfileRegistrySource::Builtin,
+                name: "test".into(),
+                path: None,
+                provenance: None,
+            },
+            tmp.path(),
+            "test-worker",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `objective`"),
+            "{error}"
+        );
+        assert!(!profile_authoring_schema_source().contains("objective"));
+    }
+
+    #[test]
     fn parse_cli_preserves_paths_and_source_qualified_names() {
         assert!(matches!(
             ProfileSelector::parse_cli("./coder.toml"),
@@ -1477,7 +1494,6 @@ mod tests {
         assert!(!feature.worker.enabled);
         assert!(!feature.worker.direct_spawn);
         assert!(!feature.workspace_worker_discovery.enabled);
-        assert!(!feature.objective.enabled);
         assert!(!feature.manage_workdir.enabled);
         assert!(!feature.ticket.enabled);
         assert!(!feature.ticket.authoring);
@@ -1634,7 +1650,6 @@ mod tests {
                 && rule.symlink_policy == protocol::SymlinkPolicy::Logical
         }));
         assert!(!resolved.manifest.feature.ticket.enabled);
-        assert!(!resolved.manifest.feature.objective.enabled);
         assert!(!resolved.manifest.feature.flow.enabled);
         assert!(!resolved.manifest.feature.worker.enabled);
         assert!(!resolved.manifest.feature.manage_workdir.enabled);
@@ -1869,7 +1884,6 @@ mod tests {
         assert!(feature.worker.enabled);
         assert!(feature.worker.direct_spawn);
         assert!(feature.workspace_worker_discovery.enabled);
-        assert!(feature.objective.enabled);
         assert!(feature.ticket.enabled);
         assert!(feature.ticket.authoring);
         assert!(feature.ticket.thread);

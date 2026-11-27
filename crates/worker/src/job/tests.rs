@@ -737,7 +737,6 @@ fn profiles_with_unavailable_requirements_are_rejected_without_name_allowlist_or
         "flow",
         "worker",
         "workspace_worker_discovery",
-        "objective",
         "manage_workdir",
         "ticket",
         "orchestration",

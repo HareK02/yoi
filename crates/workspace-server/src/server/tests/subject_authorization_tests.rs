@@ -1680,13 +1680,6 @@ fn concrete_resource_permissions(f: &Fixture) -> Vec<ScopedPermission> {
             },
         ),
         (
-            "objective.read",
-            PermissionResource::Objective {
-                workspace_id: workspace.clone(),
-                objective_id: "resource-objective".into(),
-            },
-        ),
-        (
             "merge_request.read",
             PermissionResource::MergeRequest {
                 workspace_id: workspace.clone(),
@@ -1856,10 +1849,15 @@ fn ticket_read_permission(reference: &str) -> ScopedPermission {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn signed_host_ticket_grant_accepts_only_same_ticket_internal_id_code_and_slug() {
+async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only() {
     let f = Fixture::new().await;
-    let a = seed_resource_ticket(&f, "Allowed resource A", "resource-a-slug");
+    let mut a = seed_resource_ticket(&f, "Allowed resource A", "resource-a-slug").to_vec();
     let b = seed_resource_ticket(&f, "Denied resource B", "resource-b-slug");
+    rusqlite::Connection::open(&f.api.config.database_path).unwrap().execute(
+        "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
+        rusqlite::params![TEST_WORKSPACE_ID, "legacy-objective-a", &a[0], "O-777", TEST_CREATED_AT],
+    ).unwrap();
+    a.extend(["O-777".into(), "legacy-objective-a".into()]);
     for granted in &a {
         f.assign(vec![ticket_read_permission(granted)], vec![])
             .await;
@@ -1891,9 +1889,20 @@ async fn signed_host_ticket_grant_accepts_only_same_ticket_internal_id_code_and_
                 "another existing Ticket and a missing Ticket must have the same refusal"
             );
         }
+        let cross_workspace = ScopedPermission {
+            operation: "ticket.read".into(),
+            resource: PermissionResource::Ticket {
+                workspace_id: "foreign-workspace".into(),
+                ticket_id: "O-777".into(),
+            },
+        };
+        assert_eq!(
+            f.check(&f.source, &cross_workspace).await.0,
+            StatusCode::FORBIDDEN
+        );
         // Alias lookup cannot cross resource kinds even when identity text matches.
         for resource in [
-            PermissionResource::Objective {
+            PermissionResource::LegacyObjective {
                 workspace_id: TEST_WORKSPACE_ID.into(),
                 objective_id: granted.clone(),
             },
@@ -1924,6 +1933,39 @@ async fn signed_host_ticket_grant_accepts_only_same_ticket_internal_id_code_and_
             f.check(&f.source, &ticket_read_permission(reference)).await,
             absent,
             "revocation must deny all spellings of an existing target just like an absent target"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_objective_grants_do_not_authorize_migrated_tickets() {
+    let f = Fixture::new().await;
+    let target = seed_resource_ticket(
+        &f,
+        "Migrated permission boundary",
+        "migrated-permission-boundary",
+    );
+    rusqlite::Connection::open(&f.api.config.database_path).unwrap().execute(
+        "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
+        rusqlite::params![TEST_WORKSPACE_ID, "legacy-objective-boundary", &target[0], "O-778", TEST_CREATED_AT],
+    ).unwrap();
+    let saved: ScopedPermission = serde_json::from_value(json!({
+        "operation":"objective.read",
+        "resource":{"kind":"objective","workspace_id":TEST_WORKSPACE_ID,"objective_id":"O-778"}
+    }))
+    .unwrap();
+    f.seed_saved_policy(vec![saved.clone()], vec![saved.clone()]);
+    for requested in [
+        saved,
+        ticket_read_permission(&target[0]),
+        ticket_read_permission("O-778"),
+    ] {
+        let (status, body) = f.check(&f.source, &requested).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            !body
+                .to_string()
+                .contains("PRIVATE_AUTHORIZATION_BODY_MUST_NOT_BE_RETURNED")
         );
     }
 }

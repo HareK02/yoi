@@ -630,16 +630,6 @@ impl_openapi_schema!(
     SetMergeRequestWorkerRequest,
     CommentMergeRequestRequest,
     CompleteMergeRequestRequest,
-    ObjectiveCreateRequest,
-    ObjectiveDetail,
-    ObjectiveEditRequest,
-    ObjectiveLinkTicketRequest,
-    ObjectiveListQuery,
-    ObjectiveListResponse,
-    ObjectiveQueryRequest,
-    ObjectiveQueryResponse,
-    ObjectiveShowRequest,
-    ObjectiveStateRequest,
     OpenMergeRequestRequest,
     PublicMergeRequest,
     RegisterMergeRequestReviewCapabilityRequest,
@@ -653,6 +643,7 @@ impl_openapi_schema!(
     TextResponse,
     TicketDependencyCheckResponse,
     TicketDetail,
+    TicketMigrationOrigin,
     TicketEventDetail,
     TicketPostEditRequest,
     TicketCaseUpdateRequest,
@@ -4299,83 +4290,6 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: BrowserQueueTicketRequest,
     ) -> Result<TicketQueueResponse, RepositoryApiError>;
-
-    #[get("/api/objectives", status = 200, error_status = 400, additional_error_statuses = [500], bearer_auth = true, browser_auth = true)]
-    async fn objective_list_alias(
-        &self,
-        #[query] query: ObjectiveListQuery,
-    ) -> Result<ObjectiveListResponse, RepositoryApiError>;
-
-    #[get("/api/w/{workspace_id}/objectives", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_list(
-        &self,
-        #[path] workspace_id: String,
-        #[query] query: ObjectiveListQuery,
-    ) -> Result<ObjectiveListResponse, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/objectives", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_create(
-        &self,
-        #[path] workspace_id: String,
-        #[body] request: ObjectiveCreateRequest,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/objectives/query", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_query(
-        &self,
-        #[path] workspace_id: String,
-        #[body] request: ObjectiveQueryRequest,
-    ) -> Result<ObjectiveQueryResponse, RepositoryApiError>;
-    #[get("/api/objectives/{id}", status = 200, error_status = 404, additional_error_statuses = [400, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_get_alias(
-        &self,
-        #[path] id: String,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-
-    #[get("/api/w/{workspace_id}/objectives/{objective_id}", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_get(
-        &self,
-        #[path] workspace_id: String,
-        #[path] objective_id: String,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-
-    #[patch("/api/w/{workspace_id}/objectives/{objective_id}", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_edit(
-        &self,
-        #[path] workspace_id: String,
-        #[path] objective_id: String,
-        #[body] request: ObjectiveEditRequest,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/objectives/{objective_id}/show", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_show(
-        &self,
-        #[path] workspace_id: String,
-        #[path] objective_id: String,
-        #[body] request: ObjectiveShowRequest,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/objectives/{objective_id}/state", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_state_set(
-        &self,
-        #[path] workspace_id: String,
-        #[path] objective_id: String,
-        #[body] request: ObjectiveStateRequest,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/objectives/{objective_id}/ticket-links", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_ticket_link(
-        &self,
-        #[path] workspace_id: String,
-        #[path] objective_id: String,
-        #[body] request: ObjectiveLinkTicketRequest,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
-
-    #[delete("/api/w/{workspace_id}/objectives/{objective_id}/ticket-links/{ticket_id}", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn objective_ticket_unlink(
-        &self,
-        #[path] workspace_id: String,
-        #[path] objective_id: String,
-        #[path] ticket_id: String,
-    ) -> Result<ObjectiveDetail, RepositoryApiError>;
 
     #[websocket(
         "/api/w/{workspace_id}/protocol/ws",
@@ -8414,115 +8328,6 @@ pub struct QueryPage {
     pub source_truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveEventDetail {
-    pub event_ref: String,
-    pub kind: String,
-    pub body: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveLinkedTicketSummary {
-    pub id: String,
-    pub resource_key: String,
-    pub title: String,
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveResourceSummary {
-    pub path: String,
-    pub media_type: Option<String>,
-    #[cfg_attr(feature = "typescript", ts(type = "number"))]
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub bytes: usize,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveSummary {
-    pub id: String,
-    pub resource_key: String,
-    pub title: String,
-    pub state: String,
-    pub created_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub summary: String,
-    pub linked_tickets: Vec<String>,
-    pub record_source: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveDetail {
-    pub id: String,
-    pub resource_key: String,
-    pub title: String,
-    pub state: String,
-    pub created_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub linked_tickets: Vec<String>,
-    pub linked_ticket_summaries: Vec<ObjectiveLinkedTicketSummary>,
-    pub resources: Vec<ObjectiveResourceSummary>,
-    pub body: String,
-    pub body_truncated: bool,
-    pub events: Vec<ObjectiveEventDetail>,
-    pub event_page: QueryPage,
-    pub record_source: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveCreateRequest {
-    pub title: String,
-    #[serde(default)]
-    pub body_md: String,
-    #[serde(default = "default_objective_state")]
-    pub state: String,
-    #[serde(default)]
-    pub linked_tickets: Vec<String>,
-}
-
-fn default_objective_state() -> String {
-    "active".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveEditRequest {
-    pub title: Option<String>,
-    pub old_string: Option<String>,
-    pub new_string: Option<String>,
-    #[serde(default)]
-    pub replace_all: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveStateRequest {
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveLinkTicketRequest {
-    pub ticket_id: String,
-}
-
 /// One malformed project record reported by a bounded list projection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -8673,16 +8478,6 @@ pub struct TicketDetailRelationView {
     pub incoming: Vec<TicketDetailDerivedRelation>,
     pub blockers: Vec<TicketDetailRelationBlocker>,
     pub notices: Vec<TicketDetailRelationNotice>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveLinkSummary {
-    pub id: String,
-    pub resource_key: String,
-    pub title: String,
-    pub state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -8930,7 +8725,6 @@ pub struct TicketQueryRequest {
     pub tag_ids_none: Vec<String>,
     pub related_ticket_id: Option<String>,
     pub relation_kind: Option<String>,
-    pub linked_objective_id: Option<String>,
     pub updated_after: Option<String>,
     pub updated_before: Option<String>,
     pub sort: Option<String>,
@@ -8958,8 +8752,6 @@ pub struct TicketQueryItem {
     pub matched_fields: Vec<String>,
     pub snippet: Option<String>,
     pub matching_event: Option<TicketEvidenceEvent>,
-    pub linked_objective_ids: Vec<String>,
-    pub linked_objective_keys: Vec<String>,
     #[cfg_attr(feature = "typescript", ts(type = "number"))]
     #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
     pub relation_count: usize,
@@ -9011,10 +8803,27 @@ pub struct TicketShowRequest {
     pub event_cursor: Option<String>,
 }
 
+/// Immutable provenance of a retired Objective moved into an ordinary Ticket.
+/// This metadata is not another content or lifecycle authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMigrationOrigin {
+    pub objective_id: String,
+    pub resource_key: String,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct TicketDetail {
+    /// Immutable source metadata; current title, body and case state remain ordinary Ticket data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
+    pub migration_origin: Option<TicketMigrationOrigin>,
     #[cfg_attr(feature = "typescript", ts(type = "TicketParentLink"))]
     pub parent_link: ticket::TicketParentLink,
     pub created_by: Option<String>,
@@ -9047,7 +8856,6 @@ pub struct TicketDetail {
     pub artifact_count: usize,
     pub artifacts: Vec<String>,
     pub relations: TicketDetailRelationView,
-    pub linked_objectives: Vec<ObjectiveLinkSummary>,
     pub implementation_reports: Vec<TicketEvidenceEvent>,
     pub assignments: Vec<TicketRoleAssignmentSummary>,
     #[cfg_attr(
@@ -9461,79 +9269,6 @@ pub struct BrowserAppendTicketEventRequest {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct BrowserQueueTicketRequest {}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveListQuery {
-    #[schemars(range(min = 0, max = 1000))]
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveListResponse {
-    pub workspace_id: String,
-    #[cfg_attr(feature = "typescript", ts(type = "number"))]
-    #[schemars(range(min = 0, max = 1000))]
-    pub limit: usize,
-    pub items: Vec<ObjectiveSummary>,
-    pub invalid_records: Vec<InvalidProjectRecord>,
-    pub record_authority: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveQueryRequest {
-    pub query: Option<String>,
-    #[serde(default)]
-    pub states: Vec<String>,
-    pub linked_ticket_id: Option<String>,
-    pub updated_after: Option<String>,
-    pub updated_before: Option<String>,
-    pub sort: Option<String>,
-    #[schemars(range(min = 0, max = 1000))]
-    pub limit: Option<usize>,
-    pub cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveQueryItem {
-    pub id: String,
-    pub resource_key: String,
-    pub title: String,
-    pub state: String,
-    pub created_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub matched_fields: Vec<String>,
-    pub snippet: Option<String>,
-    #[cfg_attr(feature = "typescript", ts(type = "number"))]
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
-    pub linked_ticket_count: usize,
-    pub linked_tickets: Vec<String>,
-    pub linked_ticket_keys: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveQueryResponse {
-    pub items: Vec<ObjectiveQueryItem>,
-    pub page: QueryPage,
-    pub record_authority: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ObjectiveShowRequest {
-    #[schemars(range(min = 0, max = 1000))]
-    pub event_limit: Option<usize>,
-    pub event_cursor: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -13132,12 +12867,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ticket_migration_origin_is_optional_metadata_not_current_content() {
+        let schema = serde_json::to_value(schemars::schema_for!(TicketDetail)).unwrap();
+        assert!(schema["properties"].get("migration_origin").is_some());
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "migration_origin")
+        );
+        assert!(
+            schema["properties"]["migration_origin"]
+                .to_string()
+                .contains("null")
+        );
+        let wire = serde_json::json!({
+            "objective_id":"legacy-origin", "resource_key":"O-17", "state":"paused",
+            "created_at":"2026-01-01T00:00:00Z", "updated_at":"2026-01-02T00:00:00Z"
+        });
+        let origin: TicketMigrationOrigin = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(origin).unwrap(), wire);
+        let schema = serde_json::to_value(schemars::schema_for!(TicketMigrationOrigin)).unwrap();
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 5);
+        for field in ["title", "body", "body_md"] {
+            assert!(schema["properties"].get(field).is_none());
+            let mut duplicated = wire.clone();
+            duplicated[field] = serde_json::json!("must stay ordinary Ticket content");
+            assert!(serde_json::from_value::<TicketMigrationOrigin>(duplicated).is_err());
+        }
+    }
+
     #[cfg(feature = "typescript")]
     #[test]
     fn ticket_tag_typescript_references_are_registered() {
         use ts_rs::TS;
         let config = ts_rs::Config::default();
         assert!(TicketDetail::decl(&config).contains("tags: Array<WorkspaceTag>"));
+        assert!(
+            TicketDetail::decl(&config).contains("migration_origin?: TicketMigrationOrigin | null")
+        );
+        assert!(TicketMigrationOrigin::decl(&config).contains("objective_id: string"));
         assert!(TicketQueryItem::decl(&config).contains("tags: Array<WorkspaceTag>"));
         let contract = canonical_openapi_document().unwrap().to_json().unwrap();
         let generated =
@@ -13633,19 +13404,16 @@ mod tests {
     }
 
     #[test]
-    fn ticket_objective_and_merge_request_operations_are_in_server_api_metadata() {
+    fn ticket_and_merge_request_operations_are_in_server_api_metadata() {
         let operations = ServerApiMetadata::OPERATIONS;
         assert!(operations.iter().all(|operation| {
             !operation.operation_id.contains("orchestration_plan")
                 && !operation.path.contains("orchestration-plans")
         }));
-        assert_eq!(
-            operations
-                .iter()
-                .filter(|operation| operation.operation_id.starts_with("objective_"))
-                .count(),
-            11
-        );
+        assert!(operations.iter().all(|operation| {
+            !operation.operation_id.starts_with("objective_")
+                && !operation.path.contains("/objectives")
+        }));
         for removed in [
             "merge_request_worker_get",
             "merge_request_publications",
@@ -13679,11 +13447,6 @@ mod tests {
                 "merge_request_show",
                 HttpMethod::Get,
                 "/api/w/{workspace_id}/merge-requests/{merge_request_id}",
-            ),
-            (
-                "objective_ticket_unlink",
-                HttpMethod::Delete,
-                "/api/w/{workspace_id}/objectives/{objective_id}/ticket-links/{ticket_id}",
             ),
         ] {
             let operation = operations

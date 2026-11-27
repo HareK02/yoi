@@ -17,7 +17,11 @@ pub enum PermissionResourceKind {
     PluginInstallation,
     Job,
     Ticket,
-    Objective,
+    /// Retains the saved selector spelling, but has no live management operations.
+    #[serde(rename = "objective")]
+    #[schemars(skip)]
+    #[cfg_attr(feature = "typescript", ts(skip))]
+    LegacyObjective,
     MergeRequest,
     Subject,
     DriveEntry,
@@ -40,7 +44,7 @@ impl PermissionResource {
             Self::PluginInstallation { .. } => K::PluginInstallation,
             Self::Job { .. } => K::Job,
             Self::Ticket { .. } => K::Ticket,
-            Self::Objective { .. } => K::Objective,
+            Self::LegacyObjective { .. } => K::LegacyObjective,
             Self::MergeRequest { .. } => K::MergeRequest,
             Self::Subject { .. } => K::Subject,
             Self::DriveEntry { .. } => K::DriveEntry,
@@ -202,16 +206,6 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
                 "ticket.relation.query",
                 "Search Ticket relations",
                 "Query Workspace Ticket relation metadata.",
-            ),
-            (
-                "objective.query",
-                "Search Objectives",
-                "Query the Workspace Objective collection.",
-            ),
-            (
-                "objective.create",
-                "Create Objectives",
-                "Create an Objective in this Workspace.",
             ),
             (
                 "repository.list",
@@ -382,36 +376,6 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
                 "merge_request.open",
                 "Open Merge Request",
                 "Open or reuse a repository-scoped Merge Request for this Ticket.",
-            ),
-        ],
-    );
-    add(
-        K::Objective,
-        &[
-            (
-                "objective.read",
-                "Read Objective",
-                "Read selected Objective and linked Ticket context.",
-            ),
-            (
-                "objective.edit",
-                "Edit Objective",
-                "Edit selected Objective content.",
-            ),
-            (
-                "objective.set_state",
-                "Set Objective state",
-                "Change selected Objective state.",
-            ),
-            (
-                "objective.link_ticket",
-                "Link Ticket",
-                "Link a Ticket to this Objective; required Ticket read permission is separate.",
-            ),
-            (
-                "objective.unlink_ticket",
-                "Unlink Ticket",
-                "Unlink a Ticket from this Objective.",
             ),
         ],
     );

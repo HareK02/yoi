@@ -131,7 +131,7 @@ async fn classification_tool_schemas_require_observations_and_reject_actor_claim
 
 #[tokio::test]
 async fn classification_reads_forward_id_filters_and_preserve_tag_observations() {
-    let item = json!({"resource_key":"T-740", "title":"Classify", "state":"open", "closure_operation_key":null, "current_closure":null, "legacy_handoff":null, "closure_history":[], "assignment_tracking":[], "tags":[tag()], "matched_fields":[], "linked_objective_keys":[], "relation_count":0, "blocker_count":0, "unresolved_blocker_count":0, "unresolved_review_count":0, "merge_requests":[]});
+    let item = json!({"resource_key":"T-740", "title":"Classify", "state":"open", "closure_operation_key":null, "current_closure":null, "legacy_handoff":null, "closure_history":[], "assignment_tracking":[], "tags":[tag()], "matched_fields":[], "relation_count":0, "blocker_count":0, "unresolved_blocker_count":0, "unresolved_review_count":0, "merge_requests":[]});
     let client = recording(
         json!({"items":[item], "page":{"has_more":false, "next_cursor":null}}),
         [expected_authorization("ticket.query", None)],
@@ -336,7 +336,6 @@ async fn classification_wip_requires_host_authority_and_route_bound_ticket_ident
         ticket_reference: "T-740".into(),
         collection_route: "/tickets".into(),
         merge_request_route: "/merge-requests".into(),
-        objective_route: "/objectives".into(),
         observations: Arc::new(Mutex::new(TicketObservationState::default())),
     };
     handler

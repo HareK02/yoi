@@ -2,7 +2,7 @@
 //!
 //! Only explicit domain reference fields and the route-bound subject produce Entries. IDs in
 //! bodies, tracking prose, events, closure evidence, cursors, selectors and Worker/assignment
-//! identities remain data; they are not independently published Ticket/Objective/MR Objects.
+//! identities remain data; they are not independently published Ticket/MR Objects.
 //! `data` retains the evolving bounded domain representation as Json, while `entry` and `links`
 //! are declared Records/Entries. Consumers select typed fields, never parse data or signatures to
 //! recover routes. Query pagination is declared separately; a missing cursor is not an empty ID.
@@ -53,7 +53,6 @@ fn item_type(subject: bool) -> TypeExpr {
             true,
             record(vec![
                 field("tickets", true, list(link_type())),
-                field("objectives", true, list(link_type())),
                 field("merge_requests", true, list(link_type())),
             ]),
         ),
@@ -124,11 +123,6 @@ fn mr_leaf(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
-fn objective_leaf(id: &str) -> bool {
-    id.strip_prefix("O-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        || ((8..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
 fn links(ids: BTreeSet<String>, root: &str, valid: fn(&str) -> bool) -> WipValue {
     WipValue::List(
         ids.into_iter()
@@ -146,7 +140,6 @@ fn links(ids: BTreeSet<String>, root: &str, valid: fn(&str) -> bool) -> WipValue
 #[derive(Default)]
 struct References {
     tickets: BTreeSet<String>,
-    objectives: BTreeSet<String>,
     mrs: BTreeSet<String>,
 }
 impl References {
@@ -163,13 +156,6 @@ impl References {
                         for relation in array(relations, kind) {
                             add(&mut refs.tickets, relation, "ticket");
                         }
-                    }
-                }
-                for objective in array(data, "linked_objectives") {
-                    if let Some(id) = objective.as_str() {
-                        refs.objectives.insert(id.into());
-                    } else {
-                        add(&mut refs.objectives, objective, "objective");
                     }
                 }
                 for mr in array(data, "merge_requests") {
@@ -274,7 +260,6 @@ fn envelope(
     subject: Option<&str>,
     ticket_root: &str,
     mr_root: &str,
-    objective_root: &str,
 ) -> Result<WipValue, WipOperationError> {
     let refs = References::select(operation, &data);
     let mut fields = BTreeMap::from([
@@ -288,10 +273,6 @@ fn envelope(
                 (
                     "tickets".into(),
                     links(refs.tickets, ticket_root, ticket_leaf),
-                ),
-                (
-                    "objectives".into(),
-                    links(refs.objectives, objective_root, objective_leaf),
                 ),
                 ("merge_requests".into(), links(refs.mrs, mr_root, mr_leaf)),
             ])),
@@ -314,7 +295,6 @@ pub(super) fn project(
     bound: Option<&str>,
     ticket_root: &str,
     mr_root: &str,
-    objective_root: &str,
 ) -> Result<WipValue, WipOperationError> {
     match operation {
         "query" | "children_query" => {
@@ -328,14 +308,7 @@ pub(super) fn project(
                     let id = leaf(data, if children { "resource_key" } else { "ticket" })
                         .filter(|id| is_canonical_ticket_resource_key(id))
                         .ok_or_else(|| failure("missing canonical subject"))?;
-                    envelope(
-                        "query",
-                        data.clone(),
-                        Some(&id),
-                        ticket_root,
-                        mr_root,
-                        objective_root,
-                    )
+                    envelope("query", data.clone(), Some(&id), ticket_root, mr_root)
                 })
                 .collect::<Result<_, _>>()?;
             let has_more = data
@@ -376,23 +349,18 @@ pub(super) fn project(
                     .then(|| bound.map(str::to_owned))
                     .flatten()
             })
-            .filter(|id| is_canonical_ticket_resource_key(id))
+            .filter(|id| {
+                is_canonical_ticket_resource_key(id)
+                    || (operation == "read"
+                        && data.get("post").is_some()
+                        && bound == Some(id.as_str())
+                        && is_ticket_route_reference(id))
+            })
             .ok_or_else(|| failure("missing canonical subject"))?;
-            envelope(
-                operation,
-                data,
-                Some(&id),
-                ticket_root,
-                mr_root,
-                objective_root,
-            )
+            envelope(operation, data, Some(&id), ticket_root, mr_root)
         }
-        "notification_diagnostics" => {
-            envelope(operation, data, None, ticket_root, mr_root, objective_root)
-        }
-        _ if bound.is_some() => {
-            envelope(operation, data, bound, ticket_root, mr_root, objective_root)
-        }
+        "notification_diagnostics" => envelope(operation, data, None, ticket_root, mr_root),
+        _ if bound.is_some() => envelope(operation, data, bound, ticket_root, mr_root),
         _ => json_to_wip(&data).map_err(WipOperationError::OutcomeUnknown),
     }
 }

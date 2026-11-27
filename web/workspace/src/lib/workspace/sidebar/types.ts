@@ -140,10 +140,6 @@ export type RepositoryDetailResponse = SharedRepositoryDetailResponse;
 export type RepositoryLogResponse = SharedRepositoryLogResponse;
 
 export type {
-  ObjectiveDetail,
-  ObjectiveLinkedTicketSummary,
-  ObjectiveListResponse,
-  ObjectiveSummary,
   TicketDetail,
   TicketEventDetail,
   TicketListResponse,

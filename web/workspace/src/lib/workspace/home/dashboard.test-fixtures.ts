@@ -103,7 +103,6 @@ export function fixtureDetail(key = "T-101") {
       can_unassign_orchestrator: false,
       queue_tickets: [],
     },
-    linked_objectives: [],
     merge_request: null,
     merge_requests: [],
     targets: [],
@@ -158,38 +157,6 @@ export function dashboardFixture(
   }
   if (/^\/tickets\/T-10[12]/.test(path)) {
     return fixtureDetail(path.includes("T-101") ? "T-101" : "T-102");
-  }
-  const objective = {
-    id: "internal-objective",
-    resource_key: "O-12",
-    title: long ? "Objective ".repeat(18) : "Improve daily Workspace operation",
-    state: "active",
-    created_at: updated(1),
-    updated_at: updated(13),
-    summary: "",
-    linked_tickets: [],
-    record_source: "fixture",
-  };
-  if (path === "/objectives") {
-    return {
-      workspace_id: workspaceId,
-      limit: 5,
-      items: empty ? [] : [objective],
-      invalid_records: [],
-      record_authority: "fixture",
-    };
-  }
-  if (path.startsWith("/objectives/O-12")) {
-    const { summary: _, ...detail } = objective;
-    return {
-      ...detail,
-      body: "# Objective detail\n\nHome dashboard navigation destination.",
-      body_truncated: false,
-      linked_ticket_summaries: [],
-      resources: [],
-      events: [],
-      event_page: fixturePage(0),
-    };
   }
   if (path === "/merge-requests") {
     return {

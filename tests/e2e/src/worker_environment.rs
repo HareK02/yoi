@@ -1124,17 +1124,10 @@ impl WorkerE2eEnvironment {
             )),
             "list panel fixture Tickets",
         )?;
-        let objectives = self.request_json(
-            self.client.get(format!(
-                "{server_url}/api/w/{workspace_id}/objectives?limit=1000"
-            )),
-            "list panel fixture Objectives",
-        )?;
         fs::write(
             self.artifacts_dir.join("panel-seed.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
                 "tickets": tickets,
-                "objectives": objectives,
             }))?,
         )?;
         Ok(())

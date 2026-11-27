@@ -7,7 +7,7 @@
 //! # Route-bound subjects
 //!
 //! The native projection exposes `/tickets` and one immediate child segment. Items accept canonical
-//! `T-*` or canonical internal IDs, never resolving Objective keys or deeper suffixes as Tickets.
+//! `T-*`, legacy migrated `O-*` aliases, or canonical internal IDs; deeper suffixes are rejected.
 //! Item subjects come exclusively from the route; related targets remain explicit typed inputs.
 //! The `native` module owns the native action contracts, descriptor and input conversion. Enabled domain
 //! actions retain the Feature access flags and operation-specific Host authorization;
@@ -225,8 +225,6 @@ struct WorkspaceQueryTicketInput {
     #[serde(default)]
     #[schemars(length(max = 100))]
     tag_ids_none: Vec<String>,
-    /// Linked Objective reference. Prefer `O-*`; canonical internal ids remain accepted for compatibility.
-    linked_objective_id: Option<String>,
     updated_after: Option<String>,
     updated_before: Option<String>,
     /// relevance (default when query is present), updated_desc, created_desc,
@@ -2117,10 +2115,6 @@ pub fn mount_workspace_http_ticket_wip(
         .namespace_root("merge-request")
         .unwrap_or("")
         .to_string();
-    let objective_route = registry
-        .namespace_root("objective")
-        .unwrap_or("")
-        .to_string();
     let claimed_tools = tools
         .iter()
         .map(|tool| tool.name.as_str())
@@ -2140,7 +2134,6 @@ pub fn mount_workspace_http_ticket_wip(
     let roots = crate::feature::builtin::native_contract::ReferenceRoots {
         ticket: &collection_route,
         merge_request: &merge_request_route,
-        objective: &objective_route,
     };
     let collection_descriptor = ticket_descriptor(
         &collection_tools,
@@ -2172,7 +2165,6 @@ pub fn mount_workspace_http_ticket_wip(
             tools: operation_map(collection_tools),
             collection_route: collection_route.clone(),
             merge_request_route: merge_request_route.clone(),
-            objective_route: objective_route.clone(),
             observations: Arc::clone(&observations),
         }),
     })?;
@@ -2193,7 +2185,6 @@ pub fn mount_workspace_http_ticket_wip(
             tools: operation_map(item_tools),
             collection_route: collection_route.clone(),
             merge_request_route: merge_request_route.clone(),
-            objective_route: objective_route.clone(),
             observations,
         }),
     })?;
@@ -2213,7 +2204,6 @@ struct TicketCollectionWipHandler {
     tools: HashMap<String, NativeTicketTool>,
     collection_route: String,
     merge_request_route: String,
-    objective_route: String,
     observations: TicketObservations,
 }
 
@@ -2233,7 +2223,6 @@ impl WipOperationHandler for TicketCollectionWipHandler {
             tool.projection.identity_field,
             &self.collection_route,
             &self.merge_request_route,
-            &self.objective_route,
         )?;
         let result_namespaces = context.result_namespaces.clone();
         let response = execute_native_ticket_tool(tool, input, context).await?;
@@ -2246,7 +2235,6 @@ impl WipOperationHandler for TicketCollectionWipHandler {
             None,
             &self.collection_route,
             result_namespaces.root("merge-request").unwrap_or_default(),
-            result_namespaces.root("objective").unwrap_or_default(),
         )?))
     }
 }
@@ -2255,7 +2243,6 @@ struct TicketItemResolver {
     tools: HashMap<String, NativeTicketTool>,
     collection_route: String,
     merge_request_route: String,
-    objective_route: String,
     observations: TicketObservations,
 }
 
@@ -2287,7 +2274,6 @@ impl WipDynamicItemResolver for TicketItemResolver {
                 ticket_reference: item_reference.into(),
                 collection_route: self.collection_route.clone(),
                 merge_request_route: self.merge_request_route.clone(),
-                objective_route: self.objective_route.clone(),
                 observations: Arc::clone(&self.observations),
             }),
         })
@@ -2299,7 +2285,6 @@ struct TicketItemWipHandler {
     ticket_reference: String,
     collection_route: String,
     merge_request_route: String,
-    objective_route: String,
     observations: TicketObservations,
 }
 
@@ -2319,7 +2304,6 @@ impl WipOperationHandler for TicketItemWipHandler {
             tool.projection.identity_field,
             &self.collection_route,
             &self.merge_request_route,
-            &self.objective_route,
         )?;
         let result_namespaces = context.result_namespaces.clone();
         let response = execute_native_ticket_tool(tool, input, context).await?;
@@ -2351,7 +2335,6 @@ impl WipOperationHandler for TicketItemWipHandler {
             Some(&self.ticket_reference),
             &self.collection_route,
             result_namespaces.root("merge-request").unwrap_or_default(),
-            result_namespaces.root("objective").unwrap_or_default(),
         )?))
     }
 }
@@ -2728,6 +2711,9 @@ fn record_affected_ticket_mutations(
 
 fn is_ticket_route_reference(reference: &str) -> bool {
     is_canonical_ticket_resource_key(reference)
+        || reference.strip_prefix("O-").is_some_and(|sequence| {
+            !sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit())
+        })
         || (reference.len() >= 8
             && reference.len() <= 128
             && reference.bytes().all(|byte| byte.is_ascii_alphanumeric()))
@@ -3108,7 +3094,7 @@ mod tests {
             },
             "state": "open", "closure_operation_key": null, "current_closure": null,
             "legacy_handoff": null, "closure_history": [], "assignment_tracking": [],
-            "tags": [], "events": [], "linked_objectives": [], "assignments": [],
+            "tags": [], "events": [], "assignments": [],
             "implementation_reports": [], "merge_requests": []
         })
     }
@@ -3224,7 +3210,6 @@ mod tests {
                 &crate::feature::builtin::native_contract::ReferenceRoots {
                     ticket: "/tickets",
                     merge_request: "/merge-requests",
-                    objective: "/objectives",
                 },
                 "Ticket",
                 "bound",
@@ -3246,7 +3231,6 @@ mod tests {
                 tools: operation_map(tools),
                 collection_route: "/tickets".into(),
                 merge_request_route: "/merge-requests".into(),
-                objective_route: "/objectives".into(),
                 observations: Arc::new(Mutex::new(TicketObservationState::default())),
             };
             input.as_object_mut().unwrap().remove("id");
@@ -3575,7 +3559,6 @@ mod tests {
             &crate::feature::builtin::native_contract::ReferenceRoots {
                 ticket: "/tickets",
                 merge_request: "/merge-requests",
-                objective: "/objectives",
             },
             "Ticket",
             "bound",
@@ -3607,7 +3590,6 @@ mod tests {
             tools: operation_map(tools),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::new(Mutex::new(TicketObservationState::default())),
         };
         record_ticket_observation(
@@ -3701,7 +3683,6 @@ mod tests {
             &crate::feature::builtin::native_contract::ReferenceRoots {
                 ticket: "/tickets",
                 merge_request: "/merge-requests",
-                objective: "/objectives",
             },
             "items",
             "route bound",
@@ -3767,7 +3748,7 @@ mod tests {
         assert_eq!(registry.routes().collect::<Vec<_>>(), ["/tickets"]);
         assert!(
             registry
-                .allocate_namespace("ticket", "../objectives")
+                .allocate_namespace("ticket", "../invalid-route")
                 .is_err()
         );
 
@@ -3776,12 +3757,11 @@ mod tests {
             tools: HashMap::new(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations,
         };
         assert!(resolver.resolve("T-42").is_some());
         assert!(resolver.resolve("00001TICKET").is_some());
-        assert!(resolver.resolve("O-42").is_none());
+        assert!(resolver.resolve("O-42").is_some());
         assert!(resolver.resolve("T-42/nested").is_none());
     }
 
@@ -3798,7 +3778,6 @@ mod tests {
             None,
             "/tickets",
             "/merge-requests",
-            "/objectives",
         )
         .unwrap_or_else(|_| panic!("native content"));
         assert!(input.get("body").is_none());
@@ -3814,7 +3793,6 @@ mod tests {
                 Some("ticket"),
                 "/tickets",
                 "/merge-requests",
-                "/objectives"
             )
             .is_err()
         );
@@ -3826,7 +3804,6 @@ mod tests {
             Some("ticket"),
             "/tickets",
             "/merge-requests",
-            "/objectives",
         )
         .unwrap_or_else(|_| panic!("native comment"));
         assert_eq!(input["ticket"], "T-42");
@@ -3839,7 +3816,6 @@ mod tests {
             tools: HashMap::new(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::clone(&observations),
         };
         let unobserved_internal = resolver.resolve("00001TICKET").unwrap().object.validator;
@@ -3886,7 +3862,6 @@ mod tests {
             tools: HashMap::new(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::clone(&observations),
         };
         let response = json!({"ticket": "T-42", "body": "actual content", "state": "open"});
@@ -3924,7 +3899,6 @@ mod tests {
             tools: HashMap::new(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::clone(&observations),
         };
         let target_v1 = resolver.resolve("T-43").unwrap().object.validator;
@@ -4725,7 +4699,6 @@ mod tests {
                             tools: operation_map(tools),
                             collection_route: "/tickets".into(),
                             merge_request_route: "/merge-requests".into(),
-                            objective_route: "/objectives".into(),
                             observations: Arc::new(Mutex::new(TicketObservationState::default())),
                         };
                         handler
@@ -5144,7 +5117,6 @@ mod tests {
                             ),
                             collection_route: "/tickets".into(),
                             merge_request_route: "/merge-requests".into(),
-                            objective_route: "/objectives".into(),
                             observations: Arc::new(Mutex::new(TicketObservationState::default())),
                         };
                         handler
@@ -5457,7 +5429,6 @@ mod tests {
             ticket_reference: "T-739".into(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::new(Mutex::new(TicketObservationState::default())),
         };
         let error = handler

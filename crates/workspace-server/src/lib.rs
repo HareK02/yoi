@@ -73,15 +73,14 @@ pub mod workspace_signing_identity;
 mod workspace_subscription;
 
 pub use authority::{
-    ObjectiveAuthority, SqliteWorkspaceAuthority, TicketAuthority, TicketSourceCommitResolver,
-    WorkspaceAuthority,
+    SqliteWorkspaceAuthority, TicketAuthority, TicketSourceCommitResolver, WorkspaceAuthority,
 };
 pub use config::{ResolvedWorkspaceBackendConfig, ServerHostConfigFile};
 pub use feature_storage::{
     FeatureDatabase, FeatureMigration, FeatureRegistration, FeatureStorage, FeatureStorageError,
     RegisteredFeature, WorkspaceFeatureStorage,
 };
-pub use records::{ObjectiveDetail, ObjectiveSummary, TicketDetail, TicketSummary};
+pub use records::{TicketDetail, TicketMigrationOrigin, TicketSummary};
 pub use repositories::{ConfiguredRepository, RepositoryLogRead, RepositoryRegistryReader};
 pub use server::{
     AuthConfig, ServerConfig, WorkspaceApi, WorkspaceServerApi, build_router,

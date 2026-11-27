@@ -91,6 +91,11 @@ pub(super) fn verify_history(conn: &Connection, current: i64) -> Result<()> {
     verify_external_session_shape(conn, current)?;
     verify_addition_code_shape(conn, current)?;
     verify_membership_shape(conn, current)?;
+    // Older retained schemas already contain the Objective tables; only the
+    // ordered retirement changes their authority and artifact references.
+    if current >= 145 {
+        super::objective_retirement::verify_shape(conn, current)?;
+    }
     let tail = failure_tail(conn, current, &rows)?;
     verify_failure_shape(conn, current, tail)?;
     let journal = tail == FailureTail::Journal || current >= 127;
@@ -1043,6 +1048,15 @@ fn extension_shape(sql: &str) -> Result<Shape> {
     Ok(shape)
 }
 
+// The retirement owner supplies only frozen source DDL or its current domain
+// DDL. Compare normalized programs, including constraints, indexes and triggers;
+// unknown columns must block retirement rather than disappear in a rebuild.
+pub(super) fn verify_objective_programs(conn: &Connection, sql: &str) -> Result<()> {
+    require_extension(conn, sql)
+        .map(|_| ())
+        .map_err(|error| invalid(format!("Objective retirement physical schema: {error}")))
+}
+
 fn require_extension(conn: &Connection, sql: &str) -> Result<Shape> {
     let expected = extension_shape(sql)?;
     let actual = snapshot(conn)?;
@@ -1767,7 +1781,7 @@ mod failure_format_tests {
     // The registered tail is not a contiguous integer range: it excludes 132.
     const CURRENT_TAIL: &[i64] = &[
         124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
-        143, 144, 145,
+        143, 144, 145, 146,
     ];
 
     #[test]
@@ -2318,6 +2332,19 @@ mod failure_format_tests {
             apply(&conn, version).unwrap();
             verify_history(&conn, version).unwrap();
             if version >= 144 {
+                if version >= 146 {
+                    // These source tables are empty in this cross-domain fixture;
+                    // populated retirement preservation is covered by its owner.
+                    for table in [
+                        "objectives",
+                        "objective_events",
+                        "objective_resources",
+                        "objective_ticket_links",
+                    ] {
+                        retired_columns.remove(table);
+                        retired_values.remove(table);
+                    }
+                }
                 assert_eq!(values(&conn, &retired_columns), retired_values);
                 for table in [
                     "workspace_memory_settings",

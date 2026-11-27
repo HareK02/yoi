@@ -8,7 +8,6 @@ export type WorkspaceNavigationItem = {
 
 export const workspaceNavigation: WorkspaceNavigationItem[] = [
   { label: "Tickets", href: `${designLabBasePath}?resource=tickets` },
-  { label: "Objectives", href: `${designLabBasePath}?resource=objectives` },
   {
     label: "Merge Requests",
     href: `${designLabBasePath}?resource=merge-requests`,

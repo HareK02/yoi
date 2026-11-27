@@ -47,7 +47,7 @@ pub use server_api::{
     CompanionCancelRequest, CompanionLifecycleState, CompanionMessageDisposition,
     CompanionMessageRequest, CompanionMessageResponse, CompanionStatusResponse,
     CompanionTranscriptItem, CompanionTranscriptProjection, CompanionTranscriptRole,
-    CompanionTransportSummary, ObjectiveDetail, ObjectiveSummary,
+    CompanionTransportSummary,
 };
 pub use server_api::{ServerApi, ServerApiClient, WorkspaceWorkerSessionResponse};
 pub use target::{

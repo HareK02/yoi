@@ -1879,11 +1879,6 @@ where
             "ticket",
             "tickets",
         )?;
-        let objective_namespace = allocate(
-            feature_config.objective.enabled || feature_config.ticket.enabled,
-            "objective",
-            "objectives",
-        )?;
 
         if feature_config.merge_request.any()
             && let Some(namespace_route) = &merge_request_namespace
@@ -1924,13 +1919,6 @@ where
                 )
             })?;
         }
-
-        crate::feature::builtin::objective::composition::compose(
-            &mut feature_registry,
-            feature_config.objective.enabled,
-            workspace_client.clone(),
-            objective_namespace,
-        )?;
 
         let mut observation_providers: Vec<
             Arc<dyn crate::feature::contracts::WorkerObservationProvider>,

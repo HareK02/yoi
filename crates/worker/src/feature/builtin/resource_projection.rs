@@ -27,7 +27,6 @@ struct ModelTicketQueryItem {
     matched_fields: Vec<String>,
     snippet: Option<String>,
     current_worker: Option<ModelWorkerSummary>,
-    linked_objectives: Vec<String>,
     relation_count: usize,
     blocker_count: usize,
     unresolved_blocker_count: usize,
@@ -46,6 +45,8 @@ struct ModelTicketTarget {
 
 #[derive(Debug, Serialize)]
 pub(super) struct ModelTicketDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_origin: Option<server_api::TicketMigrationOrigin>,
     parent_link: ticket::TicketParentLink,
     ticket: String,
     content_digest: String,
@@ -66,7 +67,6 @@ pub(super) struct ModelTicketDetail {
     closure_history: Vec<Value>,
     thread: Vec<ModelTicketEvent>,
     relations: ModelTicketRelations,
-    linked_objectives: Vec<ModelObjectiveSummary>,
     assignments: Vec<ModelAssignment>,
     current_worker: Option<ModelWorkerSummary>,
     implementation_reports: Vec<ModelEvidenceEvent>,
@@ -74,39 +74,6 @@ pub(super) struct ModelTicketDetail {
     evidence: Option<ModelTicketEvidence>,
     actions: Option<ModelTicketActions>,
     event_page: Option<ModelEventPage>,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct ModelObjectiveQueryResponse {
-    objectives: Vec<ModelObjectiveQueryItem>,
-    next_cursor: Option<String>,
-    has_more: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelObjectiveQueryItem {
-    objective: String,
-    title: String,
-    summary: Option<String>,
-    state: String,
-    created_at: Option<String>,
-    updated_at: Option<String>,
-    linked_tickets: Vec<String>,
-    linked_ticket_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct ModelObjectiveDetail {
-    objective: String,
-    title: String,
-    body: String,
-    body_truncated: bool,
-    state: String,
-    created_at: Option<String>,
-    updated_at: Option<String>,
-    linked_tickets: Vec<ModelTicketSummary>,
-    events: Vec<ModelObjectiveEvent>,
-    event_page: ModelObjectiveEventPage,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,20 +149,6 @@ struct ModelNotice {
 }
 
 #[derive(Debug, Serialize)]
-struct ModelObjectiveSummary {
-    objective: String,
-    title: String,
-    state: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelTicketSummary {
-    ticket: String,
-    title: String,
-    state: String,
-}
-
-#[derive(Debug, Serialize)]
 struct ModelAssignment {
     role: String,
     principal: String,
@@ -250,19 +203,6 @@ struct ModelTicketActions {
 
 #[derive(Debug, Serialize)]
 struct ModelEventPage {
-    next_cursor: Option<String>,
-    has_more: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelObjectiveEvent {
-    kind: String,
-    created_at: String,
-    body: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelObjectiveEventPage {
     next_cursor: Option<String>,
     has_more: bool,
 }
@@ -329,10 +269,6 @@ fn project_ticket_query_item(value: &Value) -> Result<ModelTicketQueryItem, Stri
             .filter(|value| !value.is_null())
             .map(project_worker)
             .transpose()?,
-        linked_objectives: string_array(item, "linked_objective_keys")?
-            .into_iter()
-            .map(|key| validate_resource_ref(key, "O-"))
-            .collect::<Result<Vec<_>, _>>()?,
         relation_count: usize_field(item, "relation_count")?,
         blocker_count: usize_field(item, "blocker_count")?,
         unresolved_blocker_count: usize_field(item, "unresolved_blocker_count")?,
@@ -433,6 +369,10 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(ModelTicketDetail {
+        migration_origin: serde_json::from_value(
+            root.get("migration_origin").cloned().unwrap_or(Value::Null),
+        )
+        .map_err(|error| format!("Ticket migration origin is invalid: {error}"))?,
         parent_link: typed_field(root, "parent_link")?,
         ticket: resource_ref(root, "resource_key", "T-")?,
         content_digest: string_field(root, "content_digest")?,
@@ -466,10 +406,6 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
             .map(project_ticket_event)
             .collect::<Result<Vec<_>, _>>()?,
         relations: project_relations(root.get("relations"))?,
-        linked_objectives: array_field(root, "linked_objectives")?
-            .iter()
-            .map(project_objective_summary)
-            .collect::<Result<Vec<_>, _>>()?,
         assignments,
         current_worker,
         implementation_reports: array_field(root, "implementation_reports")?
@@ -491,62 +427,6 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
             .filter(|value| !value.is_null())
             .map(project_event_page)
             .transpose()?,
-    })
-}
-
-pub(super) fn project_objective_query(value: Value) -> Result<ModelObjectiveQueryResponse, String> {
-    let root = object(&value, "Objective query response")?;
-    let page = object_field(root, "page")?;
-    Ok(ModelObjectiveQueryResponse {
-        objectives: array_field(root, "items")?
-            .iter()
-            .map(project_objective_query_item)
-            .collect::<Result<Vec<_>, _>>()?,
-        next_cursor: optional_string(page, "next_cursor")?,
-        has_more: bool_field(page, "has_more")?,
-    })
-}
-
-fn project_objective_query_item(value: &Value) -> Result<ModelObjectiveQueryItem, String> {
-    let item = object(value, "Objective query item")?;
-    let linked_tickets = string_array(item, "linked_ticket_keys")?
-        .into_iter()
-        .map(|key| validate_resource_ref(key, "T-"))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ModelObjectiveQueryItem {
-        objective: resource_ref(item, "resource_key", "O-")?,
-        title: string_field(item, "title")?,
-        summary: optional_string(item, "snippet")?,
-        state: string_field(item, "state")?,
-        created_at: optional_string(item, "created_at")?,
-        updated_at: optional_string(item, "updated_at")?,
-        linked_ticket_count: linked_tickets.len(),
-        linked_tickets,
-    })
-}
-
-pub(super) fn project_objective_detail(value: Value) -> Result<ModelObjectiveDetail, String> {
-    let root = object(&value, "Objective detail response")?;
-    Ok(ModelObjectiveDetail {
-        objective: resource_ref(root, "resource_key", "O-")?,
-        title: string_field(root, "title")?,
-        body: string_field(root, "body")?,
-        body_truncated: bool_field(root, "body_truncated")?,
-        state: string_field(root, "state")?,
-        created_at: optional_string(root, "created_at")?,
-        updated_at: optional_string(root, "updated_at")?,
-        linked_tickets: array_field(root, "linked_ticket_summaries")?
-            .iter()
-            .map(project_ticket_summary)
-            .collect::<Result<Vec<_>, _>>()?,
-        events: array_field(root, "events")?
-            .iter()
-            .map(project_objective_event)
-            .collect::<Result<Vec<_>, _>>()?,
-        event_page: project_objective_event_page(
-            root.get("event_page")
-                .ok_or_else(|| "Objective detail response is missing event_page".to_string())?,
-        )?,
     })
 }
 
@@ -654,24 +534,6 @@ fn project_notice(value: &Value) -> Result<ModelNotice, String> {
     })
 }
 
-fn project_objective_summary(value: &Value) -> Result<ModelObjectiveSummary, String> {
-    let summary = object(value, "Objective summary")?;
-    Ok(ModelObjectiveSummary {
-        objective: resource_ref(summary, "resource_key", "O-")?,
-        title: string_field(summary, "title")?,
-        state: string_field(summary, "state")?,
-    })
-}
-
-fn project_ticket_summary(value: &Value) -> Result<ModelTicketSummary, String> {
-    let summary = object(value, "Ticket summary")?;
-    Ok(ModelTicketSummary {
-        ticket: resource_ref(summary, "resource_key", "T-")?,
-        title: string_field(summary, "title")?,
-        state: string_field(summary, "state")?,
-    })
-}
-
 fn project_assignment(
     value: &Value,
     current_worker: Option<&ModelWorkerSummary>,
@@ -776,24 +638,6 @@ fn project_actions(value: &Value) -> Result<ModelTicketActions, String> {
 fn project_event_page(value: &Value) -> Result<ModelEventPage, String> {
     let page = object(value, "Ticket event page")?;
     Ok(ModelEventPage {
-        next_cursor: optional_string(page, "next_cursor")?,
-        has_more: bool_field(page, "has_more")?,
-    })
-}
-
-fn project_objective_event(value: &Value) -> Result<ModelObjectiveEvent, String> {
-    let event = object(value, "Objective event")?;
-    let body = optional_string(event, "body")?;
-    Ok(ModelObjectiveEvent {
-        kind: string_field(event, "kind")?,
-        created_at: string_field(event, "created_at")?,
-        body,
-    })
-}
-
-fn project_objective_event_page(value: &Value) -> Result<ModelObjectiveEventPage, String> {
-    let page = object(value, "Objective event page")?;
-    Ok(ModelObjectiveEventPage {
         next_cursor: optional_string(page, "next_cursor")?,
         has_more: bool_field(page, "has_more")?,
     })
@@ -961,7 +805,7 @@ mod tests {
                 "resource_key": "T-718", "assignment_tracking": [], "tags": [], "content_digest": "rev-1", "title": "No Git required", "body": "Decision", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Decision"),
                 "closure_operation_key": null, "current_closure": null, "closure_history": [], "legacy_handoff": null,
                 "state": state, "events": [post_fixture(false, "No Git needed")],
-                "linked_objectives": [], "assignments": [], "implementation_reports": [],
+                "assignments": [], "implementation_reports": [],
                 "merge_requests": [], "merge_request": null,
                 "evidence": {
                     "has_merge_request": false, "has_current_subject_ref": false, "has_review_request": false, "has_commit": false,
@@ -1005,7 +849,7 @@ mod tests {
             "resource_key": "T-739", "content_digest": "content-digest", "title": "Case", "body": "Requirements", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Requirements"),
             "state": "open", "closure_operation_key": "close-1", "current_closure": null,
             "closure_history": history, "legacy_handoff": legacy,
-            "events": [], "linked_objectives": [], "assignments": [], "implementation_reports": [],
+            "events": [], "assignments": [], "implementation_reports": [],
             "merge_requests": [], "merge_request": null
         });
         let projected =
@@ -1044,44 +888,6 @@ mod tests {
     }
 
     #[test]
-    fn objective_projection_exposes_only_resource_references() {
-        let projected = project_objective_detail(json!({
-            "id": "00001M10HW6BV",
-            "resource_key": "O-543",
-            "title": "Objective",
-            "body": "Body",
-            "body_truncated": false,
-            "state": "active",
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-02T00:00:00Z",
-            "linked_tickets": ["00001M0E82D1V"],
-            "linked_ticket_summaries": [{
-                "id": "00001M0E82D1V",
-                "resource_key": "T-496", "assignment_tracking": [], "tags": [],
-                "title": "Ticket",
-                "state": "closed",
-                "updated_at": "2026-01-02T00:00:00Z"
-            }],
-            "events": [{
-                "sequence": 3,
-                "event_ref": "objective-event-3",
-                "kind": "linked_ticket",
-                "created_at": "2026-01-02T00:00:00Z",
-                "body": "linked"
-            }],
-            "event_page": {"next_cursor": null, "has_more": false, "window_start_sequence": 3, "window_end_sequence": 3}
-        })).expect("projection");
-        let json = serde_json::to_value(projected).expect("serialize");
-        let text = json.to_string();
-        assert!(text.contains("O-543"));
-        assert!(text.contains("T-496"));
-        assert_eq!(json["body_truncated"], false);
-        assert!(!text.contains("00001M10HW6BV"));
-        assert!(!text.contains("00001M0E82D1V"));
-        assert!(!text.contains("event_ref"));
-    }
-
-    #[test]
     fn query_projections_accept_workspace_api_shapes_and_scrub_internal_ids() {
         let ticket = project_ticket_query(json!({
             "page": {"next_cursor": null, "has_more": false},
@@ -1100,8 +906,6 @@ mod tests {
                 "matched_fields": ["title"],
                 "snippet": "Ticket",
                 "current_worker": {"runtime_id": "runtime-internal", "worker_id": "worker-internal", "worker_resource_key": "W-12"},
-                "linked_objective_ids": ["00001OBJECTIVEINTERNAL"],
-                "linked_objective_keys": ["O-6"],
                 "relation_count": 0,
                 "blocker_count": 0,
                 "unresolved_blocker_count": 0,
@@ -1124,36 +928,11 @@ mod tests {
         })).expect("Ticket query projection");
         let ticket_json = serde_json::to_string(&ticket).expect("serialize Ticket query");
         assert!(ticket_json.contains("T-543"));
-        assert!(ticket_json.contains("O-6"));
+        assert!(!ticket_json.contains("linked_objectives"));
         assert!(ticket_json.contains("W-12"));
         assert!(!ticket_json.contains("00001TICKETINTERNAL"));
         assert!(!ticket_json.contains("runtime-internal"));
         assert!(!ticket_json.contains("worker-internal"));
-
-        let objective = project_objective_query(json!({
-            "page": {"next_cursor": null, "has_more": false},
-            "record_authority": "workspace_sqlite",
-            "items": [{
-                "id": "00001OBJECTIVEINTERNAL",
-                "resource_key": "O-6",
-                "title": "Objective",
-                "state": "active",
-                "created_at": null,
-                "updated_at": null,
-                "matched_fields": [],
-                "snippet": null,
-                "linked_ticket_count": 1,
-                "linked_tickets": ["00001TICKETINTERNAL"],
-                "linked_ticket_keys": ["T-543"]
-            }]
-        }))
-        .expect("Objective query projection");
-        let objective_json = serde_json::to_string(&objective).expect("serialize Objective query");
-        assert!(objective_json.contains("O-6"));
-        assert!(objective_json.contains("T-543"));
-        assert!(objective_json.contains("\"summary\":null"));
-        assert!(!objective_json.contains("00001OBJECTIVEINTERNAL"));
-        assert!(!objective_json.contains("00001TICKETINTERNAL"));
     }
 
     #[test]
@@ -1184,7 +963,6 @@ mod tests {
                 }],
                 "notices": []
             },
-            "linked_objectives": [],
             "implementation_reports": [],
             "assignments": [],
             "current_worker": null,
@@ -1271,8 +1049,7 @@ mod tests {
                 "body": "Body", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Body"),
                 "state": "open",
                 "events": [],
-                "linked_objectives": [],
-                "assignments": [],
+                    "assignments": [],
                 "implementation_reports": [],
                 "merge_requests": [merge_request.clone()],
                 "merge_request": merge_request,
@@ -1476,11 +1253,10 @@ mod tests {
         let detail = json!({ "parent_link": parent_fixture(),
             "resource_key":"T-739", "title":"Case", "body":"Requirements", "body_truncated":false, "targets":[], "initial_post":post_fixture(true, "Requirements"), "created_by":"workspace-user:creator", "content_digest":"content-1",
             "state":"closed", "assignment_tracking": [tracking], "tags":[tag], "closure_operation_key":"close-1", "current_closure":closure,
-            "legacy_handoff":null, "closure_history":history, "events":[], "linked_objectives":[], "assignments":[], "implementation_reports":[], "merge_requests":[]
+            "legacy_handoff":null, "closure_history":history, "events":[],  "assignments":[], "implementation_reports":[], "merge_requests":[]
         });
         let mut item = detail.clone();
         item["matched_fields"] = json!([]);
-        item["linked_objective_keys"] = json!([]);
         for field in [
             "relation_count",
             "blocker_count",
@@ -1491,6 +1267,22 @@ mod tests {
         }
         let projected_detail =
             serde_json::to_value(project_ticket_detail(detail.clone()).unwrap()).unwrap();
+        assert!(projected_detail.get("migration_origin").is_none());
+        let mut imported = detail.clone();
+        imported["migration_origin"] = Value::Null;
+        assert!(
+            serde_json::to_value(project_ticket_detail(imported.clone()).unwrap())
+                .unwrap()
+                .get("migration_origin")
+                .is_none()
+        );
+        imported["migration_origin"] = json!({"objective_id":"original-id", "resource_key":"O-17", "state":"paused", "created_at":"original-created", "updated_at":"original-updated"});
+        assert_eq!(
+            serde_json::to_value(project_ticket_detail(imported.clone()).unwrap()).unwrap()["migration_origin"],
+            imported["migration_origin"]
+        );
+        imported["migration_origin"] = json!({"resource_key":"O-17"});
+        assert!(project_ticket_detail(imported).is_err());
         let projected_query = serde_json::to_value(
             project_ticket_query(
                 json!({"items":[item.clone()], "page":{"has_more":false, "next_cursor":null}}),
@@ -1644,7 +1436,7 @@ mod tests {
             "resource_key":"T-848", "title":"Views", "body":body, "body_truncated":false, "initial_post":post,
             "content_digest":"content", "state":"closed", "closure_operation_key":"close", "current_closure":closure,
             "closure_history":[], "legacy_handoff":null, "targets":[], "tags":[], "assignment_tracking":[tracking],
-            "events":[post, post_fixture(false, "discussion")], "assignments":[], "linked_objectives":[],
+            "events":[post, post_fixture(false, "discussion")], "assignments":[],
             "implementation_reports":[], "merge_requests":[merge.clone()], "merge_request":merge,
             "event_page":{"next_cursor":"stable-cursor", "has_more":true}
         });

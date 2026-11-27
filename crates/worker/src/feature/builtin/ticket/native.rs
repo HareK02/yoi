@@ -236,12 +236,6 @@ pub(super) fn contract(op: &str) -> Contract {
                         p("tag_ids", false, strings()),
                         p("tag_ids_any", false, strings()),
                         p("tag_ids_none", false, strings()),
-                        rename(
-                            "objective",
-                            "linked_objective_id",
-                            false,
-                            Shape::Reference(ReferenceKind::Objective),
-                        ),
                         p("updated_after", false, Shape::String),
                         p("updated_before", false, Shape::String),
                     ],
@@ -673,14 +667,12 @@ pub(super) fn input(
     identity_field: Option<&str>,
     ticket_root: &str,
     mr_root: &str,
-    objective_root: &str,
 ) -> Result<Value, WipOperationError> {
     let mut command = contract(op).convert(
         arguments,
         &ReferenceRoots {
             ticket: ticket_root,
             merge_request: mr_root,
-            objective: objective_root,
         },
     )?;
     let fields = command.as_object_mut().expect("native command is a record");

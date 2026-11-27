@@ -123,8 +123,7 @@ use server_api::{
     DeviceLoginPollResponse, DeviceLoginPollStatus, DeviceLoginStartRequest,
     DeviceLoginStartResponse, ExecuteRuntimeCleanupRequest, ExternalWorkdirGrantCreateRequest,
     ExternalWorkdirGrantResponse, GenerateRepositorySshCredentialRequest, LogoutResponse,
-    LogoutStatus, ObjectiveCreateRequest, ObjectiveEditRequest, ObjectiveLinkTicketRequest,
-    ObjectiveStateRequest, PasskeyLoginCompleteRequest, PasskeyLoginOptionsRequest,
+    LogoutStatus, PasskeyLoginCompleteRequest, PasskeyLoginOptionsRequest,
     PasskeyLoginOptionsResponse, PasskeyRegistrationCompleteRequest,
     PasskeyRegistrationOptionsRequest, PasskeyRegistrationOptionsResponse, ProfileSettingsResponse,
     PutRepositorySshHostTrustRequest, RemoveRuntimeRequest, RepositoryAccessProjection,
@@ -214,8 +213,7 @@ use crate::auth::{
     token_hash,
 };
 use crate::authority::{
-    ObjectiveAuthority, ObjectiveCreateInput, ObjectiveEditInput, SqliteWorkspaceAuthority,
-    TicketAuthority, TicketSourceCommitResolver, merge_request_summary,
+    SqliteWorkspaceAuthority, TicketAuthority, TicketSourceCommitResolver, merge_request_summary,
 };
 use crate::backend_job::{
     ABSOLUTE_MAX_CONCURRENT_JOBS, BackendJobAttemptRecord, BackendJobAttemptState,
@@ -247,9 +245,8 @@ use crate::observation::{
     RuntimeObservationSourceConfig,
 };
 use crate::records::{
-    MergeRequestListItem, MergeRequestListResponse, MergeRequestRefDiagnostic, ObjectiveDetail,
-    ObjectiveQueryRequest, ObjectiveQueryResponse, ObjectiveShowRequest, ProjectRecordList,
-    TicketDetail, TicketQueryRequest, TicketQueryResponse, TicketShowRequest,
+    MergeRequestListItem, MergeRequestListResponse, MergeRequestRefDiagnostic, TicketDetail,
+    TicketQueryRequest, TicketQueryResponse, TicketShowRequest,
 };
 use crate::repositories::{
     ConfiguredRepository, RepositoryListProjection, RepositoryLogRead, RepositoryLookupError,
@@ -8793,31 +8790,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::runtime_worker_cancel(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::objective_list_alias(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_list(service.clone()))
-        .merge(server_api::server_api_axum::objective_create(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_query(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_get_alias(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_get(service.clone()))
-        .merge(server_api::server_api_axum::objective_edit(service.clone()))
-        .merge(server_api::server_api_axum::objective_show(service.clone()))
-        .merge(server_api::server_api_axum::objective_state_set(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_ticket_link(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_ticket_unlink(
-            service.clone(),
-        ))
         .layer(middleware::from_fn_with_state(
             service.as_ref().clone(),
             attach_server_request_context,
@@ -14616,186 +14588,6 @@ impl server_api::ServerApi for ServerApiContractService {
         Ok(server_api::TicketQueueResponse(response))
     }
 
-    async fn objective_list_alias(
-        &self,
-        query: server_api::ObjectiveListQuery,
-    ) -> std::result::Result<server_api::ObjectiveListResponse, server_api::RepositoryApiError>
-    {
-        let Json(response) = list_objectives(State(self.workspace_api()?.clone()), Query(query))
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_list(
-        &self,
-        workspace_id: String,
-        query: server_api::ObjectiveListQuery,
-    ) -> std::result::Result<server_api::ObjectiveListResponse, server_api::RepositoryApiError>
-    {
-        let Json(response) = scoped_list_objectives(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Query(query),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_create(
-        &self,
-        workspace_id: String,
-        request: server_api::ObjectiveCreateRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_create_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_query(
-        &self,
-        workspace_id: String,
-        request: server_api::ObjectiveQueryRequest,
-    ) -> std::result::Result<server_api::ObjectiveQueryResponse, server_api::RepositoryApiError>
-    {
-        let Json(response) = scoped_query_objectives(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_get_alias(
-        &self,
-        id: String,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = get_objective(State(self.workspace_api()?.clone()), AxumPath(id))
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_get(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_get_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_edit(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveEditRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_edit_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_show(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveShowRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_show_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_state_set(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveStateRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_set_objective_state(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_ticket_link(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveLinkTicketRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_link_objective_ticket(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_ticket_unlink(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        ticket_id: String,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_unlink_objective_ticket(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectiveTicketPath {
-                workspace_id,
-                objective_id,
-                ticket_id,
-            }),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
     async fn repository_ssh_connection_probe(
         &self,
         actor: RequestActor,
@@ -16289,19 +16081,6 @@ struct TicketListQuery {
     cursor: Option<String>,
     /// Comma-separated workflow states. Repeated lane requests normally pass one state group.
     states: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScopedObjectivePath {
-    workspace_id: String,
-    objective_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScopedObjectiveTicketPath {
-    workspace_id: String,
-    objective_id: String,
-    ticket_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27862,146 +27641,6 @@ fn skill_api_error(error: skills::SkillError) -> ApiError {
     }
 }
 
-async fn scoped_list_objectives(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Query(query): Query<server_api::ObjectiveListQuery>,
-) -> ApiResult<Json<server_api::ObjectiveListResponse>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    list_objectives(State(api), Query(query)).await
-}
-
-async fn scoped_get_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    get_objective(State(api), AxumPath(path.objective_id)).await
-}
-
-async fn scoped_query_objectives(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Json(query): Json<ObjectiveQueryRequest>,
-) -> ApiResult<Json<ObjectiveQueryResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.query_objectives(query)?))
-        })
-        .await
-}
-
-async fn scoped_show_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(query): Json<ObjectiveShowRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(
-                api.authority.show_objective(&path.objective_id, query)?,
-            ))
-        })
-        .await
-}
-
-async fn scoped_create_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Json(request): Json<ObjectiveCreateRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.create_objective(
-                ObjectiveCreateInput {
-                    title: request.title,
-                    body_md: request.body_md,
-                    state: request.state,
-                    linked_tickets: request.linked_tickets,
-                },
-            )?))
-        })
-        .await
-}
-
-async fn scoped_edit_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(request): Json<ObjectiveEditRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.edit_objective(
-                &path.objective_id,
-                ObjectiveEditInput {
-                    title: request.title,
-                    old_string: request.old_string,
-                    new_string: request.new_string,
-                    replace_all: request.replace_all,
-                },
-            )?))
-        })
-        .await
-}
-
-async fn scoped_set_objective_state(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(request): Json<ObjectiveStateRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(
-                api.authority
-                    .set_objective_state(&path.objective_id, &request.state)?,
-            ))
-        })
-        .await
-}
-
-async fn scoped_link_objective_ticket(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(request): Json<ObjectiveLinkTicketRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.link_objective_ticket(
-                &path.objective_id,
-                &request.ticket_id,
-            )?))
-        })
-        .await
-}
-
-async fn scoped_unlink_objective_ticket(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectiveTicketPath>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.unlink_objective_ticket(
-                &path.objective_id,
-                &path.ticket_id,
-            )?))
-        })
-        .await
-}
-
 async fn scoped_list_repositories(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
@@ -35285,40 +34924,6 @@ async fn get_ticket(
         .await
 }
 
-async fn list_objectives(
-    State(api): State<WorkspaceApi>,
-    Query(query): Query<server_api::ObjectiveListQuery>,
-) -> ApiResult<Json<server_api::ObjectiveListResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            let limit = query.limit.unwrap_or(api.config.max_records).min(1000);
-            let ProjectRecordList {
-                items,
-                invalid_records,
-                record_authority,
-            } = api.authority.list_objectives(limit)?;
-            Ok(Json(server_api::ObjectiveListResponse {
-                workspace_id: api.config.workspace_id,
-                limit,
-                items,
-                invalid_records,
-                record_authority,
-            }))
-        })
-        .await
-}
-
-async fn get_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(id): AxumPath<String>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || Ok(Json(api.authority.objective(&id)?)))
-        .await
-}
-
 async fn list_repositories(
     State(api): State<WorkspaceApi>,
 ) -> ApiResult<Json<RepositoryListResponse>> {
@@ -40766,7 +40371,7 @@ fn unscoped_workspace_ui_redirect(
     query: Option<&str>,
     workspace_id: &str,
 ) -> Option<String> {
-    let scoped_tail = if ["/repositories", "/objectives", "/settings", "/runtimes"]
+    let scoped_tail = if ["/repositories", "/settings", "/runtimes"]
         .iter()
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
     {
@@ -41598,9 +41203,7 @@ fn api_error_status(error: &Error) -> StatusCode {
             StatusCode::CONFLICT
         }
         Error::RuntimeOperationFailed { code, .. }
-            if code == "unknown_profile_source"
-                || code == "unknown_profile_selector"
-                || code == "unknown_objective" =>
+            if code == "unknown_profile_source" || code == "unknown_profile_selector" =>
         {
             StatusCode::NOT_FOUND
         }
@@ -42371,8 +41974,7 @@ mod tests {
         WorkerSpawnIntent,
     };
     use crate::store::{
-        AccountRecord, ApiTokenRecord, BrowserSessionRecord, ObjectiveRecord,
-        ObjectiveResourceRecord, ObjectiveTicketLinkRecord, SqliteWorkspaceStore, UserRecord,
+        AccountRecord, ApiTokenRecord, BrowserSessionRecord, SqliteWorkspaceStore, UserRecord,
         WorkerRegistryObservationRecord, WorkerRegistryProjectionRecord, WorkerRegistryRecord,
         WorkspaceRecord, WorkspaceRuntimeBinding,
     };
@@ -71966,47 +71568,6 @@ mod tests {
             })
             .await
             .unwrap();
-        sqlite_store
-            .upsert_objective(&ObjectiveRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                objective_id: "00000000001J3".to_string(),
-                title: "API Objective".to_string(),
-                state: "active".to_string(),
-                body_md: "Objective body.\n".to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        sqlite_store
-            .replace_objective_ticket_links(
-                TEST_WORKSPACE_ID,
-                "00000000001J3",
-                &[ObjectiveTicketLinkRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    objective_id: "00000000001J3".to_string(),
-                    ticket_id: ticket_id.clone(),
-                    kind: "linked".to_string(),
-                    created_at: "2026-01-01T00:00:00Z".to_string(),
-                }],
-            )
-            .unwrap();
-        sqlite_store
-            .upsert_objective_resource(&ObjectiveResourceRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                objective_id: "00000000001J3".to_string(),
-                resource_path: "memory-architecture-overview.md".to_string(),
-                body: "# Memory architecture\n\nResource body.\n".to_string(),
-                media_type: Some("text/markdown".to_string()),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        write_objective(
-            dir.path(),
-            "00000000001J5",
-            "Filesystem Only Objective",
-            "active",
-        );
         config.static_assets_dir = Some(static_dir);
         let api = WorkspaceApi::new_with_execution_backend(
             config,
@@ -72072,59 +71633,10 @@ mod tests {
                 .contains(dir.path().to_string_lossy().as_ref())
         );
 
-        let unscoped_objectives = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/objectives?focus=active")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unscoped_objectives.status(), StatusCode::TEMPORARY_REDIRECT);
-        let expected_location = format!("/w/{TEST_WORKSPACE_ID}/objectives?focus=active");
-        assert_eq!(
-            unscoped_objectives
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok()),
-            Some(expected_location.as_str())
-        );
-
         let tickets = get_json(app.clone(), "/api/tickets").await;
         assert_eq!(tickets["items"][0]["title"], "API Ticket");
         assert_eq!(tickets["items"][0]["state"], "open");
 
-        let objectives = get_json(app.clone(), "/api/objectives").await;
-        assert_eq!(objectives["items"].as_array().unwrap().len(), 1);
-        assert_eq!(objectives["items"][0]["id"], "00000000001J3");
-        assert_eq!(objectives["items"][0]["summary"], "Objective body.");
-        assert_eq!(objectives["record_authority"], "workspace-sqlite");
-        let scoped_objectives = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives"),
-        )
-        .await;
-        assert_eq!(scoped_objectives["items"][0]["id"], "00000000001J3");
-        let limited_objectives = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives?limit=0"),
-        )
-        .await;
-        assert_eq!(limited_objectives["items"].as_array().unwrap().len(), 0);
-        let scoped_objective = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives/00000000001J3"),
-        )
-        .await;
-        assert_eq!(scoped_objective["id"], "00000000001J3");
-        assert_eq!(scoped_objective["record_source"], "workspace-sqlite");
-        assert_eq!(scoped_objective["body"], "Objective body.\n");
-        assert_eq!(
-            scoped_objective["resources"][0]["path"],
-            "memory-architecture-overview.md"
-        );
         let queried_tickets = request_json(
             app.clone(),
             "POST",
@@ -72151,30 +71663,8 @@ mod tests {
         .await;
         assert!(shown_ticket["evidence"]["missing"].is_array());
         assert!(shown_ticket["content_digest"].as_str().is_some());
-        let queried_objectives = request_json(
-            app.clone(),
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives/query"),
-            Some(json!({
-                "query": "Objective body",
-                "linked_ticket_id": ticket_id,
-                "limit": 1
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(queried_objectives["items"][0]["id"], "00000000001J3");
-        assert_eq!(queried_objectives["page"]["limit"], 1);
-        let shown_objective = request_json(
-            app.clone(),
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives/00000000001J3/show"),
-            Some(json!({"event_limit": 10})),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(shown_objective["linked_tickets"][0], ticket_id);
-        assert!(shown_objective["event_page"]["returned"].is_number());
+        assert_eq!(shown_ticket["id"], ticket_id);
+        assert!(shown_ticket.get("linked_objectives").is_none());
 
         let repositories = get_json(app.clone(), "/api/repositories").await;
         let typed_repositories: server_api::RepositoryListResponse =
@@ -74416,133 +73906,152 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn objective_mutation_endpoints_round_trip_through_workspace_authority() {
+    async fn removed_objective_routes_are_not_live_and_ticket_routes_remain_available() {
         let dir = tempfile::tempdir().unwrap();
-        let config = test_server_config(dir.path());
-        let store = Arc::new(SqliteWorkspaceStore::open_for_test(&config.database_path).unwrap());
-        let owner_account_id = format!("account-{TEST_WORKSPACE_ID}");
-        store
-            .upsert_account(&crate::store::AccountRecord {
-                account_id: owner_account_id.clone(),
-                kind: "user".to_string(),
-                handle: format!("owner-{TEST_WORKSPACE_ID}"),
-                display_name: "Workspace Owner".to_string(),
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
+        let api = test_api(dir.path()).await;
+        let ticket = browser_ticket_backend(&api)
+            .unwrap()
+            .create(ticket::NewTicket::new("Ordinary Ticket remains available"))
             .unwrap();
-        store
-            .upsert_workspace(&WorkspaceRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                owner_account_id,
-                display_name: "Test Workspace".to_string(),
-                state: "active".to_string(),
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
+        rusqlite::Connection::open(&api.config.database_path).unwrap().execute(
+            "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
+            rusqlite::params![TEST_WORKSPACE_ID, "legacy-objective-http", &ticket.id, "O-779", TEST_CREATED_AT],
+        ).unwrap();
+        let plain = browser_ticket_backend(&api)
+            .unwrap()
+            .create(ticket::NewTicket::new("No migration metadata"))
+            .unwrap();
+        let app = build_inner_router(api);
+        for prefix in [
+            "/api".to_string(),
+            format!("/api/w/{TEST_WORKSPACE_ID}"),
+            "/api/w/foreign-workspace".to_string(),
+        ] {
+            for (method, suffix) in [
+                ("GET", ""),
+                ("POST", ""),
+                ("POST", "/query"),
+                ("GET", "/O-1"),
+                ("PATCH", "/O-1"),
+                ("POST", "/O-1/show"),
+                ("POST", "/O-1/state"),
+                ("POST", "/O-1/ticket-links"),
+                ("DELETE", "/O-1/ticket-links/T-1"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("{prefix}/objectives{suffix}"))
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                r#"{"title":"must not create","state":"active"}"#,
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                // The generic GET-only fallback returns 405 for unsupported
+                // methods on removed paths; neither response is a live API.
+                assert!(
+                    response.status() == StatusCode::NOT_FOUND
+                        || (method != "GET" && response.status() == StatusCode::METHOD_NOT_ALLOWED),
+                    "{method} {prefix}/objectives{suffix}: {}",
+                    response.status()
+                );
+            }
+        }
+        let detail = get_json(
+            app.clone(),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id),
+        )
+        .await;
+        assert_eq!(detail["title"], "Ordinary Ticket remains available");
+        let origin = json!({
+            "objective_id":"legacy-objective-http", "resource_key":"O-779", "state":"active",
+            "created_at":TEST_CREATED_AT, "updated_at":TEST_CREATED_AT
+        });
+        assert_eq!(detail["migration_origin"], origin);
+        let typed: TicketDetail = serde_json::from_value(detail.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(typed.migration_origin).unwrap(),
+            origin
+        );
+        let plain_detail = get_json(
+            app.clone(),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", plain.id),
+        )
+        .await;
+        assert!(plain_detail.get("migration_origin").is_none());
+        assert!(
+            serde_json::from_value::<TicketDetail>(plain_detail)
+                .unwrap()
+                .migration_origin
+                .is_none()
+        );
+        let alias_detail = get_json(
+            app.clone(),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/O-779"),
+        )
+        .await;
+        assert_eq!(alias_detail["migration_origin"], origin);
+        let shown = request_json(
+            app.clone(),
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/O-779/show"),
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(shown["migration_origin"], origin);
+        assert_eq!(
+            serde_json::from_value::<TicketDetail>(shown).unwrap().id,
+            ticket.id
+        );
+        let queried = request_json(
+            app.clone(),
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query"),
+            Some(json!({"query":"Ordinary Ticket remains available"})),
+            StatusCode::OK,
+        )
+        .await;
+        let queried: TicketQueryResponse = serde_json::from_value(queried).unwrap();
+        assert_eq!(queried.items.len(), 1);
+        assert_eq!(queried.items[0].id, ticket.id);
+        assert_eq!(alias_detail["id"], ticket.id);
+        assert_eq!(
+            alias_detail["initial_post"]["body"],
+            detail["initial_post"]["body"]
+        );
+        assert!(detail.get("linked_objectives").is_none());
+        let retired_filter = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"linked_objective_id":"O-1"}"#))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        rusqlite::Connection::open(&config.database_path)
-            .unwrap()
-            .execute_batch(
-                r#"
-INSERT INTO typed_tickets (
-    workspace_id, ticket_id, slug, title, status, kind, priority,
-    workflow_state, workflow_state_explicit
-) VALUES
-    ('0192f0e8-4d84-7d6e-a000-000000000001', '00000000001J2', 'ticket-j2', 'Ticket J2', 'open', 'task', 'normal', 'open', 1),
-    ('0192f0e8-4d84-7d6e-a000-000000000001', '00000000001J3', 'ticket-j3', 'Ticket J3', 'open', 'task', 'normal', 'open', 1);
-INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body)
-SELECT workspace_id,ticket_id,-1,ticket_id || ':-1','comment','' FROM typed_tickets WHERE workspace_id='0192f0e8-4d84-7d6e-a000-000000000001';
-INSERT INTO workspace_resource_keys (
-    workspace_id, resource_kind, resource_id, sequence, resource_key, allocated_at
-) VALUES
-    ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', '00000000001J2', 1, 'T-1', '2026-01-01T00:00:00Z'),
-    ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', '00000000001J3', 2, 'T-2', '2026-01-01T00:00:00Z');
-INSERT INTO workspace_resource_key_counters (workspace_id, resource_kind, next_sequence)
-VALUES ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', 3);
-"#,
-            )
-            .unwrap();
-        let api = WorkspaceApi::new_with_execution_backend(
-            config,
-            store,
-            Arc::new(DeterministicExecutionBackend::default()),
-        )
-        .await
-        .unwrap();
-        let app = build_inner_router(api);
-        let objectives_path = format!("/api/w/{TEST_WORKSPACE_ID}/objectives");
-
-        let created = request_json(
-            app.clone(),
-            "POST",
-            &objectives_path,
-            Some(json!({
-                "title": "Objective CRUD",
-                "body_md": "First body",
-                "state": "active",
-                "linked_tickets": ["00000000001J2"]
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        let id = created["id"].as_str().unwrap().to_string();
-        assert_eq!(created["title"], "Objective CRUD");
-        assert_eq!(created["linked_tickets"], json!(["00000000001J2"]));
-
-        let edited = request_json(
-            app.clone(),
-            "PATCH",
-            &format!("{objectives_path}/{id}"),
-            Some(json!({
-                "title": "Objective CRUD updated",
-                "old_string": "First",
-                "new_string": "Updated"
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(edited["title"], "Objective CRUD updated");
-        assert_eq!(edited["body"], "Updated body");
-
-        let state = request_json(
-            app.clone(),
-            "POST",
-            &format!("{objectives_path}/{id}/state"),
-            Some(json!({ "state": "paused" })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(state["state"], "paused");
-
-        let linked = request_json(
-            app.clone(),
-            "POST",
-            &format!("{objectives_path}/{id}/ticket-links"),
-            Some(json!({ "ticket_id": "00000000001J3" })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(
-            linked["linked_tickets"],
-            json!(["00000000001J2", "00000000001J3"])
-        );
-
-        let unlinked = request_json(
-            app.clone(),
-            "DELETE",
-            &format!("{objectives_path}/{id}/ticket-links/00000000001J2"),
-            None,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(unlinked["linked_tickets"], json!(["00000000001J3"]));
-
-        let shown = get_json(app, &format!("{objectives_path}/{id}")).await;
-        assert_eq!(shown["title"], "Objective CRUD updated");
-        assert_eq!(shown["state"], "paused");
-        assert_eq!(shown["linked_tickets"], json!(["00000000001J3"]));
+        assert_eq!(retired_filter.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        for reference in [ticket.id.as_str(), "O-779", "legacy-objective-http"] {
+            let foreign = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/w/foreign-workspace/tickets/{reference}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
@@ -74994,32 +74503,6 @@ VALUES ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', 3);
         let mut input = ticket::NewTicket::new(title);
         input.workflow_state = Some(state);
         backend.create(input).unwrap().id
-    }
-
-    fn write_objective(root: &Path, id: &str, title: &str, state: &str) {
-        let objective_dir = root.join(".yoi/objectives").join(id);
-        std::fs::create_dir_all(&objective_dir).unwrap();
-        std::fs::write(
-            objective_dir.join("item.md"),
-            format!(
-                r#"---
-title: "{title}"
-state: "{state}"
-created_at: "2026-01-01T00:00:00Z"
-updated_at: "2026-01-02T00:00:00Z"
-linked_tickets: ["00000000001J2"]
----
-
-Objective body.
-"#,
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            objective_dir.join("memory-architecture-overview.md"),
-            "# Memory architecture\n\nResource body.\n",
-        )
-        .unwrap();
     }
 }
 

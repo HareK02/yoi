@@ -61,15 +61,13 @@
   .runtime-card {
     padding: 0;
   }
-  .ticket-list,
-  .objective-list {
+  .ticket-list {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
     margin-top: var(--space-4);
   }
-  .ticket-row,
-  .objective-row {
+  .ticket-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) max-content;
     align-items: start;
@@ -81,27 +79,21 @@
     transition: background-color 140ms ease;
   }
   .ticket-row:hover,
-  .ticket-row:focus-visible,
-  .objective-row:hover,
-  .objective-row:focus-visible {
+  .ticket-row:focus-visible {
     background: var(--interactive-hover);
   }
-  .ticket-row.selected,
-  .objective-row.selected {
+  .ticket-row.selected {
     background: var(--interactive-selected);
   }
-  .ticket-row.selected .ticket-title,
-  .objective-row.selected .objective-title {
+  .ticket-row.selected .ticket-title {
     color: var(--accent);
   }
-  .ticket-main,
-  .objective-main {
+  .ticket-main {
     display: grid;
     gap: var(--space-1);
     min-width: 0;
   }
-  .ticket-title-row,
-  .objective-title-row {
+  .ticket-title-row {
     display: flex;
     align-items: baseline;
     gap: var(--space-2);
@@ -114,14 +106,6 @@
     font-weight: 700;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .objective-title {
-    min-width: 0;
-    flex: 1 1 auto;
-    color: var(--text-strong);
-    font-weight: 700;
-    overflow-wrap: anywhere;
-    white-space: normal;
   }
   .state-pill {
     flex: 0 0 auto;
@@ -137,8 +121,7 @@
     font-size: var(--font-size-compact);
     line-height: 1.4;
   }
-  .ticket-meta,
-  .objective-meta {
+  .ticket-meta {
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
@@ -150,61 +133,14 @@
     white-space: nowrap;
   }
   @media (max-width: 900px) {
-    .ticket-row,
-    .objective-row {
+    .ticket-row {
       grid-template-columns: 1fr;
       gap: var(--space-2);
     }
-    .ticket-meta,
-    .objective-meta {
+    .ticket-meta {
       justify-content: flex-start;
       text-align: left;
       white-space: normal;
-    }
-  }
-  .objective-title-row {
-    align-items: flex-start;
-  }
-  .objective-title-row.detail h3 {
-    min-width: 0;
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  .objective-detail-card {
-    display: grid;
-    gap: var(--space-4);
-  }
-  .objective-detail-card > h2 {
-    margin: 0;
-  }
-  .objective-back-link {
-    width: fit-content;
-    color: var(--text-muted);
-    font-size: var(--font-size-compact);
-  }
-  .objective-detail-metadata {
-    padding-bottom: var(--space-4);
-    border-bottom: 1px solid var(--line);
-  }
-  .objective-detail-metadata dd {
-    overflow-wrap: anywhere;
-  }
-  .objective-body {
-    min-width: 0;
-  }
-  .objective-body > :first-child {
-    margin-top: 0;
-  }
-  .objective-body > :last-child {
-    margin-bottom: 0;
-  }
-  @media (max-width: 600px) {
-    .objective-title-row.detail {
-      flex-wrap: wrap;
-    }
-    .objective-detail-metadata > div {
-      grid-template-columns: minmax(0, 1fr);
-      gap: var(--space-1);
     }
   }
   .runtime-heading,

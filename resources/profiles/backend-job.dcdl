@@ -20,7 +20,6 @@ import "./base.dcdl" // {
         flow = { enabled = false; };
         worker = { enabled = false; direct_spawn = false; };
         workspace_worker_discovery = { enabled = false; };
-        objective = { enabled = false; };
         manage_workdir = { enabled = false; };
         ticket = { enabled = false; authoring = false; thread = false; intake = false; };
         merge_request = {

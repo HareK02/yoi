@@ -1,13 +1,1 @@
-<script lang="ts">
-  import PageContent from "./PageContent.svelte";
-  import DeferredPage from "#lib/workspace/navigation/DeferredPage.svelte";
-  import type { PageData } from "./$types";
-
-  let { data }: { data: PageData } = $props();
-</script>
-
-<DeferredPage {data} title="Objective">
-  {#snippet children(resolved)}
-    <PageContent data={resolved} />
-  {/snippet}
-</DeferredPage>
+<!-- 旧URLはloadで通常Ticketへ遷移する。独立したObjective画面は持たない。 -->

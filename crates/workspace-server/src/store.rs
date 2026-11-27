@@ -184,13 +184,15 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 145;
+const LATEST_SCHEMA_VERSION: i64 = 146;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
 #[path = "store/memory_retirement.rs"]
 mod memory_retirement;
+#[path = "store/objective_retirement.rs"]
+mod objective_retirement;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
 #[path = "store/core_worker_launch.rs"]
 mod core_worker_launch;
@@ -694,6 +696,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 145,
         name: branch_convergence::DEVELOP_NAME,
         apply: branch_convergence::migrate,
+    },
+    Migration {
+        version: 146,
+        name: objective_retirement::MIGRATION_NAME,
+        apply: objective_retirement::migrate,
     },
 ];
 
@@ -1436,47 +1443,6 @@ pub struct WorkerWorkdirLinkRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ObjectiveRecord {
-    pub workspace_id: String,
-    pub objective_id: String,
-    pub title: String,
-    pub state: String,
-    pub body_md: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ObjectiveTicketLinkRecord {
-    pub workspace_id: String,
-    pub objective_id: String,
-    pub ticket_id: String,
-    pub kind: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ObjectiveEventRecord {
-    pub workspace_id: String,
-    pub objective_id: String,
-    pub event_id: String,
-    pub kind: String,
-    pub body_md: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ObjectiveResourceRecord {
-    pub workspace_id: String,
-    pub objective_id: String,
-    pub resource_path: String,
-    pub body: String,
-    pub media_type: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FlowSourceRecord {
     pub workspace_id: String,
     pub flow_id: String,
@@ -2062,42 +2028,6 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         content_digest: &str,
     ) -> Result<Option<FlowSourceContentRecord>>;
 
-    fn upsert_objective(&self, record: &ObjectiveRecord) -> Result<()>;
-    fn list_objectives(&self, workspace_id: &str, limit: usize) -> Result<Vec<ObjectiveRecord>>;
-    fn list_objectives_for_ticket(
-        &self,
-        workspace_id: &str,
-        ticket_id: &str,
-        limit: usize,
-    ) -> Result<Vec<ObjectiveRecord>>;
-    fn get_objective(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Option<ObjectiveRecord>>;
-    fn replace_objective_ticket_links(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-        links: &[ObjectiveTicketLinkRecord],
-    ) -> Result<()>;
-    fn list_objective_ticket_links(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Vec<ObjectiveTicketLinkRecord>>;
-    fn insert_objective_event(&self, record: &ObjectiveEventRecord) -> Result<()>;
-    fn list_objective_events(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Vec<ObjectiveEventRecord>>;
-    fn upsert_objective_resource(&self, record: &ObjectiveResourceRecord) -> Result<()>;
-    fn list_objective_resources(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Vec<ObjectiveResourceRecord>>;
     fn upsert_account(&self, record: &AccountRecord) -> Result<()>;
     fn get_account(&self, account_id: &str) -> Result<Option<AccountRecord>>;
     fn get_account_by_handle(&self, kind: &str, handle: &str) -> Result<Option<AccountRecord>>;
@@ -5944,6 +5874,8 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                      WHERE workspace_id = ?1 AND (ticket_id = ?2 OR slug = ?2)
                      UNION SELECT resource_id FROM workspace_resource_keys
                      WHERE workspace_id = ?1 AND resource_kind = 'ticket' AND resource_key = ?2
+                     UNION SELECT ticket_id FROM ticket_objective_origins
+                     WHERE workspace_id = ?1 AND (objective_id = ?2 OR resource_key = ?2)
                      LIMIT 2",
                 )?;
                 let ids = statement.query_map(params![workspace_id, reference], |row| row.get::<_, String>(0))?
@@ -5968,7 +5900,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     |row| row.get::<_, i64>(0),
                 )?,
                 WorkspaceResourceKind::Objective => conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM objectives WHERE workspace_id = ?1 AND objective_id = ?2)",
+                    "SELECT EXISTS(SELECT 1 FROM ticket_objective_origins WHERE workspace_id = ?1 AND objective_id = ?2)",
                     params![workspace_id, reference],
                     |row| row.get::<_, i64>(0),
                 )?,
@@ -6392,7 +6324,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     &record.workspace.created_at,
                 )?;
             }
-            for resource_kind in ["ticket", "objective", "worker"] {
+            for resource_kind in ["ticket", "worker"] {
                 tx.execute(
                     r#"INSERT OR IGNORE INTO workspace_resource_key_counters (
                         workspace_id, resource_kind, next_sequence
@@ -7736,248 +7668,6 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             )
             .optional()
             .map_err(Error::from)
-        })
-    }
-
-    fn upsert_objective(&self, record: &ObjectiveRecord) -> Result<()> {
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            allocate_resource_key(
-                &tx,
-                &record.workspace_id,
-                WorkspaceResourceKind::Objective,
-                &record.objective_id,
-                &record.created_at,
-            )?;
-            tx.execute(
-                r#"INSERT INTO objectives (
-                    workspace_id, objective_id, title, state, body_md, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ON CONFLICT(workspace_id, objective_id) DO UPDATE SET
-                    workspace_id = excluded.workspace_id,
-                    title = excluded.title,
-                    state = excluded.state,
-                    body_md = excluded.body_md,
-                    created_at = excluded.created_at,
-                    updated_at = excluded.updated_at"#,
-                params![
-                    record.workspace_id,
-                    record.objective_id,
-                    record.title,
-                    record.state,
-                    record.body_md,
-                    record.created_at,
-                    record.updated_at,
-                ],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-    }
-
-    fn list_objectives(&self, workspace_id: &str, limit: usize) -> Result<Vec<ObjectiveRecord>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"SELECT workspace_id, objective_id, title, state, body_md, created_at, updated_at
-                   FROM objectives
-                   WHERE workspace_id = ?1
-                   ORDER BY updated_at DESC, objective_id ASC
-                   LIMIT ?2"#,
-            )?;
-            let rows =
-                stmt.query_map(params![workspace_id, limit as i64], read_objective_record)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::from)
-        })
-    }
-
-    fn list_objectives_for_ticket(
-        &self,
-        workspace_id: &str,
-        ticket_id: &str,
-        limit: usize,
-    ) -> Result<Vec<ObjectiveRecord>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"SELECT o.workspace_id, o.objective_id, o.title, o.state, o.body_md,
-                          o.created_at, o.updated_at
-                   FROM objectives AS o
-                   INNER JOIN objective_ticket_links AS l
-                     ON l.workspace_id = o.workspace_id
-                    AND l.objective_id = o.objective_id
-                   WHERE o.workspace_id = ?1 AND l.ticket_id = ?2
-                   ORDER BY o.updated_at DESC, o.objective_id ASC
-                   LIMIT ?3"#,
-            )?;
-            let rows = stmt.query_map(
-                params![workspace_id, ticket_id, limit as i64],
-                read_objective_record,
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::from)
-        })
-    }
-
-    fn get_objective(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Option<ObjectiveRecord>> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                r#"SELECT workspace_id, objective_id, title, state, body_md, created_at, updated_at
-                   FROM objectives
-                   WHERE workspace_id = ?1 AND objective_id = ?2"#,
-                params![workspace_id, objective_id],
-                read_objective_record,
-            )
-            .optional()
-            .map_err(Error::from)
-        })
-    }
-
-    fn replace_objective_ticket_links(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-        links: &[ObjectiveTicketLinkRecord],
-    ) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM objective_ticket_links WHERE workspace_id = ?1 AND objective_id = ?2",
-                params![workspace_id, objective_id],
-            )?;
-            for link in links {
-                conn.execute(
-                    r#"INSERT INTO objective_ticket_links (
-                        workspace_id, objective_id, ticket_id, kind, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5)
-                    ON CONFLICT(workspace_id, objective_id, ticket_id, kind) DO UPDATE SET
-                        workspace_id = excluded.workspace_id,
-                        created_at = excluded.created_at"#,
-                    params![
-                        link.workspace_id,
-                        link.objective_id,
-                        link.ticket_id,
-                        link.kind,
-                        link.created_at,
-                    ],
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    fn list_objective_ticket_links(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Vec<ObjectiveTicketLinkRecord>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"SELECT workspace_id, objective_id, ticket_id, kind, created_at
-                   FROM objective_ticket_links
-                   WHERE workspace_id = ?1 AND objective_id = ?2
-                   ORDER BY ticket_id ASC, kind ASC"#,
-            )?;
-            let rows = stmt.query_map(
-                params![workspace_id, objective_id],
-                read_objective_ticket_link_record,
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::from)
-        })
-    }
-
-    fn insert_objective_event(&self, record: &ObjectiveEventRecord) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                r#"INSERT INTO objective_events (
-                    workspace_id, objective_id, event_id, kind, body_md, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
-                params![
-                    record.workspace_id,
-                    record.objective_id,
-                    record.event_id,
-                    record.kind,
-                    record.body_md,
-                    record.created_at,
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    fn list_objective_events(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Vec<ObjectiveEventRecord>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"SELECT workspace_id, objective_id, event_id, kind, body_md, created_at
-                   FROM objective_events
-                   WHERE workspace_id = ?1 AND objective_id = ?2
-                   ORDER BY created_at ASC, event_id ASC"#,
-            )?;
-            let rows = stmt.query_map(params![workspace_id, objective_id], |row| {
-                Ok(ObjectiveEventRecord {
-                    workspace_id: row.get(0)?,
-                    objective_id: row.get(1)?,
-                    event_id: row.get(2)?,
-                    kind: row.get(3)?,
-                    body_md: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::from)
-        })
-    }
-
-    fn upsert_objective_resource(&self, record: &ObjectiveResourceRecord) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                r#"INSERT INTO objective_resources (
-                    workspace_id, objective_id, resource_path, body, media_type, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ON CONFLICT(workspace_id, objective_id, resource_path) DO UPDATE SET
-                    workspace_id = excluded.workspace_id,
-                    body = excluded.body,
-                    media_type = excluded.media_type,
-                    updated_at = excluded.updated_at"#,
-                params![
-                    record.workspace_id,
-                    record.objective_id,
-                    record.resource_path,
-                    record.body,
-                    record.media_type,
-                    record.created_at,
-                    record.updated_at,
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    fn list_objective_resources(
-        &self,
-        workspace_id: &str,
-        objective_id: &str,
-    ) -> Result<Vec<ObjectiveResourceRecord>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                r#"SELECT workspace_id, objective_id, resource_path, body, media_type, created_at, updated_at
-                   FROM objective_resources
-                   WHERE workspace_id = ?1 AND objective_id = ?2
-                   ORDER BY resource_path ASC"#,
-            )?;
-            let rows = stmt.query_map(
-                params![workspace_id, objective_id],
-                read_objective_resource_record,
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Error::from)
         })
     }
 
@@ -13736,44 +13426,6 @@ fn read_worker_workdir_link_record(
     })
 }
 
-fn read_objective_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectiveRecord> {
-    Ok(ObjectiveRecord {
-        workspace_id: row.get(0)?,
-        objective_id: row.get(1)?,
-        title: row.get(2)?,
-        state: row.get(3)?,
-        body_md: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
-    })
-}
-
-fn read_objective_ticket_link_record(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ObjectiveTicketLinkRecord> {
-    Ok(ObjectiveTicketLinkRecord {
-        workspace_id: row.get(0)?,
-        objective_id: row.get(1)?,
-        ticket_id: row.get(2)?,
-        kind: row.get(3)?,
-        created_at: row.get(4)?,
-    })
-}
-
-fn read_objective_resource_record(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ObjectiveResourceRecord> {
-    Ok(ObjectiveResourceRecord {
-        workspace_id: row.get(0)?,
-        objective_id: row.get(1)?,
-        resource_path: row.get(2)?,
-        body: row.get(3)?,
-        media_type: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
-    })
-}
-
 // The receipt/disposition commit precedes physical cleanup. An error here is
 // safely retried with the same expected digest/reason, not a new execution.
 fn reclaim_backend_job_input_storage(conn: &Connection) -> Result<()> {
@@ -17448,6 +17100,7 @@ fn external_workdir_reconnect_deadline(now: &str) -> Result<String> {
 
 fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
     create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
+    conn.execute_batch(objective_retirement::SCHEMA)?;
     conn.execute_batch(content_history_store::SCHEMA)?;
     conn.execute_batch(crate::config_adoption::SCHEMA)?;
     conn.execute_batch(crate::subject_policy::SCHEMA)?;
@@ -17983,6 +17636,15 @@ fn workspace_resource_reference_diagnostics(conn: &Connection) -> Result<Vec<Str
                    AND objective.objective_id = artifact.objective_id) LIMIT 100",
         ),
     ] {
+        if label == "artifacts.objective_id" && !table_exists(conn, "objectives")? {
+            collect_reference_diagnostics(
+                conn,
+                "SELECT a.workspace_id || '/' || a.artifact_id FROM artifacts a WHERE a.objective_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM ticket_objective_origins o WHERE o.workspace_id=a.workspace_id AND o.objective_id=a.objective_id AND o.ticket_id=a.objective_ticket_id) LIMIT 100",
+                "artifacts.objective_origin",
+                &mut diagnostics,
+            )?;
+            continue;
+        }
         let Some(table) = label.split('.').next() else {
             continue;
         };
@@ -20073,6 +19735,10 @@ mod tests {
                     WorkspaceSchemaMigrationStep {
                         version: 145,
                         name: branch_convergence::DEVELOP_NAME.into()
+                    },
+                    WorkspaceSchemaMigrationStep {
+                        version: 146,
+                        name: objective_retirement::MIGRATION_NAME.into()
                     }
                 ]
             );
@@ -22261,6 +21927,7 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
     include!("schema_convergence_tests.rs");
     include!("store/feature_initialization_tests.rs");
     include!("store/memory_retirement_tests.rs");
+    include!("store/objective_retirement_tests.rs");
     include!("ticket_tag_upgrade_tests.rs");
     include!("ticket_post_upgrade_tests.rs");
     include!("ticket_plan_retirement_tests.rs");
@@ -22837,6 +22504,10 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
                 version: 145,
                 name: branch_convergence::DEVELOP_NAME.into(),
             },
+            WorkspaceSchemaMigrationStep {
+                version: 146,
+                name: objective_retirement::MIGRATION_NAME.into(),
+            },
         ]
     }
 
@@ -22994,6 +22665,7 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
                     (143, feature_worker_launch::MIGRATION_NAME.into()),
                     (144, memory_retirement::MIGRATION_NAME.into()),
                     (145, branch_convergence::DEVELOP_NAME.into()),
+                    (146, objective_retirement::MIGRATION_NAME.into()),
                     ]
                 );
                 assert!(!table_exists(conn, "trusted_runtime_records")?);
@@ -24619,52 +24291,6 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
                 .unwrap()
                 .unwrap(),
             updated
-        );
-    }
-
-    #[tokio::test]
-    async fn objective_creation_allocates_and_resolves_workspace_resource_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SqliteWorkspaceStore::open_api_fixture(dir.path().join("server.db")).unwrap();
-        store
-            .upsert_workspace(&WorkspaceRecord {
-                workspace_id: "workspace-a".into(),
-                owner_account_id: "owner-account".to_string(),
-                display_name: "Workspace A".into(),
-                state: "active".into(),
-                created_at: "1".into(),
-                updated_at: "1".into(),
-            })
-            .await
-            .unwrap();
-        store
-            .upsert_objective(&ObjectiveRecord {
-                workspace_id: "workspace-a".into(),
-                objective_id: "objective-internal".into(),
-                title: "Ship it".into(),
-                state: "active".into(),
-                body_md: String::new(),
-                created_at: "2".into(),
-                updated_at: "2".into(),
-            })
-            .unwrap();
-        assert_eq!(
-            store
-                .resource_key(
-                    "workspace-a",
-                    WorkspaceResourceKind::Objective,
-                    "objective-internal"
-                )
-                .unwrap()
-                .as_deref(),
-            Some("O-1")
-        );
-        assert_eq!(
-            store
-                .resolve_resource_reference("workspace-a", WorkspaceResourceKind::Objective, "O-1")
-                .unwrap()
-                .as_deref(),
-            Some("objective-internal")
         );
     }
 

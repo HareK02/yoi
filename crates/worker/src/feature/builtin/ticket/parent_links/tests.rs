@@ -128,7 +128,6 @@ fn handler(client: Arc<Client>) -> TicketItemWipHandler {
         ticket_reference: "internalchild".into(),
         collection_route: "/cases".into(),
         merge_request_route: String::new(),
-        objective_route: String::new(),
         observations: Arc::new(Mutex::new(TicketObservationState::default())),
     }
 }
@@ -527,15 +526,8 @@ async fn children_transport_bounds_and_opaque_cursor_are_identical_on_tool_and_w
         serde_json::from_str::<Value>(result.content.as_deref().unwrap()).unwrap(),
         page
     );
-    let projected = results::project(
-        "children_query",
-        page,
-        Some("internalchild"),
-        "/cases",
-        "",
-        "",
-    )
-    .unwrap_or_else(|_| panic!("WIP children_query projection failed"));
+    let projected = results::project("children_query", page, Some("internalchild"), "/cases", "")
+        .unwrap_or_else(|_| panic!("WIP children_query projection failed"));
     let WipValue::Record(fields) = projected else {
         panic!("children page")
     };
@@ -650,7 +642,7 @@ fn children_adapter_rejects_oversized_server_page_without_silent_truncation() {
 
 #[test]
 fn native_parent_refs_are_scoped_and_observation_null_is_not_omission() {
-    for parent in ["T-3", "/tickets/T-3", "/cases/T-3/children", "/cases/O-3"] {
+    for parent in ["T-3", "/tickets/T-3", "/cases/T-3/children", "/cases/O-no"] {
         assert!(
             native::input(
                 "parent_set",
@@ -658,7 +650,6 @@ fn native_parent_refs_are_scoped_and_observation_null_is_not_omission() {
                 Some("T-1"),
                 Some("ticket"),
                 "/cases",
-                "",
                 "",
             )
             .is_err()
@@ -671,7 +662,6 @@ fn native_parent_refs_are_scoped_and_observation_null_is_not_omission() {
         Some("T-1"),
         Some("ticket"),
         "/cases",
-        "",
         "",
     )
     .unwrap_or_else(|_| panic!("native parent_set rejected explicit null parent"));
@@ -689,7 +679,6 @@ fn native_parent_refs_are_scoped_and_observation_null_is_not_omission() {
                 Some("ticket"),
                 "/cases",
                 "",
-                "",
             )
             .is_err()
         );
@@ -701,7 +690,6 @@ fn native_parent_refs_are_scoped_and_observation_null_is_not_omission() {
         None,
         "/cases",
         "",
-        "",
     )
     .unwrap_or_else(|_| panic!("native query rejected scoped parent filter"));
     assert_eq!(filtered["parent"], json!({"kind":"parent","ticket":"T-3"}));
@@ -711,7 +699,6 @@ fn native_parent_refs_are_scoped_and_observation_null_is_not_omission() {
         None,
         None,
         "/cases",
-        "",
         "",
     )
     .unwrap_or_else(|_| panic!("native query rejected root-only parent filter"));
@@ -777,7 +764,7 @@ async fn show_and_wip_read_expose_parent_observation_and_lazy_navigation() {
         .call("read", &BTreeMap::new(), context())
         .await
         .unwrap_or_else(|_| panic!("WIP read rejected authorized parent metadata"));
-    let projected = results::project("read", value, Some("internalchild"), "/cases", "", "")
+    let projected = results::project("read", value, Some("internalchild"), "/cases", "")
         .unwrap_or_else(|_| panic!("WIP read projection failed for parent metadata"));
     let WipValue::Record(fields) = projected else {
         panic!("envelope")

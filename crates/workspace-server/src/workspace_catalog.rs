@@ -607,14 +607,7 @@ mod tests {
             let mut query = conn.prepare("SELECT resource_kind, next_sequence FROM workspace_resource_key_counters WHERE workspace_id = ?1 ORDER BY resource_kind")?;
             Ok(query.query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?)
         }).unwrap();
-        assert_eq!(
-            counters,
-            vec![
-                ("objective".into(), 1),
-                ("ticket".into(), 1),
-                ("worker".into(), 1)
-            ]
-        );
+        assert_eq!(counters, vec![("ticket".into(), 1), ("worker".into(), 1)]);
         let mut different = request.clone();
         different.repository = Some(InitialRepositoryIntent {
             repository_key: "main".into(),

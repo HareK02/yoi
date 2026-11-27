@@ -33,7 +33,6 @@ fn bootstrap(
 
 fn assert_publication(
     controller: &crate::BootstrappedWorker,
-    objective: bool,
     sub_worker: bool,
     mode: manifest::WorkerMode,
 ) {
@@ -45,13 +44,7 @@ fn assert_publication(
                 "empty attachment must retain {tool}: {names:?}"
             );
         }
-        assert_eq!(
-            names
-                .iter()
-                .filter(|name| name.as_str() == "QueryObjective")
-                .count(),
-            usize::from(objective)
-        );
+        assert!(names.iter().all(|name| !name.contains("Objective")));
         assert_eq!(
             names
                 .iter()
@@ -100,6 +93,7 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
         .await
         .unwrap();
     let names = controller.handle.shared_state.greeting().tools;
+    assert!(names.iter().all(|name| !name.contains("Objective")));
     for forbidden in [
         "Read",
         "Write",
@@ -137,13 +131,6 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
         "ViewSessionOverview",
         "SearchSessionEntries",
         "ReadSessionEntry",
-        "QueryObjective",
-        "ShowObjective",
-        "ObjectiveCreate",
-        "ObjectiveEdit",
-        "ObjectiveSetState",
-        "ObjectiveLinkTicket",
-        "ObjectiveUnlinkTicket",
         "QueryTicket",
         "ShowTicket",
         "TicketCreate",
@@ -191,96 +178,71 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
 }
 
 #[tokio::test]
-async fn objective_and_sub_worker_saved_composition_survives_create_and_restore_matrix() {
+async fn sub_worker_saved_composition_survives_create_and_restore_matrix() {
     for mode in [manifest::WorkerMode::Tools, manifest::WorkerMode::Wip] {
         for workspace in [false, true] {
-            for objective in [false, true] {
-                for sub_worker in [false, true] {
-                    let temp = tempfile::tempdir().unwrap();
-                    let _sandbox =
-                        worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
-                    let (mut manifest, store) = feature_restore_fixture(&temp);
-                    manifest.worker.mode = mode;
-                    manifest.feature.ticket.enabled = false;
-                    manifest.feature.workdir_catalog.enabled = false;
-                    manifest.feature.objective.enabled = objective;
-                    manifest.feature.sub_worker.enabled = sub_worker;
-                    let client = Arc::new(FeatureAdmissionClient::default());
-                    // Denied operation permissions must not prevent local publication.
-                    *client.response_status.lock().unwrap() = Some(403);
-                    let prepared = bootstrap(
-                        &temp,
-                        manifest.clone(),
-                        store.clone(),
-                        workspace.then(|| client.clone()),
-                    )
-                    .prepare()
-                    .await
-                    .unwrap();
-                    assert!(
-                        prepared
-                            .worker()
-                            .workdir_sessions()
-                            .only_session()
-                            .is_none()
-                    );
-                    assert!(
-                        prepared
-                            .worker()
-                            .manifest()
-                            .delegation_scope
-                            .allow
-                            .is_empty()
-                    );
-                    let created = prepared.start().await;
-                    let rejected = objective && !workspace;
-                    if rejected {
-                        assert!(
-                            format!("{:?}", created.err().unwrap()).contains(
-                                "objective tools require Backend Workspace API authority"
-                            )
-                        );
-                    } else {
-                        let controller = created.unwrap();
-                        assert_publication(&controller, objective, sub_worker, mode);
-                        stop_body_publication_controller(controller).await;
-                    }
-                    let mut fallback = manifest.clone();
-                    fallback.feature.objective.enabled = !objective;
-                    fallback.feature.sub_worker.enabled = !sub_worker;
-                    fallback.worker.mode = if mode == manifest::WorkerMode::Tools {
-                        manifest::WorkerMode::Wip
-                    } else {
-                        manifest::WorkerMode::Tools
-                    };
-                    let restored = bootstrap(
-                        &temp,
-                        fallback,
-                        store.clone(),
-                        workspace.then(|| client.clone()),
-                    )
-                    .prepare_restored(&manifest.worker.name)
-                    .await
-                    .unwrap();
-                    assert_eq!(restored.worker().manifest().feature, manifest.feature);
-                    assert_eq!(restored.worker().manifest().worker.mode, mode);
-                    let restored = restored.start().await;
-                    if rejected {
-                        assert!(
-                            format!("{:?}", restored.err().unwrap()).contains(
-                                "objective tools require Backend Workspace API authority"
-                            )
-                        );
-                    } else {
-                        let controller = restored.unwrap();
-                        assert_publication(&controller, objective, sub_worker, mode);
-                        stop_body_publication_controller(controller).await;
-                    }
-                    assert!(
-                        client.requests.lock().unwrap().is_empty(),
-                        "composition never requests Feature activation or protected data"
-                    );
-                }
+            for sub_worker in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let _sandbox = worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+                let (mut manifest, store) = feature_restore_fixture(&temp);
+                manifest.worker.mode = mode;
+                manifest.feature.ticket.enabled = false;
+                manifest.feature.workdir_catalog.enabled = false;
+                manifest.feature.sub_worker.enabled = sub_worker;
+                let client = Arc::new(FeatureAdmissionClient::default());
+                *client.response_status.lock().unwrap() = Some(403);
+                let prepared = bootstrap(
+                    &temp,
+                    manifest.clone(),
+                    store.clone(),
+                    workspace.then(|| client.clone()),
+                )
+                .prepare()
+                .await
+                .unwrap();
+                assert!(
+                    prepared
+                        .worker()
+                        .workdir_sessions()
+                        .only_session()
+                        .is_none()
+                );
+                assert!(
+                    prepared
+                        .worker()
+                        .manifest()
+                        .delegation_scope
+                        .allow
+                        .is_empty()
+                );
+                let controller = prepared.start().await.unwrap();
+                assert_publication(&controller, sub_worker, mode);
+                stop_body_publication_controller(controller).await;
+                let mut fallback = manifest.clone();
+                fallback.feature.sub_worker.enabled = !sub_worker;
+                fallback.worker.mode = if mode == manifest::WorkerMode::Tools {
+                    manifest::WorkerMode::Wip
+                } else {
+                    manifest::WorkerMode::Tools
+                };
+                let restored = bootstrap(
+                    &temp,
+                    fallback,
+                    store.clone(),
+                    workspace.then(|| client.clone()),
+                )
+                .prepare_restored(&manifest.worker.name)
+                .await
+                .unwrap();
+                assert_eq!(restored.worker().manifest().feature, manifest.feature);
+                assert_eq!(restored.worker().manifest().worker.mode, mode);
+                let controller = restored.start().await.unwrap();
+                assert_publication(&controller, sub_worker, mode);
+                stop_body_publication_controller(controller).await;
+                assert!(
+                    client.requests.lock().unwrap().is_empty(),
+                    "composition never requests Feature activation or protected data"
+                );
             }
         }
     }

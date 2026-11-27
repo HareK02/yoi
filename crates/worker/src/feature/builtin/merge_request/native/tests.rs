@@ -18,7 +18,6 @@ pub(super) fn roots() -> ReferenceRoots {
     ReferenceRoots {
         ticket: "/cases".into(),
         merge_request: "/changes".into(),
-        objective: String::new(),
     }
 }
 

@@ -978,20 +978,10 @@ fn resources_cover_store(
                 ticket_id: bi,
             },
         ) if a == b => (a, ai, bi, WorkspaceResourceKind::Ticket),
-        (
-            PermissionResource::Objective {
-                workspace_id: a,
-                objective_id: ai,
-            },
-            PermissionResource::Objective {
-                workspace_id: b,
-                objective_id: bi,
-            },
-        ) if a == b => (a, ai, bi, WorkspaceResourceKind::Objective),
         _ => return Ok(false),
     };
-    // Resolve public aliases using identity metadata only. Never fetch Ticket,
-    // Objective or MR bodies to answer an authorization query. Missing aliases
+    // Resolve public aliases using identity metadata only. Never fetch Ticket
+    // or MR bodies to answer an authorization query. Missing aliases
     // and unrelated resources have the same refusal.
     let granted_id = store.resolve_resource_reference(workspace_id, kind, granted_id)?;
     let requested_id = store.resolve_resource_reference(workspace_id, kind, requested_id)?;
