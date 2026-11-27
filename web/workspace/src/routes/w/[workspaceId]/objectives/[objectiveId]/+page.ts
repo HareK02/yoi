@@ -8,7 +8,7 @@ export const load: PageLoad = ({ params, url }) => {
   redirect(
     308,
     `/w/${encodeURIComponent(params.workspaceId)}/tickets/${
-      encodeURIComponent(resourceKey(params.objectiveId))
+      encodeURIComponent(`objective:${resourceKey(params.objectiveId)}`)
     }${browserUrlSuffix(url)}`,
   );
 };

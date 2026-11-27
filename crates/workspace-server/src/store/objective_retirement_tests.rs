@@ -185,6 +185,48 @@ mod objective_retirement_contract {
     }
 
     #[test]
+    fn objective_internal_id_collision_preserves_both_ticket_identities_after_146_upgrade() {
+        let (_dir, path, conn) = fixture();
+        populate(&conn);
+        conn.execute_batch("INSERT INTO objectives VALUES('w','single','Colliding Objective','Original Objective bytes 日本語','paused','old-created','old-updated');
+            INSERT INTO workspace_resource_keys VALUES('w','objective','single',43,'O-43','old-allocation');
+            UPDATE workspace_resource_key_counters SET next_sequence=44 WHERE workspace_id='w' AND resource_kind='objective';").unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 146);
+        drop(conn);
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        let migrated = store.with_conn(|c| Ok(mapped(c, "w", "single"))).unwrap();
+        assert_ne!(migrated, "single");
+        let backend = ticket::SqliteTicketBackend::open_verified(&path, "w").unwrap();
+        for (reference, expected, body) in [
+            ("single", "single", "Existing body bytes 日本語"),
+            ("T-10", "single", "Existing body bytes 日本語"),
+            ("objective:single", migrated.as_str(), "Original Objective bytes 日本語"),
+            ("objective:O-43", migrated.as_str(), "Original Objective bytes 日本語"),
+            ("O-43", migrated.as_str(), "Original Objective bytes 日本語"),
+        ] {
+            let shown = ticket::TicketBackend::show(&backend, reference.into()).unwrap();
+            assert_eq!(shown.meta.id, expected);
+            assert_eq!(shown.document.body.as_str(), body);
+            assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
+            assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(),
+                if reference == "single" || reference == "T-10" { Some("single") } else { None });
+        }
+        let other = ticket::SqliteTicketBackend::open_verified(&path, "other").unwrap();
+        assert!(matches!(ticket::TicketBackend::show(&other, "objective:single".into()), Err(ticket::TicketError::NotFound(_))));
+        let after = store.with_conn(|c| Ok(snapshot(c))).unwrap();
+        drop(backend);
+        drop(other);
+        drop(store);
+        let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        reopened.with_conn(|c| {
+            assert_eq!(snapshot(c), after, "reopen/reapply changed identities or contents");
+            Ok(())
+        }).unwrap();
+        assert_eq!(reopened.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "single").unwrap().as_deref(), Some("single"));
+        assert_eq!(reopened.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "objective:single").unwrap(), Some(migrated));
+    }
+
+    #[test]
     fn full_retirement_preserves_bytes_metadata_memberships_and_existing_tickets_on_reopen() {
         let (_dir, path, conn) = fixture();
         let long = populate(&conn);
@@ -275,7 +317,7 @@ mod objective_retirement_contract {
         );
         assert_eq!(
             store
-                .resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "active")
+                .resolve_resource_reference("w", WorkspaceResourceKind::Ticket, "objective:active")
                 .unwrap(),
             Some(id.clone())
         );

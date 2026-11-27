@@ -5876,19 +5876,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         }
         self.with_conn(|conn| {
             if kind == WorkspaceResourceKind::Ticket {
-                // Identity-only projection with the same ambiguity rule as the
-                // Ticket provider; authorization must not load protected bodies.
-                let mut statement = conn.prepare(
-                    "SELECT ticket_id FROM typed_tickets
-                     WHERE workspace_id = ?1 AND (ticket_id = ?2 OR slug = ?2)
-                     UNION SELECT resource_id FROM workspace_resource_keys
-                     WHERE workspace_id = ?1 AND resource_kind = 'ticket' AND resource_key = ?2
-                     UNION SELECT ticket_id FROM ticket_objective_origins
-                     WHERE workspace_id = ?1 AND (objective_id = ?2 OR resource_key = ?2)
-                     LIMIT 2",
-                )?;
-                let ids = statement.query_map(params![workspace_id, reference], |row| row.get::<_, String>(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let ids = ticket::resolve_ticket_identity(conn, workspace_id, reference)?;
                 return Ok(match ids.as_slice() { [id] => Some(id.clone()), _ => None });
             }
             if let Some(resource_id) = conn

@@ -354,6 +354,56 @@ impl TicketIdOrSlug {
     }
 }
 
+/// Resolve identity only, shared by Ticket reads and authorization. Legacy
+/// Objective URLs carry `objective:` so cross-kind internal IDs never compete
+/// with canonical Ticket IDs. No body or policy is loaded by this resolver.
+pub fn resolve_ticket_identity(
+    conn: &Connection,
+    workspace_id: &str,
+    reference: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let legacy = reference.strip_prefix("objective:");
+    let query = legacy.unwrap_or(reference);
+    let lookup = |sql: &str| -> rusqlite::Result<Vec<String>> {
+        conn.prepare(sql)?
+            .query_map(params![workspace_id, query], |row| row.get(0))?
+            .collect()
+    };
+    if legacy.is_none() {
+        let tickets = lookup(
+            "SELECT ticket_id FROM typed_tickets
+             WHERE workspace_id=?1 AND (ticket_id=?2 OR slug=?2)
+             UNION SELECT resource_id FROM workspace_resource_keys
+             WHERE workspace_id=?1 AND resource_kind='ticket' AND resource_key=?2
+             ORDER BY 1",
+        )?;
+        if !tickets.is_empty() {
+            return Ok(tickets);
+        }
+    }
+    // Standalone Ticket stores do not own Workspace migration evidence.
+    let has_origins: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ticket_objective_origins')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_origins {
+        return Ok(Vec::new());
+    }
+    // Preserve the old Objective resolver's resource-key-before-internal-ID rule.
+    let keys = lookup(
+        "SELECT ticket_id FROM ticket_objective_origins
+         WHERE workspace_id=?1 AND resource_key=?2 ORDER BY 1",
+    )?;
+    if !keys.is_empty() || legacy.is_none() {
+        return Ok(keys);
+    }
+    lookup(
+        "SELECT ticket_id FROM ticket_objective_origins
+         WHERE workspace_id=?1 AND objective_id=?2 ORDER BY 1",
+    )
+}
+
 impl From<&str> for TicketIdOrSlug {
     fn from(value: &str) -> Self {
         Self::Query(value.to_string())
@@ -2390,40 +2440,8 @@ impl SqliteTicketBackend {
     }
 
     fn resolve_ticket_id(&self, conn: &Connection, id: TicketIdOrSlug) -> Result<String> {
-        let query = id.as_query().to_string();
-        // Workspace migration aliases are identity-only evidence. Standalone
-        // stores do not own that migration table. Never select an arbitrary
-        // match when a legacy reference collides with a current Ticket ID.
-        let has_objective_origins: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ticket_objective_origins')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_err)?;
-        let mut lookup = String::from(
-            "SELECT ticket_id FROM typed_tickets
-             WHERE workspace_id = ?1 AND (ticket_id = ?2 OR slug = ?2)
-             UNION
-             SELECT resource_id FROM workspace_resource_keys
-             WHERE workspace_id = ?1 AND resource_kind = 'ticket' AND resource_key = ?2",
-        );
-        if has_objective_origins {
-            lookup.push_str(
-                " UNION SELECT ticket_id FROM ticket_objective_origins
-                  WHERE workspace_id = ?1 AND (objective_id = ?2 OR resource_key = ?2)",
-            );
-        }
-        lookup.push_str(" ORDER BY 1");
-        let mut stmt = conn.prepare(&lookup).map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![self.workspace_id, query], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(sqlite_err)?;
-        let matches = rows
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_err)?;
+        let matches =
+            resolve_ticket_identity(conn, &self.workspace_id, id.as_query()).map_err(sqlite_err)?;
         match matches.as_slice() {
             [one] => Ok(one.clone()),
             [] => Err(TicketError::NotFound(id.as_query().to_string())),
@@ -4902,7 +4920,7 @@ mod tests {
     }
 
     #[test]
-    fn migrated_objective_aliases_use_normal_ticket_reads_and_preserve_ambiguity() {
+    fn migrated_objective_aliases_preserve_ticket_identity_and_reference_kind() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("aliases.db");
         let backend = SqliteTicketBackend::open(&path, "workspace-a").unwrap();
@@ -4923,7 +4941,7 @@ mod tests {
             params!["workspace-a", "old-objective", original.id, "O-17"],
         )
         .unwrap();
-        for reference in ["O-17", "old-objective"] {
+        for reference in ["O-17", "objective:old-objective", "objective:O-17"] {
             assert_eq!(backend.show(reference.into()).unwrap().meta.id, original.id);
         }
         let other = SqliteTicketBackend::open(&path, "workspace-b").unwrap();
@@ -4936,10 +4954,18 @@ mod tests {
             params!["workspace-a", collision.id, original.id, "O-18"],
         )
         .unwrap();
-        assert!(matches!(
-            backend.show(collision.id.into()),
-            Err(TicketError::Ambiguous { .. })
-        ));
+        assert_eq!(
+            backend.show(collision.id.clone().into()).unwrap().meta.id,
+            collision.id
+        );
+        assert_eq!(
+            backend
+                .show(format!("objective:{}", collision.id).into())
+                .unwrap()
+                .meta
+                .id,
+            original.id
+        );
         assert_eq!(backend.show("O-18".into()).unwrap().meta.id, original.id);
     }
 

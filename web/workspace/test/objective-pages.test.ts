@@ -17,6 +17,6 @@ Deno.test("legacy Objective routes only redirect to normal Tickets without readi
     assertFalse(source.includes("apiPath"));
     assertFalse(source.includes("ObjectiveDetail"));
   }
-  assert(detailLoader.includes("resourceKey(params.objectiveId)"));
+  assertStringIncludes(detailLoader, "encodeURIComponent(`objective:${resourceKey(params.objectiveId)}`)");
   assert(detailLoader.includes("browserUrlSuffix(url)"));
 });

@@ -1961,9 +1961,13 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
     let b = seed_resource_ticket(&f, "Denied resource B", "resource-b-slug");
     rusqlite::Connection::open(&f.api.config.database_path).unwrap().execute(
         "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
-        rusqlite::params![TEST_WORKSPACE_ID, "legacy-objective-a", &a[0], "O-777", TEST_CREATED_AT],
+        rusqlite::params![TEST_WORKSPACE_ID, &b[0], &a[0], "O-777", TEST_CREATED_AT],
     ).unwrap();
-    a.extend(["O-777".into(), "legacy-objective-a".into()]);
+    a.extend([
+        "O-777".into(),
+        format!("objective:{}", b[0]),
+        "objective:O-777".into(),
+    ]);
     for granted in &a {
         f.assign(vec![ticket_read_permission(granted)], vec![])
             .await;
@@ -2026,6 +2030,26 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
                 StatusCode::FORBIDDEN
             );
         }
+    }
+    let saved = ticket_read_permission(&b[0]);
+    f.seed_saved_policy(vec![saved.clone()], vec![saved]);
+    for reference in &b {
+        assert_eq!(
+            f.check(&f.source, &ticket_read_permission(reference))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let absent = f
+        .check(&f.source, &ticket_read_permission("missing-ticket"))
+        .await;
+    for reference in &a {
+        assert_eq!(
+            f.check(&f.source, &ticket_read_permission(reference)).await,
+            absent,
+            "a saved canonical Ticket grant must not authorize the colliding Objective"
+        );
     }
     f.assign(vec![], vec![]).await;
     let absent = f
