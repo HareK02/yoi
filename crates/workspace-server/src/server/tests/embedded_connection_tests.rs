@@ -384,11 +384,14 @@ async fn local_connection_rejects_reserved_workspace_deletion_like_catalog_http(
     assert_eq!(f.http(headers.clone()).await, StatusCode::CONFLICT);
     assert_eq!(
         f.http(headers).await,
-        StatusCode::FORBIDDEN,
+        StatusCode::UNAUTHORIZED,
         "catalog replay"
     );
     assert_eq!(f.local(&f.headers("signature")).await.status, 403);
-    assert_eq!(f.http(f.headers("signature")).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        f.http(f.headers("signature")).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(
         f.api
             .store
