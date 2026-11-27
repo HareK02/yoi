@@ -318,7 +318,7 @@ mod sub_worker_runtime_recovery_tests {
                         "model":{"scheme":"anthropic", "model_id":"scripted", "auth":{"kind":"none"}},
                         "engine":{"max_tokens":100},
                         "feature":{"sub_worker":{"enabled":true}, "worker":{"enabled":false},
-                            "memory":{"enabled":false}, "subjektiv":{"enabled":false}}}),
+                            "subjektiv":{"enabled":false}}}),
                 ).unwrap(),
             };
             request.workdir_attachment_requests = vec![WorkingDirectoryAttachmentRequest {
