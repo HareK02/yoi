@@ -124,7 +124,7 @@ async fn external_session_open_logs_distinguish_unavailable_and_mismatched_conne
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         for operation in [
             json!({"operation": "command_start", "request": {
-                "command": "body-secret", "cwd": "", "timeout_secs": 1,
+                "command": "body-secret", "cwd": "", "start_id":"00000000-0000-0000-0000-000000000001", "timeout_secs": 1,
                 "transport_byte_budget": 1048576, "tool_call_id": "proof-secret"
             }}),
             json!({"operation": "read", "request": {

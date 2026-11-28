@@ -75,7 +75,7 @@ async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_re
         assert!(events.is_empty(), "{events:?}");
     }
     let command = json!({"operation":"command_start", "request":{
-        "command":"printf selector-provenance", "cwd":"", "timeout_secs":1,
+        "command":"printf selector-provenance", "cwd":"", "start_id":"00000000-0000-0000-0000-000000000001", "timeout_secs":1,
         "transport_byte_budget":1048576, "tool_call_id":"selector-provenance-command"
     }});
     let (status, body, events) =

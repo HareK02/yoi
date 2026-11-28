@@ -623,6 +623,7 @@ mod tests {
 
     fn command(command: &str) -> CommandRequest {
         CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: command.into(),
             timeout_secs: 10,
             transport_byte_budget: 4096,

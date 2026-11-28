@@ -532,6 +532,7 @@ mod routing_scope_tests {
         assert_eq!(child_read.bytes, b"nested");
         let command = session
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "cat marker.txt".into(),
                 timeout_secs: 5,
                 transport_byte_budget: 1024,

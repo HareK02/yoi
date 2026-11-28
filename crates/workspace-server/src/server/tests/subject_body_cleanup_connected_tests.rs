@@ -324,6 +324,7 @@ impl Drop for StopControllerOnDrop {
 async fn start_held_command(session: &WorkdirSessionHandle) -> CommandHandle {
     let command = session
         .start_command(workdir::CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             // A long-lived resource, not a timer used to infer progress. Session
             // close must cancel and reap it; no external service is contacted.
             command: "printf cleanup-command; exec tail -f /dev/null".into(),

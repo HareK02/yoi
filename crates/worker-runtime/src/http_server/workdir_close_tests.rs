@@ -137,6 +137,7 @@ impl WorkdirSession for CloseProvider {
         if attempt == 0 && self.pause_first {
             self.local
                 .start_command(workdir::CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     command: "printf close-probe".into(),
                     timeout_secs: 5,
                     transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,

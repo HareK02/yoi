@@ -261,6 +261,7 @@ async fn real_http_waiting_command_survives_long_poll_expiry() {
         let handle = harness
             .remote
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: 1024,
                 command: "printf ready; while [ ! -e release ]; do sleep 0.05; done; printf after; printf err >&2; exit 7".into(),
                 timeout_secs: 40,
@@ -348,6 +349,7 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
         let handle = harness
             .remote
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: 1024,
                 command: command.clone(),
                 timeout_secs: 5,
@@ -560,6 +562,7 @@ async fn real_http_closed_session_retains_failure_reason() {
     let handle = harness
         .remote
         .start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: 1024,
             command: "printf done".into(),
             timeout_secs: 5,
@@ -595,6 +598,7 @@ async fn real_http_command_pages_preserve_binary_streams_replay_and_nonzero_exit
     tokio::time::timeout(Duration::from_secs(20), async {
         let harness = Harness::new().await;
         let handle = harness.remote.start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
             command: "head -c 2097152 /dev/zero | tr '\\0' x; printf '\\342\\202\\254\\377\\000'; printf 'stderr\\346\\227\\245' >&2; exit 9".into(),
             timeout_secs: 15, cwd: WorkdirPath::root(), tool_call_id: Some("http-tool-call".into()),
@@ -655,6 +659,7 @@ async fn real_http_cancel_drains_tail_before_terminal_and_timeout_is_distinct() 
             let handle = harness
                 .remote
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
                     command: command.into(),
                     timeout_secs: timeout,
@@ -723,6 +728,7 @@ async fn real_http_command_budget_bounds_unique_payload_and_reports_larger_seen_
             let handle = harness
                 .remote
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     command: "head -c 1048576 /dev/zero; head -c 65536 /dev/zero >&2; exit 9"
                         .into(),
                     timeout_secs: 10,
@@ -820,6 +826,7 @@ async fn real_http_rejects_invalid_or_legacy_budget_requests_before_process_star
     tokio::time::timeout(Duration::from_secs(10), async {
         let harness = Harness::new().await;
         let request = CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "touch must-not-exist".into(),
             timeout_secs: 1,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES + 1,

@@ -133,7 +133,9 @@ impl WorkdirToolBroker {
     ) -> Self {
         let capabilities = source.capabilities().intersection(capabilities);
         let (command_events, _) = broadcast::channel(64);
-        let authority = Arc::new(ScopedWorkdirSession {
+        let authority = Arc::new_cyclic(|weak| ScopedWorkdirSession {
+            self_ref: weak.clone(),
+            command_starts: Mutex::new(HashMap::new()),
             source,
             cwd,
             scope: None,
@@ -233,6 +235,8 @@ impl WorkdirScopeLease {
             return Ok(());
         }
         self.validity.active.store(false, Ordering::Release);
+        // On failure retain cleanup_pending and the write lease for recovery.
+        self.broker.authority.recover_pending_starts().await?;
         let command_ids = self
             .broker
             .authority
@@ -664,7 +668,16 @@ struct TestCommandStartGate {
     release: tokio::sync::Notify,
 }
 
+#[derive(Clone)]
+struct ScopedCommandStart {
+    original: CommandRequest,
+    provider: CommandRequest,
+    handle: Option<CommandHandle>,
+}
+
 struct ScopedWorkdirSession {
+    self_ref: Weak<ScopedWorkdirSession>,
+    command_starts: Mutex<HashMap<String, ScopedCommandStart>>,
     source: WorkdirSessionHandle,
     cwd: FsPath,
     scope: Option<Vec<WorkdirToolScopeRule>>,
@@ -1104,7 +1117,9 @@ impl ScopedWorkdirSession {
         )
         .map(|handle| Arc::new(Mutex::new(Some(handle))));
         let close_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let child = Arc::new(ScopedWorkdirSession {
+        let child = Arc::new_cyclic(|weak| ScopedWorkdirSession {
+            self_ref: weak.clone(),
+            command_starts: Mutex::new(HashMap::new()),
             source: self.source.clone(),
             cwd: request.cwd,
             scope: Some(request.rules),
@@ -1495,115 +1510,15 @@ impl WorkdirSession for ScopedWorkdirSession {
         self.source.grep(request).await
     }
 
-    async fn start_command(
-        &self,
-        mut request: CommandRequest,
-    ) -> Result<CommandHandle, WorkdirError> {
-        let _admission_guard = self.close_lock.lock().await;
-        // Command is an explicit capability, not a typed path mutation. We
-        // intentionally keep an ancestor's Command capability available while
-        // a child holds a write scope; only typed Write/Edit operations use the
-        // best-effort overlapping-path guard below.
-        self.ensure_command()?;
-        #[cfg(test)]
-        {
-            let gate = self
-                .command_start_gate
-                .lock()
-                .expect("command start gate mutex poisoned")
-                .clone();
-            if let Some(gate) = gate {
-                gate.entered.notify_one();
-                gate.release.notified().await;
-            }
-        }
-        if self.scope.is_some()
-            && self
-                .owned_commands
-                .lock()
-                .expect("scoped command set mutex poisoned")
-                .len()
-                >= MAX_SCOPED_COMMANDS
-        {
-            return Err(WorkdirError::Unavailable(format!(
-                "scoped command limit of {MAX_SCOPED_COMMANDS} is reached"
-            )));
-        }
-        let tool_call_id = request.tool_call_id.clone();
-        request.cwd = self
-            .resolve_operation_path(&request.cwd, WorkdirToolScopePermission::Read)
-            .await?;
-        self.ensure_path(&request.cwd, WorkdirToolScopePermission::Read)?;
-        if let Some(tool_call_id) = &tool_call_id {
-            self.starting_tool_calls
-                .lock()
-                .expect("starting tool call mutex poisoned")
-                .insert(tool_call_id.clone());
-        }
-        let handle = match self.source.start_command(request).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                if let Some(tool_call_id) = &tool_call_id {
-                    self.starting_tool_calls
-                        .lock()
-                        .expect("starting tool call mutex poisoned")
-                        .remove(tool_call_id);
-                }
-                return Err(error);
-            }
-        };
-        let mut owned = self
-            .owned_commands
-            .lock()
-            .expect("scoped command set mutex poisoned");
-        owned.insert(handle.0.clone());
-        {
-            let mut reads = self
-                .command_reads
-                .lock()
-                .expect("command cursor mutex poisoned");
-            if reads.len() >= 64 {
-                reads.retain(|id, _| owned.contains(id));
-            }
-            reads.insert(handle.0.clone(), Arc::new(tokio::sync::Mutex::new(0)));
-        }
-        if let Some(tool_call_id) = &tool_call_id {
-            self.starting_tool_calls
-                .lock()
-                .expect("starting tool call mutex poisoned")
-                .remove(tool_call_id);
-        }
-        let pending = self
-            .pending_command_events
-            .lock()
-            .expect("pending scoped command event mutex poisoned")
-            .remove(&handle.0)
-            .unwrap_or_default();
-        drop(owned);
-        if !pending
-            .iter()
-            .any(|event| matches!(event, CommandEvent::Started { .. }))
-        {
-            publish_owned_command_event(
-                &self.command_events,
-                &self.forwarded_starts,
-                &self.forwarded_terminals,
-                CommandEvent::Started {
-                    command_id: handle.0.clone(),
-                    tool_call_id,
-                    observed_at_ms: unix_timestamp_ms(),
-                },
-            );
-        }
-        for event in pending {
-            publish_owned_command_event(
-                &self.command_events,
-                &self.forwarded_starts,
-                &self.forwarded_terminals,
-                event,
-            );
-        }
-        Ok(handle)
+    async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
+        let owner = self.self_ref.upgrade().ok_or(WorkdirError::SessionClosed)?;
+        // Retain the session and admission guard through registration even if
+        // the transport/caller drops its start future after provider acceptance.
+        tokio::spawn(async move { owner.start_command_owned(request).await })
+            .await
+            .map_err(|error| {
+                WorkdirError::Unavailable(format!("command start task failed: {error}"))
+            })?
     }
 
     async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {
@@ -2237,6 +2152,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn start_ids_are_scope_private_and_replay_preserves_ownership() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("one")).unwrap();
+        fs::create_dir_all(root.path().join("two")).unwrap();
+        let parent = session(root.path());
+        let one = parent
+            .scope(request("one", WorkdirToolScopePermission::Write))
+            .await
+            .unwrap();
+        let two = parent
+            .scope(request("two", WorkdirToolScopePermission::Write))
+            .await
+            .unwrap();
+        let command = CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
+            command: "sleep 30".into(),
+            timeout_secs: 60,
+            transport_byte_budget: 100,
+            cwd: FsPath::root(),
+            tool_call_id: None,
+        };
+        let first = one.start_command(command.clone()).await.unwrap();
+        assert_eq!(one.start_command(command.clone()).await.unwrap(), first);
+        assert!(two.command_status(first.clone()).await.is_err());
+        assert!(two.cancel_command(first.clone()).await.is_err());
+        assert!(
+            two.command_output(CommandOutputRequest {
+                handle: first.clone(),
+                cursor: 0,
+                limit: 100,
+                wait: false
+            })
+            .await
+            .is_err()
+        );
+        let second = two.start_command(command.clone()).await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(one.start_command(command.clone()).await.unwrap(), first);
+        let mut changed = command;
+        changed.transport_byte_budget += 1;
+        assert!(matches!(
+            one.start_command(changed).await,
+            Err(WorkdirError::Conflict(_))
+        ));
+        one.close().await.unwrap();
+        assert!(two.command_status(second).await.is_ok());
+        two.close().await.unwrap();
+    }
+
     fn read(path: &str) -> ReadRequest {
         ReadRequest {
             path: fs_path(path),
@@ -2270,6 +2235,7 @@ mod tests {
     ) -> crate::command_test_support::CollectedCommand {
         let handle = session
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: command.into(),
                 timeout_secs: 5,
@@ -2300,6 +2266,7 @@ mod tests {
             .expect("delegation wrapper must preserve command observation");
         let handle = parent
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf ready; sleep 0.2; printf done".into(),
                 timeout_secs: 5,
@@ -2368,6 +2335,7 @@ mod tests {
         );
         let error = child
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "pwd".into(),
                 timeout_secs: 5,
@@ -2401,6 +2369,7 @@ mod tests {
 
         let handle = first
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "pwd; sleep 0.2".into(),
                 timeout_secs: 5,
@@ -2507,6 +2476,7 @@ mod tests {
         assert!(matches!(
             child
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "printf denied".into(),
                     timeout_secs: 5,
@@ -2814,6 +2784,7 @@ mod tests {
         assert!(matches!(
             child
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "printf revoked".into(),
                     timeout_secs: 5,
@@ -2917,6 +2888,7 @@ mod tests {
         for index in 0..MAX_SCOPED_COMMANDS {
             child
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "sleep 30".into(),
                     timeout_secs: 60,
@@ -2931,6 +2903,7 @@ mod tests {
 
         let error = child
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30".into(),
                 timeout_secs: 60,
@@ -2966,6 +2939,7 @@ mod tests {
         let command = tokio::spawn(async move {
             command_child
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "sleep 30".into(),
                     timeout_secs: 60,
@@ -2977,6 +2951,9 @@ mod tests {
                 .await
         });
         entered.await;
+        // Drop the caller while provider admission is still in progress.
+        // The session-owned start task must finish registration for close.
+        command.abort();
         let close_child = child.clone();
         let mut close = tokio::spawn(async move { close_child.close().await });
         assert!(
@@ -2987,7 +2964,7 @@ mod tests {
         );
 
         gate.release.notify_one();
-        command.await.unwrap().unwrap();
+        assert!(command.await.unwrap_err().is_cancelled());
         close.await.unwrap().unwrap();
         assert!(!child.is_active());
         assert!(
@@ -3013,6 +2990,7 @@ mod tests {
         let mut events = child.subscribe_command_events().unwrap();
         let handle = child
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30; printf leaked > marker".into(),
                 timeout_secs: 60,
@@ -3209,6 +3187,7 @@ mod tests {
         assert!(matches!(
             parent
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "printf closed".into(),
                     timeout_secs: 5,
@@ -3238,6 +3217,7 @@ mod tests {
         let tool = child.tool_session();
         let handle = tool
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf ready; exec yes x".into(),
                 timeout_secs: 10,
@@ -3275,6 +3255,7 @@ mod tests {
         );
         let handle = parent
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf parent".into(),
                 timeout_secs: 5,
@@ -3313,6 +3294,7 @@ mod tests {
             let tool = child.tool_session();
             let handle = tool
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "printf abcdef".into(),
                     timeout_secs: 5,
@@ -3401,5 +3383,193 @@ mod tests {
         })
         .await
         .expect("bounded scoped terminal replay");
+    }
+}
+
+impl ScopedWorkdirSession {
+    async fn start_command_owned(
+        &self,
+        mut request: CommandRequest,
+    ) -> Result<CommandHandle, WorkdirError> {
+        let _admission_guard = self.close_lock.lock().await;
+        // Command is an explicit capability, not a typed path mutation. We
+        // intentionally keep an ancestor's Command capability available while
+        // a child holds a write scope; only typed Write/Edit operations use the
+        // best-effort overlapping-path guard below.
+        self.ensure_command()?;
+        let original = request.clone();
+        let prior = self
+            .command_starts
+            .lock()
+            .unwrap()
+            .get(&request.start_id)
+            .cloned();
+        if let Some(prior) = &prior {
+            if prior.original != original {
+                return Err(WorkdirError::Conflict(
+                    "command start_id was used with a different request".into(),
+                ));
+            }
+            if let Some(handle) = &prior.handle {
+                return Ok(handle.clone());
+            }
+        } else if self.command_starts.lock().unwrap().len() >= 4096 {
+            return Err(WorkdirError::Unavailable(
+                "scope command start identity capacity reached".into(),
+            ));
+        }
+        request.validate()?;
+        #[cfg(test)]
+        {
+            let gate = self
+                .command_start_gate
+                .lock()
+                .expect("command start gate mutex poisoned")
+                .clone();
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+        }
+        if prior.is_none()
+            && self.scope.is_some()
+            && self
+                .owned_commands
+                .lock()
+                .expect("scoped command set mutex poisoned")
+                .len()
+                >= MAX_SCOPED_COMMANDS
+        {
+            return Err(WorkdirError::Unavailable(format!(
+                "scoped command limit of {MAX_SCOPED_COMMANDS} is reached"
+            )));
+        }
+        let tool_call_id = request.tool_call_id.clone();
+        request.cwd = self
+            .resolve_operation_path(&request.cwd, WorkdirToolScopePermission::Read)
+            .await?;
+        self.ensure_path(&request.cwd, WorkdirToolScopePermission::Read)?;
+        if let Some(tool_call_id) = &tool_call_id {
+            self.starting_tool_calls
+                .lock()
+                .expect("starting tool call mutex poisoned")
+                .insert(tool_call_id.clone());
+        }
+        // A private provider UUID prevents a sibling knowing the caller UUID
+        // from recovering or adopting this command through its own scope.
+        request = if let Some(prior) = prior {
+            prior.provider
+        } else {
+            request.start_id = uuid::Uuid::now_v7().to_string();
+            self.command_starts.lock().unwrap().insert(
+                original.start_id.clone(),
+                ScopedCommandStart {
+                    original: original.clone(),
+                    provider: request.clone(),
+                    handle: None,
+                },
+            );
+            request
+        };
+        let handle = match self.source.start_command(request).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some(tool_call_id) = &tool_call_id {
+                    self.starting_tool_calls
+                        .lock()
+                        .expect("starting tool call mutex poisoned")
+                        .remove(tool_call_id);
+                }
+                return Err(error);
+            }
+        };
+        self.command_starts
+            .lock()
+            .unwrap()
+            .get_mut(&original.start_id)
+            .unwrap()
+            .handle = Some(handle.clone());
+        let mut owned = self
+            .owned_commands
+            .lock()
+            .expect("scoped command set mutex poisoned");
+        owned.insert(handle.0.clone());
+        {
+            let mut reads = self
+                .command_reads
+                .lock()
+                .expect("command cursor mutex poisoned");
+            if reads.len() >= 64 {
+                reads.retain(|id, _| owned.contains(id));
+            }
+            reads
+                .entry(handle.0.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)));
+        }
+        if let Some(tool_call_id) = &tool_call_id {
+            self.starting_tool_calls
+                .lock()
+                .expect("starting tool call mutex poisoned")
+                .remove(tool_call_id);
+        }
+        let pending = self
+            .pending_command_events
+            .lock()
+            .expect("pending scoped command event mutex poisoned")
+            .remove(&handle.0)
+            .unwrap_or_default();
+        drop(owned);
+        if !pending
+            .iter()
+            .any(|event| matches!(event, CommandEvent::Started { .. }))
+        {
+            publish_owned_command_event(
+                &self.command_events,
+                &self.forwarded_starts,
+                &self.forwarded_terminals,
+                CommandEvent::Started {
+                    command_id: handle.0.clone(),
+                    tool_call_id,
+                    observed_at_ms: unix_timestamp_ms(),
+                },
+            );
+        }
+        for event in pending {
+            publish_owned_command_event(
+                &self.command_events,
+                &self.forwarded_starts,
+                &self.forwarded_terminals,
+                event,
+            );
+        }
+        Ok(handle)
+    }
+
+    async fn recover_pending_starts(&self) -> Result<(), WorkdirError> {
+        let pending = self
+            .command_starts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, start)| start.handle.is_none())
+            .map(|(id, start)| (id.clone(), start.provider.clone()))
+            .collect::<Vec<_>>();
+        for (id, request) in pending {
+            // Exact identity recovery only: never generate another UUID here.
+            let handle = self.source.start_command(request).await?;
+            self.owned_commands.lock().unwrap().insert(handle.0.clone());
+            self.command_reads
+                .lock()
+                .unwrap()
+                .entry(handle.0.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0)));
+            self.command_starts
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .handle = Some(handle);
+        }
+        Ok(())
     }
 }

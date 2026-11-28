@@ -100,7 +100,10 @@ impl Transport {
             let message = if let Some(chunk) = self.pending.take() {
                 Some(Message::Bytes(chunk))
             } else if page.chunks.is_empty() && page.terminal.is_none() && request.wait {
-                self.receiver.recv().await
+                match tokio::time::timeout(crate::COMMAND_READ_WAIT, self.receiver.recv()).await {
+                    Ok(message) => message,
+                    Err(_) => break,
+                }
             } else {
                 match self.receiver.try_recv() {
                     Ok(message) => Some(message),
@@ -385,11 +388,19 @@ async fn execute(
     sender: &mpsc::Sender<Message>,
 ) -> crate::CommandTerminal {
     telemetry.started(command_id, request.tool_call_id);
-    let started = Instant::now();
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return ByteAccounting::default().terminal(
+            CommandStatus::Cancelled,
+            None,
+            None,
+            CommandOutputCollection::NotStarted,
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(request.timeout_secs);
     let (mut command, scope) = if let Some(memory) = host.memory_max {
         let prepared = tokio::select! {
             result = systemd::prepare(memory, &request.command, request.timeout_secs) => result,
-            _ = tokio::time::sleep(Duration::from_secs(request.timeout_secs.max(1))) => {
+            _ = tokio::time::sleep_until(deadline) => {
                 let mut terminal = ByteAccounting::default().terminal(CommandStatus::TimedOut, None, None, CommandOutputCollection::NotStarted);
                 terminal.resource_outcome = Some(crate::CommandResourceOutcome::SetupUnconfirmed { oom: crate::CommandOomObservation::Unknown, cleanup_confirmed: true });
                 return terminal;
@@ -455,10 +466,7 @@ async fn execute(
         child,
         stdout,
         stderr,
-        request
-            .timeout_secs
-            .saturating_sub(started.elapsed().as_secs())
-            .max(1),
+        deadline,
         request.transport_byte_budget,
         command_id,
         telemetry,
@@ -545,7 +553,7 @@ async fn supervise(
         child,
         stdout,
         stderr,
-        timeout_secs,
+        tokio::time::Instant::now() + Duration::from_secs(timeout_secs),
         byte_budget,
         command_id,
         telemetry,
@@ -561,7 +569,7 @@ async fn supervise_with_scope(
     mut child: impl CommandProcess,
     stdout: impl AsyncRead + Unpin,
     stderr: impl AsyncRead + Unpin,
-    timeout_secs: u64,
+    deadline: tokio::time::Instant,
     byte_budget: u64,
     command_id: &str,
     telemetry: &CommandTelemetry,
@@ -583,7 +591,7 @@ async fn supervise_with_scope(
         );
         tokio::pin!(output);
         let mut collected = None;
-        let timeout = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1)));
+        let timeout = tokio::time::sleep_until(deadline);
         tokio::pin!(timeout);
         let terminal = loop {
             tokio::select! {
@@ -632,7 +640,17 @@ async fn supervise_with_scope(
         let result = match collected {
             Some(result) => result,
             None => {
-                let result = if matches!(
+                // Neither a backpressured consumer nor inherited pipes held by
+                // an escaped unconfined descendant may keep this owner forever.
+                // Healthy completed commands can drain until their original
+                // deadline; cancellation/timeout and uncertain unit cleanup get
+                // only a bounded final drain. Never report incomplete drain as EOF.
+                let grace = Duration::from_secs(3);
+                let now = tokio::time::Instant::now();
+                let drain_deadline = if matches!(
+                    terminal.0,
+                    CommandStatus::Cancelled | CommandStatus::TimedOut
+                ) || matches!(
                     resources,
                     crate::CommandResourceOutcome::SetupUnconfirmed { .. }
                         | crate::CommandResourceOutcome::Systemd {
@@ -640,16 +658,17 @@ async fn supervise_with_scope(
                             ..
                         }
                 ) {
-                    tokio::time::timeout(Duration::from_secs(3), &mut output)
-                        .await
-                        .unwrap_or(Err(CommandFailure {
-                            stage: CommandFailureStage::OutputDrain,
-                            reason: CommandIoErrorKind::TimedOut,
-                            os_code: None,
-                        }))
+                    now + grace
                 } else {
-                    output.await
+                    deadline.max(now) + grace
                 };
+                let result = tokio::time::timeout_at(drain_deadline, &mut output)
+                    .await
+                    .unwrap_or(Err(CommandFailure {
+                        stage: CommandFailureStage::OutputDrain,
+                        reason: CommandIoErrorKind::TimedOut,
+                        os_code: None,
+                    }));
                 result.map_err(|mut failure| {
                     failure.stage = match failure.stage {
                         CommandFailureStage::StdoutRead => CommandFailureStage::StdoutDrain,

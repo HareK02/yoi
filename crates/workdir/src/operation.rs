@@ -8,8 +8,14 @@ pub struct CommandHandle(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CommandRequest {
+    /// Caller-allocated UUID retained for exact retries after unknown outcomes.
+    /// Changed requests conflict. Identity is local to the owning session/scope.
+    pub start_id: String,
     pub command: String,
-    #[schemars(range(min = 0, max = 9_007_199_254_740_991_u64))]
+    /// Finite command lifetime in seconds, including execution setup. Valid range:
+    /// 1..=86_400 (24 hours). Invalid values are rejected, never clamped. This is
+    /// independent of the bounded output observation wait.
+    #[schemars(range(min = 1, max = 86_400_u64))]
     pub timeout_secs: u64,
     /// Aggregate unique-byte capture allowance, independent of consumer storage.
     /// Providers drain and count excess bytes without delivering their payload.
@@ -27,6 +33,16 @@ pub struct CommandRequest {
 
 impl CommandRequest {
     pub fn validate(&self) -> Result<(), crate::WorkdirError> {
+        if uuid::Uuid::parse_str(&self.start_id).is_err() {
+            return Err(crate::WorkdirError::InvalidArgument(
+                "command start_id must be a UUID".into(),
+            ));
+        }
+        if !(1..=MAX_COMMAND_TIMEOUT_SECS).contains(&self.timeout_secs) {
+            return Err(crate::WorkdirError::InvalidArgument(format!(
+                "command timeout must be between 1 and {MAX_COMMAND_TIMEOUT_SECS} seconds"
+            )));
+        }
         if self.transport_byte_budget > MAX_COMMAND_TRANSPORT_BYTES {
             return Err(crate::WorkdirError::InvalidArgument(
                 "command transport byte budget exceeds provider maximum".into(),
@@ -43,6 +59,10 @@ pub struct CommandOutputRequest {
     pub cursor: u64,
     #[schemars(range(min = 1, max = 65_536_usize))]
     pub limit: usize,
+    /// Wait at most [`COMMAND_READ_WAIT`] for bytes or a terminal fence. An empty
+    /// nonterminal page is a healthy observation, not command timeout or transport
+    /// failure; repeat with the same cursor. Empty observations are not retained
+    /// for replay, whereas byte pages remain replayable until acknowledged.
     pub wait: bool,
 }
 
@@ -442,6 +462,13 @@ impl CommandOutput {
     }
 }
 
+/// Maximum accepted finite command lifetime, in seconds.
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 86_400;
+
+/// Maximum healthy blocking output observation wait, independent of command
+/// lifetime. HTTP/tool callers should allow transport overhead beyond this wait.
+pub const COMMAND_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub const MAX_COMMAND_TRANSPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub const MAX_COMMAND_READ_BYTES: usize = 64 * 1024;
@@ -451,9 +478,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_start_identity_is_required_and_uuid_validated() {
+        let mut wire = serde_json::json!({"command": "true", "timeout_secs": 1, "cwd": "", "transport_byte_budget": 0});
+        assert!(serde_json::from_value::<CommandRequest>(wire.clone()).is_err());
+        wire["start_id"] = serde_json::json!("not-a-uuid");
+        assert!(
+            serde_json::from_value::<CommandRequest>(wire.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        wire["start_id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
+        assert!(
+            serde_json::from_value::<CommandRequest>(wire)
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn command_wire_rejects_legacy_output_host_paths() {
         let command = serde_json::json!({
-            "command": "printf bytes", "timeout_secs": 1, "cwd": "", "transport_byte_budget": 0
+            "start_id": "00000000-0000-0000-0000-000000000001", "command": "printf bytes", "timeout_secs": 1, "cwd": "", "transport_byte_budget": 0
         });
         assert!(serde_json::from_value::<CommandRequest>(command.clone()).is_ok());
         for field in ["spill_dir", "output_limit"] {
@@ -467,7 +514,7 @@ mod tests {
 
     #[test]
     fn command_budget_wire_requires_field_and_checks_provider_hard_bound() {
-        let wire = serde_json::json!({"command": "true", "timeout_secs": 1, "cwd": ""});
+        let wire = serde_json::json!({"start_id": "00000000-0000-0000-0000-000000000001", "command": "true", "timeout_secs": 1, "cwd": ""});
         assert!(serde_json::from_value::<CommandRequest>(wire.clone()).is_err());
         for budget in [
             0,
@@ -499,6 +546,52 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("transport_byte_budget"))
+        );
+    }
+
+    #[test]
+    fn command_timeout_wire_and_schema_enforce_finite_seconds_without_clamping() {
+        for seconds in [
+            0,
+            1,
+            600,
+            601,
+            MAX_COMMAND_TIMEOUT_SECS,
+            MAX_COMMAND_TIMEOUT_SECS + 1,
+            u64::MAX,
+        ] {
+            let request: CommandRequest = serde_json::from_value(serde_json::json!({
+                "start_id": "00000000-0000-0000-0000-000000000001", "command": "true", "timeout_secs": seconds, "cwd": "", "transport_byte_budget": 0
+            })).unwrap();
+            assert_eq!(request.timeout_secs, seconds);
+            assert_eq!(
+                request.validate().is_ok(),
+                (1..=MAX_COMMAND_TIMEOUT_SECS).contains(&seconds)
+            );
+        }
+        // Workdir requires an explicit lifetime; the calling tool owns its default.
+        for seconds in [
+            None,
+            Some(serde_json::json!(-1)),
+            Some(serde_json::json!(1.5)),
+        ] {
+            let mut wire = serde_json::json!({"start_id": "00000000-0000-0000-0000-000000000001", "command": "true", "cwd": "", "transport_byte_budget": 0});
+            if let Some(seconds) = seconds {
+                wire["timeout_secs"] = seconds;
+            }
+            assert!(serde_json::from_value::<CommandRequest>(wire).is_err());
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(CommandRequest)).unwrap();
+        assert_eq!(schema["properties"]["timeout_secs"]["minimum"], 1);
+        assert_eq!(
+            schema["properties"]["timeout_secs"]["maximum"],
+            MAX_COMMAND_TIMEOUT_SECS
+        );
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("timeout_secs"))
         );
     }
 

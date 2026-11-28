@@ -44,7 +44,7 @@ const MAX_EXTERNAL_SCOPE_RULES: usize = 64;
 pub const MAX_EXTERNAL_WRITE_BYTES: usize = 512 * 1024;
 pub const MAX_EXTERNAL_COMMAND_BYTES: usize = 64 * 1024;
 pub const MAX_EXTERNAL_COMMAND_OUTPUT_BYTES: usize = crate::MAX_COMMAND_READ_BYTES;
-pub const MAX_EXTERNAL_COMMAND_TIMEOUT_SECS: u64 = 600;
+pub const MAX_EXTERNAL_COMMAND_TIMEOUT_SECS: u64 = crate::MAX_COMMAND_TIMEOUT_SECS;
 const MAX_EXTERNAL_COMMAND_CURSOR: u64 = crate::MAX_COMMAND_TRANSPORT_BYTES;
 
 fn valid_command_handle(handle: &crate::CommandHandle) -> bool {
@@ -887,6 +887,30 @@ mod tests {
     }
 
     #[test]
+    fn external_command_timeout_matches_shared_finite_lifetime_contract() {
+        for seconds in [
+            0,
+            1,
+            600,
+            601,
+            crate::MAX_COMMAND_TIMEOUT_SECS,
+            crate::MAX_COMMAND_TIMEOUT_SECS + 1,
+        ] {
+            let request: CommandRequest = serde_json::from_value(serde_json::json!({
+                "start_id": "00000000-0000-0000-0000-000000000001", "command": "true", "timeout_secs": seconds, "cwd": "", "transport_byte_budget": 0
+            })).unwrap();
+            // Exercise the closed External conversion used before wire dispatch.
+            let result =
+                ExternalWorkdirOperation::try_from(WorkdirSessionOperation::CommandStart(request));
+            assert_eq!(
+                result.is_ok(),
+                (1..=crate::MAX_COMMAND_TIMEOUT_SECS).contains(&seconds),
+                "timeout_secs={seconds}"
+            );
+        }
+    }
+
+    #[test]
     fn protocol_rejects_host_paths_and_unbounded_commands_but_allows_bounded_operations() {
         let absolute = WorkdirSessionOperation::Read(ReadRequest {
             path: WorkdirPath::new_scoped("/home/operator/private/session.log").unwrap(),
@@ -897,6 +921,7 @@ mod tests {
         assert!(ExternalWorkdirOperation::try_from(absolute).is_err());
 
         let command = WorkdirSessionOperation::CommandStart(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
             command: "printf unsafe".to_string(),
             timeout_secs: 1,
@@ -908,6 +933,7 @@ mod tests {
         assert!(ExternalWorkdirOperation::try_from(command).is_err());
 
         let command = WorkdirSessionOperation::CommandStart(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
             command: "printf bounded".to_string(),
             timeout_secs: 30,
@@ -920,6 +946,7 @@ mod tests {
         assert!(
             ExternalWorkdirOperation::try_from(WorkdirSessionOperation::CommandStart(
                 CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "x".repeat(MAX_EXTERNAL_COMMAND_BYTES + 1),
                     timeout_secs: 30,
@@ -1101,6 +1128,7 @@ mod tests {
     fn command_budget_and_page_metadata_obey_external_hard_bounds() {
         fn request(budget: u64) -> WorkdirSessionOperation {
             WorkdirSessionOperation::CommandStart(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "true".into(),
                 timeout_secs: 1,
                 cwd: WorkdirPath::root(),
