@@ -949,7 +949,6 @@ Deno.test("generated WASM authors value-based Profiles using the Backend schema 
       ["compaction", "req", "request"],
       ["compaction", "wor", "worker"],
       ["compaction", "compact_ret", "compact_retained_tokens"],
-      ["feature.memory.extraction", "reas", "reasoning"],
       ["feature.subjektiv.extraction", "reas", "reasoning"],
     ]
   ) {

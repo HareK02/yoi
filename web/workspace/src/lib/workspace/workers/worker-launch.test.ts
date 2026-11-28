@@ -68,9 +68,11 @@ Deno.test("explicit Flow and resource selections remain independent of Ticket as
     working_directory_id: "read-only-grant",
     relative_cwd: "logs",
   }]);
-  equal(request.feature_connections, {
-    subjektiv: { subject_id: "subject-1" },
-  });
+  equal(request.feature_connections, [{
+    feature_id: "builtin:subjektiv",
+    version: 1,
+    payload: { subject_id: "subject-1" },
+  }]);
 });
 
 Deno.test("launch defaults never claim repository or Workdir resources", () => {
