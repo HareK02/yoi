@@ -3,8 +3,9 @@
 //! Output is ephemeral evidence, not a filesystem grant. Every lookup checks the live view;
 //! children can see their own subtree and ancestors can retain evidence after child revocation.
 //! Root teardown clears all bytes. A new root (including restore) has a new incarnation and
-//! never reconstructs grants from history. Expiry is measured from admission, enforced on
-//! lookup and by a weak reaper once commands run in Tokio. Parent and all descendants share
+//! never reconstructs grants from history. Live collectors keep their reservation; retention
+//! starts at terminal observation (or uncertain writer Drop), enforced on lookup and by a
+//! weak reaper once commands run in Tokio. Parent and all descendants share
 //! one pool: admission reserves a whole command budget, evicts the oldest terminal evidence
 //! first, and refuses rather than evicting a live collector. Revoking a child denies access
 //! but leaves ancestor evidence until pool eviction/expiry; root teardown clears the pool.
@@ -14,9 +15,10 @@ use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
+use tokio::time::Instant;
 use workdir::{CommandStatus, CommandStream};
 
 pub(crate) const COMMAND_BYTES: usize = 4 * 1024 * 1024;
@@ -44,7 +46,6 @@ struct Store {
 struct Record {
     id: String,
     owner: Vec<String>,
-    created: Instant,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     order: Vec<OutputRange>,
@@ -54,8 +55,13 @@ struct Record {
     limit: Option<RetentionLimit>,
     transport_counts: Option<(u64, u64)>,
     transport_truncation: Option<workdir::CommandOutputTruncation>,
-    terminal: Option<OutputTerminal>,
+    terminal: Option<RetainedTerminal>,
     cleanup: Option<CleanupDiagnostics>,
+}
+
+struct RetainedTerminal {
+    observed_at: Instant,
+    output: OutputTerminal,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -277,7 +283,6 @@ impl BashOutputView {
         let record = Arc::new(Mutex::new(Record {
             id: uuid::Uuid::now_v7().to_string(),
             owner: self.lineage.clone(),
-            created: Instant::now(),
             stdout: Vec::new(),
             stderr: Vec::new(),
             order: Vec::new(),
@@ -375,6 +380,18 @@ impl BashOutputView {
 }
 
 impl Record {
+    fn finish(&mut self, output: OutputTerminal) {
+        // Updating terminal evidence or dropping its writer must not restart retention.
+        let observed_at = self
+            .terminal
+            .as_ref()
+            .map_or_else(Instant::now, |terminal| terminal.observed_at);
+        self.terminal = Some(RetainedTerminal {
+            observed_at,
+            output,
+        });
+    }
+
     fn metadata(&self) -> BashOutputMetadata {
         BashOutputMetadata {
             id: self.id.clone(),
@@ -387,7 +404,12 @@ impl Record {
             retention_limit: self.limit,
             transport_truncation: self.transport_truncation.clone(),
             storage_truncated: self.truncated || self.transport_truncation.is_some(),
-            terminal: self.terminal.clone().expect("finalized record"),
+            terminal: self
+                .terminal
+                .as_ref()
+                .expect("finalized record")
+                .output
+                .clone(),
             cleanup: self.cleanup.clone(),
             text_encoding: "utf8_lossy",
             ordering: "provider_read_observation",
@@ -398,8 +420,12 @@ impl Record {
 impl Store {
     fn expire(&mut self, now: Instant) {
         let before = self.records.len();
-        self.records
-            .retain(|r| now.duration_since(r.lock().unwrap().created) < self.retention);
+        self.records.retain(|r| {
+            let r = r.lock().unwrap();
+            r.terminal.as_ref().is_none_or(|terminal| {
+                now.saturating_duration_since(terminal.observed_at) < self.retention
+            })
+        });
         self.reserved -= (before - self.records.len()) * COMMAND_BYTES;
     }
 }
@@ -499,7 +525,7 @@ impl BashOutputWriter {
         }
         r.transport_counts = Some((terminal.stdout_bytes, terminal.stderr_bytes));
         r.transport_truncation = terminal.truncation_reason.clone();
-        r.terminal = Some(OutputTerminal {
+        r.finish(OutputTerminal {
             status: Some(terminal.status),
             exit_code: terminal.exit_code,
             transport_complete: matches!(
@@ -516,7 +542,7 @@ impl BashOutputWriter {
 
     pub fn finish(&mut self, terminal: OutputTerminal) -> BashOutputMetadata {
         let mut r = self.record.lock().unwrap();
-        r.terminal = Some(terminal);
+        r.finish(terminal);
         r.metadata()
     }
 }
@@ -525,7 +551,7 @@ impl Drop for BashOutputWriter {
     fn drop(&mut self) {
         let mut r = self.record.lock().unwrap();
         if r.terminal.is_none() {
-            r.terminal = Some(OutputTerminal {
+            r.finish(OutputTerminal {
                 status: None,
                 exit_code: None,
                 transport_complete: false,
@@ -624,6 +650,95 @@ mod tests {
         assert_eq!(writers.len(), STORE_BYTES / COMMAND_BYTES - 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn long_running_collectors_keep_quota_until_terminal_retention_expires() {
+        let root = BashOutputView::new();
+        let child = root.child(Arc::new(|| true));
+        let sibling = root.child(Arc::new(|| true));
+        let mut writers = (0..STORE_BYTES / COMMAND_BYTES)
+            .map(|_| child.begin().unwrap())
+            .collect::<Vec<_>>();
+        let mut first = writers.remove(0);
+        let id = first.id();
+        first.append(CommandStream::Stdout, b"head");
+        tokio::task::yield_now().await;
+
+        // Cross both the retention window and the maximum command duration without waiting.
+        tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+        tokio::task::yield_now().await;
+        assert!(sibling.begin().is_err()); // Admission also runs expiry.
+        {
+            let store = root.store.lock().unwrap();
+            assert_eq!(store.reserved, STORE_BYTES);
+            assert_eq!(store.records.len(), STORE_BYTES / COMMAND_BYTES);
+            assert!(store.records.iter().any(|r| r.lock().unwrap().id == id));
+        }
+
+        first.append(CommandStream::Stderr, b"tail");
+        let terminal = serde_json::from_value(serde_json::json!({
+            "status":"completed", "exit_code":0, "process_failure":null,
+            "output_collection":{"state":"complete"},
+            "stdout_bytes":4, "stderr_bytes":4,
+            "stdout_delivered_bytes":4, "stderr_delivered_bytes":4,
+            "truncation_reason":null
+        }))
+        .unwrap();
+        assert_eq!(first.finish_transport(&terminal).unwrap().id, id);
+        assert_eq!(
+            root.read(&id, CommandStream::Stdout, 0, 20).unwrap(),
+            b"head"
+        );
+        assert_eq!(
+            child.read(&id, CommandStream::Stderr, 0, 20).unwrap(),
+            b"tail"
+        );
+        assert_eq!(root.order(&id).unwrap().len(), 2);
+        assert!(sibling.metadata(&id).is_none());
+
+        tokio::time::advance(RETENTION - Duration::from_secs(1)).await;
+        assert!(root.metadata(&id).is_some());
+        assert_eq!(root.store.lock().unwrap().reserved, STORE_BYTES);
+        drop(first); // A late writer Drop must not refresh terminal retention.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(root.metadata(&id).is_none());
+        assert_eq!(
+            root.store.lock().unwrap().reserved,
+            STORE_BYTES - COMMAND_BYTES
+        );
+        let _replacement = sibling.begin().unwrap();
+        assert!(root.begin().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_collector_retains_uncertain_evidence_then_releases_reservation() {
+        let root = BashOutputView::new();
+        let mut writer = root.begin().unwrap();
+        let id = writer.id();
+        writer.append(CommandStream::Stdout, b"partial");
+        let task = tokio::spawn(async move {
+            let _writer = writer;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(root.store.lock().unwrap().reserved, COMMAND_BYTES);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let metadata = root.metadata(&id).unwrap();
+        assert!(metadata.terminal.status.is_none());
+        assert!(!metadata.terminal.transport_complete);
+        assert_eq!(
+            root.read(&id, CommandStream::Stdout, 0, 20).unwrap(),
+            b"partial"
+        );
+        tokio::time::advance(RETENTION - Duration::from_secs(1)).await;
+        assert!(root.metadata(&id).is_some());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(root.metadata(&id).is_none());
+        assert_eq!(root.store.lock().unwrap().reserved, 0);
+    }
+
     #[test]
     fn quota_and_forced_drop_are_distinct_from_preview_omission() {
         let root = BashOutputView::new();
@@ -667,13 +782,7 @@ mod tests {
         finish(&root, b"expires without lookup");
         let mut closed = root.store.lock().unwrap()._shutdown.subscribe();
         tokio::task::yield_now().await;
-        // The store uses monotonic wall time for publication and Tokio time only for scheduling.
-        // Age the record deterministically rather than delaying this test in real time.
-        root.store.lock().unwrap().records[0]
-            .lock()
-            .unwrap()
-            .created = Instant::now() - RETENTION;
-        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::advance(RETENTION + Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(root.store.lock().unwrap().reserved, 0);
         drop(root);
