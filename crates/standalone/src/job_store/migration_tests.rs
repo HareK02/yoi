@@ -71,6 +71,131 @@ fn failed_execution(store: &mut JobStore, id: &str, grant: Option<Value>) -> Job
     store.get(id).unwrap()
 }
 
+fn next_step(
+    conn: &Connection,
+    version: i64,
+    inject_bad_reference: bool,
+) -> Result<(), JobStoreError> {
+    assert_eq!(version, SCHEMA_VERSION);
+    // Use the engine's transaction and FK check, not a test-owned transaction.
+    // Reapplying this non-idempotent DDL must fail rather than hide a rerun.
+    conn.execute_batch("CREATE TABLE job_test_extension(
+        job_id TEXT PRIMARY KEY REFERENCES job_intents(job_id),
+        purpose TEXT NOT NULL,applications INTEGER NOT NULL);
+        INSERT INTO job_test_extension SELECT job_id,json_extract(request_json,'$.purpose'),1 FROM job_intents;")?;
+    if inject_bad_reference {
+        conn.execute_batch("INSERT INTO job_test_extension VALUES('missing-job','fault',1)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn future_step_adds_data_once_preserves_result_receipt_and_rolls_back_before_retry_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.sqlite3");
+    let mut store = JobStore::open(&path).unwrap();
+    let reserved = store.reserve(request("keep-result")).unwrap();
+    let running = store
+        .dispatch("keep-result", &reserved.attempt.attempt_id, 32)
+        .unwrap();
+    let submission = JobResultSubmission {
+        job_id: "keep-result".into(),
+        attempt_id: reserved.attempt.attempt_id.clone(),
+        input_digest: reserved.input_digest.clone(),
+        result: json!({"preserved":"result receipt"}),
+    };
+    store.accept(&submission).unwrap();
+    store
+        .confirm_execution_cleanup("keep-result", &running.executions[0], "owned-run-joined")
+        .unwrap();
+    let saved = store.get("keep-result").unwrap();
+    let tables = ["job_intents", "job_attempts", "job_execution_ownership"];
+    let data: Vec<_> = tables
+        .iter()
+        .map(|table| rows(&store.conn, table, "1"))
+        .collect();
+    let before_schema = schema(&store.conn);
+    assert!(matches!(
+        initialize_with(
+            &mut store.conn,
+            SCHEMA_VERSION - 1,
+            SCHEMA_VERSION + 1,
+            |conn, version| next_step(conn, version, true)
+        ),
+        Err(JobStoreError::Corrupt(_))
+    ));
+    assert_eq!(schema(&store.conn), before_schema);
+    assert_eq!(
+        store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    assert!(
+        store
+            .conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .conn
+            .pragma_query_value(None, "legacy_alter_table", |r| r.get::<_, bool>(0))
+            .unwrap()
+    );
+    assert_eq!(store.get("keep-result").unwrap(), saved);
+    for (table, before) in tables.iter().zip(&data) {
+        assert_eq!(&rows(&store.conn, table, "1"), before);
+    }
+    drop(store);
+
+    let mut conn = Connection::open(&path).unwrap();
+    feature_storage::configure_connection(&conn).unwrap();
+    initialize_with(
+        &mut conn,
+        SCHEMA_VERSION - 1,
+        SCHEMA_VERSION + 1,
+        |conn, version| next_step(conn, version, false),
+    )
+    .unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION + 1
+    );
+    let added: (String, String, i64) = conn
+        .query_row("SELECT * FROM job_test_extension", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(
+        added,
+        ("keep-result".into(), saved.request.purpose.clone(), 1)
+    );
+    let after_schema = schema(&conn);
+    let extension = rows(&conn, "job_test_extension", "1");
+    drop(conn);
+
+    let mut conn = Connection::open(&path).unwrap();
+    feature_storage::configure_connection(&conn).unwrap();
+    initialize_with(&mut conn, SCHEMA_VERSION - 1, SCHEMA_VERSION + 1, |_, _| {
+        panic!("step already applied")
+    })
+    .unwrap();
+    let mut reopened = JobStore {
+        conn,
+        owner_id: "future-test-owner".into(),
+    };
+    assert_eq!(schema(&reopened.conn), after_schema);
+    assert_eq!(rows(&reopened.conn, "job_test_extension", "1"), extension);
+    for (table, before) in tables.iter().zip(&data) {
+        assert_eq!(&rows(&reopened.conn, table, "1"), before);
+    }
+    assert_eq!(reopened.get("keep-result").unwrap(), saved);
+    assert_eq!(reopened.accept(&submission).unwrap(), saved);
+}
+
 #[test]
 fn schemas_eight_and_nine_remove_only_obsolete_graph_and_preserve_current_rows_and_guards() {
     for version in 8..=9 {

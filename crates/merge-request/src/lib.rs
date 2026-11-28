@@ -1915,23 +1915,45 @@ fn ticket_event(
 }
 
 pub fn migrate(c: &Connection) -> Result<(), MergeRequestError> {
+    migrate_with(c, SCHEMA_VERSION, migrate_retained)
+}
+
+fn migrate_with(
+    c: &Connection,
+    current_version: i64,
+    upgrade: impl FnOnce(&Connection, i64) -> Result<(), MergeRequestError>,
+) -> Result<(), MergeRequestError> {
     match schema_state(c)? {
         SchemaState::Fresh => fresh(c),
-        SchemaState::Current(SCHEMA_VERSION) => {
+        SchemaState::Current(v) if v == current_version => {
             verify(c)?;
             verify_lifecycle_schema(c)?;
             publication::verify(c)
         }
-        SchemaState::Current(16) => publication::migrate_history_only(c),
-        SchemaState::Current(15) => {
-            publication::migrate(c)?;
-            publication::migrate_history_only(c)
+        SchemaState::Current(v) if (current_version - 2..current_version).contains(&v) => {
+            upgrade(c, v)
         }
         SchemaState::Current(v) => Err(MergeRequestError::Operation(format!(
             "unsupported schema {v}"
         ))),
     }
 }
+
+fn migrate_retained(c: &Connection, version: i64) -> Result<(), MergeRequestError> {
+    match version {
+        16 => publication::migrate_history_only(c),
+        15 => {
+            publication::migrate(c)?;
+            publication::migrate_history_only(c)
+        }
+        v => Err(MergeRequestError::Operation(format!(
+            "unsupported schema {v}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod migration_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaState {

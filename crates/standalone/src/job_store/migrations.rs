@@ -9,6 +9,20 @@ pub(super) mod tests;
 /// Never rename a parent: extension FKs must retain their canonical targets.
 /// A failed check rolls back DDL, removed Jobs, and user_version together.
 pub(super) fn initialize(conn: &mut Connection) -> Result<(), JobStoreError> {
+    initialize_with(
+        conn,
+        MIN_SUPPORTED_SCHEMA_VERSION,
+        SCHEMA_VERSION,
+        |conn, _| migrate(conn),
+    )
+}
+
+fn initialize_with(
+    conn: &mut Connection,
+    min_supported_version: i64,
+    current_version: i64,
+    upgrade: impl FnOnce(&Connection, i64) -> Result<(), JobStoreError>,
+) -> Result<(), JobStoreError> {
     if !conn.is_autocommit() {
         return Err(JobStoreError::InvalidTransition(
             "Job initialization requires an idle connection",
@@ -34,10 +48,10 @@ pub(super) fn initialize(conn: &mut Connection) -> Result<(), JobStoreError> {
                 }
                 create_current(&tx)?;
             }
-            version if (MIN_SUPPORTED_SCHEMA_VERSION..SCHEMA_VERSION).contains(&version) => {
-                migrate(&tx)?;
+            version if (min_supported_version..current_version).contains(&version) => {
+                upgrade(&tx, version)?;
             }
-            SCHEMA_VERSION => {}
+            version if version == current_version => {}
             other => return Err(JobStoreError::UnsupportedSchema(other)),
         }
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
@@ -45,7 +59,7 @@ pub(super) fn initialize(conn: &mut Connection) -> Result<(), JobStoreError> {
                 "Job migration foreign key check failed".into(),
             ));
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", current_version)?;
         tx.commit()?;
         Ok(())
     })();
