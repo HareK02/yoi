@@ -358,22 +358,11 @@ fn publish_import_evidence(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn table_ddl<'a>(schema: &'a str, name: &str) -> Result<&'a str> {
-    let marker = format!("CREATE TABLE \"{name}\" (");
-    let start = schema
-        .find(&marker)
-        .ok_or_else(|| invalid("reference table DDL missing"))?;
-    let end = schema[start..]
-        .find("\n);")
-        .ok_or_else(|| invalid("reference table DDL incomplete"))?;
-    Ok(&schema[start..start + end + 3])
-}
-
 fn artifact_schema() -> Result<&'static str> {
     Ok(include_str!("objective_retirement_artifacts.sql"))
 }
 
-fn shape_sql(retired: bool) -> Result<String> {
+pub(super) fn shape_sql(retired: bool) -> Result<String> {
     let artifact_index =
         "CREATE INDEX idx_artifacts_workspace_created ON artifacts(workspace_id,created_at DESC);";
     if retired {
@@ -382,18 +371,7 @@ fn shape_sql(retired: bool) -> Result<String> {
             artifact_schema()?
         ));
     }
-    let frozen = include_str!("../frozen_schema_v113.sql");
-    let mut sql = table_ddl(frozen, "artifacts")?.to_owned();
-    sql.push_str(artifact_index);
-    for name in OLD_TABLES {
-        sql.push_str(table_ddl(frozen, name)?);
-    }
-    sql.push_str("CREATE INDEX idx_objective_events_workspace_created ON objective_events(workspace_id,created_at DESC);
-        CREATE INDEX idx_objective_resources_workspace_objective ON objective_resources(workspace_id,objective_id);
-        CREATE INDEX idx_objective_ticket_links_workspace_objective ON objective_ticket_links(workspace_id,objective_id);
-        CREATE INDEX idx_objective_ticket_links_workspace_ticket ON objective_ticket_links(workspace_id,ticket_id);
-        CREATE INDEX idx_objectives_workspace_updated ON objectives(workspace_id,updated_at DESC);");
-    Ok(sql)
+    Ok(include_str!("retained_objectives.sql").to_owned())
 }
 
 fn rebuild_artifacts(conn: &Connection) -> Result<()> {

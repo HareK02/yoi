@@ -45,20 +45,3 @@ pub(in crate::store) fn install(conn: &Connection) -> Result<()> {
  CREATE TRIGGER notification_mr_source AFTER INSERT ON merge_request_source_observations WHEN NEW.previous_subject_ref IS NOT NULL BEGIN {source} END;"))?;
     Ok(())
 }
-
-pub(in crate::store) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 137 {
-        return Err(Error::Store(
-            "MR notification migration requires schema 137".into(),
-        ));
-    }
-    merge_request::migrate(conn)?;
-    let tx = conn.unchecked_transaction()?;
-    install(&tx)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(138,?1)",
-        [MIGRATION_NAME],
-    )?;
-    tx.commit()?;
-    Ok(())
-}

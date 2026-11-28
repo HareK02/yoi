@@ -21,22 +21,6 @@ WHEN OLD.result_application_disposition IS NOT NULL AND (
 BEGIN SELECT RAISE(ABORT,'immutable Backend Job result application disposition'); END;
 "#;
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !conn.is_autocommit() || current_schema_version(conn)? != 138 {
-        return Err(Error::Store(
-            "Job result application migration requires schema 138".into(),
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(SCHEMA)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(139,?1)",
-        [MIGRATION_NAME],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
 pub(super) fn record(
     store: &SqliteWorkspaceStore,
     workspace_id: &str,

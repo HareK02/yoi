@@ -40,8 +40,6 @@ mod subject_job_model_supply;
 mod subject_mr_completion_admission;
 #[path = "subject_permission_management_tests.rs"]
 mod subject_permission_management;
-#[path = "subject_ticket_migration_connected_tests.rs"]
-mod subject_ticket_migration_connected;
 #[path = "ticket_parent_connected_tests.rs"]
 mod ticket_parent_connected;
 #[path = "ticket_worker_messaging_connected_tests.rs"]

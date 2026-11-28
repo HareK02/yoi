@@ -101,45 +101,6 @@ pub(super) fn install(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 136 {
-        return Err(Error::Store(
-            "Worker lifecycle migration requires schema 136".into(),
-        ));
-    }
-    let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
-    let legacy_alter: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))?;
-    conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
-    let result = (|| {
-        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Exclusive)?;
-        install(&tx)?;
-        let violations: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [],
-            |r| r.get(0),
-        )?;
-        if violations {
-            return Err(Error::Store(
-                "Worker lifecycle migration foreign-key violation".into(),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO __yoi_schema_migrations(version,name) VALUES(137,?1)",
-            [MIGRATION_NAME],
-        )?;
-        tx.commit()?;
-        Ok(())
-    })();
-    let restore = conn
-        .execute_batch(&format!(
-            "PRAGMA legacy_alter_table={}; PRAGMA foreign_keys={};",
-            i32::from(legacy_alter),
-            i32::from(foreign_keys)
-        ))
-        .map_err(Error::from);
-    result.and(restore)
-}
-
 fn encode<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|e| Error::Store(e.to_string()))
 }

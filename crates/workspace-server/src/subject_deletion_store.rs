@@ -186,24 +186,6 @@ fn pin_removal(
 
 const MIGRATION_NAME: &str = "Durable Subject deletion snapshots and Job admission fences";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 104 {
-        return Err(Error::Store(
-            "Subject deletion migration requires schema 104".into(),
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(include_str!("subject_deletion_schema.sql"))?;
-    install_notification_erasure(&tx, false)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(105,?1)",
-        [MIGRATION_NAME],
-    )?;
-    verify(&tx)?;
-    tx.commit()?;
-    Ok(())
-}
-
 // Immutable notification evidence normally forbids deletion. The only exception
 // is a saved Subject deletion snapshot; erasure below still requires physical
 // Job Session Purge receipts. Updates remain forbidden, including payload edits.
@@ -1482,49 +1464,6 @@ mod tests {
             s.finish_subject_deletion_record("w", "subject", "wrong-operation")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn migration_is_atomic_matches_fresh_and_survives_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("main.db");
-        crate::store::tests::prepare_retained_schema(&path, 104);
-        let c = Connection::open(&path).unwrap();
-        configure_sqlite(&c).unwrap();
-        c.execute_batch("CREATE TRIGGER interrupt_subject_deletion BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=105 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
-        assert!(migrate(&c).is_err());
-        assert_eq!(current_schema_version(&c).unwrap(), 104);
-        assert!(!table_exists(&c, "subject_deletions").unwrap());
-        c.execute_batch("DROP TRIGGER interrupt_subject_deletion")
-            .unwrap();
-        migrate(&c).unwrap();
-        assert!(migrate(&c).is_err());
-        let schema = |c: &Connection| -> Result<Vec<(String, String)>> {
-            Ok(c.prepare("SELECT name,sql FROM sqlite_schema WHERE name LIKE 'subject_delet%' OR name LIKE 'subject_deleted%' OR name IN ('notification_sources_no_delete','notification_requests_no_delete','notification_job_targets_no_delete') ORDER BY name")?
-                .query_map([],|r|Ok((r.get(0)?,r.get::<_,String>(1)?.split_whitespace().collect::<Vec<_>>().join(" "))))?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        };
-        let fresh = SqliteWorkspaceStore::in_memory_fixture().unwrap();
-        assert_eq!(schema(&c).unwrap(), fresh.with_conn(schema).unwrap());
-        drop(c);
-        let s = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        seed(&s);
-        let old_worker = worker(61);
-        receipt(&s, &old_worker, "succeeded", "purge", "purge");
-        s.prepare_subject_deletion("w", "subject", "delete", std::slice::from_ref(&old_worker))
-            .unwrap();
-        drop(s);
-        let s = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        assert_eq!(
-            saved_prior(&s, "subject", &old_worker),
-            Some(format!("receipt-{}-succeeded", old_worker.worker_id))
-        );
-        s.prepare_subject_deletion("w", "subject", "delete", &[])
-            .unwrap();
-        s.erase_subject_deleted_jobs("w", "subject", "delete")
-            .unwrap();
-        s.finish_subject_deletion_record("w", "subject", "delete")
-            .unwrap();
     }
 
     #[test]

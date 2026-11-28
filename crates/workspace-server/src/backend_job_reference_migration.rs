@@ -145,7 +145,3 @@ fn subject_error(error: impl std::fmt::Display) -> Error {
 thread_local! {
     static INTERRUPT_AFTER_FEATURE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-
-#[cfg(test)]
-#[path = "backend_job_reference_migration_tests.rs"]
-mod tests;

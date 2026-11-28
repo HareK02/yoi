@@ -21,24 +21,6 @@ CREATE INDEX worker_create_operation_allocation
     ON worker_create_operation_bindings(workspace_id, allocation_key);
 ";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !conn.is_autocommit() || current_schema_version(conn)? != 142 {
-        return Err(Error::Store(
-            "Worker create operation binding migration requires schema 142".into(),
-        ));
-    }
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    // Caller hashes cannot reconstruct old public input. No legacy row is
-    // rewritten and no alias or grant is inferred from existing allocations.
-    tx.execute_batch(SCHEMA)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(143,?1)",
-        [MIGRATION_NAME],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedFeatureWorkerLaunch {
     pub profile: String,

@@ -176,29 +176,3 @@ pub(super) fn remove(
         Ok(receipt)
     })
 }
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 142 {
-        return Err(Error::Store(
-            "Workspace membership migration requires schema 142".into(),
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(include_str!("workspace_members_schema.sql"))?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(143,?1)",
-        [MIGRATION_NAME],
-    )?;
-    verify_workspace_resource_constraints(&tx)?;
-    let violations: i64 =
-        tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })?;
-    if violations != 0 {
-        return Err(Error::Store(
-            "Workspace membership migration foreign-key violation".into(),
-        ));
-    }
-    tx.commit()?;
-    Ok(())
-}

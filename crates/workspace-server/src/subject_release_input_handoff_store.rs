@@ -25,20 +25,6 @@ WHEN OLD.recording_json IS NOT NULL AND (
 ) BEGIN SELECT RAISE(ABORT,'Subject release recording identity is immutable'); END;
 "#;
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 134 {
-        return Err(Error::Store("Release recording requires schema 134".into()));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(SCHEMA_SQL)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(135,?1)",
-        [MIGRATION_NAME],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SubjectReleaseInputHandoff {

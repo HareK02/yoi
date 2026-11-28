@@ -508,62 +508,7 @@ fn activation_parallel_options_complete_once_and_parallel_duplicate_create_has_o
     );
 }
 
-#[test]
-fn activation_oldest_and_previous_schema_migrate_with_same_constraints_and_preserve_users() {
-    fn schema(conn: &Connection) -> String {
-        conn.query_row(
-            "SELECT sql FROM sqlite_schema WHERE name='user_activations'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
-    }
-    let fresh = SqliteWorkspaceStore::in_memory_for_test().unwrap();
-    let expected = fresh.with_conn(|conn| Ok(schema(conn))).unwrap();
-    for baseline in [50, 99] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("server.db");
-        if baseline == 50 {
-            prepare_schema_v50(&path, None);
-        } else {
-            prepare_retained_schema(&path, baseline);
-        }
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("INSERT OR IGNORE INTO accounts VALUES('old-account','user','old','Old','1','1'); INSERT INTO users VALUES('old-user','old-account','old','Old','1','1');").unwrap();
-        drop(conn);
-        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        assert_eq!(
-            store.get_user("old-user").unwrap().unwrap().display_name,
-            "Old"
-        );
-        assert!(!store.is_user_pending_activation("old-user").unwrap());
-        store.with_conn(|conn| {
-            assert_eq!(schema(conn), expected);
-            assert_eq!(current_schema_version(conn)?, LATEST_SCHEMA_VERSION);
-            assert!(conn.execute("INSERT INTO user_activations VALUES('missing','issue','hash','future',0)", []).is_err());
-            for attempts in [-1, 6] { assert!(conn.execute("INSERT INTO user_activations VALUES('old-user','issue','hash','future',?1)", [attempts]).is_err()); }
-            Ok(())
-        }).unwrap();
-    }
-}
 
-#[test]
-fn activation_migration_failure_rolls_back_table_and_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("server.db");
-    prepare_retained_schema(&path, 99);
-    let conn = Connection::open(&path).unwrap();
-    configure_sqlite(&conn).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_activation_migration BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=100 BEGIN SELECT RAISE(ABORT,'injected migration failure'); END;").unwrap();
-    assert!(activation::migrate(&conn).is_err());
-    assert_eq!(current_schema_version(&conn).unwrap(), 99);
-    assert!(!table_exists(&conn, "user_activations").unwrap());
-    conn.execute_batch("DROP TRIGGER reject_activation_migration")
-        .unwrap();
-    activation::migrate(&conn).unwrap();
-    assert!(table_exists(&conn, "user_activations").unwrap());
-    assert_eq!(current_schema_version(&conn).unwrap(), 100);
-}
 
 #[tokio::test]
 async fn activation_pending_workspace_owner_is_rejected_by_both_store_creation_paths() {

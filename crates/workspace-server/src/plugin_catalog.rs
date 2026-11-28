@@ -69,27 +69,6 @@ const MAX_ARTIFACTS: i64 = 64;
 
 pub(crate) const MIGRATION_NAME: &str =
     "Workspace Plugin catalog and immutable artifact references";
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.query_row(
-        "SELECT max(version) FROM __yoi_schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
-    if version != 105 {
-        return Err(Error::Store(
-            "Plugin catalog migration requires schema 105".into(),
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(include_str!("plugin_catalog_schema.sql"))?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(106,?1)",
-        [MIGRATION_NAME],
-    )?;
-    verify(&tx)?;
-    tx.commit()?;
-    Ok(())
-}
 pub(crate) fn verify(conn: &Connection) -> Result<()> {
     verify_catalog_schema(conn, false)
 }

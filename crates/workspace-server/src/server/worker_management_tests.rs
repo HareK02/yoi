@@ -597,28 +597,6 @@ fn management_continuity_migration_preserves_issuance_and_rolls_back_as_one_chan
     assert_eq!(signature(&upgraded), signature(&fresh));
 }
 
-#[test]
-fn management_continuity_migration_from_oldest_supported_retained_schema_reopens() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("oldest.sqlite");
-    crate::store::prepare_retained_test_schema(&path, 52);
-    let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-    store
-        .with_conn(|conn| {
-            assert_eq!(
-                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                    .get::<_, i64>(
-                    0
-                ))?,
-                0
-            );
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-    SqliteWorkspaceStore::open_for_test(&path).unwrap();
-}
-
 #[tokio::test]
 async fn management_continuity_owner_batch_replays_successor_without_replacing_receipt() {
     let f = Fixture::new().await;

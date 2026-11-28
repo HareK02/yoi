@@ -5,23 +5,6 @@ use super::*;
 
 pub(super) const HARE_NAME: &str = "Hare membership and Feature launch schema convergence";
 pub(super) const DEVELOP_NAME: &str = "Feature launch and membership schema convergence";
-pub(super) const HARE_MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 142,
-        name: passkey_addition_code::MIGRATION_NAME,
-        apply: passkey_addition_code::migrate,
-    },
-    Migration {
-        version: 143,
-        name: workspace_members::MIGRATION_NAME,
-        apply: workspace_members::migrate,
-    },
-    Migration {
-        version: 145,
-        name: HARE_NAME,
-        apply: migrate,
-    },
-];
 
 // This selects the expected exact history, NOT permission to accept a shape.
 // After convergence the distinct receipt retains the identity of a fresh hare
@@ -76,49 +59,3 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
     tail.push((147, objective_retirement::MIGRATION_NAME));
     Ok(tail)
 }
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    let current = current_schema_version(conn)?;
-    if !conn.is_autocommit() || !matches!(current, 143 | 144) {
-        return Err(Error::Store(
-            "Branch convergence requires published hare 143 or develop 144".into(),
-        ));
-    }
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    // Recheck exact receipts and physical programs under the write transaction.
-    storage_formats::verify_history(&tx, current)?;
-    let hare = hare_history(&tx, current)?;
-    if hare && current == 143 {
-        tx.execute_batch(feature_initialization::COLUMN_SCHEMA)?;
-        tx.execute_batch(feature_worker_launch::SCHEMA)?;
-        memory_retirement::install(&tx)?;
-    } else if !hare && current == 144 {
-        tx.execute_batch(include_str!("../passkey_addition_code_schema.sql"))?;
-        tx.execute_batch(include_str!("../workspace_members_schema.sql"))?;
-    } else {
-        return Err(Error::Store(
-            "Branch convergence predecessor family mismatch".into(),
-        ));
-    }
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(145,?1)",
-        [if hare { HARE_NAME } else { DEVELOP_NAME }],
-    )?;
-    storage_formats::verify_history(&tx, 145)?;
-    verify_workspace_resource_constraints(&tx)?;
-    let violations: i64 =
-        tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })?;
-    if violations != 0 {
-        return Err(Error::Store(
-            "Branch convergence foreign-key violation".into(),
-        ));
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-#[cfg(test)]
-#[path = "branch_convergence_tests.rs"]
-mod tests;

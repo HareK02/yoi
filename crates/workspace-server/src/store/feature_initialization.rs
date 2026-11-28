@@ -8,24 +8,6 @@ pub(super) const COLUMN_SCHEMA: &str = "ALTER TABLE worker_create_reservations A
             (typeof(feature_initialization_json) = 'text' AND length(CAST(feature_initialization_json AS BLOB)) <= 131072
              AND json_valid(feature_initialization_json) AND json_type(feature_initialization_json) = 'array'));";
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !conn.is_autocommit() || current_schema_version(conn)? != 141 {
-        return Err(Error::Store(
-            "Feature initialization migration requires schema 141".into(),
-        ));
-    }
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    // Old requests cannot be reconstructed from their hashes. Preserve every old
-    // hash and mark missing resolved data explicitly; owners must reconcile it.
-    tx.execute_batch(COLUMN_SCHEMA)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(142,?1)",
-        [MIGRATION_NAME],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
 impl SqliteWorkspaceStore {
     pub(crate) fn worker_feature_initializations(
         &self,

@@ -1,48 +1,5 @@
 [
   {
-    "path": "crates/workspace-server/src/backend_job_upgrade.rs",
-    "kind": "saved_data",
-    "reason": "schema85以前のJob/全attemptの原保存列をschema86の本文変換前に同transactionで捕捉・検証する読み取り/移行境界。旧tokenを履歴として保ち、raw本文は既Job消去ownerと連動してretireする。現行Job入力digestの別名や新しい実行状態を作らない。",
-    "lines": [
-      {
-        "sha256": "b80515c50a007075bcde4268cd5362d4f03e8e1b768b3f5d7d9400b408252de1",
-        "count": 2
-      },
-      {
-        "sha256": "3476b390e729656e898805367f93d86368a1660d7fc59142f588767470eb6b4f",
-        "count": 1
-      },
-      {
-        "sha256": "1fe9f975d2ae4ee3186faefdbde6f29a93c43423a1993b7def62cd757c903472",
-        "count": 1
-      },
-      {
-        "sha256": "37c5715b8ac1eb001ebd75d90078751313b1c0bff0717446a4a17481efd7267a",
-        "count": 1
-      },
-      {
-        "sha256": "acf5ef6e7e4fef26678263c18fe4bf29fbac42046dc94cc0a727e94e7942da32",
-        "count": 1
-      },
-      {
-        "sha256": "f121db497084c3889dba8545ee27e0225db94cfde2d662ea922c723a1fea31ff",
-        "count": 1
-      },
-      {
-        "sha256": "656f37d2121e4c564555684926b6917d273d9ca97e9b3112c6733925397410f6",
-        "count": 1
-      },
-      {
-        "sha256": "3265977c091a93b4f70af0c9f93fa19f15b0022ec5c90400b29e885dd4b941e0",
-        "count": 1
-      },
-      {
-        "sha256": "f621d8c70aecdc042ed8dfa68bcf6f7d69b23eb3f2dcc32464dbba25175d5c40",
-        "count": 1
-      }
-    ]
-  },
-  {
     "path": "tests/e2e/examples/acquire_restore_fixture.rs",
     "kind": "saved_data",
     "reason": "既存の固定fixture format v1へ生成元Git commitを保存するwire key。loaderの保存契約と取得証拠を維持し、新しい状態番号や競合制御には使わない。Rust側の変数名はsource_commitとする。",
@@ -378,14 +335,6 @@
         "count": 1
       },
       {
-        "sha256": "7d80cfa16f8a18d2a6775f1fab976c9607f7135963dede5eab567cbea9f60135",
-        "count": 1
-      },
-      {
-        "sha256": "886f2dbc219514fc1a1e9144499003a61ba2bc0ff0359a987848935c60eb0ce4",
-        "count": 3
-      },
-      {
         "sha256": "a0b32e9f70d84bcb5c9d052cec88bcd4243ec0e5fe6eee4cdb0b756b45ddef87",
         "count": 1
       }
@@ -472,40 +421,6 @@
     ]
   },
   {
-    "path": "crates/workspace-server/src/fixtures/published_journal124_fresh.sql",
-    "kind": "saved_data",
-    "reason": "公開Journal124の実fresh ownerから凍結した私有migration入力。schema85以前Jobを保持するpre-content captureの原列/immutable triggerを保存契約のまま残す。現行状態/CASの命名へ再導入せず、baseline系列の非書換え・認識・bridge試験だけに使用する。",
-    "lines": [
-      {
-        "sha256": "b80515c50a007075bcde4268cd5362d4f03e8e1b768b3f5d7d9400b408252de1",
-        "count": 2
-      },
-      {
-        "sha256": "3476b390e729656e898805367f93d86368a1660d7fc59142f588767470eb6b4f",
-        "count": 1
-      }
-    ]
-  },
-  {
-    "path": "crates/workspace-server/src/fixtures/published_journal124_ordered.sql",
-    "kind": "saved_data",
-    "reason": "公開Journal124の実ordered runnerから凍結した私有migration入力。旧schema74のreceipt名・applied_atと、schema85以前Jobを保持するpre-content captureの原列/immutable triggerをそのまま残す。現行状態/CASの命名へ再導入せず、保存履歴の非書換え・認識・bridge試験だけに使用する。",
-    "lines": [
-      {
-        "sha256": "29818564b231e23edce72db65b69a81201ed330db4da7b65bd2aeef068955569",
-        "count": 1
-      },
-      {
-        "sha256": "b80515c50a007075bcde4268cd5362d4f03e8e1b768b3f5d7d9400b408252de1",
-        "count": 2
-      },
-      {
-        "sha256": "3476b390e729656e898805367f93d86368a1660d7fc59142f588767470eb6b4f",
-        "count": 1
-      }
-    ]
-  },
-  {
     "path": "crates/standalone/src/job_store/migration_tests.rs",
     "kind": "saved_data",
     "reason": "保持するJob schema8/9に残る旧request envelopeを識別して現行実行用保存から除外し、domain input中の同名文字列はopaqueとして現行Jobを誤除去しないことを検証する保存key。schema1/2の入力対応を残すfixtureではない。",
@@ -527,17 +442,6 @@
     "lines": [
       {
         "sha256": "bc50238c2b132338c4e7ff65b90e37fc7adf38f7148b023f090a59c87f3a91e9",
-        "count": 1
-      }
-    ]
-  },
-  {
-    "path": "crates/workspace-server/src/backend_job_current.rs",
-    "kind": "saved_data",
-    "reason": "schema130移行専用の旧request envelope識別。旧入力キーを持つJobを実行用保存から除去するために綴りを保持し、現行decoderへ互換aliasを加えない。",
-    "lines": [
-      {
-        "sha256": "fa143edd8f95196d115adf3b87e25a93ef215f3238754d1fab37df116c4332e6",
         "count": 1
       }
     ]
@@ -695,53 +599,6 @@
       },
       {
         "sha256": "66094f81bfc7673a0e5d6f9b60ed6c15b625150654c870362e66ad47c1dd8b7e",
-        "count": 1
-      }
-    ]
-  },
-  {
-    "path": "crates/workspace-server/src/launch_policy_identity_migration.rs",
-    "kind": "saved_data",
-    "reason": "schema135保存列/JSONを既存の認可変更operationへ結び直す一度きりの移行と、その原形式・rollback検証。現行型と通常処理はoperation identityのみを受け付ける。",
-    "lines": [
-      {
-        "sha256": "339b21733e1780bc0b5561c1a85a2a0d908affe9d5ea22f5eedbdca8c64e1439",
-        "count": 2
-      },
-      {
-        "sha256": "1b6b2f436f188b84099290f49f848f4ad7d583817f710b01bec7a19146885ee9",
-        "count": 1
-      },
-      {
-        "sha256": "f226e660302caed06dab955740e80b8cc591f3b9abd52b6a88013ed9376b3adf",
-        "count": 1
-      },
-      {
-        "sha256": "ca36ee6e3941a59aa3bc311048f6fc8693562bfdd8382e8f635045e353d69bf7",
-        "count": 1
-      },
-      {
-        "sha256": "71490cce8fbd05c09172cce2925afe056ba351a1222ea27f8350d5404257b24b",
-        "count": 1
-      },
-      {
-        "sha256": "57671280f83cdc6feaa2aa636fd47fcb805606b320ada3404751ff0eef788e5a",
-        "count": 1
-      },
-      {
-        "sha256": "a8623173783b7da39c9915670075c4a2ba1c506e05cbc2b71919bdb6fdf9ef27",
-        "count": 1
-      },
-      {
-        "sha256": "bef8b199afcf59daf9acb6e90f3cad4be2e6acb3341305302ed0fd773aaa8f79",
-        "count": 1
-      },
-      {
-        "sha256": "0510a7a5ec322ed694701131302179e8f2b60ca509e83df6cdd26a99bc692ee2",
-        "count": 1
-      },
-      {
-        "sha256": "edcdea23aa80ee246951a96dc277619f684719e477917fb490345f3273e6a3eb",
         "count": 1
       }
     ]

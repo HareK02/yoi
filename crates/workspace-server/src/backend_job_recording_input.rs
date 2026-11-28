@@ -10,21 +10,6 @@ use session_store::capture::{
 };
 
 pub(super) const MIGRATION_NAME: &str = "Finite recording input and prefix execution owned by Jobs";
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !conn.is_autocommit() || current_schema_version(conn)? != 139 {
-        return Err(Error::Store(
-            "Recording input migration requires schema 139".into(),
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(SCHEMA_SQL)?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(140,?1)",
-        [MIGRATION_NAME],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
 
 pub(super) const SCHEMA_SQL: &str = r#"
 CREATE TABLE backend_job_recording_inputs (

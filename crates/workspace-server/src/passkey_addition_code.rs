@@ -141,29 +141,3 @@ pub(super) fn verify(
         Ok(Ok(PasskeyRegistrationTarget::AdditionCode { user,issuance_id,target_origin:origin.into(),rp_id:rp_id.into() }))
     })?
 }
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if current_schema_version(conn)? != 141 {
-        return Err(Error::Store(
-            "Addition code migration requires schema 141".into(),
-        ));
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(include_str!("passkey_addition_code_schema.sql"))?;
-    tx.execute(
-        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(142,?1)",
-        [MIGRATION_NAME],
-    )?;
-    verify_workspace_resource_constraints(&tx)?;
-    let violations: i64 =
-        tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })?;
-    if violations != 0 {
-        return Err(Error::Store(
-            "Addition code migration foreign-key violation".into(),
-        ));
-    }
-    tx.commit()?;
-    Ok(())
-}
