@@ -1,8 +1,8 @@
 # 保存schema変更の開発規則
 
-公開またはドッグフーディングで使用したmigrationは、対応する保存データを更新できる限り保持する。新しいmigrationを追加したことだけを理由に、直前のmigrationを削除しない。
+移行対応範囲は独立した保存version体系ごとに、現行を含む最新3世代とする。対応終了した世代の移行実装・互換分岐と専用fixture・テストは残さず、対応外入力は書き換えずに診断する。世代が3未満の体系に架空のversionを追加しない。
 
-schema変更では、既存の順序付きmigrationへ新しい処理を追加し、新規DBの作成結果も同じschemaへ揃える。適用済みmigrationの名前や内容を、語彙を統一するだけの目的で書き換えない。schema一覧はコードを正本とし、文書へ複製しない。
+schema変更では、対応範囲内の順序付きmigrationへ新しい処理を追加する。新規DBは現行schemaで直接作り、保持世代からの更新と同じschema・データ契約へ揃える。初期化のために旧移行チェーンを温存しない。適用済みmigrationの名前や内容を、語彙を統一するだけの目的で書き換えない。対応世代が持つ過去のreceiptは移行実装と区別して検証・保持する。schema一覧はコードを正本とし、文書へ複製しない。
 
 検証には、最古の対応schemaからの更新、保存値と制約の維持、新規作成結果との一致、失敗時のrollbackを含める。途中まで完了した更新の再開や、元DBを変更しないdry-runを提供する場合は、その保証も実装経路で確認する。schema番号だけのassertionでは不足する。
 
@@ -18,7 +18,7 @@ schema変更では、既存の順序付きmigrationへ新しい処理を追加�
 
 ## Session履歴の移行
 
-旧Host compactionのoriginはSession storeのversioned migrationで永続的に更新する。通常復元やpublic readerでは文字列markerによる読み替えを行わない。本文・logical entry ID・derivationを維持し、位置由来のRun boundary IDは書換え前のoffsetから保存する。StandaloneのSessionも同じ変換を使う。
+Sessionの保存変換はSession storeのversioned migrationで行う。通常復元やpublic readerでは文字列markerによる読み替えを行わない。本文・logical entry ID・derivationを維持し、位置由来のRun boundary IDは書換え前のoffsetから保存する。StandaloneのSessionも同じ変換を使う。
 
 Runtimeの移行はowner lock下のstaging treeで停止中Worker・orphan・移行可能な既存Session archiveを更新し、成功したtreeだけを公開する。全treeのコピーに必要な空き容量が必要。書込み失敗時は元treeを維持し、切替中の中断は既存のstaging/backup回復経路で扱う。履歴archiveの読取り・検証・変換不能はServer全体の起動条件にせず、書込み前のpreflightでそのarchiveだけを除外する。除外した原本と取り込み証拠は変更せず、警告と利用時の利用不能応答で示す。Runtime・Workerの正本や削除権限の異常、移行結果の公開失敗まで握り潰さない。
 

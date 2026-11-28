@@ -1056,7 +1056,6 @@ impl WorkerManifest {
 const RESOLVED_MANIFEST_SNAPSHOT_SCHEMA_VERSION: u64 = 5;
 const MERGE_REQUEST_READINESS_MANIFEST_SNAPSHOT_SCHEMA_VERSION: u64 = 4;
 const SUBJEKTIV_COUNTER_MANIFEST_SNAPSHOT_SCHEMA_VERSION: u64 = 3;
-const PREVIOUS_RESOLVED_MANIFEST_SNAPSHOT_SCHEMA_VERSION: u64 = 2;
 
 /// Serialize a resolved Worker Manifest for durable Worker-specific storage.
 pub fn write_persisted_worker_manifest_snapshot(
@@ -1073,87 +1072,62 @@ pub fn write_persisted_worker_manifest_snapshot(
 pub fn read_persisted_worker_manifest_snapshot(
     mut snapshot: serde_json::Value,
 ) -> Result<WorkerManifest, serde_json::Error> {
-    let object = snapshot.as_object_mut().ok_or_else(|| {
+    let invalid = |message: String| {
         serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "resolved Worker manifest snapshot must be an object",
+            message,
         ))
-    })?;
-    // Old serializers wrote Option::None as null: it carried no Tool restrictions.
-    // Only the durable reader accepts that representation. Non-null values still
-    // require explicit migration; even an empty object may encode a default deny.
-    let manifest_object = if object.contains_key("schema_version") {
-        object
-            .get_mut("manifest")
-            .and_then(serde_json::Value::as_object_mut)
-    } else {
-        Some(&mut *object)
     };
-    if let Some(manifest) = manifest_object {
-        match manifest.get("permissions") {
-            Some(serde_json::Value::Null) => {
-                manifest.remove("permissions");
-            }
-            Some(_) => {
-                return Err(serde_json::Error::io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "resolved Worker manifest contains removed permissions; migrate to Feature composition without discarding restrictions",
-                )));
-            }
+    let object = snapshot
+        .as_object_mut()
+        .ok_or_else(|| invalid("resolved Worker manifest snapshot must be an object".into()))?;
+    let version = object
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            invalid("resolved Worker manifest snapshot requires an integer schema_version".into())
+        })?;
+    if !matches!(
+        version,
+        SUBJEKTIV_COUNTER_MANIFEST_SNAPSHOT_SCHEMA_VERSION
+            | MERGE_REQUEST_READINESS_MANIFEST_SNAPSHOT_SCHEMA_VERSION
+            | RESOLVED_MANIFEST_SNAPSHOT_SCHEMA_VERSION
+    ) {
+        return Err(invalid(format!(
+            "unsupported resolved Worker manifest snapshot schema version {version}"
+        )));
+    }
+    if object.len() != 2 {
+        return Err(invalid(
+            "resolved Worker manifest snapshot contains unknown fields".into(),
+        ));
+    }
+    let mut manifest = object
+        .get("manifest")
+        .cloned()
+        .ok_or_else(|| invalid("resolved Worker manifest snapshot is missing manifest".into()))?;
+    if let Some(saved) = manifest.as_object_mut() {
+        // Retained serializers used null for the absence of Tool restrictions.
+        // Non-null policy must never be discarded, even when it is empty.
+        match saved.get("permissions") {
+            Some(serde_json::Value::Null) => { saved.remove("permissions"); }
+            Some(_) => return Err(invalid("resolved Worker manifest contains removed permissions; migrate to Feature composition without discarding restrictions".into())),
             None => {}
         }
+        if saved.contains_key("memory") {
+            return Err(invalid(
+                "current resolved Worker manifest contains removed top-level memory authority"
+                    .into(),
+            ));
+        }
     }
-    if let Some(version) = object.get("schema_version") {
-        let version = version.as_u64().ok_or_else(|| {
-            serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "resolved Worker manifest snapshot schema_version must be an integer",
-            ))
-        })?;
-        if version != RESOLVED_MANIFEST_SNAPSHOT_SCHEMA_VERSION
-            && version != MERGE_REQUEST_READINESS_MANIFEST_SNAPSHOT_SCHEMA_VERSION
-            && version != SUBJEKTIV_COUNTER_MANIFEST_SNAPSHOT_SCHEMA_VERSION
-            && version != PREVIOUS_RESOLVED_MANIFEST_SNAPSHOT_SCHEMA_VERSION
-        {
-            return Err(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unsupported resolved Worker manifest snapshot schema version {version}"),
-            )));
-        }
-        if object.len() != 2 {
-            return Err(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "resolved Worker manifest snapshot contains unknown fields",
-            )));
-        }
-        let mut manifest = object.get("manifest").cloned().ok_or_else(|| {
-            serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "resolved Worker manifest snapshot is missing manifest",
-            ))
-        })?;
-        if manifest
-            .as_object()
-            .is_some_and(|manifest| manifest.contains_key("memory"))
-        {
-            return Err(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "current resolved Worker manifest contains removed top-level memory authority",
-            )));
-        }
-        if version == PREVIOUS_RESOLVED_MANIFEST_SNAPSHOT_SCHEMA_VERSION {
-            migrate_legacy_manifest_authority(&mut manifest)?;
-        }
-        if version <= SUBJEKTIV_COUNTER_MANIFEST_SNAPSHOT_SCHEMA_VERSION {
-            migrate_legacy_subjektiv_settings_counter(&mut manifest)?;
-        }
-        if version <= MERGE_REQUEST_READINESS_MANIFEST_SNAPSHOT_SCHEMA_VERSION {
-            migrate_legacy_merge_request_readiness(&mut manifest)?;
-        }
-        return serde_json::from_value(manifest);
+    if version == SUBJEKTIV_COUNTER_MANIFEST_SNAPSHOT_SCHEMA_VERSION {
+        migrate_legacy_subjektiv_settings_counter(&mut manifest)?;
     }
-
-    migrate_legacy_resolved_manifest_snapshot(snapshot)
+    if version <= MERGE_REQUEST_READINESS_MANIFEST_SNAPSHOT_SCHEMA_VERSION {
+        migrate_legacy_merge_request_readiness(&mut manifest)?;
+    }
+    serde_json::from_value(manifest)
 }
 
 // The retired operation has no replacement capability. Only old persisted
@@ -1176,7 +1150,7 @@ fn migrate_legacy_merge_request_readiness(
     Ok(())
 }
 
-/// Frozen migration for schema 2/3 resolved manifests. During persisted snapshot
+/// Frozen migration for retained schema 3 resolved manifests. During persisted snapshot
 /// decoding, reject an invalid old counter; do not compare it for execution freshness.
 /// Keep actual Workspace identity and language unchanged; the sequence has no execution role.
 fn migrate_legacy_subjektiv_settings_counter(
@@ -1199,58 +1173,6 @@ fn migrate_legacy_subjektiv_settings_counter(
         )));
     }
     Ok(())
-}
-
-fn migrate_legacy_manifest_authority(
-    manifest: &mut serde_json::Value,
-) -> Result<(), serde_json::Error> {
-    let root = manifest.as_object_mut().ok_or_else(|| {
-        serde_json::Error::io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "resolved Worker manifest must be an object",
-        ))
-    })?;
-    root.remove("plugins");
-    if let Some(feature) = root.get_mut("feature") {
-        let feature = feature.as_object_mut().ok_or_else(|| {
-            serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "resolved Worker manifest feature must be an object",
-            ))
-        })?;
-        feature.remove("plugins");
-        feature.remove("ticket_orchestration");
-        if let Some(workers) = feature.remove("workers") {
-            feature
-                .entry("sub_worker".to_string())
-                .or_insert_with(|| workers.clone());
-            feature.entry("worker".to_string()).or_insert(workers);
-        }
-        if let Some(ticket) = feature
-            .get_mut("ticket")
-            .and_then(serde_json::Value::as_object_mut)
-            && let Some(access) = ticket.remove("access")
-            && ticket
-                .get("enabled")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-            && access.as_str() == Some("lifecycle")
-        {
-            ticket.insert("authoring".to_string(), serde_json::Value::Bool(true));
-            ticket.insert("thread".to_string(), serde_json::Value::Bool(true));
-            ticket.insert("workflow".to_string(), serde_json::Value::Bool(true));
-        }
-    }
-    Ok(())
-}
-
-fn migrate_legacy_resolved_manifest_snapshot(
-    mut snapshot: serde_json::Value,
-) -> Result<WorkerManifest, serde_json::Error> {
-    migrate_legacy_manifest_authority(&mut snapshot)?;
-    migrate_legacy_subjektiv_settings_counter(&mut snapshot)?;
-    migrate_legacy_merge_request_readiness(&mut snapshot)?;
-    serde_json::from_value(snapshot)
 }
 
 #[cfg(test)]
@@ -1309,22 +1231,13 @@ permission = "write"
             comment: true,
             ..Default::default()
         };
-        for version in [None, Some(2), Some(3), Some(4)] {
+        for version in [3, 4] {
             for readiness in [false, true] {
                 let value = serde_json::to_value(&manifest).unwrap();
-                let snapshot = match version {
-                    None => value,
-                    Some(version) => {
-                        serde_json::json!({"schema_version": version, "manifest": value})
-                    }
-                };
-                let expected = read_persisted_worker_manifest_snapshot(snapshot.clone()).unwrap();
+                let snapshot = serde_json::json!({"schema_version":version, "manifest": value});
+                let expected = &manifest;
                 let mut old = snapshot;
-                let saved = if version.is_some() {
-                    &mut old["manifest"]
-                } else {
-                    &mut old
-                };
+                let saved = &mut old["manifest"];
                 saved["feature"]["merge_request"]["readiness_check"] = readiness.into();
                 let restored = read_persisted_worker_manifest_snapshot(old).unwrap();
                 assert_eq!(
@@ -1369,7 +1282,7 @@ permission = "write"
     #[test]
     fn persisted_readiness_migration_rejects_malformed_and_unknown_fields() {
         let manifest = WorkerManifest::from_toml(MINIMAL_REQUIRED).unwrap();
-        for version in [None, Some(2), Some(3), Some(4), Some(5)] {
+        for version in [3, 4, 5] {
             for invalid in [
                 serde_json::Value::Null,
                 serde_json::json!(0),
@@ -1379,12 +1292,7 @@ permission = "write"
             ] {
                 let mut value = serde_json::to_value(&manifest).unwrap();
                 value["feature"]["merge_request"]["readiness_check"] = invalid;
-                let old = match version {
-                    None => value,
-                    Some(version) => {
-                        serde_json::json!({"schema_version": version, "manifest": value})
-                    }
-                };
+                let old = serde_json::json!({"schema_version":version, "manifest":value});
                 assert!(read_persisted_worker_manifest_snapshot(old).is_err());
             }
         }
@@ -1408,13 +1316,8 @@ permission = "write"
             value["permissions"] = policy;
             let error = serde_json::from_value::<WorkerManifest>(value.clone()).unwrap_err();
             assert!(error.to_string().contains("permissions"), "{error}");
-            for version in [None, Some(2), Some(3), Some(4), Some(5)] {
-                let snapshot = match version {
-                    None => value.clone(),
-                    Some(version) => {
-                        serde_json::json!({"schema_version": version, "manifest": value})
-                    }
-                };
+            for version in [3, 4, 5] {
+                let snapshot = serde_json::json!({"schema_version":version, "manifest": value});
                 let error = read_persisted_worker_manifest_snapshot(snapshot).unwrap_err();
                 assert!(error.to_string().contains("permissions"), "{error}");
             }
@@ -1434,18 +1337,11 @@ permission = "write"
         let mut value = serde_json::to_value(&manifest).unwrap();
         value["permissions"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<WorkerManifest>(value.clone()).is_err());
-        for version in [None, Some(2), Some(3), Some(4), Some(5)] {
+        for version in [3, 4, 5] {
             let saved = value.clone();
-            let snapshot = match version {
-                None => saved,
-                Some(version) => serde_json::json!({"schema_version":version, "manifest":saved}),
-            };
+            let snapshot = serde_json::json!({"schema_version":version, "manifest":saved});
             let mut without_policy = snapshot.clone();
-            let object = if version.is_some() {
-                &mut without_policy["manifest"]
-            } else {
-                &mut without_policy
-            };
+            let object = &mut without_policy["manifest"];
             object.as_object_mut().unwrap().remove("permissions");
             let expected = read_persisted_worker_manifest_snapshot(without_policy).unwrap();
             let restored = read_persisted_worker_manifest_snapshot(snapshot).unwrap();
@@ -1866,7 +1762,7 @@ model_id = "claude-sonnet-4-20250514"
 
     #[test]
     fn persisted_counter_migration_preserves_subject_settings() {
-        for version in [2, 3] {
+        for version in [3] {
             let mut manifest = WorkerManifest::from_toml(MINIMAL_REQUIRED).unwrap();
             manifest.feature.subjektiv.profile.enabled = true;
             let settings = SubjektivMemorySettingsSnapshot {
@@ -1968,13 +1864,8 @@ model_id = "claude-sonnet-4-20250514"
                 }
                 let error = serde_json::from_value::<WorkerManifest>(value.clone()).unwrap_err();
                 assert!(error.to_string().contains("memory"), "{error}");
-                for version in [None, Some(2), Some(3), Some(4), Some(5)] {
-                    let snapshot = match version {
-                        None => value.clone(),
-                        Some(version) => {
-                            serde_json::json!({"schema_version": version, "manifest": value})
-                        }
-                    };
+                for version in [3, 4, 5] {
+                    let snapshot = serde_json::json!({"schema_version":version, "manifest": value});
                     let error = read_persisted_worker_manifest_snapshot(snapshot).unwrap_err();
                     assert!(error.to_string().contains("memory"), "{error}");
                 }
@@ -1983,51 +1874,25 @@ model_id = "claude-sonnet-4-20250514"
     }
 
     #[test]
-    fn persisted_manifest_adapter_drops_removed_plugin_authority() {
+    fn persisted_manifest_rejects_retired_and_unversioned_inputs() {
         let manifest = WorkerManifest::from_toml(MINIMAL_REQUIRED).unwrap();
-        let mut versioned = write_persisted_worker_manifest_snapshot(&manifest).unwrap();
-        versioned["schema_version"] = serde_json::json!(2);
-        versioned["manifest"]["feature"]["plugins"] = serde_json::json!({ "enabled": true });
-        versioned["manifest"]["feature"]
-            .as_object_mut()
-            .unwrap()
-            .remove("sub_worker");
-        versioned["manifest"]["feature"]
-            .as_object_mut()
-            .unwrap()
-            .remove("worker");
-        versioned["manifest"]["feature"]["workers"] = serde_json::json!({ "enabled": true });
-        versioned["manifest"]["feature"]["ticket"] =
-            serde_json::json!({ "enabled": true, "access": "lifecycle" });
-        versioned["manifest"]["feature"]["ticket_orchestration"] =
-            serde_json::json!({ "enabled": false });
-        versioned["manifest"]["plugins"] = serde_json::json!({
-            "enabled": ["legacy-plugin"],
-            "config": { "legacy-plugin": { "legacy": true } }
-        });
-
-        let restored = read_persisted_worker_manifest_snapshot(versioned).unwrap();
-        let current = write_persisted_worker_manifest_snapshot(&restored).unwrap();
-        assert_eq!(current["schema_version"], 5);
-        assert!(current["manifest"].get("plugins").is_none());
-        assert!(current["manifest"]["feature"].get("plugins").is_none());
-        assert!(current["manifest"]["feature"].get("workers").is_none());
-        assert_eq!(
-            current["manifest"]["feature"]["sub_worker"]["enabled"],
-            true
+        let value = serde_json::to_value(manifest).unwrap();
+        for version in [0, 1, 2, 6, u64::MAX] {
+            let snapshot = serde_json::json!({"schema_version": version, "manifest": value});
+            let error = read_persisted_worker_manifest_snapshot(snapshot).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported resolved Worker manifest snapshot schema version"),
+                "{error}"
+            );
+        }
+        assert!(
+            read_persisted_worker_manifest_snapshot(value)
+                .unwrap_err()
+                .to_string()
+                .contains("requires an integer schema_version")
         );
-        assert_eq!(current["manifest"]["feature"]["worker"]["enabled"], true);
-        assert_eq!(current["manifest"]["feature"]["ticket"]["authoring"], true);
-        assert_eq!(current["manifest"]["feature"]["ticket"]["thread"], true);
-        assert_eq!(current["manifest"]["feature"]["ticket"]["workflow"], true);
-
-        let mut legacy = serde_json::to_value(manifest).unwrap();
-        legacy["feature"]["plugins"] = serde_json::json!({ "enabled": false });
-        legacy["plugins"] = serde_json::json!({ "enabled": [] });
-        let legacy = read_persisted_worker_manifest_snapshot(legacy).unwrap();
-        let current = write_persisted_worker_manifest_snapshot(&legacy).unwrap();
-        assert!(current["manifest"].get("plugins").is_none());
-        assert!(current["manifest"]["feature"].get("plugins").is_none());
     }
 
     #[test]
