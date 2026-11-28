@@ -1014,8 +1014,24 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
                 )
                 .unwrap();
         }
+        let injected_failure = match phase {
+            "catalog_failure" | "partial_catalog_failure" => Some((
+                "injected_old_catalog_failure",
+                "CREATE TRIGGER injected_old_catalog_failure BEFORE DELETE ON worker_registry BEGIN SELECT RAISE(ABORT,'catalog failure'); END;",
+            )),
+            "purge_ack_commit_failure" => Some((
+                "injected_purge_ack_commit_failure",
+                "CREATE TRIGGER injected_purge_ack_commit_failure BEFORE UPDATE OF completed ON subject_deletion_removals WHEN NEW.completed=1 BEGIN SELECT RAISE(ABORT,'purge receipt commit failure'); END;",
+            )),
+            _ => None,
+        };
         if matches!(phase, "catalog_failure" | "partial_catalog_failure") {
-            api.config_store.with_conn(|c| { c.execute_batch("CREATE TRIGGER injected_old_catalog_failure BEFORE DELETE ON worker_registry BEGIN SELECT RAISE(ABORT,'catalog failure'); END;")?; Ok(()) }).unwrap();
+            api.config_store
+                .with_conn(|c| {
+                    c.execute_batch(injected_failure.unwrap().1)?;
+                    Ok(())
+                })
+                .unwrap();
         }
         let mut old_result = if matches!(
             phase,
@@ -1090,7 +1106,12 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
             None
         };
         if phase == "purge_ack_commit_failure" {
-            api.config_store.with_conn(|c| { c.execute_batch("CREATE TRIGGER injected_purge_ack_commit_failure BEFORE UPDATE OF completed ON subject_deletion_removals WHEN NEW.completed=1 BEGIN SELECT RAISE(ABORT,'purge receipt commit failure'); END;")?; Ok(()) }).unwrap();
+            api.config_store
+                .with_conn(|c| {
+                    c.execute_batch(injected_failure.unwrap().1)?;
+                    Ok(())
+                })
+                .unwrap();
         }
         // Force a midpoint AFTER domain/snapshot commit but BEFORE any deletion-owned
         // Runtime effect. It must retain exactly the original canonical input.
@@ -1243,15 +1264,30 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
             old_result = Some(result);
         }
         *execution.subject_delete_failure.lock().unwrap() = None;
+        // Write faults are fixture instrumentation, not supported persisted schema.
+        // Reopen the saved operation with canonical DDL, then restore the fault so
+        // the first HTTP retry still exercises failed reconciliation after restart.
+        if let Some((name, _)) = injected_failure {
+            api.config_store
+                .with_conn(|c| {
+                    c.execute_batch(&format!("DROP TRIGGER {name};"))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
         let mut reopened = api.clone();
         let reopened_store =
             Arc::new(SqliteWorkspaceStore::open_for_test(&api.config.database_path).unwrap());
         reopened.config_store = reopened_store.clone();
         reopened.store = reopened_store;
-        if matches!(
-            phase,
-            "catalog_failure" | "partial_catalog_failure" | "purge_ack_commit_failure"
-        ) {
+        if let Some((name, sql)) = injected_failure {
+            reopened
+                .config_store
+                .with_conn(|c| {
+                    c.execute_batch(sql)?;
+                    Ok(())
+                })
+                .unwrap();
             let (status, pending) = delete_request(
                 &reopened,
                 &subject.id,
@@ -1279,13 +1315,7 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
             reopened
                 .config_store
                 .with_conn(|c| {
-                    c.execute_batch(
-                        if matches!(phase, "catalog_failure" | "partial_catalog_failure") {
-                            "DROP TRIGGER injected_old_catalog_failure;"
-                        } else {
-                            "DROP TRIGGER injected_purge_ack_commit_failure;"
-                        },
-                    )?;
+                    c.execute_batch(&format!("DROP TRIGGER {name};"))?;
                     Ok(())
                 })
                 .unwrap();

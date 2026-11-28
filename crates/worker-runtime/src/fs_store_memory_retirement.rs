@@ -25,10 +25,6 @@ pub(super) fn legacy_profile(profile: &ProfileSelector) -> bool {
     }
 }
 
-fn saved_manifest(snapshot: &serde_json::Value) -> &serde_json::Value {
-    snapshot.get("manifest").unwrap_or(snapshot)
-}
-
 fn saved_legacy_profile(manifest: &serde_json::Value) -> bool {
     manifest
         .pointer("/profile/source/name")
@@ -45,7 +41,34 @@ fn saved_legacy_profile(manifest: &serde_json::Value) -> bool {
 // released resolved Manifest representation; the flat form predates that split.
 // Inert nested extraction defaults do not activate a disabled enclosing Feature.
 pub(super) fn retire_disabled_memory(snapshot: &mut serde_json::Value) -> Retirement {
-    let manifest = saved_manifest(snapshot);
+    // Runtime's version does not extend the independent Manifest retention window.
+    // Leave unsupported envelopes to the strict reader, without inspecting policy
+    // or classifying them as retired Workers (which would bypass that reader).
+    let Some(envelope) = snapshot.as_object() else {
+        return Retirement::Unchanged;
+    };
+    if envelope.len() != 2
+        || !matches!(
+            envelope
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64),
+            Some(3..=5)
+        )
+    {
+        return Retirement::Unchanged;
+    }
+    let Some(manifest) = envelope
+        .get("manifest")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Retirement::Unchanged;
+    };
+    // Top-level settings are independent authority, not part of the disabled
+    // Feature. Even null must remain intact and unavailable to current execution.
+    if manifest.contains_key("memory") {
+        return Retirement::Unavailable("removed top-level Workspace Memory authority");
+    }
+    let manifest = &snapshot["manifest"];
     if saved_legacy_profile(manifest) {
         return Retirement::Unavailable("removed Workspace Memory profile");
     }
@@ -93,21 +116,10 @@ pub(super) fn retire_disabled_memory(snapshot: &mut serde_json::Value) -> Retire
             "disabled Workspace Memory policy has bound Workspace settings",
         );
     }
-    let manifest = if snapshot.get("manifest").is_some() {
-        snapshot.get_mut("manifest").expect("checked envelope")
-    } else {
-        snapshot
-    };
-    manifest
+    snapshot["manifest"]
         .get_mut("feature")
         .and_then(serde_json::Value::as_object_mut)
         .expect("memory was a child of feature")
-        .remove("memory");
-    // Pre-split snapshots placed legacy settings at the root. Remove these only
-    // after the enclosing Workspace Feature was explicitly proven disabled.
-    manifest
-        .as_object_mut()
-        .expect("manifest owns feature")
         .remove("memory");
     Retirement::Disabled
 }
