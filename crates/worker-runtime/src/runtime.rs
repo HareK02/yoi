@@ -19421,7 +19421,7 @@ mod tests {
 
     #[cfg(feature = "fs-store")]
     #[test]
-    fn fs_store_restores_workers_without_legacy_event_or_protocol_observation_logs() {
+    fn fs_store_restores_stopped_worker_aggregate_without_observation_history() {
         let root = fs_store_root("restore");
         let runtime = Runtime::with_fs_store_and_execution_backend(
             crate::fs_store::FsRuntimeStoreOptions {
@@ -19475,12 +19475,6 @@ mod tests {
         );
         assert!(!worker_store_dir.join("execution.json").exists());
         assert!(!root.join("events.jsonl").exists());
-        std::fs::write(
-            worker_store_dir.join("observations.jsonl"),
-            b"{\"legacy\":true}\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("events.jsonl"), b"obsolete runtime event\n").unwrap();
         drop(runtime);
 
         let restored = Runtime::with_fs_store(crate::fs_store::FsRuntimeStoreOptions {
@@ -19499,7 +19493,6 @@ mod tests {
             Err(RuntimeError::ConfigBundleMissing { .. })
         ));
         assert!(!root.join("events.jsonl").exists());
-        assert!(!worker_store_dir.join("observations.jsonl").exists());
         #[cfg(feature = "ws-server")]
         {
             let observations = restored

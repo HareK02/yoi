@@ -62,7 +62,6 @@ const WORKERS_DIR: &str = "workers";
 const ORPHANED_WORKERS_DIR: &str = "orphaned-workers";
 const WORKER_FILE: &str = "worker.json";
 const WORKER_METADATA_FILE: &str = "metadata.json";
-const LEGACY_OBSERVATIONS_FILE: &str = "observations.jsonl";
 const MAX_WORKER_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PERSISTED_WORKER_RECORDS: usize = 4096;
 
@@ -231,23 +230,13 @@ impl FsRuntimeStore {
             validate_fresh_runtime_store_layout(&root)?;
         }
 
-        let workers_dir = root.join(WORKERS_DIR);
-        fs::create_dir_all(&workers_dir).map_err(|source| RuntimeError::StoreIo {
-            operation: "create runtime store",
-            path: workers_dir,
-            source,
-        })?;
-        let legacy_events = root.join("events.jsonl");
-        match fs::remove_file(&legacy_events) {
-            Ok(()) => {}
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(RuntimeError::StoreIo {
-                    operation: "remove legacy runtime events",
-                    path: legacy_events,
-                    source,
-                });
-            }
+        if !snapshot_exists {
+            let workers_dir = root.join(WORKERS_DIR);
+            fs::create_dir_all(&workers_dir).map_err(|source| RuntimeError::StoreIo {
+                operation: "create runtime store",
+                path: workers_dir,
+                source,
+            })?;
         }
 
         if snapshot_exists {
@@ -313,7 +302,6 @@ impl FsRuntimeStore {
             "write Worker aggregate",
             AtomicWriteFault::take(&self.worker_write_fault),
         )?;
-        remove_legacy_observations(&worker_dir);
         Ok(())
     }
 
@@ -558,7 +546,6 @@ impl FsRuntimeStore {
                     continue;
                 }
             };
-            remove_legacy_observations(&path);
             if workers.insert(worker.worker_id.clone(), worker).is_some() {
                 record_worker_load_diagnostic(
                     &mut snapshot,
@@ -676,13 +663,6 @@ fn acquire_runtime_store_owner_lock(
             path: root.to_path_buf(),
             source,
         }),
-    }
-}
-
-fn remove_legacy_observations(worker_dir: &Path) {
-    let path = worker_dir.join(LEGACY_OBSERVATIONS_FILE);
-    if path.is_file() {
-        let _ = fs::remove_file(path);
     }
 }
 
@@ -2594,6 +2574,8 @@ mod tests {
             document["schema_version"] = serde_json::json!(version);
             fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
             let before = fs::read(&path).unwrap();
+            let evidence = root.join("events.jsonl");
+            fs::write(&evidence, b"unsupported input evidence").unwrap();
             let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("test-runtime");
             assert!(
                 FsRuntimeStore::migration_plan(&options).is_err(),
@@ -2601,6 +2583,7 @@ mod tests {
             );
             assert!(FsRuntimeStore::open_or_create(root.clone(), "test-runtime").is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read(&evidence).unwrap(), b"unsupported input evidence");
             assert!(
                 !migration_sibling(&root, "schema-v13-staging")
                     .unwrap()
@@ -2614,6 +2597,7 @@ mod tests {
             fs::write(root.join(RUNTIME_FILE), corrupt).unwrap();
             assert!(FsRuntimeStore::open_or_create(root.clone(), "test-runtime").is_err());
             assert_eq!(fs::read(root.join(RUNTIME_FILE)).unwrap(), corrupt);
+            assert!(!root.join(WORKERS_DIR).exists());
         }
     }
 
