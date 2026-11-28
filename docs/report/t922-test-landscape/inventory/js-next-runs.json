@@ -1,0 +1,1580 @@
+{
+  "baseline": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+  "fixtureCommits": [
+    "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+    "660414d04038c5605fa3505d6951a46668b5af08"
+  ],
+  "finalCodeTree": "8f9f42fe48de681ee4cc56781f29cf3a09de02f5",
+  "method": "existing isolation/execute; serial invocations; args distinguish experimental cap/cache/pool, diagnostic unit-body and JSON reporter; no root Rust build",
+  "environment": {
+    "linux": true,
+    "cpus": 24,
+    "memGiB": 62.0063,
+    "rustc": "1.99.1",
+    "cargo": "1.99.0",
+    "deno": "2.9.8",
+    "node": "24.22.2",
+    "loadEarly": [
+      4.08,
+      5.98,
+      8.55
+    ],
+    "loadLate": [
+      14.72,
+      11.42,
+      9.53
+    ],
+    "hostLoadContribution": "unseparated",
+    "cache": "checkout Cargo/npm/schema already warm from prior interval; fs transform cache absent until first cache run, then retained; host caches not cleared",
+    "topLevelSuites": 1,
+    "suiteTimeoutMs": 180000,
+    "killGraceMs": 1000,
+    "closeGraceMs": 5000,
+    "wrappers": "empty by isolation",
+    "SCCACHE_DISABLE": "1",
+    "driverLD_LIBRARY_PATH": "unset",
+    "HOME": "fresh per invocation",
+    "CARGO_HOME_RUSTUP_HOME": "preserved"
+  },
+  "partialStandardSequence": {
+    "source": "660414d04038c5605fa3505d6951a46668b5af08",
+    "integerBashWallSeconds": 29,
+    "ids": [
+      "unit-2026-11-28T23-23-43.350Z",
+      "component-2026-11-28T23-23-51.116Z",
+      "ux-2026-11-28T23-23-59.275Z",
+      "tool-2026-11-28T23-24-03.567Z"
+    ],
+    "notRun": [
+      "Rust build/list/shards",
+      "doctests",
+      "root main orchestration",
+      "E2E",
+      "browser/manual"
+    ]
+  },
+  "runs": [
+    {
+      "id": "component-2026-11-28T23-09-48.875Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.924173949,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.932044045,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-09-48.875Z/component.stdout",
+        "bytes": 11349,
+        "sha256": "e197e6a02e2e0d0ab34d1479ea36a7ac74f08377d93b65934608b69867f3d657"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-09-48.875Z/component.stderr",
+        "bytes": 4881,
+        "sha256": "78806def3ec6d9873e4d07a0c4084a5b3486c31946cbaecf8a8dc399d0452f8b"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  6.16s (transform 63%, tests 14%, setup 10%, environment 7%, import 6%)",
+        "Transform  transforming modules took 65.36s · 63% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-11-40.217Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.251195770000001,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.259300883999999,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-11-40.217Z/component.stdout",
+        "bytes": 11352,
+        "sha256": "593a7da8a51d2b35cafbb7b3f5c0300f09795be9c3b857d72b98d0265789509d"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-11-40.217Z/component.stderr",
+        "bytes": 4881,
+        "sha256": "78806def3ec6d9873e4d07a0c4084a5b3486c31946cbaecf8a8dc399d0452f8b"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  6.63s (transform 65%, tests 14%, setup 9%, environment 6%, import 5%)",
+        "Transform  transforming modules took 72.13s · 65% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-11-51.864Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.946352758,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.9554755,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-11-51.864Z/component.stdout",
+        "bytes": 11349,
+        "sha256": "40f7a59661341ae3424feed88a9ce44dda7b4ab90619d7bb1747505ef6ab9ad2"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-11-51.864Z/component.stderr",
+        "bytes": 4881,
+        "sha256": "78806def3ec6d9873e4d07a0c4084a5b3486c31946cbaecf8a8dc399d0452f8b"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  6.35s (transform 65%, tests 14%, setup 9%, environment 6%, import 6%)",
+        "Transform  transforming modules took 67.50s · 65% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-14-25.143Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "8a0c0e04ab00b47c33d08916de00f80288b5a04bc9c4de3b7e14015b642a7b5b",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.284951509,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.294034935000001,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-14-25.143Z/component.stdout",
+        "bytes": 11313,
+        "sha256": "29e9b1b406bd4af00316979e13649a82fffe42547bd9283f2f1e23ff5afe788e"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-14-25.143Z/component.stderr",
+        "bytes": 1532,
+        "sha256": "3247826035b2146504502e0c5e0e44911b73238d45861d39e6307c749c73d85a"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Duration  6.71s (transform 64%, tests 14%, setup 9%, environment 6%, import 6%)",
+        "Transform  transforming modules took 72.37s · 64% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-16-36.198Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "1d7867c40b4d3df2a579fc06bf039f8570b2767de821df6e7c3e8f4a1bdf38f0",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.2880834839999995,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.296706867,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-16-36.198Z/component.stdout",
+        "bytes": 10945,
+        "sha256": "7362391e8a7967f62c77d1fbe551c45f74679a4bffa1b704a932f2df63910304"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-16-36.198Z/component.stderr",
+        "bytes": 105,
+        "sha256": "8b1883c2ddb6056ee298fed747e0c10458129bdcf36bf6d79578c2c670c08190"
+      },
+      "reporterSummary": [
+        "Test Files  70 passed (70)",
+        "Tests  923 passed (923)",
+        "Duration  6.71s (transform 66%, tests 14%, setup 9%, environment 6%, import 5%)",
+        "Transform  transforming modules took 73.28s · 66% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-19-52.665Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.777089991,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.790740987,
+      "bashTime": {
+        "outerSeconds": 8.85,
+        "userSeconds": 47.96,
+        "sysSeconds": 12.025,
+        "path": "target/t921-next/component-1795907992.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-19-52.665Z/component.stdout",
+        "bytes": 10953,
+        "sha256": "88b5c228dc5231b2e6102d736f7b589dec04658c084a2bdbfe1e4eb4db24d3c6"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-19-52.665Z/component.stderr",
+        "bytes": 105,
+        "sha256": "8b1883c2ddb6056ee298fed747e0c10458129bdcf36bf6d79578c2c670c08190"
+      },
+      "reporterSummary": [
+        "Test Files  70 passed (70)",
+        "Tests  923 passed (923)",
+        "Duration  7.95s (transform 68%, tests 12%, setup 9%, environment 7%, import 5%)",
+        "Transform  transforming modules took 94.47s · 68% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-20-20.503Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 10.27655625,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 10.29170944,
+      "bashTime": {
+        "outerSeconds": 10.397,
+        "userSeconds": 50.668,
+        "sysSeconds": 11.223,
+        "path": "target/t921-next/component-1795908020.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-20-20.503Z/component.stdout",
+        "bytes": 11075,
+        "sha256": "fcdd32e10a316c5ee7078bef12cb94e1b277d1426a636006c9e22d732635f845"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-20-20.503Z/component.stderr",
+        "bytes": 105,
+        "sha256": "8b1883c2ddb6056ee298fed747e0c10458129bdcf36bf6d79578c2c670c08190"
+      },
+      "reporterSummary": [
+        "Test Files  70 passed (70)",
+        "Tests  923 passed (923)",
+        "Duration  9.49s (transform 68%, tests 13%, setup 8%, environment 6%, import 5%)",
+        "Transform  transforming modules took 105.47s · 68% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T23-23-51.116Z",
+      "source": "660414d04038c5605fa3505d6951a46668b5af08",
+      "headTree": "8f9f42fe48de681ee4cc56781f29cf3a09de02f5",
+      "dirtyDiffSha256": "d550aeb831948b394b101e74e99027f88304c1fc78db64987b866a4f5f168217",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.108263689000001,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.116885137,
+      "bashTime": {
+        "outerSeconds": 8.155,
+        "userSeconds": 44.692,
+        "sysSeconds": 11.35,
+        "path": "target/t921-next/component-2026-11-28T23-23-51.116Z/outer.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/component-2026-11-28T23-23-51.116Z/component.stdout",
+        "bytes": 10946,
+        "sha256": "773421f01c35ffec021592624cbaba12fcc13984f8f09057ad7c72ad3ce8447b"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-2026-11-28T23-23-51.116Z/component.stderr",
+        "bytes": 105,
+        "sha256": "8b1883c2ddb6056ee298fed747e0c10458129bdcf36bf6d79578c2c670c08190"
+      },
+      "reporterSummary": [
+        "Test Files  70 passed (70)",
+        "Tests  923 passed (923)",
+        "Duration  6.74s (transform 65%, tests 13%, setup 10%, environment 7%, import 5%)",
+        "Transform  transforming modules took 73.40s · 65% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-cache-2026-11-28T23-11-33.059Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-cache",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--fsModuleCache",
+          "--fsModuleCachePath=../../target/t921-next/vitest-cache"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-cache",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.111907371,
+        "log": "component-cache",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.120920978,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-11-33.059Z/component-cache.stdout",
+        "bytes": 11285,
+        "sha256": "936976685934b6337774bbfd48da9c984d153af40a25352d6d29d5ae5e2aceee"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-11-33.059Z/component-cache.stderr",
+        "bytes": 4957,
+        "sha256": "c7e98229c3c828993cfc2a3056a0b028bb3066c4ddf52d3221507b795ecbd278"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  6.54s (transform 65%, tests 14%, setup 9%, environment 6%, import 6%)",
+        "Isolate  70 workers spawned · ~171ms startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component-cache-2026-11-28T23-11-47.516Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-cache",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--fsModuleCache",
+          "--fsModuleCachePath=../../target/t921-next/vitest-cache"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-cache",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 4.302408762,
+        "log": "component-cache",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 4.311331681,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-11-47.516Z/component-cache.stdout",
+        "bytes": 11295,
+        "sha256": "4e7f43fbf94b547ead768a934667ac5e69ecc3814e419a8185c454ea5e347334"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-11-47.516Z/component-cache.stderr",
+        "bytes": 4957,
+        "sha256": "c7e98229c3c828993cfc2a3056a0b028bb3066c4ddf52d3221507b795ecbd278"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  3.76s (tests 31%, transform 28%, setup 20%, environment 13%, import 8%)",
+        "Isolate  70 workers spawned · ~197ms startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component-cache-2026-11-28T23-11-58.857Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-cache",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--fsModuleCache",
+          "--fsModuleCachePath=../../target/t921-next/vitest-cache"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-cache",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 4.1915828,
+        "log": "component-cache",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 4.200329737,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-11-58.857Z/component-cache.stdout",
+        "bytes": 11472,
+        "sha256": "1a489b89516780380ba694093f11b3e59a744c790ace0683f7dc8424ef51c62f"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-11-58.857Z/component-cache.stderr",
+        "bytes": 4957,
+        "sha256": "c7e98229c3c828993cfc2a3056a0b028bb3066c4ddf52d3221507b795ecbd278"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  3.64s (tests 32%, transform 27%, setup 20%, environment 13%, import 8%)",
+        "Isolate  70 workers spawned · ~198ms startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component-cache-2026-11-28T23-14-32.476Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "8a0c0e04ab00b47c33d08916de00f80288b5a04bc9c4de3b7e14015b642a7b5b",
+      "task": {
+        "name": "web/component-cache",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--fsModuleCache",
+          "--fsModuleCachePath=../../target/t921-next/vitest-cache"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-cache",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 4.467100348,
+        "log": "component-cache",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 4.476824936,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-14-32.476Z/component-cache.stdout",
+        "bytes": 11433,
+        "sha256": "f4638056946fe94637a4ee2cf8bd16611a60f0486279ec2c1032a490da0478b7"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-cache-2026-11-28T23-14-32.476Z/component-cache.stderr",
+        "bytes": 1608,
+        "sha256": "1e9cf65465a205a82b51dd91923e3cf79da1209ac4971d94a2bfac6e0fdcf157"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Duration  3.90s (tests 31%, transform 28%, setup 19%, environment 13%, import 8%)",
+        "Isolate  70 workers spawned · ~207ms startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component-json-2026-11-28T23-16-43.535Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "1d7867c40b4d3df2a579fc06bf039f8570b2767de821df6e7c3e8f4a1bdf38f0",
+      "task": {
+        "name": "web/component-json-inventory",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--reporter=json",
+          "--outputFile=../../target/t921-next/component-cases.json"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-json-inventory",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.836151046,
+        "log": "component-json",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.845114907,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-json-2026-11-28T23-16-43.535Z/component-json.stdout",
+        "bytes": 127,
+        "sha256": "541d0d86e005cd8bcf1fc1dad3c606d22432ed51f07b2ad5dd640105414b1a81"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-json-2026-11-28T23-16-43.535Z/component-json.stderr",
+        "bytes": 182,
+        "sha256": "ce8fa140e463738f960b680298a6f45b8e8c378fa2e0c5d6b7dcbb47f8398901"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "component-json-2026-11-28T23-24-58.823Z",
+      "source": "660414d04038c5605fa3505d6951a46668b5af08",
+      "headTree": "8f9f42fe48de681ee4cc56781f29cf3a09de02f5",
+      "dirtyDiffSha256": "d550aeb831948b394b101e74e99027f88304c1fc78db64987b866a4f5f168217",
+      "task": {
+        "name": "web/component-json-inventory",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--reporter=json",
+          "--outputFile=../../target/t921-next/component-cases.json"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-json-inventory",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.635055467999999,
+        "log": "component-json",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.646669492,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component-json-2026-11-28T23-24-58.823Z/component-json.stdout",
+        "bytes": 127,
+        "sha256": "541d0d86e005cd8bcf1fc1dad3c606d22432ed51f07b2ad5dd640105414b1a81"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-json-2026-11-28T23-24-58.823Z/component-json.stderr",
+        "bytes": 182,
+        "sha256": "ce8fa140e463738f960b680298a6f45b8e8c378fa2e0c5d6b7dcbb47f8398901"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "component-threads-2026-11-28T23-20-01.497Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/component-threads",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--pool=threads"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-threads",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.971352928,
+        "log": "component-threads",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.981910495,
+      "bashTime": {
+        "outerSeconds": 9.021,
+        "userSeconds": 47.868,
+        "sysSeconds": 6.759,
+        "path": "target/t921-next/component-threads-1795908001.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/component-threads-2026-11-28T23-20-01.497Z/component-threads.stdout",
+        "bytes": 11003,
+        "sha256": "fb35795ff3b435a098c58e131578dfb1cf3e1064b52f04030c3931a2528191d1"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-threads-2026-11-28T23-20-01.497Z/component-threads.stderr",
+        "bytes": 63594,
+        "sha256": "d4b86231059e156de5fd7587a66cfedcfbbe217f5983b2459bc1a7fa04d5aa6b"
+      },
+      "reporterSummary": [
+        "Test Files  70 passed (70)",
+        "Tests  923 passed (923)",
+        "Errors  50 errors",
+        "Duration  8.26s (transform 69%, tests 11%, setup 9%, environment 8%, import 3%)",
+        "Transform  transforming modules took 98.53s · 69% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-threads-2026-11-28T23-20-10.517Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/component-threads",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--pool=threads"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-threads",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 9.856102538,
+        "log": "component-threads",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 9.86498683,
+      "bashTime": {
+        "outerSeconds": 9.906,
+        "userSeconds": 49.965,
+        "sysSeconds": 7.089,
+        "path": "target/t921-next/component-threads-1795908010.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/component-threads-2026-11-28T23-20-10.517Z/component-threads.stdout",
+        "bytes": 11009,
+        "sha256": "dd1bab22584e9c050a42adc8a63e01bb4366a72c11e7075f2f626bd9bd1264df"
+      },
+      "stderr": {
+        "path": "target/t921-next/component-threads-2026-11-28T23-20-10.517Z/component-threads.stderr",
+        "bytes": 64894,
+        "sha256": "5bbcd3b60cecdef49e099b386167d3cd28d7c026b3fe32557a89332090ffee31"
+      },
+      "reporterSummary": [
+        "Test Files  70 passed (70)",
+        "Tests  923 passed (923)",
+        "Errors  51 errors",
+        "Duration  9.15s (transform 70%, tests 11%, setup 8%, environment 7%, import 3%)",
+        "Transform  transforming modules took 112.98s · 70% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component4-2026-11-28T23-10-06.786Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-4",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--maxWorkers=4"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-4",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 10.342894284999998,
+        "log": "component4",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 10.350586296,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component4-2026-11-28T23-10-06.786Z/component4.stdout",
+        "bytes": 11282,
+        "sha256": "6104d9189fdd068f9c7cc6e33b2b0edf1053f39a366aaac9f3d01c75ad09fe94"
+      },
+      "stderr": {
+        "path": "target/t921-next/component4-2026-11-28T23-10-06.786Z/component4.stderr",
+        "bytes": 4898,
+        "sha256": "23b54583823a3f2001832a8ca54f4b87f18ec3f22e8943c51cf6226eba6507c7"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  9.78s (tests 37%, transform 22%, setup 20%, environment 13%, import 8%)",
+        "Isolate  70 workers spawned · ~123ms startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component4-2026-11-28T23-10-24.010Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-4",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--maxWorkers=4"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-4",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 10.154486304999999,
+        "log": "component4",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 10.162829547,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component4-2026-11-28T23-10-24.010Z/component4.stdout",
+        "bytes": 11282,
+        "sha256": "f35539be536ebe66998be12bdae1e6819cb988e8244ee3810732e23e5f4f6366"
+      },
+      "stderr": {
+        "path": "target/t921-next/component4-2026-11-28T23-10-24.010Z/component4.stderr",
+        "bytes": 4898,
+        "sha256": "23b54583823a3f2001832a8ca54f4b87f18ec3f22e8943c51cf6226eba6507c7"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  9.61s (tests 37%, transform 22%, setup 20%, environment 13%, import 8%)",
+        "Isolate  70 workers spawned · ~121ms startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component8-2026-11-28T23-10-17.171Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-8",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--maxWorkers=8"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-8",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.793133738,
+        "log": "component8",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.8033957570000005,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component8-2026-11-28T23-10-17.171Z/component8.stdout",
+        "bytes": 11348,
+        "sha256": "09f6a837ed9bace22cd9b616cb8dfe426eb1b9a9c4bf1da58221530238618d8f"
+      },
+      "stderr": {
+        "path": "target/t921-next/component8-2026-11-28T23-10-17.171Z/component8.stderr",
+        "bytes": 4898,
+        "sha256": "da258cafee79181898ceebdb66bd1c46483f5caaba36d0910910629eb1d3872e"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  6.25s (transform 36%, tests 29%, setup 17%, environment 11%, import 7%)",
+        "Transform  transforming modules took 15.88s · 36% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component8-2026-11-28T23-10-34.210Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/component-8",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--maxWorkers=8"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-8",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.110647456,
+        "log": "component8",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.119460218,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/component8-2026-11-28T23-10-34.210Z/component8.stdout",
+        "bytes": 11348,
+        "sha256": "9fa9c42647a443a11fb2b9b3ddaa88041000dbd90779dd761002bf3c07ea0155"
+      },
+      "stderr": {
+        "path": "target/t921-next/component8-2026-11-28T23-10-34.210Z/component8.stderr",
+        "bytes": 4898,
+        "sha256": "da258cafee79181898ceebdb66bd1c46483f5caaba36d0910910629eb1d3872e"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Errors  2 errors",
+        "Duration  6.56s (transform 36%, tests 29%, setup 16%, environment 11%, import 7%)",
+        "Transform  transforming modules took 16.80s · 36% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "schema-warm-2026-11-28T23-18-58.887Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/schema-warm",
+        "command": "deno",
+        "args": [
+          "task",
+          "generate:profile-schema"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/schema-warm",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 0.23560867100000002,
+        "log": "schema-warm",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 0.244027249,
+      "bashTime": {
+        "outerSeconds": 0.283,
+        "userSeconds": 0.18,
+        "sysSeconds": 0.114,
+        "path": "target/t921-next/schema-warm-phase.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/schema-warm-2026-11-28T23-18-58.887Z/schema-warm.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "target/t921-next/schema-warm-2026-11-28T23-18-58.887Z/schema-warm.stderr",
+        "bytes": 1297,
+        "sha256": "4023226343d992b4d7f14d0fdd0ab68b2d4e11b2c9927f1c4af41b8a6854c300"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "tool-2026-11-28T23-24-03.567Z",
+      "source": "660414d04038c5605fa3505d6951a46668b5af08",
+      "headTree": "8f9f42fe48de681ee4cc56781f29cf3a09de02f5",
+      "dirtyDiffSha256": "d550aeb831948b394b101e74e99027f88304c1fc78db64987b866a4f5f168217",
+      "task": {
+        "name": "tool/unit",
+        "command": "deno",
+        "args": [
+          "test",
+          "--allow-read",
+          "--allow-write",
+          "--allow-run",
+          "--allow-env",
+          "--allow-sys=uid",
+          "tools/test.test.ts",
+          "tools/check-state-contract-names.test.ts"
+        ],
+        "cwd": "."
+      },
+      "result": {
+        "name": "tool/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.499069216,
+        "log": "tool",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.507862486000002,
+      "bashTime": {
+        "outerSeconds": 8.543,
+        "userSeconds": 1.704,
+        "sysSeconds": 0.655,
+        "path": "target/t921-next/tool-2026-11-28T23-24-03.567Z/outer.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/tool-2026-11-28T23-24-03.567Z/tool.stdout",
+        "bytes": 3546,
+        "sha256": "1c5da9b66f29d38768acc0d4dc337364312ba773078d66bbf128cc6e05a20db2"
+      },
+      "stderr": {
+        "path": "target/t921-next/tool-2026-11-28T23-24-03.567Z/tool.stderr",
+        "bytes": 98,
+        "sha256": "1387ce91d1bd4b153166f630154b6ef3735f24f19a126ccc1cd2a8ce96e4705e"
+      },
+      "reporterSummary": [
+        "ok | 27 passed | 0 failed (7s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-09-47.726Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 1.1057758159999997,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 1.114377553,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-09-47.726Z/unit.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-09-47.726Z/unit.stderr",
+        "bytes": 8027,
+        "sha256": "00d7b18a9995b5b5a8217ed655b6ae10108d5b4f3c04bd5835232866734ffb68"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "unit-2026-11-28T23-13-27.864Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "8b6ae7280a1329d4ba3a9aa8d893c21684b29b78d95a66c96437c31c8a64724e",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.366610038000001,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.378095728,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-13-27.864Z/unit.stdout",
+        "bytes": 125739,
+        "sha256": "edcf53ca3695d13b977bbb37934a62889d0422a66d88086e8cfb4e865f4b6122"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-13-27.864Z/unit.stderr",
+        "bytes": 7086,
+        "sha256": "5d359772db99103ad52c5ab37b6529939803a215e1efc7993519bba69ed75436"
+      },
+      "reporterSummary": [
+        "FAILED | 938 passed | 2 failed (7s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-13-36.279Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "8b6ae7280a1329d4ba3a9aa8d893c21684b29b78d95a66c96437c31c8a64724e",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.03984744,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.050169919,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-13-36.279Z/unit.stdout",
+        "bytes": 125749,
+        "sha256": "7d701656fbb7f73704406aaba37ed3a7cb2c90220917d864aa3e13a214f8086c"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-13-36.279Z/unit.stderr",
+        "bytes": 5869,
+        "sha256": "d9be1760404ea0212c2a4d5bba0e76a025759590230b28edeeba550405a47f03"
+      },
+      "reporterSummary": [
+        "FAILED | 938 passed | 2 failed (6s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-16-21.133Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "1d7867c40b4d3df2a579fc06bf039f8570b2767de821df6e7c3e8f4a1bdf38f0",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.341058854,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.351605412,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-16-21.133Z/unit.stdout",
+        "bytes": 123695,
+        "sha256": "8bf82e3ebd95d960d6b690ffb68e3c80a9f8196b047230f71b709050889cbe19"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-16-21.133Z/unit.stderr",
+        "bytes": 12066,
+        "sha256": "d929852edcc58f285cb33ab8c2aeed4f61de999f88a98ff8d15a2fc7c02e9eb4"
+      },
+      "reporterSummary": [
+        "ok | 940 passed | 0 failed (6s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-16-29.520Z",
+      "source": "bbe8989e8dd184348fa2a85f51fd4a56b71e9687",
+      "headTree": "42fd3c4fae5542873b2c5bcec3b2ca7939681095",
+      "dirtyDiffSha256": "1d7867c40b4d3df2a579fc06bf039f8570b2767de821df6e7c3e8f4a1bdf38f0",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.628171379,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.638594475,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-16-29.520Z/unit.stdout",
+        "bytes": 123682,
+        "sha256": "ae87accf0b60ef0e0071e7a5ceeee8ddcc07b030429878fecdae8a90c6aeac89"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-16-29.520Z/unit.stderr",
+        "bytes": 5833,
+        "sha256": "95db105a621a8b8ee2e668a9966407906c68ccd03f38b3c8a75e50ddfd8fc9b8"
+      },
+      "reporterSummary": [
+        "ok | 940 passed | 0 failed (6s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-19-05.710Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 8.579400566,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 8.596449279,
+      "bashTime": {
+        "outerSeconds": 8.638,
+        "userSeconds": 4.877,
+        "sysSeconds": 3.95,
+        "path": "target/t921-next/unit-phase.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-19-05.710Z/unit.stdout",
+        "bytes": 123589,
+        "sha256": "be0f34cf75b6db3b13ec0ded1cfd5da8c35f76c699ee99198fbe26ca00fb86ef"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-19-05.710Z/unit.stderr",
+        "bytes": 5833,
+        "sha256": "95db105a621a8b8ee2e668a9966407906c68ccd03f38b3c8a75e50ddfd8fc9b8"
+      },
+      "reporterSummary": [
+        "ok | 940 passed | 0 failed (7s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-21-31.819Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "27779e288d5774fa6e0cb98fdccfa874dd8424e87f92e8fcec32c686e443c460",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 9.160420493,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 9.173170307,
+      "bashTime": null,
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-21-31.819Z/unit.stdout",
+        "bytes": 123672,
+        "sha256": "caf46eb7a11dacb30299e04685b51a95832c535162029324c994b77cb47f6ad4"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-21-31.819Z/unit.stderr",
+        "bytes": 7050,
+        "sha256": "f907e892af59ec808fd48e47291655b5542544e2bef65061ad408ca4724e11b7"
+      },
+      "reporterSummary": [
+        "ok | 940 passed | 0 failed (7s)"
+      ]
+    },
+    {
+      "id": "unit-2026-11-28T23-23-43.350Z",
+      "source": "660414d04038c5605fa3505d6951a46668b5af08",
+      "headTree": "8f9f42fe48de681ee4cc56781f29cf3a09de02f5",
+      "dirtyDiffSha256": "d550aeb831948b394b101e74e99027f88304c1fc78db64987b866a4f5f168217",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.712350345999999,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.722710510999999,
+      "bashTime": {
+        "outerSeconds": 7.769,
+        "userSeconds": 4.998,
+        "sysSeconds": 3.733,
+        "path": "target/t921-next/unit-2026-11-28T23-23-43.350Z/outer.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/unit-2026-11-28T23-23-43.350Z/unit.stdout",
+        "bytes": 123711,
+        "sha256": "bc32d8fab63352a2012855ef0b32961d0a0f121ed1f04aef3e790c566815a742"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-2026-11-28T23-23-43.350Z/unit.stderr",
+        "bytes": 7050,
+        "sha256": "f907e892af59ec808fd48e47291655b5542544e2bef65061ad408ca4724e11b7"
+      },
+      "reporterSummary": [
+        "ok | 940 passed | 0 failed (6s)"
+      ]
+    },
+    {
+      "id": "unit-body-2026-11-28T23-18-59.170Z",
+      "source": "56fd92e415021ea0eae1bc0c045cc988fdb1bf83",
+      "headTree": "29836be9978e5bbceea880080d666d82b2029919",
+      "dirtyDiffSha256": "d170ec9fa1abe56b84b838cb61e12e63d0e166c0ff3b3125289843721f4f3d18",
+      "task": {
+        "name": "web/unit-body-diagnostic",
+        "command": "deno",
+        "args": [
+          "test",
+          "--allow-read=src,test,tests,../../docs,../../resources/config-schema,../../target/profile-authoring-schema.dcdl,../../crates/error-contract/fixtures",
+          "--allow-env=LOG,VSCODE_TEXTMATE_DEBUG,NODE_ENV",
+          "src/lib/workspace/feature-permissions.test.ts",
+          "tests/workspace-model.test.ts",
+          "tests/repository-api.test.ts",
+          "tests/workspace-catalog.test.ts",
+          "tests/profile-api.test.ts",
+          "tests/skill-api.test.ts",
+          "tests/tooltip-contract.test.ts",
+          "tests/bevel-contract.test.ts",
+          "tests/bevel-line-contract.test.ts",
+          "tests/typography-contract.test.ts",
+          "src/lib/workspace/navigation/deferred.test.ts",
+          "src/lib/workspace/auth/model.test.ts",
+          "src/lib/workspace/auth/login.test.ts",
+          "src/lib/workspace/auth/routes.test.ts",
+          "src/lib/workspace/auth/hosting.test.ts",
+          "src/lib/workspace/auth/hosting-enrollment.test.ts",
+          "src/lib/workspace/auth/activation.test.ts",
+          "src/lib/workspace/auth/addition-code.test.ts",
+          "src/lib/workspace/auth/hosting-accounts.test.ts",
+          "src/lib/workspace/protocol-validator.test.ts",
+          "tests/auth-api.test.ts",
+          "src/lib/workspace/api/http.test.ts",
+          "src/lib/workspace/failure/receive.test.ts",
+          "src/lib/workspace/failure/domains.test.ts",
+          "src/lib/workspace/api/workers.test.ts",
+          "src/lib/workspace/api/ticket-browser.test.ts",
+          "src/lib/workspace/api/ticket-case.test.ts",
+          "src/lib/workspace/api/ticket-operations.test.ts",
+          "src/lib/workspace/header/breadcrumb-model.test.ts",
+          "src/lib/workspace/subjektiv/routes.test.ts",
+          "src/lib/workspace/console/chat-submit.test.ts",
+          "src/lib/workspace/console/composer-delivery.test.ts",
+          "test/composer-history.test.ts",
+          "tests/composer-paste.test.ts",
+          "src/lib/workspace/console/composer-command.test.ts",
+          "src/lib/workspace/console/composer-draft.test.ts",
+          "src/lib/workspace/console/composer-completion.test.ts",
+          "src/lib/workspace/console/composer-invocation.test.ts",
+          "src/lib/workspace/console/file-completions.test.ts",
+          "test/console/ansi.test.ts",
+          "src/lib/workspace/console/history.test.ts",
+          "src/lib/workspace/console/model.test.ts",
+          "src/lib/workspace/console/alert-order.test.ts",
+          "src/lib/workspace/console/turn-navigation.test.ts",
+          "src/lib/workspace/console/run-status.test.ts",
+          "src/lib/workspace/companion/api.test.ts",
+          "tests/workdir-api.test.ts",
+          "src/lib/workspace/settings/workdir-checkout.test.ts",
+          "tests/workdir-removal.test.ts",
+          "tests/workdir-permissions.test.ts",
+          "src/lib/workspace/console/tasks.test.ts",
+          "test/ticket-detail-route-reuse.test.ts",
+          "test/spa-shell.test.ts",
+          "test/objective-pages.test.ts",
+          "test/repositories/ui.test.ts",
+          "src/lib/workspace/console/worker-console.ui.test.ts",
+          "src/lib/workspace/settings/model.test.ts",
+          "tests/runtime-connection.test.ts",
+          "tests/runtime-management.test.ts",
+          "tests/runtime-management-source.test.ts",
+          "src/lib/workspace/sidebar/override-stack.test.ts",
+          "src/lib/workspace/sidebar/route-ownership.test.ts",
+          "src/lib/workspace/sidebar/workers.test.ts",
+          "src/lib/workspace/sidebar/workspace-switcher.test.ts",
+          "src/lib/workspace/sidebar/worker-subscription.test.ts",
+          "src/lib/workspace/sidebar/worker-workdir-meta.test.ts",
+          "src/lib/workspace/sidebar/worker-launch.test.ts",
+          "src/lib/workspace/workers/worker-launch.test.ts",
+          "tests/runtime-workers.test.ts",
+          "test/sidebar/worker-actions.test.ts",
+          "src/lib/workspace/tickets/merge-request-resources.test.ts",
+          "src/lib/workspace/tickets/ticket-panel.test.ts",
+          "src/lib/workspace/tickets/ticket-search.test.ts",
+          "src/lib/workspace/api/merge-requests.test.ts",
+          "src/lib/workspace/merge-request-status.test.ts",
+          "test/merge-request-status.test.ts",
+          "test/config-source/decodal-grammar.test.ts",
+          "test/config-source/editor-state.test.ts",
+          "test/config-source/fixed-schema-wrapper.test.ts",
+          "test/config-source/toolchain.test.ts",
+          "test/config-source/wasm-parity.test.ts",
+          "test/config-source/api.test.ts",
+          "test/config-source/adoption-api.test.ts",
+          "tests/memory-api.test.ts",
+          "src/lib/workspace/memory/permissions.test.ts",
+          "src/lib/workspace/memory/subject-body.test.ts",
+          "src/lib/workspace/memory/conversation-attempt.test.ts",
+          "src/lib/workspace/memory/conversation-api.test.ts",
+          "src/lib/workspace/memory/conversation-messaging.test.ts",
+          "tests/subject-delete.test.ts",
+          "tests/journal-api.test.ts",
+          "test/repository-access/api.test.ts",
+          "test/repository-access/error.test.ts",
+          "test/repository-access/loader.test.ts",
+          "test/repository-access/model.test.ts",
+          "test/repository-access/structure.test.ts",
+          "test/repository-ssh-connection-ui.test.ts",
+          "src/lib/workspace/drive/api.test.ts",
+          "src/lib/workspace/drive/controller.test.ts",
+          "src/lib/workspace/drive-ui/policy.test.ts",
+          "src/lib/workspace/api/ticket-parent.test.ts",
+          "src/lib/workspace/tickets/ticket-parent-controller.test.ts",
+          "src/lib/workspace/workers/startup-failure.test.ts",
+          "test/worker-startup-backend-contract.test.ts"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit-body-diagnostic",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.4850750580000005,
+        "log": "unit-body",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.496320835,
+      "bashTime": {
+        "outerSeconds": 6.534,
+        "userSeconds": 3.668,
+        "sysSeconds": 3.213,
+        "path": "target/t921-next/unit-body-phase.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/unit-body-2026-11-28T23-18-59.170Z/unit-body.stdout",
+        "bytes": 123690,
+        "sha256": "150097d4e487b602bc8a9949db01d496b79a3df1ebf9fac9398ab73fffe4345b"
+      },
+      "stderr": {
+        "path": "target/t921-next/unit-body-2026-11-28T23-18-59.170Z/unit-body.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "reporterSummary": [
+        "ok | 940 passed | 0 failed (6s)"
+      ]
+    },
+    {
+      "id": "ux-2026-11-28T23-23-59.275Z",
+      "source": "660414d04038c5605fa3505d6951a46668b5af08",
+      "headTree": "8f9f42fe48de681ee4cc56781f29cf3a09de02f5",
+      "dirtyDiffSha256": "d550aeb831948b394b101e74e99027f88304c1fc78db64987b866a4f5f168217",
+      "task": {
+        "name": "web-ux/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./tools/web-ux"
+      },
+      "result": {
+        "name": "web-ux/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 4.243621627,
+        "log": "ux",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 4.252375482000001,
+      "bashTime": {
+        "outerSeconds": 4.288,
+        "userSeconds": 0.741,
+        "sysSeconds": 0.42,
+        "path": "target/t921-next/ux-2026-11-28T23-23-59.275Z/outer.time"
+      },
+      "stdout": {
+        "path": "target/t921-next/ux-2026-11-28T23-23-59.275Z/ux.stdout",
+        "bytes": 3298,
+        "sha256": "82676d45ea18686e3a4afc74c451769bffc1341845e8b3a7b5910a4cd8710f1d"
+      },
+      "stderr": {
+        "path": "target/t921-next/ux-2026-11-28T23-23-59.275Z/ux.stderr",
+        "bytes": 115,
+        "sha256": "47763d4d193657b304d73d46ffd56e3426d1528a801a27cb5965731bdeffe5b7"
+      },
+      "reporterSummary": [
+        "ok | 26 passed | 0 failed (4s)"
+      ]
+    }
+  ]
+}

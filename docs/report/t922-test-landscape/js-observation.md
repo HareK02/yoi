@@ -103,3 +103,66 @@ try {
 - UX-X1: 通常unit5files/26登録を新規実測。明示browser15/manual未実行・未登録で未完。
 - WEB-X3/UX-X2/X3: 今回は分類のみ。[共有図](shared-cost-map.md)からBackend contract/E2Eの担当境界へ参照し、実Backend認可・保存接続成功を主張しない。UI操作E2E/browser/manual/目視は実行していない。
 - 既存64段階チェックのWEB-L/M・UX-L/M全体は未完維持。新固定IDは追加0、64+24の分母も変更0。観測が増えても改善J/I/V/R/Pは埋めない。
+
+
+## 次の有限区間: fixture追随と棄却実験（2026-11-28）
+
+**計測経路は復旧したが、採用した速度最適化は0である。** 開始基点は採用済み `bbe8989e8dd184348fa2a85f51fd4a56b71e9687` / tree `42fd3c4fae5542873b2c5bcec3b2ca7939681095`。テスト4fileだけを `56fd92e415021ea0eae1bc0c045cc988fdb1bf83`、次いで `660414d04038c5605fa3505d6951a46668b5af08` / tree `8f9f42fe48de681ee4cc56781f29cf3a09de02f5` へcommitした。製品型/API/認可、runner/Vitest設定、lock、features、生成元は不変。後続report差分にはこのcodeの実行証拠を再利用する。
+
+### WEB-X1/X2: 履歴と現契約から一意に決めた追随
+
+| 故障・追随 | 原diffと現契約の照合 | 保持した保証 |
+|---|---|---|
+| Startup bridgeのfeature_connections:{} | a65875fd6のfixtureは当時object型と静的整合。**008959b8f**がRust transparent Vec/OpenAPI maxItems32/生成TS/製品フォームをbounded arrayへ変更した際に未追随。ca8aac031/e74573028は当該生成TSのheader digestだけで原因ではない | brandをcastせず既存parserからfeature_connectionsだけ取得。他wire fieldへauthorization:null等を補完しない。単一POST、409/502 decode、notice/reconciliation、本文非露出を通常unitで維持。実Rust捕捉taskは未実行 |
+| worker-launch.test.tsの旧object期待 | 同じ008959b8fのフォームdiffとSubjektiv FEATURE_ID/version/payloadに対し別directoryの期待が旧表現 | feature-owned array期待へ追随。Flow/自然文/Workdir独立性assertは不変。既存parser負例/trim/明示接続試験も通常unitで実行 |
+| legacy.browser.spec.ts | 導入c4f553916では静的整合。**363879cb5**のlocation変更から期待が不整合、**d0a8c9645**のasync/parent/migration-origin API変更にも未追随。現Deno objective-pages.test.tsは同時に追随済み。c562cad04は型注記のみ | 同じ2入力にawait、parent、専用migration-origin API fixtureを設定。入力と異なる返却canonical ID、308、workspace escape、query/hash保持をassert。async追随後のwindow未定義は局所happy-dom指定で解消。Denoの親認証前fetch禁止/HTTP拒否/malformed負例を維持・実行 |
+| Wasm補完の退役memory positive | e24fbabe5のrowに対し**f3ada47c7**がFeatureConfigPartial.memoryとschema/値fixtureを削除。現生成schemaにもmemoryなし | 退役positiveだけ削除、現役Subjektiv reasoning/compaction positive維持。memoryのauthoring拒否と補完非露出の代表負例を同じ生成schema/Wasm試験に追加しpass。Memory名の現役Subjektiv型は削除していない |
+
+過去の実passログは調べた履歴/reportから確認できなかった。旧commitは静的整合候補であり実pass基点ではない。bbe8989eで新規再現したunitはTS2322/1.106sで本文未到達、componentは921pass/2fail＋2rejection/6.924s。型整合後のunitは938pass/2fail（旧worker期待/退役memory期待）を2回実再現してから追随した。以前の252410eaの未到達・失敗を成功へ書き換えない。**これは製品修理でも速度改善でもなく計測経路の整合**である。
+
+### 新規の通常部分suiteと実名
+
+[32実行・64raw hash/command/result](inventory/js-next-runs.json)、[1916実登録](inventory/js-next-observed.tsv)、[45資産hash](inventory/js-next-assets.sha256)、[15入力/hash](inventory/js-next-sources.sha256)へ正規化した。component JSON原資料は[hash](inventory/js-next-component-json.sha256)で固定。raw、一時driver/normalizer、installed dependencyはtarget/node_modulesにあり別clone可用性を保証しないが、全名/結果/失敗要約とcommand/条件はGitに残す。metadataのHEAD/treeに加え全dirty diff hashを保存（並行するrust.md差分も含む）。最終codeは660414d04で固定、Rust/runner読取基点はbbe8989eから不変。
+
+| 660414d04の通常command / cwd | 結果・実到達 | execute / outer秒 | user / sys秒 |
+|---|---|---:|---:|
+| `deno task test` / web/workspace | 104files/940pass、fail/ignored0、step出力0 | 7.712 / 7.769 | 4.998 / 3.733 |
+| `deno task test:component` / web/workspace | 70files/923pass、fail/pending/todo/errors0 | 8.108 / 8.155 | 44.692 / 11.350 |
+| `deno task test` / tools/web-ux | 5files/26pass、fail/ignored0、step出力0 | 4.244 / 4.288 | 0.741 / 0.420 |
+| `deno test --allow-read --allow-write --allow-run --allow-env --allow-sys=uid tools/test.test.ts tools/check-state-contract-names.test.ts` / root | 2files/27pass、fail/ignored0、step出力0 | 8.499 / 8.543 | 1.704 / 0.655 |
+
+4task逐次連続区間はBash SECONDS差29秒（整数精度）。**標準のJS/tool部分だけの区間wall**で、Rust build/list/shards＋doc＋root mainを含む標準全体wallではない。1916=940+923+26+27は4suiteの登録数、前区間/反復を加算しない。73 nested suites≠70files、同名test.each4入力も出現番号で維持。unit104選択argv集合と全104file結果を照合。JSON追加回7.635sは完全名取得用で通常reporterの速度に混ぜない。
+
+最初の本文全passは修正途中8.341s、同code warm6.628s。この時schema/Cargo/npmは前区間からwarmで完全coldではない。準備診断ではschema単独warm0.236s（outer0.283、user0.180/sys0.114）、schemaを除いた実deno test argvのbody診断6.485s（outer6.534、user3.668/sys3.213）、別runの通常full8.579s（outer8.638、user4.877/sys3.950）を取得。別run・cache/負荷差なので加算/差引きでphase秒を推定しない。初回compile/typecheck内訳・Wasm初期化単独は未分離。
+
+条件はLinux24CPU/約62GiB、Rust1.99.1/Cargo1.99.0/Deno2.9.8/Node24.22.2、通常isolation/execute・suite180s/TERM1s/KILL/close5s、top-level逐次、driverのみenv -u LD_LIBRARY_PATH、空wrappers/SCCACHE_DISABLE=1。host cacheは消していない。初期load4.08/5.98/8.55から後半14.72/11.42/9.53へ動き、他host負荷寄与は未分離。CPU user/sysは並列childも含みwallへ加算しない。全32runでtimeout/cancel0、schemaと44既存tracked資産hash不変。今回tool27は新規実行で、旧証拠の付替えではない。
+
+### WEB-X2/J: 支配phaseから選んだ候補と不採用
+
+Vitest通常warm表示はtransform累積64–66%。1runの72.37s等をwallへ足さない。isolate trueのままCLI引数で比較し、恒久設定/runnerへは未採用。局所componentの比較であり標準root全体の改善率ではない。
+
+| 候補（全て不採用） | 同codeの観測/条件 | 判定・限界 |
+|---|---|---|
+| maxWorkers=4/8 | fixture変更前bbe8989e、923登録/921pass2fail＋2errors不変。4は10.343/10.154s、8は6.793/7.111s、直前default6.924s | 4は悪化、8は明確効果なし。CPU内訳未採取。全並列数の総当り・最適値確定はしない |
+| fsModuleCache | 同bbe8989e・通常reporter・isolate trueでcache初回7.112s、default7.251→warm cache4.302→default6.946→warm cache4.192s。各結果不変 | 同source不変の局所warm効果はあるが、Deno lock非対応（metadata e3b0c442）と下記実反証がありboolean単独を不採用。手動clearや少数probeを一般安全性へ読み替えない |
+| pool=threads | fixture整合後component同codeでdefault8.777→threads8.971/9.856→default10.277s。後半load上昇 | Deno parentPort.removeAllListeners未実装/ERR_NOT_IMPLEMENTEDのunhandled rejectionは50/51件（先行handoffの各70件はfile数との誤記）、exit1を反復、defaultはexit0。CPU user+sysはthreads54.627/57.054s、default59.985/61.891sだが機能しないpoolの採用根拠にしない。環境依存の候補失敗 |
+
+[独立probeの正規化一次証拠](inventory/fs-cache-negative.json)には完全な小config/test/value source、hash、command/env、3結果、6raw log hash、一次要約を保存。Vitest5.0.3/Vite8.3.2/Deno2.9.8、独立root/includeの1test、node/forks/maxWorkers1/isolate true、timeout30s。pluginが外部dataを読みsentinelを置換しaddWatchFileも登録。config/test/value source/cacheを固定しexternal.txtだけA→B（観測labelのみ別env）、assertは全てexpect(value).toBe("A")。
+
+| probe | 正しい値/期待exit | 実値・結果 | 実Vitest exit / wrapper wall |
+|---|---|---|---|
+| A/cache-on seed | A / 0 | Aで1pass | 0 / 303ms |
+| B/cache-on warm | B / 1 | 古いAで1pass（false green） | 0 / 276ms |
+| B/cache-off | B / 1 | expected 'B' to be 'A'、1fail | 1 / 318ms |
+
+親もsource/6raw hash・transform呼出し2件（A seed/B offのみ）・保存code Aを照合。wrapperは記録用exit0でもnested Vitest exitは0/0/1。期待失敗を通常suite件数へ混ぜない。再現はGit JSONのfixtureSourcesを新しい許可directoryへ復元しexternal.txtをAにしてseed、Bにしてwarm/off。web/workspace cwd、`deno run --cached-only --frozen -A npm:vitest@5.0.3 run --config=<probe/vitest.config.mjs絶対path> --reporter=verbose`（offだけ末尾`--fsModuleCache=false`）、明示envはJSONの通り。元cache/log再使用はcold seedではない。
+
+これはsyntheticな外部transform入力の1反証で、現Svelte製品の同不具合や全cache方式の不可能性を示さない。env/glob/lock更新の実負例は未実行、salt/除外案も未証明。独自cache基盤へ広げず反証1件で停止・不採用。**採用最適化0・採用効果0**。fixture修復を最適化実装へ数えない。
+
+### 固定ID・検証と未完の返却
+
+WEB-X1は104unit/940名＋70component/923名まで減ったが、no-direct-task-referenceの全helper/import帰属・明示入口の実名は未監査。WEB-X2はwarm/task/body診断と棄却判断が増えたが、初回内訳/Wasm単独/root同時条件は未測定。WEB-X3、UX-X1〜3の明示browser/manual/実Backend接続は未実行。[R-G01〜09の保証/規模/代替/fixture/内部build/次実験](rust.md)は読取で具体化したが、RUST-X1〜4/DOC-X1/X2、RUST-L/M/J全体は未完。固定64段階は10checked/54未完、24Xも未完、新ID/分母増分0。限定到達を領域全体L/M/I/V/R/Pへ繰り上げない。
+
+標準定義は現tools/test.tsのRust build/list/shards＋doc＋Web unit/component＋UX unit＋tool。コード最終候補ではJS/tool4suiteを新規計測したが、新規全Rustcompile不要という明示scopeのためRust/doc/root main、E2E/browser/manual、guest/trybuild/生成元再build・Cargo check/fmtは未実行。標準全体実行・完全全体wall/改善率は未取得。600s超/1800sの正規経路の実配置可用性は未証明。重build短反復・無監視background・他Workdir・T898/T920担当/配置・稼働環境操作なし。
+
+変更3fileのDeno fmt check・命名CLI634/未承認0/stale0・diff check成功。wasm-parity.test.tsの全file fmt checkはbaseline bbe8989eと候補の両方で実exit1（既存未整形箇所）を確認し、追加fragmentだけ整えた。初期のstdin `fmt --check -` exit0はbaseline証拠に使わず、実file/同Web configで再実行した結果を採用。format全成功とはしない。主要ログは `/bash-output/01a22478-c059-79c3-b9cf-eb0572000ec1/stdout`（4suite/CPU）、`01a2247b-74e8-7431-a787-543f976b89a9/stdout`（32run/1916名）、`01a2247c-4cc5-7962-98b0-37d161334abc/stdout`（probe hash照合）、`01a22477-9dd3-7052-9391-233c1da2970d/stdout`（format対照）。Git正規化と本節の一次要約でSession観測不能でも判断可能にした。

@@ -43,3 +43,9 @@
 上記の未実行記述は初回snapshot時点。追観測では[通常JSの有限実測](js-observation.md)へ実結果・未到達を記録した。WEB-X1はcomponent923登録まで、WEB-X2はtask/warm/schema wallと資産hashまで、UX-X1は通常5file26登録まで進んだ。Web unitはTS2322で本文未到達、componentは2fail/2errors。全項目は未完のまま。
 
 WEB-X3/UX-X2/X3は[共有図](shared-cost-map.md)で接続/分類を補足するが、Backend契約の実認可・保存接続は今回未実行。通常component/UX unitをsynthetic browser15入口やauth E2E/目視の成功としない。UI操作E2E/browser/manual/撮影は実行していない。
+
+## 次の有限区間: 通常入口の計測経路復旧
+
+[次区間の履歴/修正/実測/棄却](js-observation.md#次の有限区間-fixture追随と棄却実験2026-11-28)で基点bbe8989eからテストfixture4fileだけを整合。660414d04の通常unit104file/940pass、component70file/923pass、UX5file/26pass、tool2file/27passまで新規到達した。[全実名/出現番号](inventory/js-next-observed.tsv)と[run/条件/失敗](inventory/js-next-runs.json)に保存。unit未到達とcomponent failureの旧記録は歴史的snapshotのまま残す。WEB-X1の通常登録数/step出力/ignoredは観測できたが、全helper/import帰属・明示入口未監査で全項目未完。WEB-X2は準備診断と局所実験までで、全体内訳は未完。
+
+maxWorkers4/8は悪化/明確効果なし、threadsはDeno未実装error、fsModuleCacheは局所warm短縮があっても[外部transform入力のfalse green実反証](inventory/fs-cache-negative.json)があり不採用。現役Subjektiv positiveと退役memory補完非露出/authoring拒否を維持し、assert/skipや製品契約変更で成功を作っていない。計測経路修復を速度最適化へ計上せず、採用最適化/効果0、固定ID/分母増分0。

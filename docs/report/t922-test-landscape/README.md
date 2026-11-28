@@ -73,3 +73,13 @@ T-871等の旧成功や特殊leaf LLD/opt0診断は[既存report](../test-cost-2
 [JS追観測の条件・失敗・再現と固定ID](js-observation.md)、[9 invocation](inventory/js-runs.json)、[949観測登録](inventory/js-observed.tsv)、[資産hash](inventory/js-assets.sha256)、[Rust preflight](rust-preflight.md)へ辿る。949はcomponent923＋UX26の登録数で、実行反復を加算しない。component同名4入力は出現番号で保持し、unit未到達を0件成功にしない。
 
 64段階チェックは限定checked10/未完54のまま、24Xも全体完了には至らず未完。新固定ID追加0・分母増分0。WEB/UXの限定実列挙を、その全入口L/M完了や改善I/V/R/Pへ付け替えない。R-G01/02/04/07/08の全保証/cost監査は未完であり、24Xで全域の深掘りが終わったとも主張しない。
+
+## 次の有限区間（基点bbe8989e、試験code660414d04）
+
+[fixture履歴・新実測・棄却理由](js-observation.md#次の有限区間-fixture追随と棄却実験2026-11-28)、[R-G01〜09の保証/fixture/内部build/次実験](rust.md)、[32run](inventory/js-next-runs.json)、[1916実名](inventory/js-next-observed.tsv)、[cache実反証](inventory/fs-cache-negative.json)へ進む。古いfixture4fileだけを現契約に整合し、通常unit940/component923/UX26/tool27が新規pass。baselineの未到達/失敗は上書きしない。maxWorkers/threads/cache案は効果不足・環境未対応・誤成功反証により全て不採用、速度最適化の採用と効果は0である。
+
+| 既存ID | 今回減った未知 | 残る範囲・判定 |
+|---|---|---|
+| WEB-X1/X2 | 通常104unit/940名・70component/923名、失敗の導入履歴、warm/準備診断、局所棄却比較 | helper/import全帰属・明示入口・初回内訳/Wasm単独/root同時条件は未完。計測経路修復≠最適化 |
+| RUST-X2/X3/X4・RUST-J | R-G01〜09の主担当保証/代替/共有単位/内部build・規模と代表assertを読取で対応 | 全実名未列挙、全名への保証対応と現在phase費用/J全体は未完。R-G01/02/04/07/08をその他へ統合せず個別保持 |
+| 他のL/M/J/I/V/R/P・24X | 通常JS/toolの1916登録はこの4suiteだけの実到達 | Rust/doc/root/E2E/browser/manual未実行。固定64項目10checked/54未完、24X未完、追加ID/分母増分0。今回fixture修復MRのreview/反映は将来最適化R/Pの達成ではない |

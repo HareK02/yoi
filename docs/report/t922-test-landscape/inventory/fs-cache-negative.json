@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "verdict": "reproduced_false_green",
+  "scope": "one isolated synthetic test; not product suite or Svelte plugin reproduction",
+  "fixture": "external-data-probe",
+  "repositoryHeadObservedBeforeAndAfter": "660414d04038c5605fa3505d6951a46668b5af08",
+  "versions": {
+    "deno": "2.9.8",
+    "vitest": "5.0.3",
+    "vite": "8.3.2",
+    "nodeObserver": "24.22.2"
+  },
+  "upstreamSha256": {
+    "vitestChunk": "1530a89d189ebdc57a1577e7fbfcd34eac55a0165589265b8d776b33f83678bd",
+    "viteChunk": "21d5c6b4fb1013b98b1436e9e2a3bb416c8932343ad42ec293bbf760f51a0131"
+  },
+  "cwd": "<checkout>/web/workspace",
+  "commandCacheOn": [
+    "deno",
+    "run",
+    "--cached-only",
+    "--frozen",
+    "-A",
+    "npm:vitest@5.0.3",
+    "run",
+    "--config=<checkout>/target/t921-next/cache-safety/external-data-probe/vitest.config.mjs",
+    "--reporter=verbose"
+  ],
+  "cacheOffExtraArgs": [
+    "--fsModuleCache=false"
+  ],
+  "timeoutMs": 30000,
+  "envOverridesCommon": {
+    "NODE_ENV": "test",
+    "DEBUG": "vitest:cache:fs",
+    "NO_COLOR": "1",
+    "DENO_NO_UPDATE_CHECK": "1",
+    "TMPDIR": "<checkout>/target/t921-next/cache-safety/external-data-probe/tmp"
+  },
+  "phaseEnv": "T921_PROBE_PHASE changes only transform-call logging; it does not affect transformed code",
+  "inheritedEnv": "parent environment; only explicit overrides recorded; secrets not exported",
+  "testOptions": {
+    "root": "fixture absolute directory",
+    "include": [
+      "probe.test.js"
+    ],
+    "environment": "node",
+    "globals": true,
+    "isolate": true,
+    "pool": "forks",
+    "maxWorkers": 1,
+    "testTimeoutMs": 5000,
+    "fsModuleCachePath": "same fixture/fs-cache for all runs"
+  },
+  "unchangedSourceSha256": {
+    "vitest.config.mjs": "51d3568434dae1ee9dbb313e285a3a8acf65c84b76f90190e39c9762b7a7595d",
+    "probe.test.js": "a3e9b57bb9095bf5c2821a17dbad17709c66a185b96ae4d465ab305335d5780b",
+    "value.js": "2af189adfd8c8a878d14be7905315aa07fd3686aa1e06d47cee58d1c74f72e2b"
+  },
+  "sourceAndConfigUnchanged": true,
+  "wrapperSha256": "a2368820c2ba9dddd012485e3bb164f9198e6d80466820dfbba454b15405e021",
+  "lockSha256Unchanged": {
+    "deno.lock": "430b0de1b046587bb3ba061a7e23cf9a4edc9fddcd4cda4b5087e78f7339bdad",
+    "node_modules/.deno/.deno.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "mutation": {
+    "file": "external.txt",
+    "before": "A\n",
+    "after": "B\n",
+    "beforeSha256": "06f961b802bc46ee168555f066d28f4f0e9afdf3f88174c1ee6f9de004fc30a0",
+    "afterSha256": "c0cde77fa8fef97d476c10aad3d2d54fcc2f336140d073651c2dcccf1e379fd6",
+    "registration": "plugin transform calls this.addWatchFile(dataPath)"
+  },
+  "assertion": "expect(value).toBe(\"A\")",
+  "runs": [
+    {
+      "phase": "a-cache-on",
+      "startedAt": "2026-11-28T23:24:01.563Z",
+      "durationMs": 303,
+      "expectedValue": "A",
+      "expectedCorrectExit": 0,
+      "observedValue": "A",
+      "exit": 0,
+      "signal": null,
+      "error": null,
+      "tests": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0
+      },
+      "classification": "warm_seed_pass",
+      "record": "a-cache-on.json",
+      "stdout": "a-cache-on.stdout.log",
+      "stderr": "a-cache-on.stderr.log",
+      "stdoutSha256": "48b1515ccbf973db6b24d50b117e5f2b06ab59e12c59ad0f589fd717cc847564",
+      "stderrSha256": "b07be06e744daa49344321139916a7e25f5f303f00b800f1acd3a2ae2d0a6a29"
+    },
+    {
+      "phase": "b-cache-on",
+      "startedAt": "2026-11-28T23:24:16.707Z",
+      "durationMs": 276,
+      "expectedValue": "B",
+      "expectedCorrectExit": 1,
+      "observedValue": "A (inferred from executed assertion pass plus persisted transform A)",
+      "exit": 0,
+      "signal": null,
+      "error": null,
+      "tests": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0
+      },
+      "classification": "false_green",
+      "record": "b-cache-on.json",
+      "stdout": "b-cache-on.stdout.log",
+      "stderr": "b-cache-on.stderr.log",
+      "stdoutSha256": "19285fcc7d6e633098077d4412a0734829fa44dc2407d2de7c5a908bdbf9500d",
+      "stderrSha256": "db479b4f697976fe64d8c523a12fd35b65b333f0d9dbe0446e03b4968ca518a9"
+    },
+    {
+      "phase": "b-cache-off",
+      "startedAt": "2026-11-28T23:24:21.265Z",
+      "durationMs": 318,
+      "expectedValue": "B",
+      "expectedCorrectExit": 1,
+      "observedValue": "B",
+      "exit": 1,
+      "signal": null,
+      "error": null,
+      "tests": {
+        "total": 1,
+        "passed": 0,
+        "failed": 1
+      },
+      "classification": "expected_assertion_failure",
+      "record": "b-cache-off.json",
+      "stdout": "b-cache-off.stdout.log",
+      "stderr": "b-cache-off.stderr.log",
+      "stdoutSha256": "daf315347815bfe6357ef88092431c604724baabfff43f48a21c9c1b38c714c4",
+      "stderrSha256": "88c6f0812e9b9c624c4ea4156c50356d5ad14efc7454795c1280bd46ebfade6d"
+    }
+  ],
+  "supportingEvidence": {
+    "transformCalls": [
+      {
+        "phase": "a-cache-on",
+        "value": "A"
+      },
+      {
+        "phase": "b-cache-off",
+        "value": "B"
+      }
+    ],
+    "transformCallLog": "transform-calls.jsonl",
+    "transformCallLogSha256": "45309a1271722226d71eece3cfbacbe2012a48bb2a2667e0567a7b301c8ecb19",
+    "persistedValueCache": {
+      "path": "fs-cache/5927ff6fd6aa1b894d34d02e08cbbbac0b80927a",
+      "sha256": "4b078944e49381f697eadb230f74e82840e4eb134ebd860e28c4fe4fb6a0c3f9",
+      "observedCode": "const value = \"A\";"
+    },
+    "bCacheOnLog": "b-cache-on.stderr.log: [read] for probe.test.js and value.js"
+  },
+  "stopReason": "One counterexample obtained after three executions; no additional source-change, env, glob, Deno-lock or suite execution.",
+  "limitations": [
+    "Not a demonstration of a current product/Svelte component failure.",
+    "No claim that all module inputs are unsafe or that any proposed salt/exclusion is sufficient.",
+    "Wrapper exits 0 to persist evidence; nested Vitest exit is the authoritative exit field."
+  ],
+  "fixtureSources": {
+    "vitest.config.mjs": "import { appendFileSync, readFileSync } from \"node:fs\";\nimport { fileURLToPath } from \"node:url\";\n\nconst root = fileURLToPath(new URL(\".\", import.meta.url));\nconst dataPath = fileURLToPath(new URL(\"./external.txt\", import.meta.url));\nconst transformLog = fileURLToPath(new URL(\"./transform-calls.jsonl\", import.meta.url));\n\nexport default {\n  root,\n  cacheDir: `${root}vite-cache`,\n  plugins: [{\n    name: \"t921-external-data-probe\",\n    transform(code, id) {\n      if (id !== `${root}value.js`) return null;\n      const value = readFileSync(dataPath, \"utf8\").trim();\n      this.addWatchFile(dataPath);\n      appendFileSync(transformLog, `${JSON.stringify({ phase: process.env.T921_PROBE_PHASE, id, value })}\\n`);\n      return { code: code.replace(\"__T921_EXTERNAL__\", value), map: null };\n    },\n  }],\n  test: {\n    include: [\"probe.test.js\"],\n    environment: \"node\",\n    globals: true,\n    isolate: true,\n    pool: \"forks\",\n    maxWorkers: 1,\n    testTimeout: 5000,\n    fsModuleCache: true,\n    fsModuleCachePath: `${root}fs-cache`,\n  },\n};\n",
+    "probe.test.js": "import { value } from \"./value.js\";\n\ntest(\"external transform input must remain A\", () => {\n  expect(value).toBe(\"A\");\n});\n",
+    "value.js": "export const value = \"__T921_EXTERNAL__\";\n"
+  },
+  "originalResultSha256": "75845ab1c12d557218d324b27c5497aa537de3e21de39c80d2b897f6155de58b",
+  "normalization": "checkout absolute paths replaced by <checkout>; raw-byte SHA256 retains original logs; fixture source texts are complete, not raw logs",
+  "primaryFailureSummary": "B/cache-on reexecutes stale A successfully; B/cache-off assertion reports expected 'B' to be 'A'. addWatchFile registered, transform called only for seed and cache-off."
+}
