@@ -58,3 +58,18 @@
 次に有効なのは**一度完了できる有限枠で通常Rust artifact＋全名を得ること**、その後に重い共有fixtureの代表phaseを計ること。全Rust buildを短いtimeoutで繰り返して「ほぼlinkだけ」と推測しない。Web/UX静的照合はそのbuildと別scopeで並行可能だが、時間比較はT-920等の負荷を分離する。T-898の600秒超経路は配置済みと仮定せず、短い観察のgateにも使わない。
 
 T-871等の旧成功や特殊leaf LLD/opt0診断は[既存report](../test-cost-2026-11.md)に保持する。今回そのprivate Workdir/logは読んでいない。採用済みcommitの祖先確認と現ソースの構造観察だけを再利用し、現targetの成功・改善率へ付け替えない。T-922の初回記録をT-921全最適化完了とはしない。
+
+## T921の追観測（2026-11-28、source 252410ea）
+
+上記はT922の初回snapshotである。次の有限区間で製品/testを変更せず、通常JS3taskを既存隔離/回収helperで測った。全体表の初回未実行記述を遡って書き換えず、追観測の到達を分離する。
+
+| 対応固定ID | 追観測の実結果 | 全項目として残る範囲 |
+|---|---|---|
+| WEB-X1/X2 | Web unitはschema生成後TS2322で本文未到達。componentは70files/923登録、921pass/2fail＋2errors、実名を保存。初回20.787s、通常reporter warm6.931/7.144s | unit実名/steps、初回compile内訳、全helper帰属・根拠付き改善判断は未完 |
+| UX-X1 | 通常unit5files/26pass、4.960s（warm4.140s） | 明示browser15/manual未実行・実登録未取得 |
+| RUST-X1/BUILD-X1 | 既存exportによるbuild→list限定driverと条件/保存方法を具体化（未実行） | 全Rust compile/artifact/list/cache測定なし。配置済み長時間経路は未確認 |
+| BUILD-X2/X3/RUNNER-X3/TOOL-X1/X2 | 既知8build群と生成/OnceLock/shard/報告の[共有図](shared-cost-map.md)を読取具体化 | 内部build/実root全工程・外側timeoutの新規実測なし。tool27は既存証拠再利用 |
+
+[JS追観測の条件・失敗・再現と固定ID](js-observation.md)、[9 invocation](inventory/js-runs.json)、[949観測登録](inventory/js-observed.tsv)、[資産hash](inventory/js-assets.sha256)、[Rust preflight](rust-preflight.md)へ辿る。949はcomponent923＋UX26の登録数で、実行反復を加算しない。component同名4入力は出現番号で保持し、unit未到達を0件成功にしない。
+
+64段階チェックは限定checked10/未完54のまま、24Xも全体完了には至らず未完。新固定ID追加0・分母増分0。WEB/UXの限定実列挙を、その全入口L/M完了や改善I/V/R/Pへ付け替えない。R-G01/02/04/07/08の全保証/cost監査は未完であり、24Xで全域の深掘りが終わったとも主張しない。

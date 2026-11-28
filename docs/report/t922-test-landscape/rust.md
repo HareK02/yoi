@@ -100,3 +100,7 @@ crate `lib.rs`がREADMEを`include_str!`するため、README側の例もcompile
 | yoi-plugin-pdk | 5 | 14 |
 | yoi-plugin-runtime | 4 | 62 |
 | yoi-workspace-server | 4 | 2504 |
+
+## T921追観測: Rust準備のみ（source 252410ea）
+
+[RUST-X1/BUILD-X1の読取preflight](rust-preflight.md)で既存exportのbuild→list限定driver、effective条件、保存・突合方法と長時間経路の境界を具体化した。driver/全Rust compile/metadata/実artifact/listは未実行。RUST-X1/BUILD-X1、RUST-L/Mは未完維持。通常Web schemaのmanifest example compileは[JS追観測](js-observation.md)内の準備費用であり、通常Rust全build成功へ付け替えない。

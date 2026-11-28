@@ -51,3 +51,23 @@ git diff --check HEAD
 ```
 
 extractorはreport再現用の静的手順であり、新たな通常runner/計測基盤/必須gateを設置しない。`git ls-files`とmetadata JSONを入力とし、absolute provider pathは出力せずcheckout-relativeへ変換する。module/cfg/macro/動的登録を解決しないため、static所属と実binary完全列挙の対応はRUST-L/E2E-L等の未完として残す。
+
+## T921追観測の証拠（source 252410ea）
+
+上記E-*はT922初回記録のまま。[JS追観測](js-observation.md)でsource `252410eae17bfa165d0710492da0adac6a7d0f24` / tree `6018d16e1f48d5c088bcd1ee8c9e2da07b30be93` の実測を別に記録した。新固定チェックIDは追加せず、WEB-X1/X2/UX-X1の未完内の到達を更新する。
+
+| 対象/command（各taskは所有cwd） | 新規実行・outcome | 保存証拠 |
+|---|---|---|
+| Web `deno task test` | 1回。schema成功→typecheck TS2322、exit1/27.617s。本文実名・steps・ignored未取得 | [9runとraw hash](inventory/js-runs.json)、[失敗要約](js-observation.md) |
+| Web `deno task test:component` | 通常reporter3回、JSON reporter追加1回。全て923中921pass/2fail＋2errors。通常初回20.787s、warm6.931/7.144s | [923実登録＋UX26](inventory/js-observed.tsv)、[条件と重複の意味](js-observation.md) |
+| UX `deno task test` | 2回。各26pass/失敗ignored0、4.960/4.140s | 同上。browser/manualは未実行 |
+| Web `deno task generate:profile-schema` | warm2回、exit0/0.229・0.223s。初回Cargo内訳は分離不能 | [44既存資産と新schema hash](inventory/js-assets.sha256) |
+| A/E/G読取 | Rust driver/長時間preflight・8build群/生成/runner共有図を具体化。重compile/内部build/実root/追加tool計測なし | [Rust準備](rust-preflight.md)、[共有図](shared-cost-map.md) |
+
+全taskは既存通常隔離/execute、suite180s/TERM-KILL-close有限回収、timeout/cancel0。初回はcheckoutのtarget/debug/schema/node_modules/.svelte-kitなし、host cacheは未clear。外側wall・内部phase・再実行は加算して全体wallにしない。型エラー/fixture不整合は基点で実再現したが履歴の回帰起点未分類、製品修理へ拡張していない。既存T922 tool27の証拠は再利用（今回再実行なし）。
+
+Git正規化snapshotには全実名/結果、command/env/phase/失敗要約、log path/hashを保持し、元WorkdirやSubjectのSession観測だけを判断の前提にしない。rawそのものの別clone可用性は保証しない。今回の記録追加だけを理由に全Rust suiteを再buildせず、文書/record整合・相対link・命名・diffと独立reviewを行う。
+
+記録candidateの検証は新規実行した。dirty snapshot tree `14a05e6b3c0c4cb719e75f8d613b12d41417211d`（本段落の追記前、差分は本report内12files）でNode/assertの88相対link・9run/18raw hash・949登録/出現ID・64check/checked10・24unique X照合がexit0/0.038秒。45資産hash（44既存＋新schema）と8生成元/設定hash一致、diff check成功。命名CLI `timeout 30s env -u LD_LIBRARY_PATH deno run --allow-read --allow-run=git tools/check-state-contract-names.ts` はexit0/0.356秒、634matching/未承認0/古い例外0。codeblock2件の `deno check` はexit0/0.542秒、Rust compile/driver起動なし。主要環境は前掲と同じ、個別時間はBash timeで、並列時間の合算/全検証wallへの換算はしていない。ログ参照: `/bash-output/01a2245e-157a-7a91-85f6-a9b2ae9bae46/{stdout,stderr}`、`/bash-output/01a2245c-c1f1-7b42-8ca4-b12cb5c84e1c/{stdout,stderr}`。T922検証の単なる再reviewでなく、新規記録差分の独立確認へ渡す。
+
+標準全体の対象は現tools/test.tsの通常Rust build/list/shards＋doctest＋Web unit/component＋UX unit＋tool unit。今回実行した標準部分はWeb unit/componentとUX unitだけで、通常Rust/doctest/root main/tool再実行/E2E/browser/内部guest等は未実行。製品/依存/lock/生成物/runner不変の分析記録差分なので、コード変更の標準全体完走や速度改善を主張しない。

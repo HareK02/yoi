@@ -1,0 +1,950 @@
+suite	file	registered_full_name	kind	outcome	duration_ms_or_deno_display	name_occurrence
+web-ux/unit	tools/web-ux/tests/auth_state_test.ts	auth state deletion removes state and metadata idempotently	test	passed	678µs	1
+web-ux/unit	tools/web-ux/tests/auth_state_test.ts	auth state is bound to persona, base origin, and expiry	test	passed	4ms	1
+web-ux/unit	tools/web-ux/tests/cli_test.ts	CLI parses bounded capture filters	test	passed	458µs	1
+web-ux/unit	tools/web-ux/tests/cli_test.ts	CLI rejects positional and missing option values	test	passed	328µs	1
+web-ux/unit	tools/web-ux/tests/cli_test.ts	visible UI error classification ignores ordinary status text	test	passed	107µs	1
+web-ux/unit	tools/web-ux/tests/lifecycle_test.ts	forced cleanup terminates a TERM-resistant descendant	test	passed	3s	1
+web-ux/unit	tools/web-ux/tests/lifecycle_test.ts	owned process is terminated and its logs are redacted	test	passed	245ms	1
+web-ux/unit	tools/web-ux/tests/lifecycle_test.ts	owned process logs stop at the byte limit and record truncation	test	passed	51ms	1
+web-ux/unit	tools/web-ux/tests/lifecycle_test.ts	private JSON state uses owner-only permissions	test	passed	2ms	1
+web-ux/unit	tools/web-ux/tests/lifecycle_test.ts	redaction removes common credentials and query values	test	passed	954µs	1
+web-ux/unit	tools/web-ux/tests/scenario_test.ts	base URL rejects embedded credentials and non-http schemes	test	passed	279µs	1
+web-ux/unit	tools/web-ux/tests/scenario_test.ts	cleanup removes only complete review bundles beyond retention	test	passed	20ms	1
+web-ux/unit	tools/web-ux/tests/scenario_test.ts	committed auth profiles resolve outside the repository	test	passed	468µs	1
+web-ux/unit	tools/web-ux/tests/scenario_test.ts	environment interpolation fails closed	test	passed	146µs	1
+web-ux/unit	tools/web-ux/tests/scenario_test.ts	scenario parser preserves explicit visual review context	test	passed	1ms	1
+web-ux/unit	tools/web-ux/tests/scenario_test.ts	scenario parser rejects duplicate persona identity	test	passed	739µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	dedicated policy GET fixtures satisfy the production current-policy parser	test	passed	2ms	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	every Subject permissions read uses only dedicated GET, never config/adoption	test	passed	2ms	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	long identifiers survive dedicated policy, catalog and origin parsing without truncation	test	passed	243µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	normal current policy keeps execution and delegation assignments and origins separate	test	passed	212µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	policy GET fixture distinguishes auth errors, unavailable and unknown targets	test	passed	295µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	retained domain restrictions do not turn old Worker identity into a current grant	test	passed	220µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	revoked references resolve to nothing and exclusions remove only declared keys	test	passed	331µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	synthetic browser admission projection is explicitly labeled, with no real credentials	test	passed	5ms	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	unknown references and disabled Features produce diagnostics, not operation grants	test	passed	176µs	1
+web-ux/unit	tools/web-ux/tests/subject_permissions_fixture_test.ts	unset and removal tombstone remain distinct from explicitly empty assignments	test	passed	651µs	1
+web/component	web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts	a failed page check reports unknown instead of admitting or redirecting	test	passed	0.8212379999999939	1
+web/component	web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts	concurrent API 401 responses return errors without checking or changing the session	test	passed	1.5008020000000215	1
+web/component	web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts	focus, visibility and pageshow never recheck an admitted session	test	passed	4.820532000000014	1
+web/component	web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts	storage notifications fence the cache without background requests or loading	test	passed	0.7269829999999615	1
+web/component	web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts	the next protected page access checks again and redirects anonymous	test	passed	1.7590959999999995	1
+web/component	web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts	the next protected page access checks again and redirects expired	test	passed	1.012596999999971	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	abort after complete dispatch remains an unknown submitted addition with a recoverable operation	test	passed	0.8388009999999895	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	account-change during native prompt never posts a delayed login credential	test	passed	0.550391999999988	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	addition response is not Added when confirming whoami is anonymous	test	passed	2.32886400000001	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	addition response is not Added when confirming whoami is other-actor	test	passed	0.8635480000000371	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	addition response is not Added when confirming whoami is unavailable	test	passed	1.0574209999999766	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	device creation followed by conversion failure never sends complete or claims registration	test	passed	0.9035329999999817	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	dispose during native prompt never posts a delayed login credential	test	passed	0.45517300000000205	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	duplicate operations are fenced and explicit cancellation stops late credentials before submission	test	passed	1.1017250000000445	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	explicit login from expired display does not replace another tab's authenticated account	test	passed	0.9842840000000024	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	explicit login from stale expired display remains allowed after another tab cleared the cookie	test	passed	1.4281959999999572	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	failed recheck cannot retain repeat-add permission from an older saved confirmation	test	passed	0.4005510000000072	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	HTTP rejection classifies allowlisted passkey_authentication_changed without retaining HTTP body	test	passed	0.9134920000000193	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	HTTP rejection classifies allowlisted webauthn_registration_verification_failed without retaining HTTP body	test	passed	0.7779570000000149	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	logout during native prompt never posts a delayed login credential	test	passed	1.3383380000000216	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	lost completion body with anonymous distinguishes saved, session evidence and unavailable authority	test	passed	1.0874479999999949	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	lost completion body with bob distinguishes saved, session evidence and unavailable authority	test	passed	1.2020519999999806	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	lost completion body with cookie-updated distinguishes saved, session evidence and unavailable authority	test	passed	1.3429769999999621	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	lost completion body with original-session distinguishes saved, session evidence and unavailable authority	test	passed	1.9142170000000078	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	lost completion body with unavailable distinguishes saved, session evidence and unavailable authority	test	passed	0.9675230000000283	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	malformed complete response records the stage without leaking body or inventing completion	test	passed	0.8289429999999811	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	malformed options response records the stage without leaking body or inventing completion	test	passed	0.7670070000000351	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	native InvalidStateError has a safe stage-specific classification without raw exceptions	test	passed	1.0333769999999731	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	native NotAllowedError has a safe stage-specific classification without raw exceptions	test	passed	0.7721970000000056	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	native NotSupportedError has a safe stage-specific classification without raw exceptions	test	passed	0.6362829999999917	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	native SecurityError has a safe stage-specific classification without raw exceptions	test	passed	0.7640519999999924	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery final-whoami ignores a delayed saved response after cancel	test	passed	0.5506619999999884	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery final-whoami ignores a delayed saved response after dispose	test	passed	0.482024000000024	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery final-whoami ignores a delayed saved response after generation	test	passed	0.4853999999999701	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery final-whoami rejects a shared authentication stamp before event delivery	test	passed	0.5683750000000032	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery final-whoami rejects a shared logout stamp before event delivery	test	passed	0.6923479999999813	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery initial-whoami rejects a shared authentication stamp before event delivery	test	passed	0.9178299999999808	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery initial-whoami rejects a shared logout stamp before event delivery	test	passed	7.678597000000025	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery receipt ignores a delayed saved response after cancel	test	passed	0.82803100000001	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery receipt ignores a delayed saved response after dispose	test	passed	0.5342310000000339	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery receipt ignores a delayed saved response after generation	test	passed	0.7194280000000504	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery receipt rejects a shared authentication stamp before event delivery	test	passed	0.8784459999999967	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	recovery receipt rejects a shared logout stamp before event delivery	test	passed	1.1075950000000034	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	returned owner alone does not prove the issued browser session	test	passed	1.1225939999999923	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	same owner but different authentication binding before complete is not the expected session	test	passed	1.0668390000000159	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	stale Alice with Bob cookie at before-complete cannot add to Bob	test	passed	0.8876129999999876	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	stale Alice with Bob cookie at start cannot add to Bob	test	passed	0.8031250000000227	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	storage mutation arriving before the storage event fences prompt completion even if whoami stays anonymous	test	passed	0.7947790000000055	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	successful logout never marks an earlier unknown addition as saved	test	passed	1.6255959999999732	1
+web/component	web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts	unknown receipt retains the unresolved attempt and never permits blind repetition	test	passed	0.5795160000000124	1
+web/component	web/workspace/src/lib/workspace/auth/session-boundary.browser.spec.ts	a child mount reuses the page session without another request or remount	test	passed	3.112131999999974	1
+web/component	web/workspace/src/lib/workspace/auth/session-boundary.browser.spec.ts	active expired state removes private content and preserves browser query and fragment	test	passed	29.54263500000002	1
+web/component	web/workspace/src/lib/workspace/auth/session-boundary.browser.spec.ts	another tab changing actor cannot reveal content loaded for the old actor	test	passed	5.496779000000004	1
+web/component	web/workspace/src/lib/workspace/auth/session-boundary.browser.spec.ts	navigation admission does not redirect to the old page return URL	test	passed	6.012996999999984	1
+web/component	web/workspace/src/lib/workspace/auth/session-boundary.browser.spec.ts	page access keeps admitted content visible while checking, but a failed check is unknown	test	passed	7.456961999999976	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	a challenge failure is not session expiry; recheck may still be authenticated or anonymous	test	passed	0.2597369999999728	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	an admitted page remains ready while its next page check is pending	test	passed	0.26237099999997326	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	concurrent session checks share one authoritative read without classifying loading as anonymous	test	passed	4.846761000000015	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	deadline does not recheck; the next page check reads the server	test	passed	3.2539670000000456	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	delayed expired response cannot replace a new login in the same tab	test	passed	0.7524999999999977	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	mounted readers reuse the page check and page access still refreshes	test	passed	0.42593800000003057	1
+web/component	web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts	storage generation fences responses even before the other tab storage event is delivered	test	passed	0.49226300000003675	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	a delayed pre-logout whoami cannot resurrect the previous actor	test	passed	1.845548000000008	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	addition completion 400 returns failure, clears success and rechecks the session	test	passed	1.9469780000000014	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	addition completion 401 returns failure, clears success and rechecks the session	test	passed	0.9092340000000263	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	addition completion 410 returns failure, clears success and rechecks the session	test	passed	1.0341379999999845	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	addition null credential reports cancellation and never sends completion	test	passed	0.6025580000000446	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	busy login rejects duplicate operations and refresh until its post-completion whoami settles	test	passed	55.099320999999975	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	completion does not confirm authentication when the subsequent whoami fails	test	passed	0.914242999999999	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	confirmation superseded by another-actor cannot report success or navigate using the old return URL	test	passed	0.7297869999999875	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	confirmation superseded by logout cannot report success or navigate using the old return URL	test	passed	1.103747999999996	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	credential AbortError is sanitized, never completed, and leaves explicit retry possible	test	passed	1.1625280000000089	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	credential Error is sanitized, never completed, and leaves explicit retry possible	test	passed	0.9977400000000216	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	credential NotAllowedError is sanitized, never completed, and leaves explicit retry possible	test	passed	1.7477049999999963	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	credential NotSupportedError is sanitized, never completed, and leaves explicit retry possible	test	passed	1.0722190000000182	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	dispose aborts WebAuthn without accepting late credentials, while shared session is rechecked	test	passed	0.9541980000000194	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	dispose during the post-operation whoami prevents its late actor from becoming readiness	test	passed	0.837729999999965	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	dispose ignores a completion response even when the HTTP boundary does not honor abort	test	passed	0.7866940000000113	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	dispose ignores an outstanding whoami actor response and rejects future work	test	passed	0.39154400000001033	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	dispose ignores an outstanding whoami error response and rejects future work	test	passed	0.24601100000000997	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	latest whoami (200, actor=false) wins over a delayed 200 response	test	passed	1.345250999999962	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	latest whoami (200, actor=true) wins over a delayed 503 response	test	passed	0.6318739999999821	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	latest whoami (503, actor=false) wins over a delayed 200 response	test	passed	0.8955480000000193	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	loading and failed whoami are not anonymous readiness and cannot start authentication	test	passed	8.574607000000015	1
+web/component	web/workspace/src/lib/workspace/auth/session.browser.spec.ts	login null credential reports cancellation and never sends completion	test	passed	0.7311600000000453	1
+web/component	web/workspace/src/lib/workspace/composer/composer-draft.browser.spec.ts	shared editing data keeps opaque adapter atoms separate from text and full paste content	test	passed	3.318557999999996	1
+web/component	web/workspace/src/lib/workspace/composer/composer-draft.browser.spec.ts	Worker adapter converts opaque editor atoms without changing typed payload or mutating text atoms	test	passed	0.44173799999998664	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	a successfully loaded empty tree still offers source creation	test	passed	9.35760399999981	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	adopted reconciliation updates head and clears the legacy export for the next explicit adoption	test	passed	36.015683999999965	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	builtin diagnostics show read-only paths without adding editable workspace files	test	passed	258.71299799999997	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	commit rejection does not refresh the head or discard local source	test	passed	31.175303999999414	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	diagnostics from another tree digest are not displayed	test	passed	256.66570200000024	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	edited draft requires reconciliation and cannot replace or resume an unknown request	test	passed	45.44869900000049	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	http failure has a manual reload, not creation controls or automatic retries	test	passed	81.55483099999992	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	initial editable migration draft can be adopted without manually changing a file	test	passed	21.926604999999654	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	invalid failure has a manual reload, not creation controls or automatic retries	test	passed	70.05306100000007	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	loading is not an empty source tree; editing waits for schema installation	test	passed	145.95113300000003	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	lost commit followed by not_observed retains the exact request for explicit resume	test	passed	49.96668399999999	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	preview rejection 409 preserves the draft and observed editing metadata	test	passed	35.065403000000515	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	preview rejection 422 preserves the draft and observed editing metadata	test	passed	38.69456300000002	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	source adoption conflict re-reads the same policy and origin in Subject permissions	test	passed	25.214305000000422	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	source adoption lost_response re-reads the same policy and origin in Subject permissions	test	passed	33.48903900000005	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	source adoption saved re-reads the same policy and origin in Subject permissions	test	passed	37.42196899999999	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	superseded analysis reject cannot replace the current diagnostics or status	test	passed	527.7042540000002	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	superseded analysis resolve cannot replace the current diagnostics or status	test	passed	524.4774280000001	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	toolchain construct failure is caught and manual reload initializes a fresh toolchain	test	passed	20.359086999999818	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	toolchain setSnapshot failure is caught and manual reload initializes a fresh toolchain	test	passed	18.546722000000045	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	unknown builtin diagnostics retain the workspace importer path	test	passed	257.83628499999986	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	unmount during fetch does not start a toolchain	test	passed	3.6785429999999906	1
+web/component	web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts	unmount during schema setup closes the toolchain	test	passed	54.54320000000007	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	argument popup stays anchored to the edited outer call when its data contains a call-looking slash	test	passed	9.684966999999688	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	attachment adapter uses descriptor capability rather than a hardcoded slash name	test	passed	4.498749000000316	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	cancelled upload cannot become sendable via late completion or Undo	test	passed	3.609182000000146	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	chat history can stay in tab storage without reading Console local history	test	passed	4.298444000000018	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	click selects a command and IME/Shift-Enter do not confirm it	test	passed	12.20075100000031	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	commands auto-open with descriptions; ambiguous Tab does not choose the first; arrows beat history	test	passed	31.29259399999978	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	cursor changes, Escape and scope changes discard late file results	test	passed	7.257017999999789	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	disabling Worker capabilities aborts open completions and ignores late results	test	passed	2.4035930000000008	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	file popup scrolls selection, drills into directories and Enter accepts without sending	test	passed	17.71116600000005	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	history, clear and restore keep editing and focus without stealing focus from elsewhere	test	passed	35.35504600000013	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	initial text restores once without emitting an empty draft and empty restore cannot duplicate subsequent typing	test	passed	3.4048200000002	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	mid-cursor completion of an incomplete quote preserves following arguments and prose	test	passed	10.301522000000205	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pasted invocation text remains literal after descriptor selection	test	passed	6.615105000000312	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload Backspace cancels its reservation before late completion and Undo	test	passed	4.704576000000088	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload clear boundary cancels once without acquiring late staged resources	test	passed	2.476521000000048	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload cut cancels its reservation before late completion and Undo	test	passed	3.3209130000000187	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload Delete cancels its reservation before late completion and Undo	test	passed	3.9499620000001414	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload range cancels its reservation before late completion and Undo	test	passed	3.753913999999895	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload replace cancels its reservation before late completion and Undo	test	passed	2.8347709999998187	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload restore boundary cancels once without acquiring late staged resources	test	passed	2.098300999999992	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	pending upload unmount boundary cancels once without acquiring late staged resources	test	passed	1.4114250000002357	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	restored chip descriptor edits reject same-draft cursor ABA	test	passed	4.608896000000186	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	restored descriptor requests cannot edit a newer draft after a scope change	test	passed	3.6206340000003365	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	restored invocation chips fetch declarative descriptors and stay editable inside arguments	test	passed	3.932477999999719	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	restored opaque segments and typed clipboard labels are not lost	test	passed	3.2436780000002727	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	selected calls chipify without promoting matching typed or pasted text	test	passed	5.708495999999741	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	selected malformed surrogate strings stay editable and reject Submit snapshot	test	passed	6.571894000000157	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	synchronous draft and cursor ABA invalidate old Feature completion generations	test	passed	6.262123999999858	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	text-only composer keeps commands, paths and Features literal and preserves submit/IME keys	test	passed	6.221647999999732	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	text-only history stays scoped and does not restore Worker atoms from storage	test	passed	4.68641099999968	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	text-only image paste rejects unsupported files without deleting selection and still pastes alternate text	test	passed	3.5869009999996706	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	text-only paste exposes complete text through neutral snapshots, copy, undo, history and restore	test	passed	16.507700999999997	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	uploads preserve reserved order, deletion undo, cleanup and accepted ownership	test	passed	5.901177000000189	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	workspace-config completion prepares a typed invocation without consuming the request prose	test	passed	9.356592000000092	1
+web/component	web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts	workspace-config text alone is not invoked and a selected intent is removable	test	passed	7.790828000000147	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	a late response from a replaced attachment cannot replace the current preview	test	passed	4.09915100000012	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	clicking a loaded image opens a modal using the same blob, without another fetch	test	passed	7.331997999999885	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	Escape, native cancel, and background close the preview and return focus	test	passed	9.337284999999838	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	Normal images wait for the Console scroll viewport and ignore a disposed observer	test	passed	3.720150999999987	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	Overview neither mounts nor loads images, and switching back releases the Normal preview	test	passed	33.48855900000012	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	replacing the attachment URL closes its preview and releases the old blob	test	passed	9.924465000000055	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	unavailable or failed images do not offer a preview; Retry retains existing behavior	test	passed	6.2759289999999055	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	unmounting during loading does not create a leaked blob or preview	test	passed	1.9866120000001501	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts	without an observer images require an explicit load instead of eagerly downloading	test	passed	3.0941780000000563	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	error Alert has an orange heading and readable grey body in dark	test	passed	18.231120000000374	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	error Alert has an orange heading and readable grey body in light	test	passed	20.284286999999495	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	non-Alert errors retain error styling in dark, even with an Alert-like title	test	passed	16.163455999999314	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	non-Alert errors retain error styling in light, even with an Alert-like title	test	passed	21.968213000000105	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	reconnected assistant output keeps the normal streaming Markdown path	test	passed	107.13212699999985	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	warn Alert has an orange heading and readable grey body in dark	test	passed	18.80308200000036	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts	warn Alert has an orange heading and readable grey body in light	test	passed	77.46070099999997	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTasks.browser.spec.ts	an open empty pane retains its mini summary close control	test	passed	2.2113939999999843	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTasks.browser.spec.ts	mini summary opens the pane independently of Worker view tabs	test	passed	28.84607900000003	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTasks.browser.spec.ts	pane exposes the summary control target and full task details	test	passed	3.557686999999987	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTurnNavigation.browser.spec.ts	focus previews unanswered items, click selects the user anchor, Escape dismisses	test	passed	5.157965000000047	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTurnNavigation.browser.spec.ts	preview content stays text and scrolling the rail dismisses its old position	test	passed	2.3684979999999882	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTurnNavigation.browser.spec.ts	renders one bar per turn and previews both roles on hover	test	passed	30.294202999999982	1
+web/component	web/workspace/src/lib/workspace/console/ConsoleTurnNavigation.browser.spec.ts	updates the visible response in place and removes stale previews on history replacement	test	passed	3.0974140000000148	1
+web/component	web/workspace/src/lib/workspace/console/RichMarkdown.browser.spec.ts	keeps completed block nodes while a trailing inline token grows	test	passed	192.34192600000006	1
+web/component	web/workspace/src/lib/workspace/console/RichMarkdown.browser.spec.ts	keeps prior content through an unclosed fence and unknown-language fallback	test	passed	6.7089310000001205	1
+web/component	web/workspace/src/lib/workspace/console/RichMarkdown.browser.spec.ts	preserves line breaks and the HTTP(S)-only link boundary	test	passed	23.894572000000153	1
+web/component	web/workspace/src/lib/workspace/console/RichMarkdown.browser.spec.ts	resets the DOM for non-prefix rewrites and stream identity changes	test	passed	8.726871000000756	1
+web/component	web/workspace/src/lib/workspace/console/RichMarkdown.browser.spec.ts	reuses early DOM nodes across a long streaming append	test	passed	104.8799570000001	1
+web/component	web/workspace/src/lib/workspace/console/WorkerContextStatus.browser.spec.ts	renders honest unavailable state instead of a fabricated zero percent	test	passed	1.8978159999999775	1
+web/component	web/workspace/src/lib/workspace/console/WorkerContextStatus.browser.spec.ts	renders resolved model, reasoning, and measured context accessibly	test	passed	2.1131189999999833	1
+web/component	web/workspace/src/lib/workspace/console/WorkerContextStatus.browser.spec.ts	the three-dot Details control invokes the existing toggle and reflects its state	test	passed	30.894608000000005	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	all pages are loaded and active grants match both runtime and Worker identities	test	passed	7.470317000000023	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	an uncertain revoke cannot claim removal or permit a blind retry	test	passed	4.875926000000163	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	catalog readiness gates selection and removed Workers cannot retain grants	test	passed	28.024270000000115	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	Catalog readiness refresh does not unlock or abandon a pending grant on the same Worker	test	passed	10.168483000000379	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	complete Backend Worker identifiers are available in a disclosure	test	passed	3.6940510000003997	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	create read_only and revoke use current Backend authentication and confirmed state	test	passed	18.886017000000265	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	create read_write and revoke use current Backend authentication and confirmed state	test	passed	12.643600000000333	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	foreign Workspace pages and cyclic cursors never become a complete grant list	test	passed	1.1131359999999404	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	late list response cannot replace the selected Worker state	test	passed	5.029874000000291	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	late mutation response cannot affect a changed permission scope	test	passed	3.5914490000000114	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	late mutation response cannot affect a changed removed Worker scope	test	passed	4.5825260000001435	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	late mutation response cannot affect a changed Worker scope	test	passed	5.970295999999962	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	late mutation response cannot affect a changed Workspace scope	test	passed	4.085575000000063	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	malformed success blocks mutation retry and offers only an explicit authority refresh	test	passed	6.280036999999993	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	non-owner has no grant surface and makes no grant requests	test	passed	21.952501999999868	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	parser rejects malformed access, missing revocation state and noncanonical grant cursors	test	passed	0.7914129999999204	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	pending create accepts only one submission	test	passed	6.646863999999823	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	successful response with wrong Worker identity is an unknown mutation outcome	test	passed	0.7829569999998967	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	transport loss blocks mutation retry and offers only an explicit authority refresh	test	passed	9.493978999999854	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	typed denial is not reported as an unknown or successful mutation	test	passed	4.390746999999919	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	typed unknown blocks mutation retry and offers only an explicit authority refresh	test	passed	14.300615000000107	1
+web/component	web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts	unchanged catalog identities do not clear an in-flight mutation	test	passed	7.389595999999983	1
+web/component	web/workspace/src/lib/workspace/drive-ui/DriveDocument.browser.spec.ts	Drive Markdown never automatically loads external or authenticated images, scripts or cross Workspace resources	test	passed	79.27651300000002	1
+web/component	web/workspace/src/lib/workspace/drive-ui/DrivePage.browser.spec.ts	A late image decode error cannot replace the newly selected image preview	test	passed	74.96459300000015	1
+web/component	web/workspace/src/lib/workspace/drive-ui/DrivePage.browser.spec.ts	Folder picker blocks failed reads, filters files and self, and follows paged destinations	test	passed	84.31243799999993	1
+web/component	web/workspace/src/lib/workspace/drive-ui/DrivePage.browser.spec.ts	Refreshing metadata never silently rebases an open rename form onto another writer’s saved content	test	passed	99.13256699999965	1
+web/component	web/workspace/src/lib/workspace/failure/FailureNotice.browser.spec.ts	failure cause is an alert before optional details; server text cannot create markup or network links	test	passed	26.32782099999997	1
+web/component	web/workspace/src/lib/workspace/markdown/DocumentMarkdown.browser.spec.ts	renders document Markdown semantics through the shared safe policy	test	passed	76.40479199999982	1
+web/component	web/workspace/src/lib/workspace/markdown/DocumentMarkdown.browser.spec.ts	wraps long prose and identifiers without turning them into document-level controls	test	passed	7.878331999999773	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	401 withdraws retained text and fences a late POST ACK without deleting its retry record	test	passed	136.6407879999997	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	403 withdraws retained text and fences a late POST ACK without deleting its retry record	test	passed	35.53672600000027	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	404 withdraws retained text and fences a late POST ACK without deleting its retry record	test	passed	30.938199999999597	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	an unavailable initial socket stops loading and leaves explicit recovery available without claiming an auth verdict	test	passed	9.48226700000032	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	authentication change while POST is in flight never clears the former Account's retained input or adopts its ACK	test	passed	15.861269999999422	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	late history cannot populate a different subjectId route	test	passed	67.03330199999982	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts	late history cannot populate a different workspaceId route	test	passed	65.78427200000078	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	a newer local send hides older delivered labels without hiding sending or retry	test	passed	4.780978000000005	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	delivery matching requires the same conversation and owning account, not operation alone	test	passed	5.893842999999833	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	delivery stays below its own bubble, retries its operation, and does not treat a saved message as delivered	test	passed	13.559527000000116	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	draft storage isolates all identity boundaries and rejects corrupt data without replacing it	test	passed	1.343417000000045	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	new messages follow only at the tail and jump-to-latest resumes following	test	passed	67.13060500000029	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	only the latest own input shows delivered, until a Subject reply observes it	test	passed	10.652028999999857	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	public messages use identity-based bubbles and safe shared Markdown, never sender-kind alone for ownership	test	passed	58.67389900000012	1
+web/component	web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts	shared scroll preserves a retained row across prepend and fences a pending tail-follow	test	passed	0.9196829999996226	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	a newer refresh observation is not replaced by an older mutation body	test	passed	3.781274999999823	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	accepted stop receipt does not display a stopped body before observation	test	passed	6.494878999999855	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	account switch hides old body and retry input while same-account reload preserves exact request	test	passed	8.478737000000365	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	busy does not settle or replace a saved request on refresh or reload	test	passed	5.256239000000278	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	concurrent-absent-start terminal admission permits only a new explicit action after refresh	test	passed	4.07310200000029	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	disconnect fences a pending observation and reconnect snapshot obtains fresh controls	test	passed	3.000692000000072	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	double click sends only one retained request, never a conversation ACK	test	passed	5.695100999999795	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	failed creation offers fenced recovery, retaining exact input across reload and never starting a replacement	test	passed	4.769226999999773	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	failed creation without authority exposes no recovery control	test	passed	1.0948809999999867	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	forbidden stop lookup failure is not a missing receipt or settled stop	test	passed	4.411977000000206	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	foreign-request does not settle or replace a saved request on refresh or reload	test	passed	5.72964600000023	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	generic-conflict does not settle or replace a saved request on refresh or reload	test	passed	5.805738000000019	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	historical terminal outcome "interrupted" settles only the old request while restored body remains running	test	passed	5.107089000000087	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	historical terminal outcome "stopped" settles only the old request while restored body remains running	test	passed	5.251128999999764	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	historical terminal outcome {"failed":{"cause":"stop_terminated_cleanup_failed"}} settles only the old request while restored body remains running	test	passed	4.422366999999667	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	historical terminal outcome {"failed":{"cause":"stop_terminated_persistence_failed"}} settles only the old request while restored body remains running	test	passed	4.379175999999916	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	historical terminal outcome {"failed":{"cause":"stop_terminated_persistence_outcome_unknown"}} settles only the old request while restored body remains running	test	passed	5.183522000000266	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	HTTP failure details stay visible without settling an unknown request	test	passed	3.226766000000225	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	http-not-found stop lookup failure is not a missing receipt or settled stop	test	passed	4.21020899999985	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	invalid-json stop lookup failure is not a missing receipt or settled stop	test	passed	3.8859309999998004	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late GET for an old route cannot overwrite the selected Subject	test	passed	2.9597350000003644	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late GET from another account cannot replace the same route's new observation	test	passed	2.148816999999781	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late mutation cannot update or clear another account's requests, round trip=false	test	passed	4.445680000000266	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late mutation cannot update or clear another account's requests, round trip=true	test	passed	5.44622500000014	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late old-route mutation receipt cannot update new route or discard old recovery input	test	passed	4.9980249999998705	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late stop outcome cannot settle an old route request after navigation	test	passed	5.017041000000063	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	late stop outcome from another account cannot settle or clear either account's saved request	test	passed	3.715592000000015	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	lookup stop lookup failure is not a missing receipt or settled stop	test	passed	4.1421409999998104	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	lost stop stays unknown until an identity-bound supersession from outcome permits a fresh explicit action	test	passed	5.534228999999868	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	old generation rejection stays distinct from fresh body and requires a fresh explicit stop	test	passed	4.384113999999954	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	read-only not_found stop lookup and body GET retain the complete unknown request	test	passed	11.933870999999726	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	read-only pending stop lookup and body GET retain the complete unknown request	test	passed	7.39847299999974	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	rejected subscriptions disable controls and disposed routes ignore old notifications	test	passed	2.787884000000304	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	signout hides body and request details and never falls back to a dummy identity	test	passed	1.9440119999999297	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	stale-token terminal admission permits only a new explicit action after refresh	test	passed	4.046913000000131	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	start diagnostics are escaped, survive refresh, and clear on a different Subject	test	passed	7.407999999999902	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	storage write failure sends nothing and exposes a recovery diagnostic	test	passed	2.8768410000002405	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	structured configuration rejection is visible without inventing running state	test	passed	4.645825000000059	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	transport loss retains the sent input without automatic resubmission	test	passed	7.95340299999998	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	transport stop lookup failure is not a missing receipt or settled stop	test	passed	3.8505350000000362	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	unauthorized controls are hidden and permission diagnosis stays visible	test	passed	2.9829389999999876	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	unauthorized does not settle or replace a saved request on refresh or reload	test	passed	5.367016000000149	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	unavailable owner is not absence and cannot invite a replacement start	test	passed	32.45579399999997	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	unknown stop cannot restart on GET alone; confirmed outcome permits restart with fresh token	test	passed	6.773212000000058	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	unknown survives refresh and remount and retries the complete original request	test	passed	18.255535999999893	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	Worker and operation diagnostics never become user-facing prose	test	passed	2.0354239999996935	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	worker events refresh Subject controls without a manual refresh or state projection	test	passed	2.0628050000000258	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	Workspace switch fences late mutation even when the Subject ID is identical	test	passed	3.305413000000044	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts	wrong-receipt stop lookup failure is not a missing receipt or settled stop	test	passed	3.967544999999973	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	a reply received before the delivery ACK keeps delivered hidden after the ACK and reconnect	test	passed	24.73001699999986	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	a second send does not replace an accepted bubble awaiting its saved page	test	passed	16.959077000000434	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	acceptance allows Busy follow-up without inventing a reply; multiple and delayed publications appear only from saved pages	test	passed	169.8519669999996	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	accepted clear failure blocks new input; local recheck clears only the matching retry record without redelivery	test	passed	11.454262000000199	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	accountId change fences local bubbles and a late accepted response without clearing the original retry	test	passed	14.656372000000374	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	ACK loss keeps full input across reload while the next draft stays editable; exact retry does not duplicate public rows	test	passed	51.06106499999987	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	conflict retains original input and never shows an accepted or processed result	test	passed	21.072975000000042	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	corrupt or mismatched stored input fails closed rather than silently issuing a new operation	test	passed	6.052251000000069	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	failed retains original input and never shows an accepted or processed result	test	passed	15.954294000000118	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	more than one page follows saved sequence, reconnect adds only unseen messages, and permission loss removes composer/history	test	passed	208.2388630000005	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	no_current_body retains original input and never shows an accepted or processed result	test	passed	23.40798100000029	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	page-first reconciles the sending bubble by operation without losing the next draft or duplicating saved messages	test	passed	14.901160999999775	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	rejected retains original input and never shows an accepted or processed result	test	passed	16.23817599999984	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	response-first reconciles the sending bubble by operation without losing the next draft or duplicating saved messages	test	passed	13.093213000000105	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	storage write refusal dispatches nothing, preserves the draft and can be rechecked without sending	test	passed	19.881241999999475	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	subjectId change fences local bubbles and a late accepted response without clearing the original retry	test	passed	16.575608000000102	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	unavailable retains original input and never shows an accepted or processed result	test	passed	15.11212599999999	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	unknown retains original input and never shows an accepted or processed result	test	passed	28.63552499999969	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts	workspaceId change fences local bubbles and a late accepted response without clearing the original retry	test	passed	18.437426000000414	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	configuration snapshot source_stored=false cannot become current policy	test	passed	3.9733850000000075	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	configuration snapshot source_stored=true cannot become current policy	test	passed	2.0269079999999917	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	current policy separates Set/Namespace, direct/delegation and origins without a configuration editor	test	passed	41.541968	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	explicitly empty assignments remain distinct from unset and revoked	test	passed	6.814978999999994	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	failed refresh removes previous authority and permits explicit reload	test	passed	23.271815000000004	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	HTTP 401 shows its failure without inventing policy	test	passed	2.5567909999999756	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	HTTP 403 shows its failure without inventing policy	test	passed	2.204451000000006	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	missing delegation_resolution invalidates the dedicated response rather than becoming empty allow	test	passed	2.4093639999999823	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	missing execution_resolution invalidates the dedicated response rather than becoming empty allow	test	passed	3.050465000000031	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	policy load stays pending without showing an empty or previous policy	test	passed	7.979901999999981	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	unset policy with change_id=null never restores defaults	test	passed	6.749916999999982	1
+web/component	web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts	unset policy with change_id=policy:removed never restores defaults	test	passed	6.4411289999999894	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	a timed-out messaging subscribe cleans up its late ACK and a fresh subscribe remains live beside Workers	test	passed	2.1639450000000124	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	disposed connection ignores late access check and cannot reconnect	test	passed	0.7846000000000117	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	invalid inbound frame closes before dispatch and reconnects for a fresh snapshot	test	passed	7.893349999999998	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	messaging and Worker subscriptions share one socket and terminate independently	test	passed	1.3699270000000183	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	messaging-only disconnect reconnects and an aborted late subscribe is explicitly released	test	passed	2.7012510000000134	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	normal disposal closes silently and never schedules a reconnect	test	passed	1.0171459999999684	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	offline during access check does not invent a permission denial	test	passed	0.7663960000000429	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	server-error during access check does not invent a permission denial	test	passed	0.6892120000000546	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	terminal subscription closure does not retry or report normal socket cleanup as transport failure	test	passed	1.0981279999999742	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	valid subscription closure remains isolated and resubscribes only its selector	test	passed	0.8864909999999782	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	WS failure followed by HTTP 401 stops retries and exposes access failure	test	passed	0.8818219999999997	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	WS failure followed by HTTP 403 stops retries and exposes access failure	test	passed	0.7263609999999971	1
+web/component	web/workspace/src/lib/workspace/multiplexer.browser.spec.ts	WS failure followed by HTTP 404 stops retries and exposes access failure	test	passed	0.6932089999999675	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	a failed deferred Retry never reconstructs the old failed child	test	passed	9.252015999999912	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	a failed Retry request is handled locally without losing the original render error	test	passed	3.6302919999999403	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	changing route identity clears a failed boundary and rejects late cross-workspace results	test	passed	5.870530000000031	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	child constructor error stays local, with the actual message escaped below the page title	test	passed	13.843768999999952	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	denied refresh clears cached controls throughout a pending Retry	test	passed	4.627280999999925	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	failed replacement data remains local and another fresh result can recover	test	passed	7.297795000000065	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	invalidation without new data never resets the boundary against stale failed data	test	passed	4.1794909999999845	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	late previous load cannot redirect or overwrite a newer result	test	passed	2.2755939999999555	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	old canonical redirect cannot overtake a navigation still loading its route module	test	passed	0.950670999999943	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	pending route shows destination loading without constructing its editor	test	passed	24.178994999999986	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	permission failure never renders content and Retry requests fresh load	test	passed	4.769756999999913	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	query-derived launch identity remounts the editor even on the same pathname	test	passed	3.2695759999999154	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	Retry waits for new successful deferred data before remounting a failed child	test	passed	8.260898999999995	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	same-path refresh keeps the mounted input and pending edits	test	passed	5.470070000000078	1
+web/component	web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts	serialized SvelteKit App.Error displays its message, not object coercion	test	passed	4.690307999999959	1
+web/component	web/workspace/src/lib/workspace/navigation/observe-deferred.browser.spec.ts	late results after leaving a Workspace cannot restore its data or failure	test	passed	2.262859999999989	1
+web/component	web/workspace/src/lib/workspace/navigation/observe-deferred.browser.spec.ts	leaving a loaded Workspace hides its data and can enter another Workspace	test	passed	7.624094999999954	1
+web/component	web/workspace/src/lib/workspace/navigation/observe-deferred.browser.spec.ts	missing route identity neither dereferences empty state nor reads removed layout data	test	passed	13.342740000000049	1
+web/component	web/workspace/src/lib/workspace/navigation/observe-deferred.browser.spec.ts	same-Workspace refresh retains data, while denied refresh and identity changes hide it	test	passed	1.883689000000004	1
+web/component	web/workspace/src/lib/workspace/navigation/refresh.browser.spec.ts	denied or superseded reload is not reported as refreshed authority	test	passed	1.5443639999999732	1
+web/component	web/workspace/src/lib/workspace/navigation/refresh.browser.spec.ts	mutation reload waits for newly published Workspace and page authority	test	passed	2.408181999999954	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter adds an indented newline instead of accepting a visible completion	test	passed	61.34360200000003	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter does not mutate readonly sources	test	passed	3.887293999999997	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter indents inside the fixed wrapper without altering its assertion	test	passed	5.9001160000000255	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter inserts an indented newline in empty object	test	passed	5.478063999999904	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter inserts an indented newline in nested object	test	passed	5.858075999999983	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter inserts an indented newline in object body	test	passed	7.5100720000000365	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Enter inserts an indented newline in plain line	test	passed	42.77726300000006	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Tab and Shift+Tab do not mutate readonly sources	test	passed	3.5817010000000664	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Tab and Shift+Tab indent every selected line	test	passed	7.100995000000012	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Tab indents the current line and Shift+Tab removes indentation	test	passed	5.495947000000001	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Tab indents the schema body without modifying the fixed wrapper	test	passed	8.199793999999997	1
+web/component	web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts	Tab inserts indentation on a blank line	test	passed	4.508207000000084	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	failed/unknown removal preserves list and blocks further mutation until reread {"saveStatus":409}	test	passed	9.817204000000004	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	failed/unknown removal preserves list and blocks further mutation until reread {"unknown":true}	test	passed	8.472936000000004	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	HTTP 401 hides privileged member controls	test	passed	3.0996979999999894	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	HTTP 403 hides privileged member controls	test	passed	1.6661220000000299	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	HTTP 404 hides privileged member controls	test	passed	1.4424420000000282	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	late response from previous Workspace cannot replace current denied state	test	passed	7.15347399999996	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	owner can directly add by account ID, then sees fresh identity and removes with observed key	test	passed	47.97465199999999	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	pagination appends members without mixing observations	test	passed	6.287090000000035	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	pagination blocks stale list without mixing observations	test	passed	6.40221600000001	1
+web/component	web/workspace/src/lib/workspace/settings/Members.browser.spec.ts	session change clears previously loaded member data on authorization loss	test	passed	4.54585800000001	1
+web/component	web/workspace/src/lib/workspace/sidebar/chrome-overrides.browser.spec.ts	header override registers only while its route is active	test	passed	1.2036560000000236	1
+web/component	web/workspace/src/lib/workspace/sidebar/chrome-overrides.browser.spec.ts	sidebar override registers only while its route is active	test	passed	7.579432000000054	1
+web/component	web/workspace/src/lib/workspace/sidebar/hosting-navigation.browser.spec.ts	global navigation exposes hosting settings only for confirmed admin, not admin	test	passed	10.333542000000023	1
+web/component	web/workspace/src/lib/workspace/sidebar/hosting-navigation.browser.spec.ts	global navigation exposes hosting settings only for confirmed admin, not anonymous	test	passed	27.63879800000001	1
+web/component	web/workspace/src/lib/workspace/sidebar/hosting-navigation.browser.spec.ts	global navigation exposes hosting settings only for confirmed admin, not ordinary	test	passed	7.9320619999999735	1
+web/component	web/workspace/src/lib/workspace/sidebar/hosting-navigation.browser.spec.ts	global navigation exposes hosting settings only for confirmed admin, not unavailable	test	passed	3.402355	1
+web/component	web/workspace/src/lib/workspace/sidebar/sidebar-navigation.browser.spec.ts	desktop hover navigation does not change sidebar mode or open state	test	passed	2.0713820000000283	1
+web/component	web/workspace/src/lib/workspace/sidebar/sidebar-navigation.browser.spec.ts	desktop pinned navigation does not change sidebar mode or open state	test	passed	1.6199250000000234	1
+web/component	web/workspace/src/lib/workspace/sidebar/sidebar-navigation.browser.spec.ts	mobile hover closes on nested, current-page and hash links	test	passed	2.9523719999999685	1
+web/component	web/workspace/src/lib/workspace/sidebar/sidebar-navigation.browser.spec.ts	mobile ignores disclosure buttons, modified clicks, new tabs, downloads and cancelled navigation	test	passed	3.3179470000000038	1
+web/component	web/workspace/src/lib/workspace/sidebar/sidebar-navigation.browser.spec.ts	mobile pinned closes on nested, current-page and hash links	test	passed	21.60886899999997	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false a claimed but incomplete swipe also suppresses accidental activation	test	passed	0.5382690000000139	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false a noncancelable release still settles an already claimed drag	test	passed	0.6643349999999941	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false ambiguous diagonal throughout leaves the sidebar in its original state	test	passed	0.5266659999999774	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false ambiguous start remains pending; horizontal lock tolerates an arcing thumb	test	passed	1.5032070000000317	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false browser edge leaves the sidebar in its original state	test	passed	0.5024609999999825	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after destroy	test	passed	0.3789199999999937	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after disabled	test	passed	0.35989399999999705	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after hidden	test	passed	0.6400589999999511	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after identifier	test	passed	0.583974000000012	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after multitouch	test	passed	0.3755239999999844	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after native-claimed	test	passed	0.3666170000000193	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after navigation	test	passed	0.383357999999987	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after resize	test	passed	0.6422529999999824	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after scroll	test	passed	0.6405300000000125	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after selection	test	passed	0.5832630000000449	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after state-change	test	passed	0.34935500000000275	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false cancels preview after touchcancel	test	passed	0.4253680000000486	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false drag returned to start leaves the sidebar in its original state	test	passed	0.6440370000000257	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false fast motion followed by a pause leaves the sidebar in its original state	test	passed	0.7083470000000034	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false horizontal intent previews position, then settles only on release	test	passed	10.950417999999956	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <dialog open>Dialog</dialog>	test	passed	0.41878500000001395	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <div contenteditable="true">Editor</div>	test	passed	0.7420299999999997	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <div data-sidebar-swipe-ignore>Custom gesture</div>	test	passed	0.2995510000000081	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <div role="slider">Slider</div>	test	passed	0.36686800000001085	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <input type="range">	test	passed	1.0117759999999976	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <select></select>	test	passed	0.6713980000000106	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false keeps native controls unclaimed: <textarea></textarea>	test	passed	0.4595610000000079	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false nested horizontal scrolling remains excluded even at its boundary	test	passed	2.4617020000000025	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false opposite direction leaves the sidebar in its original state	test	passed	0.6606679999999869	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false reverse flick overrides distance leaves the sidebar in its original state	test	passed	0.8329209999999989	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false short fast flick commits without the former 80px requirement	test	passed	0.9428670000000352	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false short slow drag leaves the sidebar in its original state	test	passed	0.732672999999977	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false slow long drag still commits after 700ms	test	passed	0.8472279999999728	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false swipe from <a href="#link">Link</a> suppresses only its click, not later taps or keyboard activation	test	passed	1.9438220000000115	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false swipe from <button>Action</button> suppresses only its click, not later taps or keyboard activation	test	passed	0.8658020000000306	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false tap leaves the sidebar in its original state	test	passed	0.6417329999999879	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false tiny fast flick leaves the sidebar in its original state	test	passed	0.6725499999999442	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=false vertical intent leaves the sidebar in its original state	test	passed	0.5719620000000418	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true a claimed but incomplete swipe also suppresses accidental activation	test	passed	0.6632120000000441	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true a noncancelable release still settles an already claimed drag	test	passed	0.5451009999999883	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true ambiguous diagonal throughout leaves the sidebar in its original state	test	passed	0.4409769999999753	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true ambiguous start remains pending; horizontal lock tolerates an arcing thumb	test	passed	0.624761000000035	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true browser edge leaves the sidebar in its original state	test	passed	0.4801100000000247	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after destroy	test	passed	0.3945899999999938	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after disabled	test	passed	0.40032999999999674	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after hidden	test	passed	0.43294099999997115	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after identifier	test	passed	0.44994300000001886	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after multitouch	test	passed	0.48723300000000336	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after native-claimed	test	passed	0.5521750000000338	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after navigation	test	passed	0.40893599999998287	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after resize	test	passed	0.503042999999991	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after scroll	test	passed	0.450333999999998	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after selection	test	passed	0.5249039999999923	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after state-change	test	passed	0.3978960000000029	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true cancels preview after touchcancel	test	passed	0.4747989999999618	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true drag returned to start leaves the sidebar in its original state	test	passed	0.6117960000000267	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true fast motion followed by a pause leaves the sidebar in its original state	test	passed	0.6067869999999971	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true horizontal intent previews position, then settles only on release	test	passed	0.7528699999999731	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <dialog open>Dialog</dialog>	test	passed	0.4750099999999975	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <div contenteditable="true">Editor</div>	test	passed	0.5387190000000146	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <div data-sidebar-swipe-ignore>Custom gesture</div>	test	passed	0.46248599999995577	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <div role="slider">Slider</div>	test	passed	0.4949470000000247	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <input type="range">	test	passed	0.478004999999996	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <select></select>	test	passed	0.42065900000000056	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true keeps native controls unclaimed: <textarea></textarea>	test	passed	0.3736900000000105	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true nested horizontal scrolling remains excluded even at its boundary	test	passed	0.706312999999966	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true opposite direction leaves the sidebar in its original state	test	passed	0.472295000000031	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true reverse flick overrides distance leaves the sidebar in its original state	test	passed	0.6705160000000205	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true short fast flick commits without the former 80px requirement	test	passed	0.5951959999999872	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true short slow drag leaves the sidebar in its original state	test	passed	0.5179699999999912	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true slow long drag still commits after 700ms	test	passed	0.5612519999999677	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true swipe from <a href="#link">Link</a> suppresses only its click, not later taps or keyboard activation	test	passed	0.9835729999999785	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true swipe from <button>Action</button> suppresses only its click, not later taps or keyboard activation	test	passed	0.7851709999999912	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true tap leaves the sidebar in its original state	test	passed	0.39393899999998894	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true tiny fast flick leaves the sidebar in its original state	test	passed	0.64698199999998	1
+web/component	web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts	sidebar initially open=true vertical intent leaves the sidebar in its original state	test	passed	0.4491019999999821	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh does not filter catalog-only targets on a stream update while its metadata refresh is pending	test	passed	1.0714980000000196	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh does not publish a late catalog GET after disposal	test	passed	0.47701299999999947	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh explicit uncertain-outcome refresh is only GET and cannot settle or replay Restore	test	passed	0.7027259999999842	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh invalidates dependent plans before refresh and discards a GET superseded by a newer catalog event	test	passed	1.2393020000000092	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh keeps full catalog metadata while exposing catalog lifecycle separately from foreground display	test	passed	8.432148999999981	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh keeps observed Stop restorable without a foreground snapshot, but fences a disconnected source	test	passed	2.0934029999999666	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts	shared catalog observation refresh projects canonical recovery lifecycle from subscription and catalog without stopped fallback	test	passed	0.7756739999999809	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	late sidebar Restore completion is ignored after dispose	test	passed	8.172041999999692	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	late sidebar Restore completion is ignored after switch	test	passed	16.017713000000185	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	late Stop completion is ignored after workspace dispose	test	passed	8.475100000000111	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	late Stop completion is ignored after workspace switch	test	passed	14.339688999999908	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	sidebar Delete cannot proceed to execution when its cleanup plan arrives after workspace switch	test	passed	7.250015000000076	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	sidebar Restore eligibility (idle)	test	passed	4.059466000000157	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	sidebar Restore eligibility (paused)	test	passed	4.395896999999877	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	sidebar Restore eligibility (running)	test	passed	4.184882000000016	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	sidebar Restore eligibility (stopped)	test	passed	5.092201000000387	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	sidebar Restore pins the target and preserves an uncertain request for explicit retry	test	passed	12.354519000000437	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Stop uses observed canonical lifecycle without capabilities (idle)	test	passed	73.24917899999991	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Stop uses observed canonical lifecycle without capabilities (paused)	test	passed	24.531184999999823	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Stop uses observed canonical lifecycle without capabilities (running)	test	passed	20.295088000000305	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Stop uses observed canonical lifecycle without capabilities (stopped)	test	passed	3.8715250000000196	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Unavailable observation disables Stop even when catalog state is running	test	passed	5.140452000000096	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (active)	test	passed	4.211600999999973	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (awaiting_restore)	test	passed	4.183147999999619	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (creating)	test	passed	4.724381999999878	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (not_started)	test	passed	5.049883000000136	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (null)	test	passed	3.5148159999998825	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (recovery_required)	test	passed	2.9295290000000023	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (restoring)	test	passed	4.492337000000134	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (stopped)	test	passed	5.077524000000267	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts	Worker menu uses canonical lifecycle rather than legacy stopped status (stopping)	test	passed	3.0477209999999104	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-subscription.browser.spec.ts	disconnect and reconnect keep Worker rows, avoid sidebar diagnostics, and dedupe the alert episode	test	passed	22.73964699999999	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-subscription.browser.spec.ts	explicit store disposal closes and fences pending fetch and subscription callbacks	test	passed	13.302144999999996	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-subscription.browser.spec.ts	route switch silently fences delayed old Workspace callbacks and starts the new subscription	test	passed	10.091527999999983	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-subscription.browser.spec.ts	terminal subscription rejection is shown only through WorkspaceAlerts	test	passed	3.633086999999989	1
+web/component	web/workspace/src/lib/workspace/sidebar/worker-subscription.browser.spec.ts	Unsupported Workdir failure preserves Worker updates and a separate stable alert without raw text	test	passed	5.139139	1
+web/component	web/workspace/src/lib/workspace/sidebar/workspace-switcher.browser.spec.ts	unmounted Workspace menu ignores a delayed catalog failure	test	passed	2.92099300000001	1
+web/component	web/workspace/src/lib/workspace/sidebar/workspace-switcher.browser.spec.ts	Workspace list fetch failure uses WorkspaceAlerts and keeps the menu free of diagnostics	test	passed	33.245092	1
+web/component	web/workspace/src/lib/workspace/subjektiv/navigation.browser.spec.ts	Retired Workspace staging URL never activates the Subject resource	test	passed	3.2414440000000013	1
+web/component	web/workspace/src/lib/workspace/subjektiv/navigation.browser.spec.ts	Subjects is a direct resource link and follows route changes	test	passed	21.32485699999995	1
+web/component	web/workspace/src/lib/workspace/subjektiv/navigation.browser.spec.ts	Workspace resource navigation exposes Subjects without retired Workspace Memory	test	passed	22.78657499999997	1
+web/component	web/workspace/src/lib/workspace/tickets/ticket-operations.browser.spec.ts	a done reissue persists before a failed refresh and does not pretend delivery or execution succeeded	test	passed	15.602305000000001	1
+web/component	web/workspace/src/lib/workspace/tickets/ticket-operations.browser.spec.ts	an answer response loss keeps exact assignment/event/key/body for retry even when observed responsibility changes	test	passed	47.41643600000003	1
+web/component	web/workspace/src/lib/workspace/tickets/ticket-operations.browser.spec.ts	classification conflict keeps stable IDs and the original observed set across an exact retry	test	passed	13.129901000000018	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	answer save keeps handling unchanged and refreshes history without diagnostics reads	test	passed	21.68369900000016	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	assignment save refreshes assignment history without diagnostics or delivery/execution notice	test	passed	26.555257999999867	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	case close and reopen keep done result non-actionable and require an explicit new assignment	test	passed	8.85906900000009	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	legacy principal is audit-only with no Answer or mandatory singleton observation	test	passed	11.170129000000088	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	mount retains assignment and self-reported handling, progress and result without delivery UI or diagnostics reads	test	passed	83.75826000000006	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	paged retained done history preserves its result and replacement while Answer uses only current waiting observation	test	passed	45.29160400000001	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	released done is retained as past result without current Answer or implicit request	test	passed	11.436979000000065	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	releasing responsibility while reading an old result uses current assignment rather than retained identity	test	passed	21.33793199999991	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts	uncertain assignment reconciliation only refreshes the projection and assignment history	test	passed	23.426625000000058	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHierarchy.browser.spec.ts	existing Ticket search selection sends observed CAS body and keeps exact retry after response loss	test	passed	30.372299999999996	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketHierarchy.browser.spec.ts	read-only hierarchy preserves canonical navigation and non-success closure reason without mutation actions	test	passed	35.656830999999954	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	a failed or still-truncated full-post read cannot open a partial editor	test	passed	4.388151999999991	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	conflicts retain the draft and stale digest until explicit discard and reload	test	passed	9.318991000000096	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	edited metadata is separate from the preserved original author and time	test	passed	4.25391999999988	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	immutable assignment_answer records never offer post editing	test	passed	2.2699729999999363	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	immutable close records never offer post editing	test	passed	2.842826000000059	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	immutable decision records never offer post editing	test	passed	2.287576000000172	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	immutable implementation_report records never offer post editing	test	passed	2.6181360000000495	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	immutable plan records never offer post editing	test	passed	2.558954999999969	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	immutable state_changed records never offer post editing	test	passed	2.019574000000148	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	initial=false has the same author, timestamp and body-only edit action	test	passed	13.574143999999933	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	initial=true has the same author, timestamp and body-only edit action	test	passed	82.20356700000002	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	non-editable and unknown-author posts do not infer authorship or editing permission	test	passed	2.9964749999999185	1
+web/component	web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts	truncated post fetches the full body and its observation before editing	test	passed	10.370811999999887	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	account displays the current identity without editable target fields and adds only to self	test	passed	25.35581000000002	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	account fragment leaves anonymous navigation to the root gate and has no credential inputs	test	passed	2.6797920000003614	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	account keeps loading and unknown whoami separate from an anonymous session	test	passed	1.8299990000000435	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	compatibility login keeps its selected form and ID after cancellation and session refresh	test	passed	5.213709000000108	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	device approval 401 is visible and never reports approval	test	passed	3.8696200000003955	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	device approval 410 is visible and never reports approval	test	passed	2.739473999999973	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	device approval locks its code and rejects a second submit while the server response is pending	test	passed	53.90746799999988	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	device keeps loading and unknown whoami separate from an anonymous session	test	passed	3.002545999999711	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	device login round trip preserves the code and still requires an explicit approval	test	passed	60.758925999999974	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	expired addition revokes stale identity without silently retrying as registration	test	passed	10.775850999999875	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	explicit older-key login alone sends the trimmed account ID	test	passed	54.24272599999995	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=//evil.test/account	test	passed	55.64903099999992	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/\evil.test/account	test	passed	54.94316799999979	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/%2f%2fevil.test	test	passed	54.96421800000007	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/account	test	passed	57.49244499999986	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/activate	test	passed	55.617943000000196	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/login?returnTo=/login	test	passed	54.534593000000314	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/login/device?code=abcd-EFGH&untrusted=1	test	passed	55.360981999999694	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/register	test	passed	56.01837300000034	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=/w/project/tickets?ignored=1#fragment	test	passed	57.272423000000344	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=https://evil.test/	test	passed	54.747151999999915	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login confirms whoami before navigating safely for returnTo=null	test	passed	58.737779000000046	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	login keeps loading and unknown whoami separate from an anonymous session	test	passed	2.75119500000028	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	logout confirms the server session is cleared and returns to the public home	test	passed	56.61482100000012	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	normal login needs no account ID and links separate registration and code activation	test	passed	26.939968000000135	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	pending login disables inputs and rejects duplicate form submits until the credential completes	test	passed	54.85896100000036	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	policy disabled during WebAuthn rejects registration, reloads policy and never falls back to addition	test	passed	8.787635000000137	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	register keeps loading and unknown whoami separate from an anonymous session	test	passed	2.6126259999996364	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	register policy error prevents registration but preserves login and activation links	test	passed	4.34781699999985	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	register policy false prevents registration but preserves login and activation links	test	passed	6.317206000000169	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	register policy loading prevents registration but preserves login and activation links	test	passed	4.30203100000017	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	register requires a separate ID and display name and uses only new-account endpoints	test	passed	56.967551000000185	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	registered-key final-whoami confirmation rejects shared authentication before event delivery	test	passed	8.804857999999967	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	registered-key final-whoami confirmation rejects shared logout before event delivery	test	passed	8.321461999999883	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	registered-key initial-whoami confirmation rejects shared authentication before event delivery	test	passed	14.335801000000174	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	registered-key initial-whoami confirmation rejects shared logout before event delivery	test	passed	65.91885400000001	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	registered-key list confirmation rejects shared authentication before event delivery	test	passed	13.695622000000185	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	registered-key list confirmation rejects shared logout before event delivery	test	passed	12.372551999999814	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	stale receipt confirmation after shared authentication leaves visible repeat-add disabled	test	passed	29.054059000000052	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	stale receipt confirmation after shared logout leaves visible repeat-add disabled	test	passed	27.048501999999644	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	successful login completion without confirmed whoami never navigates	test	passed	9.57531199999994	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	unknown account session shows retry instead of treating errors as anonymous or redirecting	test	passed	5.5954539999997905	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	unmount aborts a pending WebAuthn login and ignores a credential that arrives afterwards	test	passed	4.731244999999944	1
+web/component	web/workspace/src/routes/account/account.browser.spec.ts	WebAuthn cancellation is visible, sends no completion, and allows an explicit retry	test	passed	59.87676300000021	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation anonymous confirmation never claims signed in after successful completion	test	passed	5.269542999999999	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation bob confirmation never claims signed in after successful completion	test	passed	4.325685000000021	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation page shows signed in only after complete confirmation and clears code before browser prompt	test	passed	30.96948900000001	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation reference-mismatch confirmation never claims signed in after successful completion	test	passed	4.322027999999989	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation UI rejects shared authentication stamp during confirmation before event delivery	test	passed	3.566872999999987	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation UI rejects shared authentication stamp during prompt before event delivery	test	passed	7.022357999999997	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation UI rejects shared logout stamp during confirmation before event delivery	test	passed	3.9026830000000245	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation UI rejects shared logout stamp during prompt before event delivery	test	passed	4.892115999999987	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	activation unavailable confirmation never claims signed in after successful completion	test	passed	4.235396000000037	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	cancel does not claim active or echo diagnostics and offers login-first recovery	test	passed	4.785487000000046	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	logout during the activation prompt fences a late credential before completion	test	passed	4.175563000000011	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	pending ceremony never exposes activation or workspace actions and explicit cancel clears the input	test	passed	6.828454999999963	1
+web/component	web/workspace/src/routes/activate/activation.browser.spec.ts	unknown does not claim active or echo diagnostics and offers login-first recovery	test	passed	3.757380000000012	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	confirmed actor account/hosting navigation reflects live admin=false	test	passed	5.3630990000001475	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	confirmed actor account/hosting navigation reflects live admin=true	test	passed	7.215179000000262	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard 0 Workspaces requires explicit selection and offers creation	test	passed	20.799532999999883	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard 1 Workspaces requires explicit selection and offers creation	test	passed	28.99852600000031	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard 3 Workspaces requires explicit selection and offers creation	test	passed	26.725876999999855	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard catalog failure 401 is not empty; account and creation recovery remain	test	passed	6.337575000000015	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard catalog failure 503 is not empty; account and creation recovery remain	test	passed	5.065692000000126	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard does not contact catalog for anonymous or unknown session	test	passed	2.896698000000015	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	dashboard removes private content on session change and ignores old catalog completion	test	passed	3.1513850000001185	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	focus retains creation inputs, errors and retry key without a session request	test	passed	11.834484999999859	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	late creation result after confirmed logout or actor change never navigates another actor	test	passed	61.42092599999978	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	pending create remains single during an explicit authentication change and retains its result	test	passed	59.89252299999998	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	public home routes account actions through login without loading registration policy: error	test	passed	3.9617440000001807	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	public home routes account actions through login without loading registration policy: false	test	passed	6.923052000000098	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	public home routes account actions through login without loading registration policy: loading	test	passed	3.8572479999997995	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	public home routes account actions through login without loading registration policy: true	test	passed	49.711937000000034	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	same actor session error retains draft privately until retry; confirmed different actor gets a fresh draft	test	passed	12.591562999999951	1
+web/component	web/workspace/src/routes/entry.browser.spec.ts	whoami loading and failure never expose anonymous actions or Workspace content; retry confirms actor	test	passed	17.764354999999796	1
+web/component	web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts	access revoked after page load prevents issuance	test	passed	4.63631700000002	1
+web/component	web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts	anonymous hides account mutations before current administrator access is confirmed	test	passed	25.810722	1
+web/component	web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts	creation shows issuance only in page memory and hide clears the code	test	passed	35.244208000000015	1
+web/component	web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts	loading hides account mutations before current administrator access is confirmed	test	passed	1.0244390000000294	1
+web/component	web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts	lost issuance response never retries or echoes private diagnostics	test	passed	4.511582999999973	1
+web/component	web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts	ordinary hides account mutations before current administrator access is confirmed	test	passed	3.1097469999999703	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	admin reads policy false, edits with keyboard focus, cancels and saves confirmed value	test	passed	10.157122000000015	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	admin reads policy true, edits with keyboard focus, cancels and saves confirmed value	test	passed	25.91139099999998	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	anonymous direct hosting screen contains no settings controls or privileged requests	test	passed	20.345882000000017	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	ordinary direct hosting screen contains no settings controls or privileged requests	test	passed	4.08377200000001	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	save rejection 401 never claims success or automatically retries	test	passed	5.415637999999944	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	save rejection 403 never claims success or automatically retries	test	passed	5.549026999999967	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	save rejection 503 never claims success or automatically retries	test	passed	9.508055000000013	1
+web/component	web/workspace/src/routes/hosting/settings/settings.browser.spec.ts	unconfirmed access and settings failures show no settings controls and offer retry	test	passed	2.3370590000000107	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	a different cookie actor cannot be accepted as the enrolled administrator	test	passed	5.41920499999992	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	API token identity is not mistaken for a verified browser session	test	passed	4.454807999999957	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	completion response loss does not claim success and points to login before another enrollment	test	passed	3.722215000000233	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	enrollment clears token and omits cookies, then verifies an actual passkey login before settings	test	passed	18.530130999999983	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	leaving during the passkey prompt aborts enrollment and prevents later completion	test	passed	56.36493199999995	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer actor while setup access is pending cannot publish old verified success	test	passed	4.385065999999824	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer actor while setup confirmation is pending cannot publish old verified success	test	passed	7.1986980000001495	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer actor while setup login is pending cannot publish old verified success	test	passed	4.927772999999888	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer actor while setup whoami is pending cannot publish old verified success	test	passed	4.1600350000003345	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer logout while setup access is pending cannot publish old verified success	test	passed	4.690878999999768	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer logout while setup confirmation is pending cannot publish old verified success	test	passed	5.085058000000117	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer logout while setup login is pending cannot publish old verified success	test	passed	6.8400259999998525	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	newer logout while setup whoami is pending cannot publish old verified success	test	passed	5.131915999999819	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	public shell does not request or grant anything without explicit host token input	test	passed	48.382856000000174	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during access before event delivery	test	passed	4.749338999999964	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during complete before event delivery	test	passed	4.362984999999753	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during confirmation before event delivery	test	passed	5.391401999999744	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during initial before event delivery	test	passed	5.141402999999627	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during options before event delivery	test	passed	5.504903999999897	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during pre-complete before event delivery	test	passed	4.468343000000004	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during prompt before event delivery	test	passed	7.16112800000019	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared authentication stamp during whoami before event delivery	test	passed	4.441092000000026	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during access before event delivery	test	passed	4.891325000000052	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during complete before event delivery	test	passed	3.7870759999996153	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during confirmation before event delivery	test	passed	4.953040999999757	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during initial before event delivery	test	passed	5.035344999999779	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during options before event delivery	test	passed	5.891538999999739	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during pre-complete before event delivery	test	passed	4.679458000000068	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during prompt before event delivery	test	passed	4.685508999999911	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup fences shared logout stamp during whoami before event delivery	test	passed	3.8866119999997863	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup final confirmation rejects replacement session for the same owner	test	passed	5.371924999999919	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup logout during native login prompt aborts and never submits the late credential	test	passed	5.892511000000013	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup verified success is removed on subsequent actor replacement	test	passed	5.302424999999857	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	setup verified success is removed on subsequent logout	test	passed	6.012145000000146	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	token rejection 401 clears input and never falls back to registration	test	passed	5.537775999999894	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	token rejection 403 clears input and never falls back to registration	test	passed	6.502203000000009	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	token rejection 503 clears input and never falls back to registration	test	passed	3.8811330000000908	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	unverified login or hosting access never exposes settings: {"actor":false}	test	passed	4.961917000000085	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	unverified login or hosting access never exposes settings: {"admin":false}	test	passed	5.679482000000007	1
+web/component	web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts	unverified login or hosting access never exposes settings: {"failLogin":true}	test	passed	5.227575000000115	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	a saved mode takes precedence over the legacy preference	test	passed	3.5097169999999096	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	footer hover does not open or hold the preview, but its button still changes mode	test	passed	6.004150000000209	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	footer pointer clicks release previous sidebar link focus before unpinning	test	passed	5.636040999999977	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	footer unpin closes in the same update as the mode change, without the hover delay	test	passed	6.679736000000048	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	full storage still restores the mode and allows changes	test	passed	4.13478699999996	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	hover keeps the same content node, delays closing, and cancels closing on reentry	test	passed	11.746169000000009	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	invalid storage falls back to pinned	test	passed	3.367078999999876	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	keyboard focus opens the preview and holds it until focus leaves	test	passed	9.125658999999814	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	keyboard mode switching preserves the focused preview	test	passed	4.849887000000081	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	migrates legacy folded=false to a mode	test	passed	3.4611449999999877	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	migrates legacy folded=true to a mode	test	passed	4.970211999999947	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	mode survives logout and remount, but an open preview does not	test	passed	8.852155999999923	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	pinning a preview keeps it open after pointer and focus leave	test	passed	4.018880000000081	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	restores hover mode without persisting a transient open state	test	passed	3.5034749999999804	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	restores pinned mode without persisting a transient open state	test	passed	3.765124999999898	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	standalone / never displays retained private Workspace notifications	test	passed	32.59890199999995	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	standalone /account never displays retained private Workspace notifications	test	passed	7.198357999999871	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	standalone /dashboard never displays retained private Workspace notifications	test	passed	3.410039999999981	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	standalone /hosting/settings never displays retained private Workspace notifications	test	passed	6.288483000000042	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	standalone /login never displays retained private Workspace notifications	test	passed	1.7489069999999174	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	standalone /register never displays retained private Workspace notifications	test	passed	1.3747860000000856	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	touch does not hover; mobile header opens temporarily without changing mode	test	passed	6.349918000000116	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	unavailable storage does not prevent mode switching	test	passed	6.859803000000056	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	unpinning changes mode, and pointer departure closes the preview	test	passed	10.426206000000093	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	Workspace catalog failure uses the shared alert without rendering diagnostics in the sidebar	test	passed	11.90881400000012	1
+web/component	web/workspace/src/routes/sidebar-fold.browser.spec.ts	Workspace shell continues displaying Workspace action notifications	test	passed	11.660808999999972	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	a concurrent Ticket transition leaves the active scope with a refresh notice	test	passed	0.8237540000000081	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	a failed Ticket detail preserves the summary without inventing no-assignee or unblocked state	test	passed	0.9212059999999838	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	empty resources have scoped empty states and no fabricated totals	test	passed	2.80996499999992	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	Home shows actual reviews, active assignments/blockers, and recent records, not navigation tiles	test	passed	58.128367000000026	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	loader only uses bounded read-only supported endpoints and advertises explicit refresh dependency	test	passed	3.116408999999976	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	malformed review responses are unavailable rather than empty	test	passed	0.9975689999999986	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	partial failure is not an empty/all-clear state and leaves sibling sections usable	test	passed	9.39160800000002	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	recent Ticket failure is not presented as an empty feed	test	passed	4.080145000000016	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	recent updates merge independently limited sources in actual update order, not state priority	test	passed	1.3064580000000205	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	Refresh invalidates only the Home data dependency	test	passed	9.316367000000014	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	route reuse drops pending old Workspace results and updates scoped links	test	passed	10.793965000000071	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	slow review loading does not hide the other completed sections	test	passed	10.23560800000007	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	unavailable timestamps are not presented as current activity	test	passed	9.712108000000057	1
+web/component	web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts	unknown review states are preserved and branch text never becomes HTML	test	passed	9.169199999999933	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	detail loader preserves the history cursor and Backend status with no mutation	test	passed	1.248830000000055	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	detail shows Backend comments without deriving completion or exposing a receipt surface	test	passed	11.645930999999962	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	empty and permission error retain conditions without reporting stale rows	test	passed	4.906663999999978	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	findings-only reviews show all typed findings and retain history navigation	test	passed	19.387365999999986	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	list loader sends URL conditions to the existing API before decoding a bounded page	test	passed	5.7011229999999955	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	list preserves query and paging while request changes remains Integration	test	passed	43.913351000000034	1
+web/component	web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts	released assignment and terminal phase are not inferred from historical worker or publication	test	passed	4.616559999999993	1
+web/component	web/workspace/src/routes/w/[workspaceId]/objectives/[objectiveId]/legacy.browser.spec.ts	legacy reference 00000000001J3 redirects without an Objective API read	test	failed	0.9124390000001767	1
+web/component	web/workspace/src/routes/w/[workspaceId]/objectives/[objectiveId]/legacy.browser.spec.ts	legacy reference O-17-元の目的 redirects without an Objective API read	test	failed	25.566965999999866	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	fences a deferred editor while an unrelated host draft remains active after success	test	passed	35.99026600000025	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	fences same-credential actions during a deferred row failure while unrelated controls remain enabled	test	passed	14.265148000000409	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	Generate credential and new host drafts survive same-Workspace refresh and reset on Workspace switch	test	passed	66.53768299999979	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	Import credential and new host drafts survive same-Workspace refresh and reset on Workspace switch	test	passed	34.683997999999974	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	locks a rotation to its host and port and discloses explicit and automatic impact	test	passed	17.501652999999806	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	opens disclosures with focus, focuses invalid fields, and restores trigger focus on cancel	test	passed	15.569373000000269	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	rerendering for another Workspace resets local state and fences stale responses	test	passed	18.905162999999902	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	retries public-key loading after a post-rotation refresh failure	test	passed	15.304817000000185	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	rotation shows the real HTTP public cause without opening technical details or resending	test	passed	9.587523999999576	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts	same-Workspace refresh preserves rotation drafts and their observed CAS fingerprints	test	passed	32.543067000000065	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/runtimes/runtime-enrollment.browser.spec.ts	Runtime reactivation uses the observed binding without copied Workspace identity	test	passed	18.637421000000018	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/runtimes/runtime-enrollment.browser.spec.ts	Runtime registration uses public bundle without requiring copied Workspace enrollment identity	test	passed	39.159625000000005	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	a completed deletion request from an unmounted Workspace cannot navigate away from the new scope	test	passed	24.87469800000008	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	copy uses the exact public bundle; clipboard failure offers manual selection rather than losing data	test	passed	6.96420900000021	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	deletion blockers and preflight failure do not permit a destructive request	test	passed	11.348284000000149	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	deletion is deferred, requires exact current name, and Cancel restores disclosure focus	test	passed	11.088236000000052	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	deletion retry reuses the persisted operation id and confirmation, then redirects only after success	test	passed	15.727288999999928	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	Edit focuses the field; Cancel discards the draft and returns focus without mutation	test	passed	21.382485000000088	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	failed save preserves the draft and saved name; Reload saved name recovers from metadata conflicts	test	passed	19.677800999999818	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	identity failure does not block name editing or masquerade as pending provisioning	test	passed	5.755283999999847	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	metadata and public identity load independently and offer scoped retries	test	passed	5.938086999999996	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	name editing and deletion confirmation cannot overlap	test	passed	12.339379999999892	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	non-owner retains metadata editing but never fetches or shows owner-only identity/deletion	test	passed	3.2224479999999858	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	pending provisioning is explicit, only provisions on action and focuses the resulting copy action	test	passed	6.497433999999885	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	pending save disables duplicate submit and cancel while preserving the current value	test	passed	9.596962000000076	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	reload resumes persisted deletion without sending another POST	test	passed	9.871566999999686	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	save uses the observed update timestamp, publishes confirmed name and invalidates the Workspace header	test	passed	15.475527000000056	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	saved settings have no editable form, badges or raw data expanded; each technical scope is disclosed	test	passed	49.90341599999988	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	slow identity keeps the name usable and old identity responses cannot leak across Workspaces	test	passed	25.767441000000417	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	untrusted names and errors remain text, not interpreted HTML	test	passed	4.776188999999704	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	Workspace switch resets drafts and ignores old load/mutation completions	test	passed	29.521536000000197	1
+web/component	web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts	zero-repository Workspace deletion follows authoritative preflight and exact-name confirmation	test	passed	11.057819000000109	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/[subjectId]/chat/route-integration.browser.spec.ts	auth-generation change removes both children even when the account snapshot is preserved	test	passed	26.084816000000046	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/[subjectId]/chat/route-integration.browser.spec.ts	canonical chat keeps Subject controls collapsed and independent from the conversation	test	passed	91.90395299999977	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/[subjectId]/chat/route-integration.browser.spec.ts	route reuse with an unconfirmed account never mounts controls or reads the new Subject	test	passed	15.65022399999998	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	an unavailable related API is not treated as unconnected and does not replace saved body	test	passed	19.2504100000001	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	deleted originals do not hide saved entry, correction links or titled immutable Memory links	test	passed	43.35166900000013	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	empty, zero search, denied and no Journal remain distinct	test	passed	5.106348000000253	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	empty, zero search, denied and no Journal remain distinct	test	passed	2.8658000000000357	2
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	empty, zero search, denied and no Journal remain distinct	test	passed	2.7977319999999963	3
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	empty, zero search, denied and no Journal remain distinct	test	passed	2.6686610000001565	4
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	Memory shows dated entry links separately from original sources and limits preview via explicit continuation	test	passed	25.987884000000122	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	recent entries preserve literal search/filter/cursor in navigation and directly identify each entry	test	passed	44.671051000000034	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts	sessions display confirmed unreflected source state, not a fabricated recording completion	test	passed	9.438404999999875	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	a refreshed loader snapshot fences old saves even after returning to the same Subject	test	passed	10.266357000000426	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	behavior save rejection 409 preserves the draft and observed CAS text	test	passed	7.255675000000338	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	behavior save rejection 503 preserves the draft and observed CAS text	test	passed	6.710653000000093	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	candidate-only Subjects show no committed Memories, not an inferred candidate count	test	passed	3.68023600000015	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	creates one Subject with the exact role and navigates to its generated detail	test	passed	27.075753000000077	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	distinguishes ready-empty, stale, failed, unavailable, and request error surfaces	test	passed	6.638118000000759	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	edits and clears user-managed behavior with CAS while distinguishing save from Worker application	test	passed	16.977130000000216	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	fences late failure from a previous Subject without clearing the new save state	test	passed	13.948355000000447	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	fences late success from a previous Subject without clearing the new save state	test	passed	17.93764999999985	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	keeps creation available for an empty list and restores focus on cancel	test	passed	9.381819000000178	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	preserves invalid and rejected Subject drafts with accessible field errors	test	passed	30.674596000000747	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	renders a ready resident surface and committed Memory lifecycle states	test	passed	70.42030799999975	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	renders committed Memory detail, provenance, derivation, and immutable changes	test	passed	24.195526000000427	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	renders the subject index as the Memory product entry	test	passed	56.70391800000016	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	resets reused Subject editor for subject-1 in workspace-2 and saves only its own behavior	test	passed	27.37534400000004	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	resets reused Subject editor for subject-2 in workspace-1 and saves only its own behavior	test	passed	10.965186000000358	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	same-identity refresh keeps an in-flight behavior save fenced and accepts its result	test	passed	11.541125000000648	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	same-identity refresh updates Subject projection without rebasing an active behavior draft	test	passed	21.74884099999963	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	Subject deletion visibility follows the inherited explicit grant: false	test	passed	6.293642999999975	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	Subject deletion visibility follows the inherited explicit grant: true	test	passed	8.719147999999223	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	user behavior and diagnostic disclosures stay independent of failed generated Memory	test	passed	4.611199999999371	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	user behavior and diagnostic disclosures stay independent of ready generated Memory	test	passed	12.508297000000312	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	user behavior and diagnostic disclosures stay independent of stale generated Memory	test	passed	4.565644999999677	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	user behavior and diagnostic disclosures stay independent of ungenerated generated Memory	test	passed	5.019234999999753	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts	warns about an unknown create outcome without replaying the POST	test	passed	17.021052999999483	1
+web/component	web/workspace/src/routes/w/[workspaceId]/subjektiv/original-source.browser.spec.ts	a retained navigation option does not attest original bytes or imply deletion	test	passed	19.67352299999999	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	canonical initial post and discussion share markup and editing while all metadata stays in the sidebar	test	passed	143.33131400000002	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	Comment and close saves one explanation with the case change and renders it once in the timeline	test	passed	20.047513999999865	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	comment composer follows the timeline, and Add comment does not close the Ticket	test	passed	18.377363999999943	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	HTTP conflict does not append an edit event, overwrite the displayed post, or lose the draft	test	passed	26.96914299999935	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	initial=false edit uses the post identity and observed body digest, not item edit	test	passed	26.100666000000274	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	initial=true edit uses the post identity and observed body digest, not item edit	test	passed	37.338982999999644	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	lost Close response retains the exact request and preserves later edits on retry	test	passed	25.140054999999847	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	rejected Close keeps the draft and requires reconciliation rather than silently replacing its observation	test	passed	14.95149499999934	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	saved Close followed by a failed refresh reports success separately and retries only the read	test	passed	16.286896999999954	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	title editing only patches metadata and leaves the initial post untouched	test	passed	42.7035649999998	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts	truncated initial post uses the full-read route and never saves preview text	test	passed	21.813693000000058	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	actual loader posts browse only; no singleton status request or startup UI and repositories stay lazy	test	passed	106.53373600000032	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	controlled loader-to-component timing isolates the former blocking Promise.all dependency gate	test	passed	135.2200859999998	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	late prior-Workspace status and repository responses cannot replace current state or finish its pending load	test	passed	15.456261000000268	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	lazy repository HTTP failure is visible and retry enables targetless creation without reloading tickets	test	passed	33.766879000000245	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	no singleton status is read even if the compatibility endpoint would fail	test	passed	11.902282000000014	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	pagination posts browse with the query and cursor, preserves server order, and merges duplicate ids	test	passed	6.774043000000347	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	prior-query pagination failure cannot overwrite current rows, cursor, or busy state	test	passed	12.609606999999869	1
+web/component	web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts	prior-query pagination success cannot overwrite current rows, cursor, or busy state	test	passed	12.301188999999795	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	a completed live run displays its stats below the answer	test	passed	116.76049700000021	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	a transcript rendering failure stays local and allows retry recovery	test	passed	70.88118300000042	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	a transcript rendering failure stays local and allows switch recovery	test	passed	32.578763999999865	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Alert keeps its transcript position on reconnect and a fresh Console mount	test	passed	24.952594999999747	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	applies retained empty and nonempty snapshots before showing their read-only result	test	passed	14.996589000000313	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	cached unsent typed draft survives target round-trip and remains sendable	test	passed	17.78978300000017	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	cancelled attachment ignores late completion and deletes only abandoned staging	test	passed	16.044463000000178	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Cmd+Enter notifies a running Worker; the Stop button still cancels	test	passed	16.763339999999516	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Cmd+Enter still submits a draft while Worker is idle	test	passed	8.329497999999148	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer completion executes Compact/Rewind without header controls or Submit (idle)	test	passed	32.07866699999977	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer completion executes Compact/Rewind without header controls or Submit (paused)	test	passed	25.21596700000009	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer completion executes Compact/Rewind without header controls or Submit (running)	test	passed	29.77718400000049	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer edits remain available while Worker is paused	test	passed	11.549931999999899	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer edits remain available while Worker is running	test	passed	19.951634000000013	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer keeps :peer on failure without adding any footer message	test	passed	8.67038600000069	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Composer keeps keep this draft on failure without adding any footer message	test	passed	15.268418999999994	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Console teardown cancels pending observation frames before they can read history	test	passed	13.740414999999302	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Ctrl+Enter notifies a running Worker; the Stop button still cancels	test	passed	26.872812000000522	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Ctrl+Enter still submits a draft while Worker is idle	test	passed	12.738137999999708	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	distinguishes typed unavailability and an initial live connection closure	test	passed	9.738797999999406	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	does not call Runtime APIs before the Worker execution target resolves	test	passed	4.647538000000168	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	failed upload retry preserves middle insertion, Undo, unknown admission and accepted ownership	test	passed	20.664780000000064	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Feature and argument completion correlate same-prefix ABA, context and other clients	test	passed	38.419167000000016	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	fences delayed history pages when the selected Worker route changes	test	passed	16.365123000000494	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	file completion nonces reject stale replies without blocking newer requests	test	passed	13.757276999999704	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	fork refresh reconciles an in-flight older page to the adopted prefix	test	passed	67.44099599999936	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	keeps delayed Session and live initial snapshot work in loading state until projection applies	test	passed	8.498364000000038	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	keeps live content when history fails and retries the bounded page explicitly	test	passed	31.186384999999973	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	late acceptance after rejection does not clear newer draft edits	test	passed	8.504265000000487	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	latest jump is icon-only, hidden at the bottom, and resumes following streamed output	test	passed	24.382375999999567	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	live and committed TaskCreate render one task (committed first: false)	test	passed	21.407200999999986	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	live and committed TaskCreate render one task (committed first: true)	test	passed	26.778234999999768	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	loads retained conversation turns five at a time into the log and turn bar	test	passed	59.13671599999998	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	mini task summary opens and closes details without a header Tasks button	test	passed	19.692888999999923	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	notification-only state displays previews without actions and supports legacy runtimes	test	passed	7.458024999999907	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Notify keeps text until authoritative notification_accepted	test	passed	15.41611600000033	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Notify keeps text until authoritative notification_rejected	test	passed	15.48341199999959	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	overlapping history and live_protocol render tool activity once in both modes	test	passed	25.87239800000043	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	overlapping history and retained_snapshot render tool activity once in both modes	test	passed	14.286910000000717	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	paused send uses Notify on Linux x86_64 (button=false), not Resume or Submit	test	passed	24.80393600000025	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	paused send uses Notify on Linux x86_64 (button=true), not Resume or Submit	test	passed	23.732598999999936	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	paused send uses Notify on MacIntel (button=false), not Resume or Submit	test	passed	21.406880999999885	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	pending groups independently follow authoritative changes, including zero count with stale previews	test	passed	10.147463999999673	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	pending inputs show literal previews above Composer with submission-identity icon actions	test	passed	12.072329999999965	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	preserves rendered content while reconnecting	test	passed	11.055394999999407	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	queue-only state hides notifications and disables cancellation when disconnected	test	passed	10.47656999999981	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	reconnect snapshot refreshes lineage and removes stale sibling history	test	passed	21.46149400000013	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	reopening Console keeps the Composer run clock and cumulative traffic	test	passed	32.5636259999992	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	reopening Console restores completed run stats from paged history	test	passed	34.06876600000032	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	restore diagnostics render only in their accessible parent without Session tabs or controls	test	passed	29.32687000000078	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	rewind clears paged history immediately and rejects a pre-rewind response even if refresh fails	test	passed	37.33002700000088	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	rewind does not confirm an IME Enter	test	passed	19.85133600000063	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	rewind Escape and draft editing leave selection without sending; rejection keeps it available	test	passed	21.234487000000627	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	rewind reply preserves draft edits made while applying and selection is cleared on target change	test	passed	25.2133730000005	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	rewind selects existing history by ID, follows arrows, tolerates appended history and suppresses repeated Enter	test	passed	40.64603999999963	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	rewind Up loads the next history page and selects its nearest user input	test	passed	14.84096799999952	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	route changes clear prior content and fence stale Session responses	test	passed	29.692125000000487	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	running submit shortcut preserves structured drafts instead of sending them as Notify	test	passed	20.507997000000614	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Shift submit queues the next input on Linux x86_64 while paused	test	passed	18.17758000000049	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Shift submit queues the next input on Linux x86_64 while running	test	passed	16.942385000000286	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Shift submit queues the next input on MacIntel while paused	test	passed	16.229159000000436	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Shift submit queues the next input on MacIntel while running	test	passed	19.811961999999767	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Shift submit respects Queue availability instead of falling back to immediate Submit	test	passed	8.527517999999873	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	shows bounded initial failures and retries explicitly	test	passed	14.95314800000051	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	snapshot supersedes an in-flight page before stale lineage can render	test	passed	23.575042999999823	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	stopped Worker with retained conversation allows drafting but not sending	test	passed	11.825388000000203	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	Submit rejection keeps exact typed draft, request/invocation IDs, and only acceptance clears	test	passed	16.48735299999953	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	switching to a SubWorker after snapshot/commit overlap renders each entry once in both modes	test	passed	35.166221999999834	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	turn navigation jumps only the transcript to its user message and stops bottom-follow	test	passed	18.650236000000405	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	unknown Submit keeps its original retry while edits survive disconnect and target ABA	test	passed	21.38018099999954	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts	unmounting unknown upload admission does not delete possibly accepted artifacts	test	passed	13.677668000000267	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/worker-error.browser.spec.ts	Worker route failures offer local recovery instead of claiming Workspace removal	test	passed	32.03047600000002	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	a created Worker never permits another POST even when navigation fails: false	test	passed	6.197953000000325	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	a created Worker never permits another POST even when navigation fails: true	test	passed	8.609661999999844	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	embedded Ticket-context creation retains the request but dispatches neither assignment nor work: Return without a conclusion.	test	passed	18.891617999999653	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	embedded Ticket-context creation retains the request but dispatches neither assignment nor work: Review is unnecessary.	test	passed	14.765907999999854	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	embedded Ticket-context creation retains the request but dispatches neither assignment nor work: Review, then merge if approved.	test	passed	15.87913299999991	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	embedded Ticket-context creation stops at a confirmed Worker result without assigning or sending input	test	passed	10.96048699999983	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	explicit Flow stays optional and uncertain backend outcome prevents duplicate launch	test	passed	10.931804000000284	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	explicit Flow stays optional and uncertain network outcome prevents duplicate launch	test	passed	10.560668000000078	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	invalid failure never renders raw bodies or silently allows a second launch	test	passed	7.92896699999983	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	oversize failure never renders raw bodies or silently allows a second launch	test	passed	12.10610399999996	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	read-only Workdir requires an explicit selection and keeps backend permissions authoritative	test	passed	16.517209000000094	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	remote Ticket-context creation retains the request but dispatches neither assignment nor work: Return without a conclusion.	test	passed	12.019510999999966	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	remote Ticket-context creation retains the request but dispatches neither assignment nor work: Review is unnecessary.	test	passed	9.209526000000096	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	remote Ticket-context creation retains the request but dispatches neither assignment nor work: Review, then merge if approved.	test	passed	12.539816999999857	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	remote Ticket-context creation stops at a confirmed Worker result without assigning or sending input	test	passed	8.557083000000148	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	startup contract compensation shows cause before details, preserves draft and applies only typed operation gating	test	passed	12.085665000000063	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	startup contract denial shows cause before details, preserves draft and applies only typed operation gating	test	passed	17.49423999999999	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	startup contract lost shows cause before details, preserves draft and applies only typed operation gating	test	passed	14.340549999999894	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	startup contract rejected shows cause before details, preserves draft and applies only typed operation gating	test	passed	9.041340000000218	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	unsafe-detail failure never renders raw bodies or silently allows a second launch	test	passed	6.482786999999917	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	unsupported failure never renders raw bodies or silently allows a second launch	test	passed	5.295532000000094	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	zero-repository Workspace allows a remote Runtime launch without attachments	test	passed	11.537819000000127	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts	zero-repository Workspace launches a normal embedded Worker request without Workdir or Ticket assignment	test	passed	71.55133800000021	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	a previous cleanup GET arriving after completion cannot reinstall a stale candidate; completion reschedules cleanup	test	passed	13.80960499999992	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	a previous cleanup GET arriving during refresh cannot reinstall a stale candidate; completion reschedules cleanup	test	passed	13.80210199999965	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	catalog change invalidates Delete immediately and an older cleanup response cannot restore a stale action	test	passed	13.187398999999914	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	catalog updates preserve retention and workdirs, and stale page data never replaces a ready catalog	test	passed	65.10546999999997	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	explicit reconciliation retry reuses the exact guarded request despite newer observations	test	passed	9.020312000000104	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	explicit transport retry reuses the exact guarded request despite newer observations	test	passed	14.919263999999657	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	late Delete response is ignored after dispose	test	passed	12.904719999999998	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	late Delete response is ignored after switch	test	passed	14.229362000000037	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	late pin response has no UI, alert, refresh, or cleanup effects after dispose	test	passed	6.26427700000022	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	late pin response has no UI, alert, refresh, or cleanup effects after switch	test	passed	7.437405000000126	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	late restore result is ignored after dispose	test	passed	3.9417750000002343	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	late restore result is ignored after switch	test	passed	6.129735000000437	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	pin response does not overwrite authoritative catalog retention	test	passed	8.700010999999904	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	refresh start invalidates an installed Delete candidate without requesting cleanup from the old catalog	test	passed	18.059307999999874	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (active)	test	passed	5.812741000000187	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (awaiting_restore)	test	passed	6.012564999999995	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (creating)	test	passed	6.499467999999979	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (not_started)	test	passed	6.893115999999736	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (recovery_required)	test	passed	6.379804000000149	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (restoring)	test	passed	14.955331999999999	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (stopped)	test	passed	4.790276000000176	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (stopping)	test	passed	5.566921000000093	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore and Delete eligibility use canonical lifecycle instead of last stopped status (undefined)	test	passed	5.96273199999996	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore classifies accepted through the shared helper, without treating HTTP 200 as success	test	passed	8.816510000000108	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore classifies reconciliation_required through the shared helper, without treating HTTP 200 as success	test	passed	8.202088000000003	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore classifies rejected through the shared helper, without treating HTTP 200 as success	test	passed	7.118077000000085	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore classifies rolled_back through the shared helper, without treating HTTP 200 as success	test	passed	6.1900589999995645	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	Restore classifies superseded through the shared helper, without treating HTTP 200 as success	test	passed	6.6230390000000625	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	restore follow-up cannot request cleanup while the authoritative catalog refresh remains unresolved	test	passed	22.47768700000006	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts	unavailable observation cannot authorize actions from a retained settled lifecycle	test	passed	5.611484000000019	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts	http Restore response never produces success in either entrance	test	passed	25.923393000000033	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts	malformed Restore response never produces success in either entrance	test	passed	26.945960000000014	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts	page Restore updates both actual components through the real store and invalidates cleanup without reload	test	passed	35.63013099999989	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts	separate entrances remain independent while Runtime conflict triggers shared refresh, not automatic replay	test	passed	30.449012999999468	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts	sidebar Restore updates both actual components through the real store and invalidates cleanup without reload	test	passed	126.53525300000001	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts	typed_http Restore response never produces success in either entrance	test	passed	26.181828000000223	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	a child page error preserves its message and never claims Workspace deletion	test	passed	26.976095999999984	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace contract failures do not imply a missing Workspace	test	passed	1.188146999999958	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace HTTP 401 is not rewritten as 404	test	passed	2.5253609999999753	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace HTTP 403 is not rewritten as 404	test	passed	1.1378109999999424	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace HTTP 404 is not rewritten as 404	test	passed	0.857426999999916	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace HTTP 500 is not rewritten as 404	test	passed	0.8844970000000103	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace HTTP 503 is not rewritten as 404	test	passed	0.8515959999999723	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace json failures do not imply a missing Workspace	test	passed	1.506542999999965	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts	Workspace network failures do not imply a missing Workspace	test	passed	1.413187999999991	1
+web/component	web/workspace/src/routes/w/[workspaceId]/workspace-layout-lifecycle.browser.spec.ts	same-Workspace layout data refresh keeps resources, while route switch and exit dispose in order	test	passed	14.78946099999996	1
+web/component	web/workspace/src/routes/workspace-catalog.browser.spec.ts	blank repository form creates and opens a Workspace using a null repository response	test	passed	45.31757299999998	1
+web/component	web/workspace/src/routes/workspace-catalog.browser.spec.ts	opting into a repository requires an explicit key and source and submits normalized values	test	passed	8.532228000000032	1
+web/component	web/workspace/src/routes/workspace-catalog.browser.spec.ts	opting out ignores retained repository inputs and changes the creation operation	test	passed	9.186311999999987	1
+web/component	web/workspace/src/routes/workspace-catalog.browser.spec.ts	unchanged empty creation retries reuse the operation key and accept deleted-repository replay	test	passed	7.864115000000027	1

@@ -1,0 +1,382 @@
+{
+  "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+  "tree": "6018d16e1f48d5c088bcd1ee8c9e2da07b30be93",
+  "method": "existing prepareTestIsolation/execute; serial normal task invocations; JSON reporter only for additional component name inventory; no runtime repair",
+  "environment": {
+    "rustc": "1.99.1",
+    "cargo": "1.99.0",
+    "deno": "2.9.8",
+    "node": "24.22.2",
+    "cpus": 24,
+    "memGiB": 62.0063,
+    "loadBefore": [
+      5.4,
+      9.95,
+      11.72
+    ],
+    "loadAfter": [
+      4.85,
+      7.25,
+      10.23
+    ],
+    "RUSTC_WRAPPER": "",
+    "RUSTC_WORKSPACE_WRAPPER": "",
+    "SCCACHE_DISABLE": "1",
+    "LD_LIBRARY_PATH": "unset",
+    "CARGO_HOME": "preserved",
+    "RUSTUP_HOME": "preserved",
+    "HOME": "new per-command namespace",
+    "TMPDIR": "checkout target/t",
+    "topLevelSuites": 1,
+    "suiteTimeoutMs": 180000,
+    "killGraceMs": 1000,
+    "closeGraceMs": 5000
+  },
+  "runs": [
+    {
+      "id": "component-2026-11-28T22-43-47.654Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 20.787356905999996,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 20.795985813,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/component-2026-11-28T22-43-47.654Z/component.stdout",
+        "bytes": 11283,
+        "sha256": "329e2b232612ce5e39f15a8aed7c1879bd028ccfd2d2497e214022b9073ec5b7"
+      },
+      "stderr": {
+        "path": "target/t921/component-2026-11-28T22-43-47.654Z/component.stderr",
+        "bytes": 4881,
+        "sha256": "78806def3ec6d9873e4d07a0c4084a5b3486c31946cbaecf8a8dc399d0452f8b"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Duration  19.14s (environment 74%, transform 16%, setup 4%, tests 4%, import 2%)",
+        "Isolate  70 workers spawned · ~4.23s startup each (spawn + environment, per file)"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T22-45-44.340Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.930670311,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.939366295,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/component-2026-11-28T22-45-44.340Z/component.stdout",
+        "bytes": 11351,
+        "sha256": "0e79024c575056e29729972dd03fc119fd86c57db5716832f0c6e4e2017ecdc7"
+      },
+      "stderr": {
+        "path": "target/t921/component-2026-11-28T22-45-44.340Z/component.stderr",
+        "bytes": 4881,
+        "sha256": "78806def3ec6d9873e4d07a0c4084a5b3486c31946cbaecf8a8dc399d0452f8b"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Duration  6.37s (transform 64%, tests 14%, setup 10%, environment 6%, import 6%)",
+        "Transform  transforming modules took 66.87s · 64% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-2026-11-28T22-45-51.308Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/component",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 7.143712831999999,
+        "log": "component",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 7.152483384999999,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/component-2026-11-28T22-45-51.308Z/component.stdout",
+        "bytes": 11348,
+        "sha256": "bbaa1d84714e3ff7323db9f9c0d22952489c0fedaec6cb4919a60fb3772b60ce"
+      },
+      "stderr": {
+        "path": "target/t921/component-2026-11-28T22-45-51.308Z/component.stderr",
+        "bytes": 4881,
+        "sha256": "78806def3ec6d9873e4d07a0c4084a5b3486c31946cbaecf8a8dc399d0452f8b"
+      },
+      "reporterSummary": [
+        "Test Files  1 failed | 69 passed (70)",
+        "Tests  2 failed | 921 passed (923)",
+        "Duration  6.55s (transform 66%, tests 14%, setup 9%, environment 6%, import 5%)",
+        "Transform  transforming modules took 72.25s · 66% of tracked time, re-done on every run"
+      ]
+    },
+    {
+      "id": "component-json-2026-11-28T22-45-01.472Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/component-json-inventory",
+        "command": "deno",
+        "args": [
+          "task",
+          "test:component",
+          "--reporter=json",
+          "--outputFile=../../target/t921/component-cases.json"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/component-json-inventory",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 6.981247896999999,
+        "log": "component-json",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 6.990110353,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/component-json-2026-11-28T22-45-01.472Z/component-json.stdout",
+        "bytes": 122,
+        "sha256": "edf886305094008d710118894566e02eef7d55cd319b2c817f501dc9d5a0bb90"
+      },
+      "stderr": {
+        "path": "target/t921/component-json-2026-11-28T22-45-01.472Z/component-json.stderr",
+        "bytes": 177,
+        "sha256": "a00d5da92eddd8e4af10bfc186296b1b6dc301225d840b4d17051a6b5b415c69"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "schema-warm-2026-11-28T22-45-15.405Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/schema-warm",
+        "command": "deno",
+        "args": [
+          "task",
+          "generate:profile-schema"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/schema-warm",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 0.228884968,
+        "log": "schema-warm",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 0.238474987,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/schema-warm-2026-11-28T22-45-15.405Z/schema-warm.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "target/t921/schema-warm-2026-11-28T22-45-15.405Z/schema-warm.stderr",
+        "bytes": 1297,
+        "sha256": "4023226343d992b4d7f14d0fdd0ab68b2d4e11b2c9927f1c4af41b8a6854c300"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "schema-warm-2026-11-28T22-45-15.674Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/schema-warm",
+        "command": "deno",
+        "args": [
+          "task",
+          "generate:profile-schema"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/schema-warm",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 0.22275131499999998,
+        "log": "schema-warm",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 0.23190053800000002,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/schema-warm-2026-11-28T22-45-15.674Z/schema-warm.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "target/t921/schema-warm-2026-11-28T22-45-15.674Z/schema-warm.stderr",
+        "bytes": 1297,
+        "sha256": "4023226343d992b4d7f14d0fdd0ab68b2d4e11b2c9927f1c4af41b8a6854c300"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "unit-2026-11-28T22-43-11.611Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./web/workspace"
+      },
+      "result": {
+        "name": "web/unit",
+        "code": 1,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 27.617244959,
+        "log": "unit",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 27.626291018999996,
+      "cache": "checkout target/schema/node_modules initially absent; host caches not cleared",
+      "stdout": {
+        "path": "target/t921/unit-2026-11-28T22-43-11.611Z/unit.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "target/t921/unit-2026-11-28T22-43-11.611Z/unit.stderr",
+        "bytes": 20740,
+        "sha256": "4f0437879940e8bdc4caff54e4ae2daa2ccce9e37383a51a435a688af957f6bc"
+      },
+      "reporterSummary": []
+    },
+    {
+      "id": "ux-2026-11-28T22-44-20.695Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web-ux/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./tools/web-ux"
+      },
+      "result": {
+        "name": "web-ux/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 4.959554768,
+        "log": "ux",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 4.96784955,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/ux-2026-11-28T22-44-20.695Z/ux.stdout",
+        "bytes": 3301,
+        "sha256": "8853235a364950ad499436bd37edc6dc7a217e58fdfcda4ffff7fb3c555cab0f"
+      },
+      "stderr": {
+        "path": "target/t921/ux-2026-11-28T22-44-20.695Z/ux.stderr",
+        "bytes": 342,
+        "sha256": "f68e70e029d030071d4bcffcb2dc1b21e4e37f6a2da43cd6fcc6c48366c9157c"
+      },
+      "reporterSummary": [
+        "ok | 26 passed | 0 failed (4s)"
+      ]
+    },
+    {
+      "id": "ux-2026-11-28T22-45-58.490Z",
+      "source": "252410eae17bfa165d0710492da0adac6a7d0f24",
+      "task": {
+        "name": "web-ux/unit",
+        "command": "deno",
+        "args": [
+          "task",
+          "test"
+        ],
+        "cwd": "./tools/web-ux"
+      },
+      "result": {
+        "name": "web-ux/unit",
+        "code": 0,
+        "signal": null,
+        "timedOut": false,
+        "cancelled": false,
+        "seconds": 4.140033913,
+        "log": "ux",
+        "timeoutMs": 180000
+      },
+      "driverSeconds": 4.148900566,
+      "cache": "after initial Web unit schema preparation; see ordered ids",
+      "stdout": {
+        "path": "target/t921/ux-2026-11-28T22-45-58.490Z/ux.stdout",
+        "bytes": 3298,
+        "sha256": "9c7df45ae4b0694f551fa2664d0540a7ca672ddcbab652ec8b1ed0a22d86f1a3"
+      },
+      "stderr": {
+        "path": "target/t921/ux-2026-11-28T22-45-58.490Z/ux.stderr",
+        "bytes": 115,
+        "sha256": "47763d4d193657b304d73d46ffd56e3426d1528a801a27cb5965731bdeffe5b7"
+      },
+      "reporterSummary": [
+        "ok | 26 passed | 0 failed (4s)"
+      ]
+    }
+  ]
+}

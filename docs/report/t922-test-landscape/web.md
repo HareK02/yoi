@@ -37,3 +37,9 @@
 | UX-X1 / L | UX directory5ファイル/explicit browser15ファイル/review scriptsの実選択と未配線は何か | directory/default list・task argv・実登録名・manual script一覧、not-runも残す | tasksにないreview scriptを勝手に通常suiteへ追加しない |
 | UX-X2 / M | build-once資産と各browser/fixture/回収の現在費用は何か | build独立wall、各process/fixture/readiness/teardown、全体wall。buildの再利用元source/hashも記録 | 同時Chromium負荷は他Rust実験と調整。個別process合計を全体wallにしない |
 | UX-X3 / J | synthetic browser、実Backend auth browser、目視支援の残る保証は何か | caller/代替HTTP/実Backendの接続図とassert/目視の区別、T921方針との差分 | UI操作シナリオE2Eの新規採用を本分析で決めない。実BackendはE2E-X2へ対応 |
+
+## T921追観測の到達（source 252410ea）
+
+上記の未実行記述は初回snapshot時点。追観測では[通常JSの有限実測](js-observation.md)へ実結果・未到達を記録した。WEB-X1はcomponent923登録まで、WEB-X2はtask/warm/schema wallと資産hashまで、UX-X1は通常5file26登録まで進んだ。Web unitはTS2322で本文未到達、componentは2fail/2errors。全項目は未完のまま。
+
+WEB-X3/UX-X2/X3は[共有図](shared-cost-map.md)で接続/分類を補足するが、Backend契約の実認可・保存接続は今回未実行。通常component/UX unitをsynthetic browser15入口やauth E2E/目視の成功としない。UI操作E2E/browser/manual/撮影は実行していない。

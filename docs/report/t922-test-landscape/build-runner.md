@@ -51,3 +51,7 @@ toolの追加入口にはroot`test:runner`（runner1ファイルのみ）、`too
 | RUNNER-X3 / L,V | 実suite失敗/取消/親異常/外側command timeoutで結果と回収がどこまで残るか | 標準経路での有界fault/取消結果、owned process group/PID消滅・未実行queue・partial summary/transportの照合 | 現unitで通常groupを実証済みだがsetsid逃走は契約外。T898の600秒超経路は配置/利用可能性を別確認 |
 | TOOL-X1 / M,J | 27成功のcommand wall8.483秒のtypecheck/起動/実子待ち/検査の費用はどう分かれるか | 同条件のsuite別/phase別再測定と故障保証対応。現在はDeno表示7秒との粗い分離しかない | 4秒/2秒のtimeout/KILLケースを理由なく短縮して検出力を落とさない |
 | TOOL-X2 / L,J | 命名検査/WIP検査/任意systemd等が何を選び、CIへ実際に接続されるか | 各入口選択・前提・結果、CI定義または未配線の証拠。live/systemdは前提診断して個別実行 | ローカル27成功はCI実行済みではない。新CI/gate追加は本記録scope外 |
+
+## T921追観測の共有境界
+
+[8build群・生成・runner共有図](shared-cost-map.md)でBUILD-X2/X3/RUNNER-X3/TOOL-X1/X2の読取を具体化した。内部trybuild/guest/template/Chromiumの実行は追加していない。tool27成功はE-T1を再利用し、新しい実測とはしない。[JS実測](js-observation.md)は同じprepareTestIsolation/executeを通したが、root mainのbuild/discovery/shard/terminal全突合は未実行。通常JSの部分実測をRUNNER-L/M/V全体や最適化I/V/R/Pへ外挿しない。
