@@ -556,3 +556,122 @@ seededのhealth前処理は、config store/secrets約0.60、schema compose0.062�
 今回、主要移行の同一binary比較、Journal/retained/Serverの内訳と追加改善、明示E2Eのcase別時間を補完した。一方、過去に採用した変更すべての比較条件を統一した最終台帳（ConnectedChat Client再利用など）はまだ揃っていない。さらに上記の新しいgeneric失敗・診断失敗の証拠不足がある。**T-871はopenを維持し、今回の追加成果をもって再びCompletedとはしない。** 起動の残る観測/復旧コストの詳細化や比較証拠の残件と、物理機器/全platformという元からの範囲限界は区別する。push/merge/deploy、稼働サービス/DB・yoi-data変更なし。
 
 追加コードcommit: `160bddae3 refactor: reuse frozen SQLite bases for schema references`、`dcdb8c94f test: bound journal payloads and remove duplicate history checks`、`8386f29b3 fix: observe native auth responses outside Chromium buffers`。上記検証はcommit前の同一ソースで実施。採用した一時計測の常設化や診断用81経路の復活はしていない。
+
+## 2026-11-27: 最新sourceでの再分析と最初の改善候補（未検証の接続あり）
+
+**今回は初手の分析・候補実装であり、T-871全体の完了でも、統合可能な最終候補でもない。** 以前の時間・成功件数を現行sourceへ付け替えない。専用Workdir `t871`、branch `work/t871-current-test-cost` で、既存originの `hare/develop` を再読した。開始時は `f3d2abcdd74698ff55aebcfdd1671f27250eea94`、途中でテスト指針だけの `114249f1282185f8deea585d34e0ae8a803501be` を通常fetch/fast-forwardして原文を適用した。指針blobは `14abf38465308bec9237f03423437e8888f02279`、SHA256は `970ff8a220a573b717e76a3b5591f0485e878971703d087a6e7ffec292283fc5` と一致した。
+
+### 現行で確認したinventoryと採用状態
+
+`cargo metadata --no-deps --format-version=1` では47 package、default-members 46、integration-test target 91（通常84、明示E2E 7）。これは宣言のinventoryであり、feature選択後の実binary/ケース列挙ではない。旧131 binary/8,045名/399区分を現在の件数とはしない。今回の静的inventoryは `target/t871-current/{metadata.json,static-targets.json,static-entries.txt}` に保存した。
+
+標準入口は引き続き `deno task test`。現行 `tools/test.ts` は通常Rust全Workspace（yoi-e2e除外）のbuild・binary全名列挙、doctest、Web unit/component、Web UX unit、runner/命名tool unitを選ぶ。Worker/Runtime/Serverはprocess内直列、Serverは16ケース予算、他の大targetは36ケース予算で分割し、top-level既定最大8、suite上限180秒である。Web unitのprofile schema生成は内側のCargo実行を含む。今回は標準入口全体を実行していない。
+
+明示E2Eは現行で `auth_passkeys`、`panel`、`rewind`、`configuration_cli`、`command_isolation`、`worker_environment`、`worker_restore` の7 target。`e2e`、restore fixture/checkpointの追加featureはCargo定義に従う。Web/browser/API契約およびUXの明示入口は両deno.jsonの現物を `static-entries.txt` に保存し、今回すべて未実行として区別した。旧6 target/29 casesの成功は現行の成功ではない。
+
+旧変更の静的採用状態は次のとおり。実行時間は再測定していない。
+
+- storage historyの純粋matrixと物理schema migration/reopenの分離、共通reference基礎DBの独立backup、独立構築oracleは残っている。
+- retained Jobの64経路と破損reopen拒否は残り、helper末尾の重複history照合は除去済み。combined-failureの重複dry-run削減も存在する。これらを未実装の改善として再計上しない。
+- Journal fresh fixtureのPreparedFixture再利用と `repeat(10_000)`、Standalone Busyの仮想時計は存在する。Job/HTTP/保存checkpoint/実SQLiteの保証をさらに入力縮小だけで削る根拠は、今回得ていない。
+- test profileのSQLite 2、Server 1、sha2:0.11/decodal/serde_json 2は存在する。dev/releaseを今回変更しない。
+- Plugin fixtureのOnceLockは残るが、guestを実行しないcontext構築もcompileを起動していた。これを今回の優先改善に選んだ。T-849のmigration責務整理は重複実装しない。
+
+### 実測条件と候補の根拠
+
+Linux x86_64、rustc 1.99.1、Cargo表示1.99.0、Deno 2.9.8、kache 2.2.0。hostは約62GiB RAM、初回load average 4.57/2.96/2.75で、他Ticketの別targetのRust compileが同時に存在した。自身のCargo targetは専用checkoutの `target`、build jobs 1、systemd scopeでSwap 0、通常8GiB、必要なServer libだけ12GiB。共有target/稼働サービス/DBを借りず、cache cleanupも行わない。
+
+環境の `RUSTC_WRAPPER` は旧devshellのsccacheを指しており、リポジトリのkacheより優先する。今回のCargoはすべて `env -u RUSTC_WRAPPER CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target` と `--locked --offline` で揃え、リポジトリ設定のkacheとcheckout-localのcacheを使った。初回target/cacheはcold。診断以後はwarm/部分cacheであり、build短縮率は比較しない。
+
+- 小さい候補の現況確認としてconfig-source libをbuild（168秒）、通常の隔離helperとlibtest JSON/report-timeで60件をprocess内1 threadで実行。60成功/失敗・ignored 0、0.189秒、最長0.0424秒。この測定からparserの入力表を削ることは初手の優先としない。RUSTC_BOOTSTRAPはJSON出力用の実行processだけで、compileには設定しない。
+- Plugin host-onlyの `Fixture::host → context → component().identity() → execution OnceLock → Executor::new/compile` が不要compile経路。例えばHTTP各methodのreceipt replay/conflicting-key試験はguestを呼ばないが、この経路を踏む。
+- 同じ正規package、実tool/HTTPS guestとproduction `Executor` を使う局所診断を作り、各3回測定した。tool compileは1.4850/1.5004/1.4944秒、HTTPSは1.5066/1.4990/1.5021秒。Executor作成は0.000036–0.000270秒、package準備は各種0.0862/0.0564秒で分離。packageからのidentity生成はsub-microsecondだが、この精度の倍率を速度指標にはしない。
+- 各反復でcompiled identityとpackage由来の3値の完全一致をassertした。これは同一process・同じ依存artifactでの局所比較であり、Server全fixtureの前後比較でもguest実行成功でもない。削れるcompile部分が約1.5秒であることを示すだけで、suite全体へ外挿しない。
+
+局所診断は `target/t871-current/context-cost.rs`。追加依存/永続benchmark targetを作らず、既にCargoがcompileしたmanifest/plugin-runtime/tempfileのrlibへ `rustc --edition=2024 -L dependency=target/debug/deps --extern ...` で接続した（diagnostic本体opt-level既定0、依存はtest profile）。選択plugin-runtime rlibのSHA256は `d09ac46e77c07c8fde26d649f8fe4529fff6965d77d0958bdbb9fa8bdf27e424`、診断binaryは `f89749d798e8d19a724047aba3a6a57988485be542f3f823ea1fa8990770456a`。compile＋診断実行は計16秒で、その外側2段のwall timeは分離測定していない。個別compile/準備の上記phase時間とは区別する。source/argvと結果は同directoryの `.rs`/`context-cost.log` と本作業Sessionに保持した。
+
+### 実装した候補と保証の分担
+
+変更は `server_plugin_host_tests.rs` のfixture helperだけ。contextのartifact identityを、compile結果からではなく、同じ正規packageのpackage digest/artifact digest/sizeから構築する。新しい製品API、共有compiled guest、認可結果cache、mock呼出順assertは追加しない。
+
+host-onlyでも正規package upload/install、実plan/current権限、owner、TLS、SQLite receipt・replay/conflictの接続は残す。これらは局所identity比較では検出できないため上位接続が必要であり、HTTP method表や拒否条件を削る変更ではない。実guestを呼ぶ既存の `component_https_result_uses_real_owner_and_durable_get_receipt` と `pure_component_still_requires_current_admission_and_result_publication` は従来のcompile/invokeをそのまま使い、Executorのcompiled/context identity照合も維持する。runtimeの別artifact/tool拒否は既存 `host_context_cannot_admit_another_artifact_or_tool` が所有する。型の3フィールドを別の定型テストで再検証するのではなく、この既存の接続回帰を完走させる必要がある。
+
+### 到達結果・未実行・次に必要な測定
+
+Server候補のdirty snapshotはHEAD `114249f12` ＋ patch SHA256 `a793b286976ccdb4cf5694dc4eefa025f3859c74bc696ce13a5190cbf52ead8e`。`target/t871-current/candidate.patch` に保存した。build/checkのtimeoutをテスト失敗・成功へ読み替えない。
+
+| コマンド/対象 | 実結果 | wall-clock |
+|---|---|---:|
+| config-source lib no-run | 成功 | 168秒 |
+| config-source lib、全60件 | 60成功、失敗/ignored 0 | 0.189秒 |
+| Server lib no-run、変更前 | timeout 124、依存compile中、テスト未開始 | 470秒 |
+| 局所context比較 | 2種×3反復のidentity一致、compiler phase上記 | build込み16秒 |
+| Server lib no-run、候補 | timeout 124、Server compileまで到達、テスト未開始 | 350秒 |
+| root cargo check、その後Server test-target checkの予定 | root check中timeout 124、後段未到達 | 160秒 |
+| Rust fmt/diff/状態契約命名 | 成功、634該当/未承認0/古い例外0 | 合計6秒 |
+
+heavy build/testは約1,165秒（build/checkはBash秒単位、診断build/runと0.189秒実行を含む）。全commandを回収込み570秒未満に制限し、1200秒枠の残りで大きいServer compileや全suiteを完走できるとは見込まない。全体wall-clockは並行した静的監査を含むため、この個別時間合計とは別である。
+
+今回のconfig-source型export testが生成したformat差分と新規bindingsは観測して除去し、候補へ混ぜていない。検証logは `target/t871-current/build-*.{meta,stderr,jsonl}`、`config-baseline*`、`context-cost*`、`check.{meta,log}`、`static.meta`、`{fmt,names,diff-check}.log`。全て専用Workdirのローカル証拠であり、Git外logの可用性と保存済み報告を区別する。
+
+**Server候補はまだcompile成功・接続回帰を確認しておらず、正式レビュー/公開/統合は行わない。** 残る直近作業は同cacheでのServer lib build、host-only代表の前後反復と実guest/identity/current権限/receipt回帰、root check完走。見積はServer build 250–400秒、focused実行10–90秒、root check残120–300秒だが、これは今回の未完compileと過去のwarm実績を参考にした計画値であり、現sourceの完走実測ではない。最終候補には現行定義の標準suite全体とinventory照合も必要で、今回未実行の通常Rust全体/doctest/Web/component/tool/browser/E2Eを成功としない。標準suite全体の現在所要時間は未測定である。
+
+Journal/retained/Server起動の現行phase分布、全採用変更の同条件比較、古いnative browser失敗の失われた一次例外に関する証拠不足も引き続き残る。今回の局所的な候補は、それらを解消したことにはならない。
+
+### 継続枠の実結果：root成功、実binary比較は未到達
+
+続く35分/heavy900秒枠では旧1,165秒枠を封止し、HEAD `d09bc1a3230328b5e6d8a51418d8e2549015fde5` / tree `a365a393d4c634ff5f0ade66583ce46f805b5f0c` の候補を再読した。既存MRなし、originのtargetは114249f12、dirtyなし。コードを追加変更せず、同じ専用target/cache、kache、jobs1、Swap0、通常8GiB/Server lib12GiBで実行した。開始時のhost loadは1.61/2.01/2.68、空きにavailable約49GiBで、前枠と同一負荷とはしない。
+
+| 検証 | 実結果 | wall-clock |
+|---|---|---:|
+| 通常profile Server lib no-run | timeout124、Server compile中、実binary未取得 | 300秒 |
+| 診断profile Server lib no-run | timeout124、実binary未取得 | 210秒 |
+| root check → Server test-target check | root成功0を162秒で記録。後段checkは残り約158秒でtimeout、compound exit124 | 合計320秒 |
+| Server test-target checkの追加実行 | timeout124、Server test-target check中 | 55秒 |
+
+診断profileはCargoのcommand-line設定でServer packageだけ `opt-level=0, debug=0, codegen-units=256, incremental=false` とした。依存profile、assertion/overflow checkを変更せず、repository設定も書き換えていない。これは同条件のbaseline/finalを短いcompileで得るための方法変更だったが、binaryを得られず比較には進めなかった。通常profileの成功や改善としては計上しない。
+
+実コマンドは共通の `env -u RUSTC_WRAPPER CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=target` の下で `cargo test --locked --offline -p yoi-workspace-server --lib --no-run --message-format=json`、`cargo check --locked --offline`、`cargo check --locked --offline -p yoi-workspace-server --lib --tests`。診断profileの4設定は `cargo --config profile.test.package.yoi-workspace-server.<key>=<value>` で渡した。各commandはsystemd scopeとTERM/KILL付きtimeout内で回収した。
+
+新枠heavyは合計885秒。**root成功と、未完のServer test-target checkを混同しない。** 新たに成功したテストは0件で、baseline/finalの実接続比較、guest/owner/receiptの回帰、通常標準suiteは未実行。warningが出たことや多数のobjectが存在することをcompile完了・linkだけ残った証拠にはしない。timeoutはいずれも設定した上限による未完であり、特定の製品回帰・Cargo lock待ち・メモリ不足が原因と確定した記録ではない。
+
+前節のServer build250–400秒という計画値は、この環境での完走実測にはならなかった。特に非incremental診断compileでは未完の作業量が次回そのまま再開されると見積もれず、同じ短いtimeoutの反復で完走に近づく前提を置かない。次の実binary比較には、同じprofileで1回分のcompileを完走できる実行単位と、baseline/finalの2回分・実行・回収を合わせた枠が必要である。現在の証拠から残所要時間の確定値は出せない。
+
+証拠は `target/t871-cycle2/` の `final-build.{meta,stderr,jsonl}`、`final-fast-build.{meta,stderr,jsonl}`、`check.{meta,log}`、`test-check.{meta,log}`。root成功は `check.log` の `root_exit=0 root_wall_seconds=162` で確認できる。候補コードはf01660d17から不変であり、ここでの報告追記はコード検証を無効化しない。必要な実比較/契約回帰を終えたという前提での公開・独立レビューにはまだ進めず、MR作成・push・正式承認・統合は行っていない。Ticket全体の未達も保持する。
+
+### 同一binaryの比較診断：host-onlyの削減とguestへの移動
+
+上記未完を受け、base `733cdbcb01d2d4b68c13a11a3b66f1ffecad0ccb` にfixture局所の旧/候補selector、共通scenario、phase timer、AB/BA driverを一時追加した。patch SHA256 `79a746b3ca69d852702a46af2bd8ea9365ffcd2ef6ce346ffa00bed050253e11`、dirty source SHA256 `5b30e5457774b9f817e0e29bcaa10a09262f742dfa3877cff1e88031ade4a89c`。各armのfixture/owner/OnceLockは独立、既assert・guest deadlineは維持した。診断patchは保存し、正式sourceから撤去した。恒久selectorやperf gateは追加しない。
+
+通常ccが選んだGNU ldでの一回は481.020秒でtimeout、比較未到達。実ld開始はbuild開始229.401秒後、250.578秒以上未完だった。CPU/RSS observerは権限拒否をnullへ落とす不備があり、全欠測。この後の正常なprobe値で過去資源を埋めない。GNU wrapperが補完するOpenSSL/glibc/GCCのRPATHを失わないよう、cc/CRT/native/safety flagsと実効RPATH順序を維持するleaf LLD条件へ切り替えた。repo/global linker設定や全依存RUSTFLAGSは変更していない。
+
+正式Cargoの `cargo rustc --locked --offline -p yoi-workspace-server --lib --profile test --message-format=json -- [leaf link args]` と既opt0 package4設定、同通常kache/jobs1/12GiB/Swap0/LLD threads1で診断binaryを得た。build228.492秒、実LLD link3.210秒、687依存artifact全fresh、実test cfg/64extern/feature/profileが一致した。ELFのloader/5CRT/438archives/安全flagsを照合。DT_RUNPATHは旧4列と同じ有効順序だが継承Project RPATHの末尾重複がある。旧GNU完成ELFはなく、DT_RPATH対DT_RUNPATHや完全自己完結性まで同値とはしない。GNUは未完baselineであり、この差から通常build/suite改善率を作らない。
+
+同binary SHA256 `516053f91c56ebf906a76f82d609d11ed3969c60e1523ebc3f631ec351e2f7b7` の全12armsを最初から独立AB/BA2pairsで実行し、libtest1件成功、失敗/ignored0、2508 filtered、64.42秒。command区間65.141秒、隔離probe/list/回収を含むlauncher70.450秒。前試行の55.119秒timeout/9arms部分到達や、shell補助のcompgen不備は旧ログに保持し、完走結果へ合算しない。完走時はenv列挙/unsetをfail-fast化し、ダミーGIT/proxyを除去する実隔離preflightと非null資源/final snapshotを確認した。
+
+| 同一binary・今回単独 | http methods | remote HTTPS guest | pure guest |
+|---|---:|---:|---:|
+| pair0 旧Compiled | 10.042953秒 | 4.517111秒 | 3.271937秒 |
+| pair0 候補Package | 7.005165秒 | 4.474315秒 | 3.303481秒 |
+| pair1 候補Package | 7.150612秒 | 4.956172秒 | 3.341615秒 |
+| pair1 旧Compiled | 8.526824秒 | 4.557920秒 | 3.264041秒 |
+
+host-only contextの先行compileは1.453/1.442秒から0回へ減り、identity構築は約0.84/0.88マイクロ秒だった。逆順pairのscenario全体は1.376秒短い。最初の旧fixtureは3.128秒、候補1.495秒とwarm-up差があり、最初の3.038秒差を全て候補効果にしない。25fixture×約1.5秒＝約37.5秒は直列phaseの仮説のままで、suite wall実績ではない。
+
+実guestではcompile1.416–1.468秒が初回invokeへ移るだけだった。remote invokeは旧約0.714–0.718秒、候補約2.172–2.195秒、pureの2呼出し合計は旧約0.146–0.148秒、候補約1.576–1.578秒。guest利用全体の同じ秒数削減はない。remote pair1の候補約0.398秒増にはfixture約0.394秒増が伴ったが、原因は未確定。phaseには包含関係があるため加算しない。2pairsの局所測定を統計的有意差や標準suite改善率へ外挿しない。
+
+診断buildのscope CPU228.614秒/group memory peak8.942GiB、sampled rustc RSS最大8,301,060KiB、観測HWM8,425,436KiB、OOM0。完走比較はscope CPU62.003秒/group peak142,794,752bytes、sampled test RSS351,772KiB/観測HWM351,988KiB、OOM0。RSSとgroup chargeは異なる量で、共有mappingやobserver overheadを含む。監視なしとのoverhead差は未測定。
+
+原証拠は専用Workdirの `target/t871-a/RESULTS.md`（GNU未完）、`target/t871-a/linker-diagnosis.md`、`target/t871-lld-shell/RESULTS.md`（LLD buildと最初の比較未完）、`target/t871-lld-final/RESULTS.md`/`analysis.json`/raw logs（独立完走）。これらはGit外の一次ログで、公開済みsourceの検証と同一視しない。診断撤去後の正式sourceでは別の有限build/通常影響テストを行い、その結果を追記する。全体inventory/標準測定、広い未選択の契約回帰、独立review/統合は未達であり、今回の局所候補受入とT-871全体完了を分ける。
+
+### 診断撤去後の正式source検証
+
+正式Rust sourceはf016のfixture最適化のみで、SHA256 `58d605370262ad302effdd7cd87abd73312aa3da19d724d2bb18283584395dba`。診断enum/timer/driverは撤去した。commit `b58cbf93facae3d9be92b940939c72c56eeb6f45` / tree `b709b5b1310e057681ace246e616774ab5287068` で別の正式Cargo leaf buildを実行し、236.512秒exit0、実LLD3.723秒、依存687件全fresh、実test cfg/64extern/feature/profile/native/ELFを再照合した。binary SHA256は `fb88548926864572756f897b4fae8a71066c49046ee6dcd698b0c11d12acc9c4`。上記診断binaryの成功をこのsourceへ付け替えていない。今回もleafのLLD/opt0は有限診断用であり、repository既定profile/linkerは変更していない。
+
+root `cargo check --locked --offline` は同通常kache/jobs1/専用targetで新規に成功、command区間1.004秒（warm cache）。fmt/diff/状態契約命名検査も新規成功、合計command区間7.017秒、命名634該当/未承認0/古い例外0。個別の内部時間は分離していない。最初のlistingへ誤って渡した非対応`--terse`は実行前エラーとして保存し、buildせず通常`--list`で訂正した。
+
+通常Plugin Host moduleのfilterは子moduleも含む75件を選択した。235.513秒の集約timeoutまでに35件成功、Runtime service-connection子suiteの1件が実行中で、suite全体は未完。この1件の単独failure/ハング/回帰やbaseline再現とは認定しない。同source/binary/隔離の成功済み10件を再利用し、直接fixtureを所有する24件中の未実行14件をexact選択して新規実行、14成功/失敗・ignored0、libtest43.37秒/command区間44.095秒だった。したがって直接所有24件は全て成功、今回のdistinct成功は49件。再帰module全75件成功やServer全体2508件成功とは呼ばず、残る子suite26件（実行中打切り1を含む）を未完として保持する。
+
+この選択は実guest/remote-embedded owner/全HTTP method/receipt replayとconflict/current認可/失効/cancel/DNS/publication withholding/restore prepareまでfixtureの影響を検証する。既純粋policy/別artifact拒否の主担当を重複実装せず、通常の既存テスト名と全assertを維持した。診断時のAB/BA比較は同じ式の局所効果の証拠としてのみ再利用し、正式sourceの75件未完を成功へ置換しない。
+
+buildのscope CPU232.995秒/group peak9,539,293,184bytes、OOM0。隔離probeとobserver/final snapshotは成功し、PID消滅raceは明記した。原コマンド・資源・全2508名と75選択名・結果・timeoutは `target/t871-formal/{source.meta,command.json,analysis.json,RESULTS.md}` とraw logsに保存。以後の本報告追記だけはRust/deps/lock/feature/生成物/共有初期化を変えないため、この検証証拠を参照する。標準入口`deno task test`全体（通常Rust全Workspace/doctest/Web/component/tool）は今回の親+Reviewer合計600秒の有限枠では実行しておらず、標準suite wall/全inventory照合は未達。browser/E2Eも新規未実行。この部分候補のreview/統合とT-871全体完了を分離する。
