@@ -1,0 +1,28 @@
+file	registered_test_name	outcome	runner_display_time
+./tools/test.test.ts	Cargo artifact selection retains every test target and deduplicates executable reports	pass	338µs
+./tools/test.test.ts	compile preparation inherits explicit or absent compiler caches without changing test isolation	pass	124ms
+./tools/test.test.ts	missing Cargo package or executables fails instead of claiming an empty suite passed	pass	291µs
+./tools/test.test.ts	bounded scheduling runs every command once and retains failing results	pass	233µs
+./tools/test.test.ts	default jobs bound suite pressure independently of explicit CLI concurrency	pass	207µs
+./tools/test.test.ts	Rust terse listing accepts every name and fails closed on unknown or duplicate lines	pass	292µs
+./tools/test.test.ts	round-robin shards retain every listed name without exceeding the case budget	pass	5ms
+./tools/test.test.ts	global runtime-path packages serialize every normal target without losing names	pass	13ms
+./tools/test.test.ts	scheduler drains active workers before propagating a callback error	pass	11ms
+./tools/test.test.ts	isolated real children use bounded disjoint tables and sanitized Git/compiler environments	pass	91ms
+./tools/test.test.ts	isolation refuses lexical aliases and symlinked owned paths before external writes	pass	2ms
+./tools/test.test.ts	command wrapping rechecks owned ancestors and refuses symlinked namespace children	pass	22ms
+./tools/test.test.ts	execute streams real success child output and records its exit	pass	30ms
+./tools/test.test.ts	execute streams real nonzero child output and records its exit	pass	30ms
+./tools/test.test.ts	execute preserves live stdout/stderr and times out a group containing a grandchild	pass	4s
+./tools/test.test.ts	execute escalates SIGTERM to SIGKILL and reaps a stubborn direct child	pass	2s
+./tools/test.test.ts	execute records spawn failure instead of an empty passing suite	pass	16ms
+./tools/test.test.ts	runtime listing persists complete name inventory for large and small binaries	pass	39ms
+./tools/test.test.ts	discovery list-nonzero fails with saved evidence rather than running a partial selection	pass	32ms
+./tools/test.test.ts	discovery list-unknown fails with saved evidence rather than running a partial selection	pass	31ms
+./tools/test.test.ts	parent SIGINT cleans up active groups, reaps children and does not spawn queued commands	pass	317ms
+./tools/test.test.ts	parent SIGTERM cleans up active groups, reaps children and does not spawn queued commands	pass	315ms
+./tools/check-state-contract-names.test.ts	case and compound names are rejected in content and file names	pass	519µs
+./tools/check-state-contract-names.test.ts	saved-data exceptions match an exact line in exactly one file	pass	248µs
+./tools/check-state-contract-names.test.ts	duplicate uses cannot borrow the same exception and deleted uses leave stale exceptions	pass	161µs
+./tools/check-state-contract-names.test.ts	exceptions require a classified rationale	pass	204µs
+./tools/check-state-contract-names.test.ts	generated binary bytes are not excluded from name detection	pass	91µs
