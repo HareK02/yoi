@@ -1,4 +1,4 @@
-//! Connect schema-17 aggregate migration, canonical retention receipts and the
+//! Connect retained aggregate migration, canonical retention receipts and the
 //! production Subject consumer using temporary storage. Only the execution
 //! boundary is replaced: any Stop, historical proof lookup or spawn is a failure.
 //! The frozen receipt models pre-shutdown-field success, not copied live data.
@@ -151,7 +151,7 @@ fn read_value(path: &Path) -> Value {
 fn four_legacy_successes_resume_pending_subject_after_aggregate_migration_but_missing_fifth_does_not()
  {
     let root = tempfile::tempdir().unwrap();
-    let (stopped, _, _) = super::runtime_v5_tests::runtime_fixture(root.path(), 17);
+    let (stopped, _, _) = super::runtime_v5_tests::runtime_fixture(root.path(), 20);
     let mut saved = read_value(&root.path().join("runtime.json"));
     let mut children = Vec::new();
     let provider = FsWorkerRetentionProvider::new(root.path());
@@ -375,7 +375,7 @@ fn archive_payload_faults_preserve_receipt_and_subject_child_across_reopen() {
     for (completed, schema) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
         for fault in ["missing", "corrupt"] {
             let root = tempfile::tempdir().unwrap();
-            super::runtime_v5_tests::runtime_fixture(root.path(), 17);
+            super::runtime_v5_tests::runtime_fixture(root.path(), 20);
             let (request, deletion) = old_receipt(root.path(), 1, SessionDisposition::Archive);
             let provider = FsWorkerRetentionProvider::new(root.path());
             let path = provider.operation_path(&request.operation_id).unwrap();
@@ -501,7 +501,7 @@ fn archive_payload_faults_preserve_receipt_and_subject_child_across_reopen() {
 fn matching_explicit_erasure_allows_original_operation_retry_but_unrelated_erasure_does_not() {
     for completed in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        super::runtime_v5_tests::runtime_fixture(root.path(), 17);
+        super::runtime_v5_tests::runtime_fixture(root.path(), 20);
         let (request, deletion) = old_receipt(root.path(), 1, SessionDisposition::Archive);
         let provider = FsWorkerRetentionProvider::new(root.path());
         let path = provider.operation_path(&request.operation_id).unwrap();
@@ -564,7 +564,7 @@ fn subject_entry_partial_erasure_requires_successful_receipt_and_live_sibling_ac
         (false, false, false),
     ] {
         let root = tempfile::tempdir().unwrap();
-        super::runtime_v5_tests::runtime_fixture(root.path(), 17);
+        super::runtime_v5_tests::runtime_fixture(root.path(), 20);
         let (request, deletion) = old_receipt(root.path(), 1, SessionDisposition::Archive);
         let provider = FsWorkerRetentionProvider::new(root.path());
         let path = provider.operation_path(&request.operation_id).unwrap();

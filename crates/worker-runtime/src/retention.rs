@@ -5057,7 +5057,7 @@ mod tests {
         assert!(validate_archive_migration(&archive).is_err());
     }
 
-    fn old_compacted_source(root: &Path, worker_id: WorkerId) -> session_store::SegmentId {
+    fn retained_compacted_source(root: &Path, worker_id: WorkerId) -> session_store::SegmentId {
         use session_store::{
             LogEntry, LoggedContentPart, LoggedHistoryEntry, LoggedItem, LoggedRole,
             LoggedSessionHistoryEntryId, LoggedSessionHistoryMetadata, LoggedSessionHistoryOrigin,
@@ -5096,7 +5096,7 @@ mod tests {
             metadata: LoggedSessionHistoryMetadata {
                 input_metadata: None,
                 entry_id: LoggedSessionHistoryEntryId("summary".into()),
-                origin: LoggedSessionHistoryOrigin::DerivedSummary,
+                origin: LoggedSessionHistoryOrigin::CompactionSummary,
                 derivation: Some(session_store::LoggedHistoryDerivation {
                     sources: vec![original.metadata.entry_id.clone()],
                 }),
@@ -5139,7 +5139,7 @@ mod tests {
         write_json(&worker.join("metadata.json"), &metadata);
         write_json(
             &worker.join("session/session.json"),
-            &serde_json::json!({"schema_version": 3, "session_id": session_id}),
+            &serde_json::json!({"schema_version": 4, "session_id": session_id}),
         );
         compact
     }
@@ -5245,7 +5245,7 @@ mod tests {
     fn session_migration_repairs_failed_archive_and_preserves_ingestion_receipt_on_retry() {
         let temp = tempfile::tempdir().unwrap();
         let worker = WorkerId::now_v7();
-        let compact = old_compacted_source(temp.path(), worker);
+        let compact = retained_compacted_source(temp.path(), worker);
         let provider = FsWorkerRetentionProvider::new(temp.path());
         let request = request(worker, SessionDisposition::Archive);
         assert!(
@@ -5301,16 +5301,10 @@ mod tests {
     fn session_migration_and_receipt_normalization_preserve_completed_identity() {
         let temp = tempfile::tempdir().unwrap();
         let worker = WorkerId::now_v7();
-        let compact = old_compacted_source(temp.path(), worker);
+        let _compact = retained_compacted_source(temp.path(), worker);
         let provider = FsWorkerRetentionProvider::new(temp.path());
-        let path = provider
-            .worker_dir(worker)
-            .join("session/segments")
-            .join(format!("{compact}.jsonl"));
-        let old = fs::read_to_string(&path).unwrap();
-        fs::write(&path, old.replace("derived_summary", "compaction_summary")).unwrap();
         let request = request(worker, SessionDisposition::Archive);
-        // Frozen schema-v3 completed-operation fixture: the old Runtime had
+        // Frozen schema-v4 completed-operation fixture: the old Runtime had
         // already accepted this payload and removed its live source.
         let archive =
             commit_session_archive(&provider, &request, &provider.worker_dir(worker)).unwrap();
@@ -5392,7 +5386,7 @@ mod tests {
     fn session_migration_preserves_corrupt_archive_without_blocking_other_sessions() {
         let temp = tempfile::tempdir().unwrap();
         let worker = WorkerId::now_v7();
-        let compact = old_compacted_source(temp.path(), worker);
+        let compact = retained_compacted_source(temp.path(), worker);
         let provider = FsWorkerRetentionProvider::new(temp.path());
         let request = request(worker, SessionDisposition::Archive);
         assert!(provider.execute(&request).is_err());
@@ -5447,7 +5441,7 @@ mod tests {
                 .unwrap(),
             );
             let worker = WorkerId::now_v7();
-            let segment = old_compacted_source(&root, worker);
+            let segment = retained_compacted_source(&root, worker);
             let provider = FsWorkerRetentionProvider::new(&root);
             let worker_dir = provider.worker_dir(worker);
             let log = worker_dir
@@ -5544,7 +5538,7 @@ mod tests {
     fn session_migration_does_not_read_or_upgrade_erased_originals() {
         let temp = tempfile::tempdir().unwrap();
         let worker = WorkerId::now_v7();
-        let compact = old_compacted_source(temp.path(), worker);
+        let compact = retained_compacted_source(temp.path(), worker);
         let session = temp
             .path()
             .join("workers")
@@ -5582,7 +5576,7 @@ mod tests {
             crate::fs_store::FsRuntimeStoreOptions::new(temp.path()).with_runtime_id("runtime-a");
         drop(crate::Runtime::with_fs_store(options.clone()).unwrap());
         let worker = WorkerId::now_v7();
-        let segment = old_compacted_source(temp.path(), worker);
+        let segment = retained_compacted_source(temp.path(), worker);
         let provider = FsWorkerRetentionProvider::new(temp.path());
         let worker_dir = provider.worker_dir(worker);
         let log = worker_dir

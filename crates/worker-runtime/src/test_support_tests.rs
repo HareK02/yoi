@@ -720,8 +720,8 @@ fn extraction_rejects_nonstopped_pending_schema_and_metadata_mismatch() {
 fn supported_settled_templates_install_current_aggregate_without_rewriting_session() {
     let (_source, _, mut template) = source();
     for version in [
-        RESTORE_ADMISSION_SCHEMA_VERSION,
-        ATTACHMENT_AUTHORITY_SCHEMA_VERSION,
+        STOP_HISTORY_SCHEMA_VERSION,
+        MEMORY_RETIREMENT_SCHEMA_VERSION,
         SCHEMA_VERSION,
     ] {
         template.runtime_schema_version = version;
@@ -756,7 +756,7 @@ fn supported_settled_templates_install_current_aggregate_without_rewriting_sessi
         assert_eq!(reextracted.segment_jsonl, template.segment_jsonl);
     }
     // Unsupported template schemas do not enter the versioned reader.
-    template.runtime_schema_version = RESTORE_ADMISSION_SCHEMA_VERSION - 1;
+    template.runtime_schema_version = STOP_HISTORY_SCHEMA_VERSION - 1;
     assert!(template.validate_shape().is_err());
     template.runtime_schema_version = SCHEMA_VERSION + 1;
     assert!(template.validate_shape().is_err());

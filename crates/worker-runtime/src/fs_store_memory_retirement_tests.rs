@@ -70,14 +70,17 @@ fn fixture(memory: Value) -> (tempfile::TempDir, PathBuf, WorkerRef, Value, Valu
         b"feature = { memory = { enabled = false; }; };\n",
     )
     .unwrap();
-    fs::create_dir_all(path.parent().unwrap().join("session")).unwrap();
+    super::tests::write_current_session(
+        &path.parent().unwrap().join("session"),
+        session_store::new_session_id(),
+    );
     fs::write(
         path.parent().unwrap().join("session/retained-history.txt"),
         b"Subject evidence is immutable\n",
     )
     .unwrap();
 
-    super::tests::write_empty_schema_v8_store(&root);
+    super::tests::write_empty_schema_v20_store(&root);
     let mut runtime: Value = read_json(&root.join(RUNTIME_FILE), "read Runtime fixture").unwrap();
     runtime["schema_version"] = json!(STOP_HISTORY_SCHEMA_VERSION);
     runtime["workspace_owners"] = json!({"workspace-a":"owner-a"});

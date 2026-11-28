@@ -479,16 +479,10 @@ impl StoppedWorkerTemplate {
     }
 
     fn validate_shape(&self) -> Result<(), RuntimeError> {
-        // Version 1 templates carry only settled Session material, never a
-        // lifecycle operation. Schema 12 -> 13 changes pending decision evidence,
-        // not that payload. Accept the fixed schema-12 artifact read-only and
-        // install through the current aggregate owner; never rewrite its bytes.
         if self.template_version != TEMPLATE_VERSION
             || !matches!(
                 self.runtime_schema_version,
-                RESTORE_ADMISSION_SCHEMA_VERSION
-                    | ATTACHMENT_AUTHORITY_SCHEMA_VERSION
-                    | SCHEMA_VERSION
+                STOP_HISTORY_SCHEMA_VERSION | MEMORY_RETIREMENT_SCHEMA_VERSION | SCHEMA_VERSION
             )
         {
             return Err(reject("unsupported template schema"));

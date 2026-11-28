@@ -20741,8 +20741,8 @@ mod tests {
 
     #[cfg(feature = "fs-store")]
     #[test]
-    fn fs_store_migrates_schema_v7_workers_into_one_aggregate() {
-        let root = fs_store_root("schema-v7-split-records");
+    fn fs_store_migrates_retained_worker_aggregate() {
+        let root = fs_store_root("retained-aggregate");
         let options = crate::fs_store::FsRuntimeStoreOptions {
             root: root.clone(),
             runtime_id: "test-runtime".to_string(),
@@ -20755,7 +20755,7 @@ mod tests {
         .unwrap();
         runtime.store_config_bundle(test_bundle()).unwrap();
         let worker = runtime
-            .create_worker(task_request("schema v7 worker"))
+            .create_worker(task_request("retained worker"))
             .unwrap();
         drop(runtime);
 
@@ -20766,7 +20766,7 @@ mod tests {
             &std::fs::read(root.join("runtime.json")).expect("runtime snapshot"),
         )
         .expect("runtime snapshot json");
-        runtime_snapshot["schema_version"] = serde_json::json!(7);
+        runtime_snapshot["schema_version"] = serde_json::json!(20);
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&runtime_snapshot).expect("runtime snapshot bytes"),
@@ -20775,29 +20775,7 @@ mod tests {
         let mut worker_identity: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&worker_path).expect("worker aggregate"))
                 .expect("worker aggregate json");
-        worker_identity["schema_version"] = serde_json::json!(7);
-        worker_identity
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard");
-        worker_identity
-            .as_object_mut()
-            .unwrap()
-            .remove("restore_guard");
-        let mut worker_execution = worker_identity
-            .as_object_mut()
-            .expect("worker aggregate object")
-            .remove("execution_state")
-            .and_then(|state| state.get("execution").cloned())
-            .expect("schema v9 execution data");
-        let request = worker_execution
-            .as_object_mut()
-            .expect("worker execution object")
-            .remove("request")
-            .expect("schema v9 execution request");
-        worker_execution["restore_intent"] = serde_json::json!("automatic");
-        worker_identity["request"] = request;
-        worker_identity["execution"] = worker_execution;
+        worker_identity["schema_version"] = serde_json::json!(20);
         std::fs::write(
             &worker_path,
             serde_json::to_vec_pretty(&worker_identity).expect("worker record bytes"),
@@ -20812,7 +20790,7 @@ mod tests {
             &std::fs::read(root.join("runtime.json")).expect("preflight runtime snapshot"),
         )
         .expect("preflight runtime json");
-        assert_eq!(preflight_runtime["schema_version"], serde_json::json!(7));
+        assert_eq!(preflight_runtime["schema_version"], serde_json::json!(20));
         assert!(!execution_path.exists());
 
         let backend = Arc::new(TestExecutionBackend::default());

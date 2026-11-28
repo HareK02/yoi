@@ -4,7 +4,7 @@
 //! as one Worker record. Session content and metadata projections use separate stores;
 //! sockets and run paths do not substitute for durable identity.
 //!
-//! Legacy conversion copies the Runtime tree into staging under the OS owner lock, validates
+//! Versioned conversion copies the Runtime tree into staging under the OS owner lock, validates
 //! Worker record/metadata/Manifest identity consistency, then syncs and switches trees.
 //! Partially converted trees are not opened as normal authority. Duplicate identities, existing
 //! targets, missing Workspace bindings, and metadata identity mismatches are rejected, not guessed away.
@@ -18,8 +18,7 @@
 
 use crate::catalog::{
     ConfigBundleRef, CreateWorkerRequest, LogicalWorkdirAttachment, ProfileSelector, WorkerStatus,
-    WorkingDirectoryAttachmentClaim, WorkingDirectoryAttachmentRequest,
-    WorkingDirectoryAttachmentStatus, WorkingDirectoryRequest,
+    WorkingDirectoryAttachmentStatus,
 };
 use crate::config_bundle::ConfigBundle;
 use crate::diagnostics::{DiagnosticSeverity, RuntimeDiagnostic};
@@ -58,26 +57,10 @@ mod memory_retirement;
 #[cfg(test)]
 #[path = "fs_store_memory_retirement_tests.rs"]
 mod memory_retirement_tests;
-const RECEIPT_SEQUENCE_SCHEMA_VERSION: u32 = 19;
-const LIFECYCLE_SCHEMA_VERSION: u32 = 18;
-const ATTACHMENT_AUTHORITY_SCHEMA_VERSION: u32 = 17;
-const ATTACHMENT_SET_SCHEMA_VERSION: u32 = 16;
-const SESSION_ARCHIVE_SCHEMA_VERSION: u32 = 15;
-const RESTORE_REPAIR_SCHEMA_VERSION: u32 = 14;
-const RESTORE_DECISION_SCHEMA_VERSION: u32 = 13;
-const RESTORE_ADMISSION_SCHEMA_VERSION: u32 = 12;
-// Frozen source schemas: do not move their meaning when adding a migration.
-const SOURCE_SCHEMA_VERSION: u32 = 11;
-const EXECUTION_SCHEMA_VERSION: u32 = 10;
-const AGGREGATE_SCHEMA_VERSION: u32 = 9;
-const PREVIOUS_SCHEMA_VERSION: u32 = 8;
-const LEGACY_SCHEMA_VERSION: u32 = 7;
-const OLDEST_SCHEMA_VERSION: u32 = 6;
 const RUNTIME_FILE: &str = "runtime.json";
 const WORKERS_DIR: &str = "workers";
 const ORPHANED_WORKERS_DIR: &str = "orphaned-workers";
 const WORKER_FILE: &str = "worker.json";
-const WORKER_EXECUTION_FILE: &str = "execution.json";
 const WORKER_METADATA_FILE: &str = "metadata.json";
 const LEGACY_OBSERVATIONS_FILE: &str = "observations.jsonl";
 const MAX_WORKER_RECORD_BYTES: u64 = 8 * 1024 * 1024;
@@ -727,14 +710,6 @@ pub(crate) struct PersistedRuntimeState {
     pub(crate) diagnostics: Vec<RuntimeDiagnostic>,
 }
 
-// Only pre-lifecycle aggregate migrations decode this historical flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LegacyWorkerRestoreIntent {
-    Automatic,
-    Explicit,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedWorkerExecutionBinding {}
@@ -877,12 +852,11 @@ struct PlannedRuntimeWorkerMigration {
     worker_id: WorkerId,
     source_dir: PathBuf,
     workspace_id: Option<String>,
-    legacy_mapping: Option<LegacyWorkerIdentityMapping>,
 }
 
 fn plan_runtime_store_migration(
     root: &Path,
-    runtime_id: &str,
+    _runtime_id: &str,
 ) -> Result<
     (
         FsRuntimeStoreMigrationPlan,
@@ -958,27 +932,12 @@ fn plan_runtime_store_migration(
     }
     if !matches!(
         current_schema_version,
-        OLDEST_SCHEMA_VERSION
-            | LEGACY_SCHEMA_VERSION
-            | PREVIOUS_SCHEMA_VERSION
-            | AGGREGATE_SCHEMA_VERSION
-            | EXECUTION_SCHEMA_VERSION
-            | SOURCE_SCHEMA_VERSION
-            | RESTORE_ADMISSION_SCHEMA_VERSION
-            | RESTORE_DECISION_SCHEMA_VERSION
-            | RESTORE_REPAIR_SCHEMA_VERSION
-            | SESSION_ARCHIVE_SCHEMA_VERSION
-            | ATTACHMENT_SET_SCHEMA_VERSION
-            | ATTACHMENT_AUTHORITY_SCHEMA_VERSION
-            | LIFECYCLE_SCHEMA_VERSION
-            | RECEIPT_SEQUENCE_SCHEMA_VERSION
-            | STOP_HISTORY_SCHEMA_VERSION
-            | MEMORY_RETIREMENT_SCHEMA_VERSION
+        STOP_HISTORY_SCHEMA_VERSION | MEMORY_RETIREMENT_SCHEMA_VERSION
     ) {
         return Err(runtime_store_corrupt(
             &runtime_path,
             format!(
-                "unsupported Runtime store schema version {schema_version}; expected {OLDEST_SCHEMA_VERSION}, {LEGACY_SCHEMA_VERSION}, {PREVIOUS_SCHEMA_VERSION}, {AGGREGATE_SCHEMA_VERSION}, {EXECUTION_SCHEMA_VERSION}, {SOURCE_SCHEMA_VERSION}, {RESTORE_ADMISSION_SCHEMA_VERSION}, {RESTORE_DECISION_SCHEMA_VERSION}, {RESTORE_REPAIR_SCHEMA_VERSION}, {SESSION_ARCHIVE_SCHEMA_VERSION}, {ATTACHMENT_SET_SCHEMA_VERSION}, {ATTACHMENT_AUTHORITY_SCHEMA_VERSION}, {LIFECYCLE_SCHEMA_VERSION}, {RECEIPT_SEQUENCE_SCHEMA_VERSION}, {STOP_HISTORY_SCHEMA_VERSION}, {MEMORY_RETIREMENT_SCHEMA_VERSION}, or {SCHEMA_VERSION}"
+                "unsupported Runtime store schema version {schema_version}; expected {STOP_HISTORY_SCHEMA_VERSION}, {MEMORY_RETIREMENT_SCHEMA_VERSION}, or {SCHEMA_VERSION}"
             ),
         ));
     }
@@ -1017,44 +976,12 @@ fn plan_runtime_store_migration(
             archived_orphan_worker_count += 1;
             continue;
         }
-        let snapshot: serde_json::Value = read_json(&snapshot_path, "read Worker record")?;
-        let (worker_id, workspace_id, legacy_mapping) = if current_schema_version == 1 {
-            let legacy_worker_id = name.parse::<u64>().map_err(|_| {
-                runtime_store_corrupt(
-                    &source_dir,
-                    format!("legacy Worker directory name must be numeric, found {name}"),
-                )
-            })?;
-            let workspace_id = snapshot
-                .get("workspace_id")
-                .and_then(serde_json::Value::as_str)
-                .filter(|workspace_id| !workspace_id.is_empty())
-                .ok_or_else(|| {
-                    runtime_store_corrupt(
-                        &snapshot_path,
-                        "legacy Worker record is missing workspace_id; unscoped Workers require an explicit migration disposition"
-                            .to_string(),
-                    )
-                })?
-                .to_string();
-            let worker_id =
-                WorkerId::from_legacy_binding(&workspace_id, runtime_id, legacy_worker_id);
-            let mapping = LegacyWorkerIdentityMapping {
-                workspace_id: workspace_id.clone(),
-                runtime_id: runtime_id.to_string(),
-                legacy_worker_id,
-                worker_id,
-            };
-            (worker_id, Some(workspace_id), Some(mapping))
-        } else {
-            let worker_id = name.parse::<WorkerId>().map_err(|_| {
-                runtime_store_corrupt(
-                    &source_dir,
-                    format!("pre-v4 Worker directory name must be a UUIDv7, found {name}"),
-                )
-            })?;
-            (worker_id, None, None)
-        };
+        let worker_id = name.parse::<WorkerId>().map_err(|_| {
+            runtime_store_corrupt(
+                &source_dir,
+                format!("Worker directory name must be a UUIDv7, found {name}"),
+            )
+        })?;
         if !target_ids.insert(worker_id) {
             return Err(runtime_store_corrupt(
                 &snapshot_path,
@@ -1071,24 +998,15 @@ fn plan_runtime_store_migration(
         planned.push(PlannedRuntimeWorkerMigration {
             worker_id,
             source_dir,
-            workspace_id,
-            legacy_mapping,
+            workspace_id: None,
         });
     }
-    let mappings = planned
-        .iter()
-        .filter_map(|worker| worker.legacy_mapping.clone())
-        .collect::<Vec<_>>();
+    let mappings = Vec::new();
     let mut migrated_worker_aggregate_count = 0;
     for worker in &mut planned {
         let snapshot_path = worker.source_dir.join(WORKER_FILE);
         let snapshot: serde_json::Value = read_json(&snapshot_path, "read Worker record")?;
-        let migrated = migrate_worker_record(
-            snapshot,
-            current_schema_version,
-            worker.legacy_mapping.as_ref(),
-            &snapshot_path,
-        )?;
+        let migrated = migrate_worker_record(snapshot, current_schema_version, &snapshot_path)?;
         if migrated.worker_id != worker.worker_id {
             return Err(runtime_store_corrupt(
                 &snapshot_path,
@@ -1105,12 +1023,11 @@ fn plan_runtime_store_migration(
             let metadata: serde_json::Value =
                 read_json(&metadata_path, "read Worker aggregate metadata")?;
             let (_, migrated) =
-                migrate_worker_aggregate_document(metadata, worker, runtime_id, &metadata_path)?;
+                migrate_worker_aggregate_document(metadata, worker, &metadata_path)?;
             migrated_worker_aggregate_count += usize::from(migrated);
         }
     }
-    let (_, diagnostic_refs) =
-        migrate_runtime_document(document, current_schema_version, &mappings, &runtime_path)?;
+    let (_, diagnostic_refs) = migrate_runtime_document(document, &runtime_path)?;
     let plan = FsRuntimeStoreMigrationPlan {
         current_schema_version,
         target_schema_version: SCHEMA_VERSION,
@@ -1133,1010 +1050,30 @@ struct DiagnosticWorkerRefMigrationCounts {
     cleared: usize,
 }
 
-#[derive(Clone, Debug)]
-struct MigratedWorkerDocuments {
-    identity: serde_json::Value,
-    execution: serde_json::Value,
-}
-
-fn migrate_schema_v6_worker_document_to_v7(
+fn migrate_worker_record(
     mut document: serde_json::Value,
-    identity_path: &Path,
-) -> Result<serde_json::Value, RuntimeError> {
-    let object = document.as_object_mut().ok_or_else(|| {
-        runtime_store_corrupt(
-            identity_path,
-            "Worker identity must be an object".to_string(),
-        )
-    })?;
-    let execution = object
-        .get_mut("execution")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| {
-            runtime_store_corrupt(
-                identity_path,
-                "Worker execution must be an object".to_string(),
-            )
-        })?;
-    let last_run_generation = execution
-        .remove("last_run_generation")
-        .and_then(|value| value.as_u64())
-        .ok_or_else(|| {
-            runtime_store_corrupt(
-                identity_path,
-                "Worker execution last_run_generation must be an unsigned integer".to_string(),
-            )
-        })?;
-    if let Some(binding) = execution
-        .get_mut("binding")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        let binding_run_generation = binding
-            .remove("run_generation")
-            .and_then(|value| value.as_u64())
-            .ok_or_else(|| {
-                runtime_store_corrupt(
-                    identity_path,
-                    "Worker execution binding run_generation must be an unsigned integer"
-                        .to_string(),
-                )
-            })?;
-        if binding_run_generation != last_run_generation {
-            return Err(runtime_store_corrupt(
-                identity_path,
-                format!(
-                    "Worker execution binding run_generation {binding_run_generation} does not match last_run_generation {last_run_generation}"
-                ),
-            ));
-        }
-    }
-    object.insert(
-        "schema_version".to_string(),
-        serde_json::Value::from(LEGACY_SCHEMA_VERSION),
-    );
-    Ok(document)
-}
-
-fn migrate_worker_document(
-    document: serde_json::Value,
     source_schema_version: u32,
-    _mapping: Option<&LegacyWorkerIdentityMapping>,
     identity_path: &Path,
-) -> Result<MigratedWorkerDocuments, RuntimeError> {
-    let mut document = if source_schema_version == OLDEST_SCHEMA_VERSION {
-        migrate_schema_v6_worker_document_to_v7(document, identity_path)?
-    } else {
-        document
-    };
+) -> Result<WorkerAggregateRecord, RuntimeError> {
     if !matches!(
         source_schema_version,
-        OLDEST_SCHEMA_VERSION | LEGACY_SCHEMA_VERSION
-    ) {
+        STOP_HISTORY_SCHEMA_VERSION | MEMORY_RETIREMENT_SCHEMA_VERSION
+    ) || document
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(u64::from(source_schema_version))
+    {
         return Err(runtime_store_corrupt(
             identity_path,
-            format!(
-                "unsupported Worker identity schema {source_schema_version}; expected {OLDEST_SCHEMA_VERSION} or {LEGACY_SCHEMA_VERSION}"
-            ),
+            "Worker schema does not match supported Runtime migration source".into(),
         ));
     }
     feature_initialization_migration::migrate(&mut document, identity_path)?;
-    let object = document.as_object_mut().ok_or_else(|| {
-        runtime_store_corrupt(identity_path, "Worker record must be an object".to_string())
-    })?;
-    let mut execution = object
-        .remove("execution")
-        .and_then(|value| value.as_object().cloned())
-        .ok_or_else(|| {
-            runtime_store_corrupt(
-                identity_path,
-                "Worker record execution must be an object".to_string(),
-            )
-        })?;
-    let request_value = object.remove("request").ok_or_else(|| {
-        runtime_store_corrupt(
-            identity_path,
-            "Worker record request must be present".to_string(),
-        )
-    })?;
-    let request: CreateWorkerRequest =
-        serde_json::from_value(request_value.clone()).map_err(|error| {
-            runtime_store_corrupt(
-                identity_path,
-                format!("decode Worker execution request: {error}"),
-            )
-        })?;
-    object.insert(
-        "profile".to_string(),
-        serde_json::to_value(&request.profile).expect("Profile selector serializes"),
-    );
-    object.insert(
-        "display_name".to_string(),
-        serde_json::to_value(&request.display_name).expect("display name serializes"),
-    );
-    object.insert(
-        "profile_source".to_string(),
-        serde_json::to_value(request.profile_source.reference())
-            .expect("Profile source reference serializes"),
-    );
-    object.insert(
-        "config_bundle".to_string(),
-        serde_json::to_value(&request.config_bundle).expect("config bundle serializes"),
-    );
-    execution.insert("request".to_string(), request_value);
-    execution.insert(
-        "schema_version".to_string(),
-        serde_json::Value::from(PREVIOUS_SCHEMA_VERSION),
-    );
-    object.insert(
-        "schema_version".to_string(),
-        serde_json::Value::from(PREVIOUS_SCHEMA_VERSION),
-    );
-    let migrated = MigratedWorkerDocuments {
-        identity: document,
-        execution: serde_json::Value::Object(execution),
-    };
-    validate_migrated_worker_documents(&migrated, identity_path)?;
-    Ok(migrated)
-}
-
-fn validate_migrated_worker_documents(
-    documents: &MigratedWorkerDocuments,
-    identity_path: &Path,
-) -> Result<WorkerIdentityRecord, RuntimeError> {
-    let identity: WorkerIdentityRecord = serde_json::from_value(documents.identity.clone())
-        .map_err(|error| {
-            runtime_store_corrupt(
-                identity_path,
-                format!("decode migrated Worker identity: {error}"),
-            )
-        })?;
-    identity.validate_for_schema(identity_path, PREVIOUS_SCHEMA_VERSION)?;
-    let execution_path = identity_path.with_file_name(WORKER_EXECUTION_FILE);
-    let execution: WorkerExecutionRecord = serde_json::from_value(documents.execution.clone())
-        .map_err(|error| {
-            runtime_store_corrupt(
-                &execution_path,
-                format!("decode migrated Worker execution record: {error}"),
-            )
-        })?;
-    execution.validate_for_schema(&identity, &execution_path, PREVIOUS_SCHEMA_VERSION)?;
-    Ok(identity)
-}
-
-fn migrate_worker_record(
-    mut identity_document: serde_json::Value,
-    source_schema_version: u32,
-    mapping: Option<&LegacyWorkerIdentityMapping>,
-    identity_path: &Path,
-) -> Result<WorkerAggregateRecord, RuntimeError> {
-    if source_schema_version <= MEMORY_RETIREMENT_SCHEMA_VERSION {
-        feature_initialization_migration::migrate(&mut identity_document, identity_path)?;
-    }
-    migrate_v19_receipt_state_sequences(&mut identity_document, identity_path)?;
-    if matches!(
-        source_schema_version,
-        EXECUTION_SCHEMA_VERSION
-            | SOURCE_SCHEMA_VERSION
-            | RESTORE_ADMISSION_SCHEMA_VERSION
-            | RESTORE_DECISION_SCHEMA_VERSION
-            | RESTORE_REPAIR_SCHEMA_VERSION
-            | SESSION_ARCHIVE_SCHEMA_VERSION
-            | ATTACHMENT_SET_SCHEMA_VERSION
-            | ATTACHMENT_AUTHORITY_SCHEMA_VERSION
-            | LIFECYCLE_SCHEMA_VERSION
-            | RECEIPT_SEQUENCE_SCHEMA_VERSION
-            | STOP_HISTORY_SCHEMA_VERSION
-            | MEMORY_RETIREMENT_SCHEMA_VERSION
-    ) {
-        // Admission identity survives migration. Older pending records did not
-        // distinguish a committed decision from preparation or failed cleanup.
-        if identity_document
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-            != Some(u64::from(source_schema_version))
-        {
-            return Err(runtime_store_corrupt(
-                identity_path,
-                "Worker schema does not match Runtime migration source".into(),
-            ));
-        }
-        if source_schema_version < RESTORE_DECISION_SCHEMA_VERSION {
-            migrate_restore_commit_fact(&mut identity_document, identity_path)?;
-        }
-        if source_schema_version < RESTORE_REPAIR_SCHEMA_VERSION {
-            migrate_restore_repair_fact(&mut identity_document, identity_path)?;
-        }
-        if source_schema_version < ATTACHMENT_AUTHORITY_SCHEMA_VERSION {
-            migrate_v17_attachment_authority(&mut identity_document, identity_path)?;
-        }
-        if source_schema_version < LIFECYCLE_SCHEMA_VERSION {
-            migrate_v18_lifecycle(&mut identity_document, identity_path)?;
-        }
-        if source_schema_version < STOP_HISTORY_SCHEMA_VERSION {
-            migrate_v20_stop_history(&mut identity_document, identity_path)?;
-        }
-        identity_document["schema_version"] = serde_json::Value::from(SCHEMA_VERSION);
-        let mut aggregate: WorkerAggregateRecord = serde_json::from_value(identity_document)
-            .map_err(|error| runtime_store_corrupt(identity_path, error.to_string()))?;
-        if source_schema_version < ATTACHMENT_AUTHORITY_SCHEMA_VERSION {
-            aggregate.canonicalize_legacy_logical_attachments();
-        }
-        aggregate.clone().validate(identity_path)?;
-        return Ok(aggregate);
-    }
-    if source_schema_version == AGGREGATE_SCHEMA_VERSION {
-        migrate_v9_restore_guard(&mut identity_document, identity_path)?;
-        remove_legacy_job_input_counter(&mut identity_document);
-        migrate_legacy_request_evidence(&mut identity_document)
-            .map_err(|message| runtime_store_corrupt(identity_path, message.into()))?;
-        migrate_restore_commit_fact(&mut identity_document, identity_path)?;
-        migrate_restore_repair_fact(&mut identity_document, identity_path)?;
-        if source_schema_version < ATTACHMENT_AUTHORITY_SCHEMA_VERSION {
-            migrate_v17_attachment_authority(&mut identity_document, identity_path)?;
-        }
-        if source_schema_version < LIFECYCLE_SCHEMA_VERSION {
-            migrate_v18_lifecycle(&mut identity_document, identity_path)?;
-        }
-        migrate_v20_stop_history(&mut identity_document, identity_path)?;
-        identity_document["schema_version"] = serde_json::Value::from(SCHEMA_VERSION);
-        let mut aggregate: WorkerAggregateRecord = serde_json::from_value(identity_document)
-            .map_err(|error| {
-                runtime_store_corrupt(
-                    identity_path,
-                    format!("decode migrated schema-v9 Worker aggregate: {error}"),
-                )
-            })?;
-        if source_schema_version < ATTACHMENT_AUTHORITY_SCHEMA_VERSION {
-            aggregate.canonicalize_legacy_logical_attachments();
-        }
-        aggregate.clone().validate(identity_path)?;
-        return Ok(aggregate);
-    }
-    remove_legacy_job_input_counter(&mut identity_document);
-    migrate_legacy_request_evidence(&mut identity_document)
-        .map_err(|message| runtime_store_corrupt(identity_path, message.into()))?;
-    if source_schema_version == PREVIOUS_SCHEMA_VERSION {
-        let identity: WorkerIdentityRecord =
-            serde_json::from_value(identity_document).map_err(|error| {
-                runtime_store_corrupt(
-                    identity_path,
-                    format!("decode schema-v8 Worker identity: {error}"),
-                )
-            })?;
-        identity.validate_for_schema(identity_path, PREVIOUS_SCHEMA_VERSION)?;
-        let execution_path = identity_path.with_file_name(WORKER_EXECUTION_FILE);
-        let mut execution_document: serde_json::Value =
-            read_bounded_json(&execution_path, "read schema-v8 Worker execution record")?;
-        feature_initialization_migration::migrate(&mut execution_document, identity_path)?;
-        remove_legacy_job_input_counter(&mut execution_document);
-        migrate_legacy_request_evidence(&mut execution_document)
-            .map_err(|message| runtime_store_corrupt(&execution_path, message.into()))?;
-        let execution: WorkerExecutionRecord =
-            serde_json::from_value(execution_document).map_err(|error| {
-                runtime_store_corrupt(
-                    &execution_path,
-                    format!("decode migrated schema-v8 execution: {error}"),
-                )
-            })?;
-        execution.validate_for_schema(&identity, &execution_path, PREVIOUS_SCHEMA_VERSION)?;
-        return Ok(WorkerAggregateRecord::from_v8(identity, execution));
-    }
-
-    let documents = migrate_worker_document(
-        identity_document,
-        source_schema_version,
-        mapping,
-        identity_path,
-    )?;
-    let identity: WorkerIdentityRecord =
-        serde_json::from_value(documents.identity).map_err(|error| {
-            runtime_store_corrupt(
-                identity_path,
-                format!("decode validated schema-v8 Worker identity: {error}"),
-            )
-        })?;
-    let execution_path = identity_path.with_file_name(WORKER_EXECUTION_FILE);
-    let execution: WorkerExecutionRecord =
-        serde_json::from_value(documents.execution).map_err(|error| {
-            runtime_store_corrupt(
-                &execution_path,
-                format!("decode validated schema-v8 Worker execution record: {error}"),
-            )
-        })?;
-    identity.validate_for_schema(identity_path, PREVIOUS_SCHEMA_VERSION)?;
-    execution.validate_for_schema(&identity, &execution_path, PREVIOUS_SCHEMA_VERSION)?;
-    Ok(WorkerAggregateRecord::from_v8(identity, execution))
-}
-
-// The only reader of persisted Stop operations/owners is this versioned JSON
-// migration. A missing receipt is terminal Interrupted history, not recovery
-// authority. Preserve independent Restore authority and actual termination facts.
-fn migrate_v20_stop_history(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    let decode_error = |error: serde_json::Error| runtime_store_corrupt(path, error.to_string());
-    let pending_stop = document["execution_state"]["state"] == "reconciliation_required"
-        && document["execution_state"]["execution"]["operation"] == "stop";
-    let stop = document["execution_state"]["execution"]["intent"].clone();
-    let guard = document["restore_guard"].as_object_mut().ok_or_else(|| {
-        runtime_store_corrupt(path, "legacy Restore guard must be an object".into())
-    })?;
-    if let Some(owners) = guard.remove("stop_owners") {
-        let owners = owners.as_object().ok_or_else(|| {
-            runtime_store_corrupt(path, "legacy Stop owners must be an object".into())
-        })?;
-        let mut results = serde_json::Map::new();
-        for (id, owner) in owners {
-            if owner["request"]["stop_intent"]["request_id"] != id.as_str() {
-                return Err(runtime_store_corrupt(
-                    path,
-                    "legacy Stop request identity differs from history key".into(),
-                ));
-            }
-            // Drop the old operation ID even for successful receipts. It owned
-            // an in-process wait, not an operation that can survive reopening.
-            results.insert(
-                id.clone(),
-                serde_json::json!({"request": owner["request"], "receipt": owner["receipt"]}),
-            );
-        }
-        if guard.contains_key("stop_results") {
-            return Err(runtime_store_corrupt(
-                path,
-                "legacy Stop history contains both owners and results".into(),
-            ));
-        }
-        if !results.is_empty() {
-            guard.insert("stop_results".into(), serde_json::Value::Object(results));
-        }
-    }
-    guard
-        .entry("automatic_restore_suppressed")
-        .or_insert_with(|| serde_json::json!(false));
-    if !pending_stop {
-        return Ok(());
-    }
-    guard.insert(
-        "automatic_restore_suppressed".into(),
-        serde_json::json!(true),
-    );
-    let operation_id: WorkerLifecycleOperationId =
-        serde_json::from_value(stop["operation_id"].clone()).map_err(decode_error)?;
-    if stop["last_settled_status"] != document["status"] {
-        return Err(runtime_store_corrupt(
-            path,
-            "legacy Stop status differs from settled identity".into(),
-        ));
-    }
-    match stop["progress"]["phase"].as_str() {
-        Some("awaiting_termination") => {}
-        Some("scope_terminated") => {
-            let termination: crate::execution::WorkerExecutionTermination =
-                serde_json::from_value(stop["progress"]["termination"].clone())
-                    .map_err(decode_error)?;
-            let worker_ref: WorkerRef =
-                serde_json::from_value(document["worker_ref"].clone()).map_err(decode_error)?;
-            if !termination.confirms_scope_shutdown(&worker_ref, operation_id)
-                || (!document["restore_guard"]["execution_termination"].is_null()
-                    && document["restore_guard"]["execution_termination"]
-                        != stop["progress"]["termination"])
-            {
-                return Err(runtime_store_corrupt(
-                    path,
-                    "legacy Stop termination conflicts with execution history".into(),
-                ));
-            }
-            document["restore_guard"]["execution_termination"] =
-                stop["progress"]["termination"].clone();
-        }
-        _ => {
-            return Err(runtime_store_corrupt(
-                path,
-                "invalid legacy Stop progress".into(),
-            ));
-        }
-    }
-    let execution = if stop["request"].is_null() {
-        if !stop["binding"].is_null() {
-            return Err(runtime_store_corrupt(
-                path,
-                "metadata-free legacy Stop cannot carry a binding".into(),
-            ));
-        }
-        None
-    } else {
-        Some(PersistedWorkerExecution {
-            request: serde_json::from_value(stop["request"].clone()).map_err(decode_error)?,
-            binding: serde_json::from_value(stop["binding"].clone()).map_err(decode_error)?,
-        })
-    };
-    let pending_restore = !stop["pending_restore"].is_null();
-    let finalization = !stop["restore_finalization"].is_null();
-    if pending_restore && finalization {
-        return Err(runtime_store_corrupt(
-            path,
-            "legacy Stop has competing Restore authorities".into(),
-        ));
-    }
-    let mut state = if pending_restore {
-        // Even uncommitted Restore can own preparation/source-repair effects.
-        // Never discard it merely because the enclosing Stop was interrupted.
-        let restore =
-            serde_json::from_value(stop["pending_restore"].clone()).map_err(decode_error)?;
-        PersistedWorkerExecutionState::ReconciliationRequired(
-            PersistedWorkerLifecycleOperation::Restore(restore),
-        )
-    } else if finalization {
-        let finalization: PersistedWorkerRestoreFinalization =
-            serde_json::from_value(stop["restore_finalization"].clone()).map_err(decode_error)?;
-        if finalization.execution != execution {
-            return Err(runtime_store_corrupt(
-                path,
-                "legacy Stop and Restore finalization specifications differ".into(),
-            ));
-        }
-        PersistedWorkerExecutionState::RestoreFinalization(finalization)
-    } else {
-        PersistedWorkerExecutionState::Suspended(execution.clone())
-    };
-    if !pending_restore
-        && !finalization
-        && let Some(id) = document["restore_guard"]["active_request_id"]
-            .as_str()
-            .map(str::to_owned)
-    {
-        let owner = &document["restore_guard"]["owners"][&id];
-        if owner["request"]["request_id"] != id {
-            return Err(runtime_store_corrupt(
-                path,
-                "invalid legacy active Restore owner under Stop".into(),
-            ));
-        }
-        if !owner["receipt"].is_null() {
-            // The existing terminal receipt remains authoritative and replayable.
-            document["restore_guard"]["active_request_id"] = serde_json::Value::Null;
-        } else if owner["preparation_applied"] == true
-            || owner["execution_started"] == true
-            || !owner["request"]["preparation"].is_null()
-        {
-            let operation_id =
-                serde_json::from_value(owner["operation_id"].clone()).map_err(decode_error)?;
-            // Without a nested decision, preparation may already have had
-            // irreversible effects. Do not downgrade it to an uncommitted
-            // admission just because the enclosing Stop cannot be resumed.
-            let execution = execution.ok_or_else(|| {
-                runtime_store_corrupt(
-                    path,
-                    "legacy Stop lost the specification for unresolved Restore effects".into(),
-                )
-            })?;
-            state = PersistedWorkerExecutionState::ReconciliationRequired(
-                PersistedWorkerLifecycleOperation::Restore(PersistedWorkerRestoreOperation {
-                    operation_id,
-                    mode: PersistedWorkerRestoreMode::Explicit,
-                    commit: crate::runtime::RestoreCommitFact::LegacyUnknown,
-                    source_repair_possible: true,
-                    request: execution.request,
-                    binding: execution.binding,
-                    last_settled_status: serde_json::from_value(document["status"].clone())
-                        .map_err(decode_error)?,
-                }),
-            );
-        } else {
-            let receipt = crate::runtime::RuntimeWorkerRestoreResult {
-                state: server_api::WorkerRestoreState::Superseded,
-                worker: None,
-                reason_code: Some("worker_restore_superseded_by_stop_intent".into()),
-                message: Some("Restore admission was superseded by explicit stop intent; execution termination is unknown".into()),
-                control: None,
-                startup: None,
-            };
-            document["restore_guard"]["owners"][&id]["receipt"] =
-                serde_json::to_value(receipt).map_err(decode_error)?;
-            document["restore_guard"]["active_request_id"] = serde_json::Value::Null;
-        }
-    }
-    document["execution_state"] = serde_json::to_value(state).map_err(decode_error)?;
-    Ok(())
-}
-
-// Historical receipt snapshots have no live execution ordering to recover.
-// Initialize only their missing sequence; command IDs and completion fences are
-// independent evidence and must not be reset or used to invent that ordering.
-fn migrate_v19_receipt_state_sequences(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    for (owners_key, receipt_pointer) in
-        [("owners", "/receipt/worker"), ("stop_owners", "/receipt")]
-    {
-        let Some(owners) = document
-            .get_mut("restore_guard")
-            .and_then(|guard| guard.get_mut(owners_key))
-            .and_then(serde_json::Value::as_object_mut)
-        else {
-            continue;
-        };
-        for owner in owners.values_mut() {
-            let Some(receipt) = owner.pointer_mut(receipt_pointer) else {
-                continue;
-            };
-            for snapshot_pointer in ["/worker_state", "/command/acknowledgement/state"] {
-                let Some(snapshot) = receipt
-                    .pointer_mut(snapshot_pointer)
-                    .filter(|snapshot| !snapshot.is_null())
-                else {
-                    continue;
-                };
-                let snapshot = snapshot.as_object_mut().ok_or_else(|| {
-                    runtime_store_corrupt(path, "legacy receipt snapshot must be an object".into())
-                })?;
-                snapshot
-                    .entry("state_sequence")
-                    .or_insert_with(|| serde_json::json!(0));
-            }
-        }
-    }
-    Ok(())
-}
-
-// Versioned conversion preserves old decisions, not evidence that never existed.
-// In particular, an old Stopped record is trustworthy without a new shutdown ID,
-// whereas an interrupted metadata-free Create must never become auto-runnable.
-fn migrate_v18_lifecycle(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    fn upgrade_receipt_projection(
-        value: &mut serde_json::Value,
-        path: &Path,
-    ) -> Result<(), RuntimeError> {
-        if value.is_null() {
-            return Ok(());
-        }
-        let object = value.as_object_mut().ok_or_else(|| {
-            runtime_store_corrupt(path, "legacy lifecycle receipt must be an object".into())
-        })?;
-        // Receipt state is historical. This never changes the current lifecycle
-        // and must not create execution/Stop identities absent from the old record.
-        let status: WorkerStatus =
-            serde_json::from_value(object.get("status").cloned().unwrap_or_default())
-                .map_err(|error| runtime_store_corrupt(path, error.to_string()))?;
-        if object
-            .insert(
-                "lifecycle".into(),
-                serde_json::json!(if status == WorkerStatus::Stopped {
-                    "stopped"
-                } else {
-                    "active"
-                }),
-            )
-            .is_some()
-        {
-            return Err(runtime_store_corrupt(
-                path,
-                "legacy receipt contains unexpected lifecycle projection".into(),
-            ));
-        }
-        Ok(())
-    }
-    if let Some(owners) = document
-        .get_mut("restore_guard")
-        .and_then(|guard| guard.get_mut("owners"))
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for owner in owners.values_mut() {
-            if let Some(receipt) = owner
-                .get_mut("receipt")
-                .filter(|receipt| !receipt.is_null())
-            {
-                if let Some(worker) = receipt.get_mut("worker").filter(|worker| !worker.is_null()) {
-                    upgrade_receipt_projection(worker, path)?;
-                }
-            }
-        }
-    }
-    if let Some(owners) = document
-        .get_mut("restore_guard")
-        .and_then(|guard| guard.get_mut("stop_owners"))
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for owner in owners.values_mut() {
-            if let Some(receipt) = owner
-                .get_mut("receipt")
-                .filter(|receipt| !receipt.is_null())
-            {
-                upgrade_receipt_projection(receipt, path)?;
-            }
-        }
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct LegacyExecution {
-        request: CreateWorkerRequest,
-        #[serde(default)]
-        binding: Option<PersistedWorkerExecutionBinding>,
-        restore_intent: LegacyWorkerRestoreIntent,
-    }
-    #[derive(Deserialize)]
-    #[serde(tag = "operation", content = "intent", rename_all = "snake_case")]
-    enum LegacyOperation {
-        Restore(PersistedWorkerRestoreOperation),
-    }
-    #[derive(Deserialize)]
-    #[serde(tag = "state", content = "execution", rename_all = "snake_case")]
-    enum LegacyState {
-        Available(LegacyExecution),
-        ReconciliationRequired(LegacyOperation),
-        Unavailable,
-    }
-    let decode_error = |error: serde_json::Error| runtime_store_corrupt(path, error.to_string());
-    let status: WorkerStatus =
-        serde_json::from_value(document["status"].clone()).map_err(decode_error)?;
-    // Stop is decoded only at the versioned JSON boundary. The next migration
-    // removes it entirely; never route it through a current lifecycle variant.
-    if document["execution_state"]["execution"]["operation"] == "stop" {
-        let stop = &document["execution_state"]["execution"]["intent"];
-        if !stop["request"].is_null() {
-            let intent: LegacyWorkerRestoreIntent =
-                serde_json::from_value(stop["restore_intent"].clone()).map_err(decode_error)?;
-            match (status, intent) {
-                (status, LegacyWorkerRestoreIntent::Automatic)
-                    if status.is_active() && !stop["binding"].is_null() => {}
-                (WorkerStatus::Stopped, LegacyWorkerRestoreIntent::Explicit) => {}
-                _ => {
-                    return Err(runtime_store_corrupt(
-                        path,
-                        "legacy Stop status conflicts with restore intent or binding".into(),
-                    ));
-                }
-            }
-        }
-        let intent = document["execution_state"]["execution"]["intent"]
-            .as_object_mut()
-            .ok_or_else(|| runtime_store_corrupt(path, "legacy Stop must be an object".into()))?;
-        intent.remove("restore_intent");
-        let termination = document["restore_guard"]["execution_termination"].clone();
-        document["execution_state"]["execution"]["intent"]["progress"] = if termination.is_null() {
-            serde_json::json!({"phase": "awaiting_termination"})
-        } else {
-            serde_json::json!({"phase": "scope_terminated", "termination": termination})
-        };
-        return Ok(());
-    }
-    let legacy: LegacyState =
-        serde_json::from_value(document["execution_state"].clone()).map_err(decode_error)?;
-    let validate_intent =
-        |status: WorkerStatus, intent: LegacyWorkerRestoreIntent, bound: bool| match (
-            status, intent,
-        ) {
-            (status, LegacyWorkerRestoreIntent::Automatic) if status.is_active() && bound => Ok(()),
-            (WorkerStatus::Stopped, LegacyWorkerRestoreIntent::Explicit) => Ok(()),
-            _ => Err(runtime_store_corrupt(
-                path,
-                "legacy Worker status conflicts with restore intent or binding".into(),
-            )),
-        };
-    let state = match legacy {
-        LegacyState::Available(execution) => {
-            validate_intent(
-                status,
-                execution.restore_intent,
-                execution.binding.is_some(),
-            )?;
-            let execution = PersistedWorkerExecution {
-                request: execution.request,
-                binding: execution.binding,
-            };
-            if status.is_active() {
-                PersistedWorkerExecutionState::Runnable(execution)
-            } else {
-                PersistedWorkerExecutionState::Stopped(Some(execution))
-            }
-        }
-        LegacyState::Unavailable => {
-            if status == WorkerStatus::Stopped {
-                PersistedWorkerExecutionState::Stopped(None)
-            } else {
-                PersistedWorkerExecutionState::ReconciliationRequired(
-                    PersistedWorkerLifecycleOperation::Create(PersistedWorkerCreateOperation {
-                        operation_id: None,
-                        request: None,
-                        binding: None,
-                    }),
-                )
-            }
-        }
-        LegacyState::ReconciliationRequired(LegacyOperation::Restore(restore)) => {
-            PersistedWorkerExecutionState::ReconciliationRequired(
-                PersistedWorkerLifecycleOperation::Restore(restore),
-            )
-        }
-    };
-    let state = if let Some(id) = document["restore_guard"]["active_request_id"].as_str() {
-        let owner = &document["restore_guard"]["owners"][id];
-        if owner.is_null() || owner["request"]["request_id"] != id {
-            return Err(runtime_store_corrupt(
-                path,
-                "invalid legacy active Restore owner".into(),
-            ));
-        }
-        let operation_id =
-            serde_json::from_value(owner["operation_id"].clone()).map_err(decode_error)?;
-        let receipt_stored = !owner["receipt"].is_null();
-        let started = owner["execution_started"] == true;
-        match state {
-            PersistedWorkerExecutionState::Runnable(execution) => {
-                if receipt_stored || started {
-                    PersistedWorkerExecutionState::RestoreFinalization(
-                        PersistedWorkerRestoreFinalization {
-                            operation_id,
-                            execution: Some(execution),
-                            evidence: if receipt_stored {
-                                RestoreFinalizationEvidence::ReceiptStored
-                            } else {
-                                RestoreFinalizationEvidence::LegacyAggregatePublished
-                            },
-                        },
-                    )
-                } else {
-                    PersistedWorkerExecutionState::RestoreAdmitted(
-                        PersistedWorkerRestoreAdmission {
-                            operation_id,
-                            execution: Some(execution),
-                        },
-                    )
-                }
-            }
-            PersistedWorkerExecutionState::Stopped(execution) => {
-                if receipt_stored {
-                    PersistedWorkerExecutionState::RestoreFinalization(
-                        PersistedWorkerRestoreFinalization {
-                            operation_id,
-                            execution,
-                            evidence: RestoreFinalizationEvidence::ReceiptStored,
-                        },
-                    )
-                } else {
-                    PersistedWorkerExecutionState::RestoreAdmitted(
-                        PersistedWorkerRestoreAdmission {
-                            operation_id,
-                            execution,
-                        },
-                    )
-                }
-            }
-            PersistedWorkerExecutionState::ReconciliationRequired(
-                PersistedWorkerLifecycleOperation::Create(_),
-            ) => {
-                if receipt_stored {
-                    PersistedWorkerExecutionState::RestoreFinalization(
-                        PersistedWorkerRestoreFinalization {
-                            operation_id,
-                            execution: None,
-                            evidence: RestoreFinalizationEvidence::ReceiptStored,
-                        },
-                    )
-                } else {
-                    PersistedWorkerExecutionState::RestoreAdmitted(
-                        PersistedWorkerRestoreAdmission {
-                            operation_id,
-                            execution: None,
-                        },
-                    )
-                }
-            }
-            other => other,
-        }
-    } else {
-        state
-    };
-    document["execution_state"] = serde_json::to_value(state).map_err(decode_error)?;
-    Ok(())
-}
-
-// Versioned initialization only: legacy set observations cannot prove a public
-// operation was ever fulfilled. Preserve every existing value and mint no receipt.
-fn migrate_v17_attachment_authority(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    let object = document
-        .as_object_mut()
-        .ok_or_else(|| runtime_store_corrupt(path, "Worker aggregate must be an object".into()))?;
-    if object.contains_key("workdir_attachments_guard") {
-        return Err(runtime_store_corrupt(
-            path,
-            "legacy Worker contains attachment operation authority".into(),
-        ));
-    }
-    object.insert(
-        "workdir_attachments_guard".into(),
-        serde_json::to_value(crate::runtime::WorkdirAttachmentsGuard::default())
-            .map_err(|error| runtime_store_corrupt(path, error.to_string()))?,
-    );
-    Ok(())
-}
-
-// Missing commit evidence is not proof of rollback. This conversion applies
-// only to versioned legacy aggregates, including Restore nested under Stop.
-fn migrate_restore_commit_fact(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    let execution = &mut document["execution_state"];
-    if execution["state"] != "reconciliation_required" {
-        return Ok(());
-    }
-    let operation = &mut execution["execution"];
-    let restore = match operation["operation"].as_str() {
-        Some("restore") => Some(&mut operation["intent"]),
-        Some("stop") => operation["intent"]
-            .as_object_mut()
-            .and_then(|stop| stop.get_mut("pending_restore"))
-            .filter(|restore| !restore.is_null()),
-        _ => None,
-    };
-    if let Some(restore) = restore {
-        let restore = restore.as_object_mut().ok_or_else(|| {
-            runtime_store_corrupt(path, "legacy pending Restore must be an object".into())
-        })?;
-        if restore
-            .insert("commit".into(), serde_json::json!("legacy_unknown"))
-            .is_some()
-        {
-            return Err(runtime_store_corrupt(
-                path,
-                "legacy Restore contains unexpected commit evidence".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-// Earlier writers could repair another canonical store before commit without
-// retaining that authority in this aggregate. Missing evidence is never false.
-fn migrate_restore_repair_fact(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    let execution = &mut document["execution_state"];
-    if execution["state"] != "reconciliation_required" {
-        return Ok(());
-    }
-    let operation = &mut execution["execution"];
-    let restore = match operation["operation"].as_str() {
-        Some("restore") => Some(&mut operation["intent"]),
-        Some("stop") => operation["intent"]
-            .as_object_mut()
-            .and_then(|stop| stop.get_mut("pending_restore"))
-            .filter(|restore| !restore.is_null()),
-        _ => None,
-    };
-    if let Some(restore) = restore {
-        let restore = restore.as_object_mut().ok_or_else(|| {
-            runtime_store_corrupt(path, "legacy pending Restore must be an object".into())
-        })?;
-        if restore
-            .insert("source_repair_possible".into(), serde_json::json!(true))
-            .is_some()
-        {
-            return Err(runtime_store_corrupt(
-                path,
-                "legacy Restore contains unexpected source repair evidence".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-// Frozen schema-v9 conversion. Preserve the exact token and all Restore owners
-// and receipts; generating a fresh token here would lose retry/admission authority.
-fn migrate_v9_restore_guard(
-    document: &mut serde_json::Value,
-    path: &Path,
-) -> Result<(), RuntimeError> {
-    let Some(guard) = document.get_mut("restore_guard") else {
-        return Ok(());
-    };
-    let guard = guard.as_object_mut().ok_or_else(|| {
-        runtime_store_corrupt(path, "schema-v9 restore_guard must be an object".into())
-    })?;
-    let token = guard.remove("generation").ok_or_else(|| {
-        runtime_store_corrupt(path, "schema-v9 restore_guard is missing generation".into())
-    })?;
-    if !token.as_str().is_some_and(|token| !token.is_empty())
-        || guard.contains_key("observation_token")
-    {
-        return Err(runtime_store_corrupt(
-            path,
-            "schema-v9 Restore observation token is invalid or ambiguous".into(),
-        ));
-    }
-    guard.insert("observation_token".into(), token);
-    Ok(())
-}
-
-// Legacy Runtime Job bindings never held input JSON, so the old caller-selected
-// counter cannot become a content digest. Retain Job/attempt identity and leave
-// content identity unknown until the host supplies its immutable intent.
-fn remove_legacy_job_input_counter(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(job) = object
-                .get_mut("backend_job")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                job.remove("input_revision");
-            }
-            for value in object.values_mut() {
-                remove_legacy_job_input_counter(value);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                remove_legacy_job_input_counter(value);
-            }
-        }
-        _ => {}
-    }
-}
-
-// Frozen schema 6..9 request migration. Preserve concrete source/config digests,
-// contents, operation ownership and fingerprints. Unknown legacy SSH key identity
-// stays empty and cannot pass the materializer's live-authority validation.
-fn migrate_legacy_request_evidence(value: &mut serde_json::Value) -> Result<(), &'static str> {
-    match value {
-        serde_json::Value::Object(object) => {
-            if object.contains_key("credential_id") && object.contains_key("credential_revision") {
-                let counter = object.remove("credential_revision").expect("checked field");
-                if !counter.as_u64().is_some_and(|value| value > 0) {
-                    return Err("invalid legacy SSH credential evidence");
-                }
-                object
-                    .entry("public_key_fingerprint")
-                    .or_insert_with(|| serde_json::json!(""));
-            }
-            if object.contains_key("host_trust_id") && object.contains_key("host_trust_revision") {
-                let counter = object.remove("host_trust_revision").expect("checked field");
-                if !counter.as_u64().is_some_and(|value| value > 0) {
-                    return Err("invalid legacy SSH host trust evidence");
-                }
-                object
-                    .entry("host_key_fingerprint")
-                    .or_insert_with(|| serde_json::json!(""));
-            }
-            if let Some(settings) = object
-                .get_mut("memory_settings")
-                .and_then(serde_json::Value::as_object_mut)
-                && let Some(counter) = settings.remove("settings_revision")
-                && !counter.as_u64().is_some_and(|value| value > 0)
-            {
-                return Err("invalid legacy Memory settings evidence");
-            }
-            if object.contains_key("source_fingerprint") {
-                object.remove("source_revision");
-            }
-            if object.contains_key("config_projection_digest") {
-                object.remove("config_revision");
-            }
-            if object.contains_key("resource_id") && object.contains_key("nonce") {
-                object.remove("revision");
-                object.remove("generation");
-            }
-            for value in object.values_mut() {
-                migrate_legacy_request_evidence(value)?;
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                migrate_legacy_request_evidence(value)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    document["schema_version"] = serde_json::Value::from(SCHEMA_VERSION);
+    let aggregate: WorkerAggregateRecord = serde_json::from_value(document)
+        .map_err(|error| runtime_store_corrupt(identity_path, error.to_string()))?;
+    aggregate.clone().validate(identity_path)?;
+    Ok(aggregate)
 }
 
 fn runtime_worker_name(worker_id: WorkerId) -> String {
@@ -2146,7 +1083,6 @@ fn runtime_worker_name(worker_id: WorkerId) -> String {
 fn migrate_worker_aggregate_document(
     mut document: serde_json::Value,
     worker: &PlannedRuntimeWorkerMigration,
-    runtime_id: &str,
     metadata_path: &Path,
 ) -> Result<(serde_json::Value, bool), RuntimeError> {
     let expected_name = runtime_worker_name(worker.worker_id);
@@ -2166,35 +1102,12 @@ fn migrate_worker_aggregate_document(
             )
         })?
         .to_string();
-    let mut migrated = actual_name != expected_name;
-    if migrated {
-        let legacy_worker_id = actual_name
-            .strip_prefix("worker-runtime-")
-            .and_then(|worker_id| worker_id.parse::<u64>().ok())
-            .ok_or_else(|| {
-                runtime_store_corrupt(
-                    metadata_path,
-                    format!(
-                        "Worker aggregate identity {actual_name} is neither the expected UUID identity nor a legacy numeric identity"
-                    ),
-                )
-            })?;
-        let workspace_id = worker.workspace_id.as_deref().ok_or_else(|| {
-            runtime_store_corrupt(
-                metadata_path,
-                "legacy Worker aggregate identity has no Workspace binding".to_string(),
-            )
-        })?;
-        let mapped = WorkerId::from_legacy_binding(workspace_id, runtime_id, legacy_worker_id);
-        if mapped != worker.worker_id {
-            return Err(runtime_store_corrupt(
-                metadata_path,
-                format!(
-                    "legacy Worker aggregate identity {actual_name} maps to {mapped}, expected {}",
-                    worker.worker_id
-                ),
-            ));
-        }
+    let mut migrated = false;
+    if actual_name != expected_name {
+        return Err(runtime_store_corrupt(
+            metadata_path,
+            "Worker aggregate identity does not match its Worker UUID".into(),
+        ));
     }
 
     if let Some(snapshot) = metadata
@@ -2286,107 +1199,15 @@ fn migrate_worker_aggregate_document(
 
 fn migrate_runtime_document(
     mut document: serde_json::Value,
-    source_schema_version: u32,
-    mappings: &[LegacyWorkerIdentityMapping],
     runtime_path: &Path,
 ) -> Result<(serde_json::Value, DiagnosticWorkerRefMigrationCounts), RuntimeError> {
-    let mapped_worker_ids = mappings
-        .iter()
-        .map(|mapping| (mapping.legacy_worker_id, mapping.worker_id))
-        .collect::<BTreeMap<_, _>>();
-    let mut counts = DiagnosticWorkerRefMigrationCounts::default();
-    if source_schema_version == 1
-        && let Some(diagnostics) = document.get_mut("diagnostics")
-    {
-        let diagnostics = diagnostics.as_array_mut().ok_or_else(|| {
-            runtime_store_corrupt(
-                runtime_path,
-                "Runtime snapshot diagnostics must be an array".to_string(),
-            )
-        })?;
-        for (index, diagnostic) in diagnostics.iter_mut().enumerate() {
-            let diagnostic = diagnostic.as_object_mut().ok_or_else(|| {
-                runtime_store_corrupt(
-                    runtime_path,
-                    format!("Runtime diagnostic {index} must be an object"),
-                )
-            })?;
-            let Some(worker_ref) = diagnostic.get("worker_ref") else {
-                continue;
-            };
-            if worker_ref.is_null() {
-                continue;
-            }
-            let legacy_worker_id = worker_ref
-                .as_object()
-                .and_then(|worker_ref| worker_ref.get("worker_id"))
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| {
-                    runtime_store_corrupt(
-                        runtime_path,
-                        format!(
-                            "Runtime diagnostic {index} worker_ref.worker_id must be an unsigned legacy Worker id"
-                        ),
-                    )
-                })?;
-            if let Some(worker_id) = mapped_worker_ids.get(&legacy_worker_id) {
-                diagnostic
-                    .get_mut("worker_ref")
-                    .and_then(serde_json::Value::as_object_mut)
-                    .expect("validated diagnostic Worker reference")
-                    .insert(
-                        "worker_id".to_string(),
-                        serde_json::Value::String(worker_id.to_string()),
-                    );
-                counts.migrated += 1;
-            } else {
-                // The diagnostic remains useful historical evidence, but a deleted
-                // legacy Worker has no Workspace binding from which a stable UUID
-                // can be reconstructed.
-                diagnostic.remove("worker_ref");
-                counts.cleared += 1;
-            }
-        }
-    }
-
     let object = document.as_object_mut().ok_or_else(|| {
-        runtime_store_corrupt(
-            runtime_path,
-            "Runtime snapshot must be an object".to_string(),
-        )
+        runtime_store_corrupt(runtime_path, "Runtime snapshot must be an object".into())
     })?;
     object.insert(
-        "schema_version".to_string(),
+        "schema_version".into(),
         serde_json::Value::from(SCHEMA_VERSION),
     );
-    object
-        .entry("subject_delete_worker_fences")
-        .or_insert_with(|| serde_json::json!({}));
-    // Intermediate schema-11 writers may already have saved irreversible fences.
-    // Default only a missing field; malformed or existing fences must not be erased.
-    object
-        .entry("subject_create_recovery_fences")
-        .or_insert_with(|| serde_json::json!({}));
-    if !matches!(
-        source_schema_version,
-        SOURCE_SCHEMA_VERSION
-            | RESTORE_ADMISSION_SCHEMA_VERSION
-            | RESTORE_DECISION_SCHEMA_VERSION
-            | RESTORE_REPAIR_SCHEMA_VERSION
-            | SESSION_ARCHIVE_SCHEMA_VERSION
-            | ATTACHMENT_SET_SCHEMA_VERSION
-            | ATTACHMENT_AUTHORITY_SCHEMA_VERSION
-            | LIFECYCLE_SCHEMA_VERSION
-            | RECEIPT_SEQUENCE_SCHEMA_VERSION
-            | STOP_HISTORY_SCHEMA_VERSION
-            | MEMORY_RETIREMENT_SCHEMA_VERSION
-    ) {
-        object.remove("workers");
-        // This legacy cache is not Runtime lifecycle or restore authority. Bundles
-        // are reacquired from Workspace content authority, never renumbered/rehash-pinned here.
-        object.remove("config_bundles");
-        object.remove("next_worker_sequence");
-    }
     let snapshot: RuntimeSnapshot = serde_json::from_value(document.clone()).map_err(|error| {
         runtime_store_corrupt(
             runtime_path,
@@ -2394,7 +1215,7 @@ fn migrate_runtime_document(
         )
     })?;
     snapshot.validate(runtime_path)?;
-    Ok((document, counts))
+    Ok((document, DiagnosticWorkerRefMigrationCounts::default()))
 }
 
 fn runtime_store_parent(root: &Path) -> Result<&Path, RuntimeError> {
@@ -2864,12 +1685,8 @@ fn migrate_runtime_store_in_place(
                 ),
             )
         })?;
-        let aggregate = migrate_worker_record(
-            snapshot,
-            plan.current_schema_version,
-            planned_worker.legacy_mapping.as_ref(),
-            &source_snapshot_path,
-        )?;
+        let aggregate =
+            migrate_worker_record(snapshot, plan.current_schema_version, &source_snapshot_path)?;
         if feature_initialization_migration::has_unresolved_connection(&aggregate) {
             unresolved_subject_workers.push(aggregate.worker_ref.clone());
         }
@@ -2895,7 +1712,6 @@ fn migrate_runtime_store_in_place(
             Some(migrate_worker_aggregate_document(
                 metadata,
                 planned_worker,
-                runtime_id,
                 &metadata_path,
             )?)
         } else {
@@ -2920,35 +1736,8 @@ fn migrate_runtime_store_in_place(
             &aggregate,
             "migrate Worker aggregate",
         )?;
-        let legacy_execution_path = migrated_dir.join(WORKER_EXECUTION_FILE);
-        match fs::remove_file(&legacy_execution_path) {
-            Ok(()) => {}
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(runtime_io_error(
-                    "remove migrated Worker execution record",
-                    &legacy_execution_path,
-                    source,
-                ));
-            }
-        }
-        // Schema 11/12 metadata was validated above but needs no conversion.
         if let Some((metadata, changed)) = metadata
-            && (changed
-                || !matches!(
-                    plan.current_schema_version,
-                    SOURCE_SCHEMA_VERSION
-                        | RESTORE_ADMISSION_SCHEMA_VERSION
-                        | RESTORE_DECISION_SCHEMA_VERSION
-                        | RESTORE_REPAIR_SCHEMA_VERSION
-                        | SESSION_ARCHIVE_SCHEMA_VERSION
-                        | ATTACHMENT_SET_SCHEMA_VERSION
-                        | ATTACHMENT_AUTHORITY_SCHEMA_VERSION
-                        | LIFECYCLE_SCHEMA_VERSION
-                        | RECEIPT_SEQUENCE_SCHEMA_VERSION
-                        | STOP_HISTORY_SCHEMA_VERSION
-                        | MEMORY_RETIREMENT_SCHEMA_VERSION
-                ))
+            && changed
         {
             atomic_write_json(
                 &migrated_dir.join(WORKER_METADATA_FILE),
@@ -2969,14 +1758,9 @@ fn migrate_runtime_store_in_place(
         ));
     }
     // A Runtime schema bump says nothing about the retained Session schema.
-    // Session Store owns versioned conversion, including v4 -> generic v5.
+    // Session Store owns its supported versioned conversions.
     crate::retention::migrate_staged_sessions(root)?;
-    let (mut document, _) = migrate_runtime_document(
-        document,
-        plan.current_schema_version,
-        &plan.mappings,
-        &runtime_path,
-    )?;
+    let (mut document, _) = migrate_runtime_document(document, &runtime_path)?;
     memory_retirement::record_unavailable_workers(&mut document, retired_workers, &runtime_path)?;
     feature_initialization_migration::record_unavailable_workers(
         &mut document,
@@ -3167,43 +1951,6 @@ struct WorkerAggregateRecord {
 }
 
 impl WorkerAggregateRecord {
-    // Before schema 17, reopening an empty/missing logical set derived authority
-    // from local statuses and saved claims. Preserve that effective legacy set
-    // once, beside the fresh migration generation, instead of changing authority
-    // silently on every read of the current aggregate. No operation receipt can
-    // be inferred from this compatibility projection.
-    fn canonicalize_legacy_logical_attachments(&mut self) {
-        if !self.logical_workdir_attachments.is_empty() {
-            return;
-        }
-        let request = match &self.execution_state {
-            PersistedWorkerExecutionState::Runnable(execution) => Some(&execution.request),
-            PersistedWorkerExecutionState::RestoreFinalization(finalization) => {
-                finalization.execution.as_ref().map(|e| &e.request)
-            }
-            PersistedWorkerExecutionState::RestoreAdmitted(admission) => {
-                admission.execution.as_ref().map(|e| &e.request)
-            }
-            PersistedWorkerExecutionState::NotStarted(execution)
-            | PersistedWorkerExecutionState::Stopped(execution)
-            | PersistedWorkerExecutionState::Suspended(execution) => {
-                execution.as_ref().map(|e| &e.request)
-            }
-            PersistedWorkerExecutionState::ReconciliationRequired(operation) => match operation {
-                PersistedWorkerLifecycleOperation::Create(create) => create.request.as_ref(),
-                PersistedWorkerLifecycleOperation::Restore(restore) => Some(&restore.request),
-            },
-        };
-        let claims = request
-            .map(|request| request.workdir_attachments.as_slice())
-            .unwrap_or_default();
-        self.logical_workdir_attachments =
-            crate::runtime::logical_workdir_attachments_from_statuses(
-                &self.workdir_attachments,
-                claims,
-            );
-    }
-
     fn from_persisted(worker: &PersistedWorkerRecord) -> Self {
         let execution_state = worker.execution_state.clone();
         Self {
@@ -3226,24 +1973,6 @@ impl WorkerAggregateRecord {
         }
     }
 
-    fn from_v8(identity: WorkerIdentityRecord, execution: WorkerExecutionRecord) -> Self {
-        let state = if identity.status.is_active() {
-            PersistedWorkerExecutionState::Runnable(PersistedWorkerExecution {
-                request: execution.request,
-                binding: execution.binding,
-            })
-        } else {
-            PersistedWorkerExecutionState::Stopped(Some(PersistedWorkerExecution {
-                request: execution.request,
-                binding: execution.binding,
-            }))
-        };
-        let persisted = identity.into_persisted(state);
-        let mut aggregate = Self::from_persisted(&persisted);
-        aggregate.canonicalize_legacy_logical_attachments();
-        aggregate
-    }
-
     fn validate(self, path: &Path) -> Result<PersistedWorkerRecord, RuntimeError> {
         self.workdir_attachments_guard
             .validate(&self.worker_ref, &self.workspace_id)
@@ -3264,7 +1993,6 @@ impl WorkerAggregateRecord {
             workspace_id: self.workspace_id,
             workdir_attachments: self.workdir_attachments,
             logical_workdir_attachments: self.logical_workdir_attachments,
-            legacy_working_directory: None,
         };
         identity.validate_for_schema(path, SCHEMA_VERSION)?;
         let execution_state = self.execution_state;
@@ -3481,95 +2209,6 @@ struct WorkerIdentityRecord {
     workdir_attachments: Vec<WorkingDirectoryAttachmentStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
-    /// Schema-v8 compatibility input. New records serialize only `workdir_attachments`.
-    #[serde(
-        default,
-        rename = "working_directory",
-        skip_serializing_if = "Option::is_none"
-    )]
-    legacy_working_directory: Option<crate::catalog::WorkingDirectoryStatus>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WorkerExecutionRecord {
-    schema_version: u32,
-    request: CreateWorkerRequest,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    binding: Option<PersistedWorkerExecutionBinding>,
-    restore_intent: LegacyWorkerRestoreIntent,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawWorkerExecutionRecord {
-    schema_version: u32,
-    request: serde_json::Value,
-    #[serde(default)]
-    binding: Option<PersistedWorkerExecutionBinding>,
-    restore_intent: LegacyWorkerRestoreIntent,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyWorkingDirectoryClaim {
-    working_directory_id: String,
-    #[serde(default)]
-    relative_cwd: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for WorkerExecutionRecord {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawWorkerExecutionRecord::deserialize(deserializer)?;
-        let mut request_value = raw.request;
-        let request_object = request_value
-            .as_object_mut()
-            .ok_or_else(|| serde::de::Error::custom("Worker create request must be an object"))?;
-        let legacy_request = request_object.remove("working_directory_request");
-        let legacy_claim = request_object.remove("working_directory");
-        let mut request: CreateWorkerRequest =
-            serde_json::from_value(request_value).map_err(serde::de::Error::custom)?;
-        if request.workdir_attachment_requests.is_empty() && request.workdir_attachments.is_empty()
-        {
-            let alias = workdir::WorkdirAttachmentAlias::new("workdir")
-                .expect("static compatibility alias is valid");
-            if let Some(value) = legacy_request.filter(|value| !value.is_null()) {
-                let working_directory: WorkingDirectoryRequest =
-                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-                request
-                    .workdir_attachment_requests
-                    .push(WorkingDirectoryAttachmentRequest {
-                        alias,
-                        working_directory,
-                    });
-            } else if let Some(value) = legacy_claim.filter(|value| !value.is_null()) {
-                let claim: LegacyWorkingDirectoryClaim =
-                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-                request
-                    .workdir_attachments
-                    .push(WorkingDirectoryAttachmentClaim {
-                        provider: Default::default(),
-                        alias,
-                        working_directory_id: claim.working_directory_id,
-                        relative_cwd: claim.relative_cwd,
-                        // The removed singular field represented a full local
-                        // Workdir binding. Preserve that known legacy contract
-                        // explicitly; missing capabilities on the current claim
-                        // shape default to read-only instead.
-                        capabilities: workdir::WorkdirSessionCapabilities::ALL,
-                    });
-            }
-        }
-        Ok(Self {
-            schema_version: raw.schema_version,
-            request,
-            binding: raw.binding,
-            restore_intent: raw.restore_intent,
-        })
-    }
 }
 
 impl WorkerIdentityRecord {
@@ -3617,19 +2256,6 @@ impl WorkerIdentityRecord {
         self,
         execution_state: PersistedWorkerExecutionState,
     ) -> PersistedWorkerRecord {
-        let workdir_attachments = if self.workdir_attachments.is_empty() {
-            self.legacy_working_directory
-                .map(|working_directory| {
-                    vec![WorkingDirectoryAttachmentStatus {
-                        alias: workdir::WorkdirAttachmentAlias::new("workdir")
-                            .expect("static compatibility alias is valid"),
-                        working_directory,
-                    }]
-                })
-                .unwrap_or_default()
-        } else {
-            self.workdir_attachments
-        };
         PersistedWorkerRecord {
             workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
             restore_guard: crate::runtime::RestoreGuard::default(),
@@ -3644,7 +2270,7 @@ impl WorkerIdentityRecord {
             last_finished_submission_request_id: None,
             execution_state,
             workspace_id: self.workspace_id,
-            workdir_attachments,
+            workdir_attachments: self.workdir_attachments,
             logical_workdir_attachments: self.logical_workdir_attachments,
         }
     }
@@ -3672,54 +2298,6 @@ fn validate_execution_identity(
         ));
     }
     Ok(())
-}
-
-impl WorkerExecutionRecord {
-    fn validate_for_schema(
-        &self,
-        identity: &WorkerIdentityRecord,
-        path: &Path,
-        expected_schema: u32,
-    ) -> Result<PersistedWorkerExecution, RuntimeError> {
-        if self.schema_version != expected_schema {
-            return Err(RuntimeError::StoreCorrupt {
-                operation: "read Worker execution record",
-                path: path.to_path_buf(),
-                message: format!(
-                    "unsupported schema version {}, expected {}",
-                    self.schema_version, expected_schema
-                ),
-            });
-        }
-        validate_execution_identity(&self.request, identity, path)?;
-        match (identity.status, self.restore_intent) {
-            (status, LegacyWorkerRestoreIntent::Automatic) if status.is_active() => {
-                if self.binding.is_none() {
-                    return Err(RuntimeError::StoreCorrupt {
-                        operation: "read Worker execution record",
-                        path: path.to_path_buf(),
-                        message: "automatic restore intent requires an execution binding"
-                            .to_string(),
-                    });
-                }
-            }
-            (WorkerStatus::Stopped, LegacyWorkerRestoreIntent::Explicit) => {}
-            _ => {
-                return Err(RuntimeError::StoreCorrupt {
-                    operation: "read Worker execution record",
-                    path: path.to_path_buf(),
-                    message: format!(
-                        "Worker status {:?} conflicts with restore intent {:?}",
-                        identity.status, self.restore_intent
-                    ),
-                });
-            }
-        }
-        Ok(PersistedWorkerExecution {
-            request: self.request.clone(),
-            binding: self.binding.clone(),
-        })
-    }
 }
 
 fn read_bounded_json<T>(path: &Path, operation: &'static str) -> Result<T, RuntimeError>
@@ -3962,16 +2540,38 @@ fn sync_directory(path: &Path, operation: &'static str) -> Result<(), RuntimeErr
 mod tests {
     use super::*;
 
-    pub(super) fn write_empty_schema_v8_store(root: &Path) {
+    pub(super) fn write_current_session(root: &Path, session: session_store::SessionId) {
+        use session_store::Store;
+        let store = session_store::WorkerSessionStore::new(root).unwrap();
+        store
+            .create_segment(
+                session,
+                session_store::new_segment_id(),
+                &[session_store::LogEntry::AnnotatedSegmentStart {
+                    ts: 1,
+                    session_id: session,
+                    system_prompt: None,
+                    config: Default::default(),
+                    history: vec![],
+                    forked_from: None,
+                    compacted_from: None,
+                }],
+            )
+            .unwrap();
+    }
+
+    pub(super) fn write_empty_schema_v20_store(root: &Path) {
         fs::create_dir_all(root.join(WORKERS_DIR)).unwrap();
         fs::write(
             root.join(RUNTIME_FILE),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": PREVIOUS_SCHEMA_VERSION,
+                "schema_version": STOP_HISTORY_SCHEMA_VERSION,
                 "display_name": "test-runtime",
                 "backend": "fs_store",
                 "status": "running",
                 "next_diagnostic_id": 1,
+                "subject_delete_worker_fences": {},
+                "subject_create_recovery_fences": {},
                 "config_bundles": {},
                 "workspace_owners": {},
                 "assignments": [],
@@ -3983,274 +2583,44 @@ mod tests {
         .unwrap();
     }
 
-    fn stored_schema_version(root: &Path) -> u64 {
-        let document: serde_json::Value =
-            serde_json::from_slice(&fs::read(root.join(RUNTIME_FILE)).unwrap()).unwrap();
-        document["schema_version"].as_u64().unwrap()
-    }
-
     #[test]
-    fn schema_v11_migration_preserves_identity_history_and_recovery_fences_on_reopen() {
-        // Cover the released schema (no field) and intermediate writers with
-        // either a pending fence or a completed recovery receipt.
-        for fence_state in ["absent", "pending", "completed"] {
+    fn unsupported_runtime_generations_and_corruption_are_refused_without_rewrite() {
+        for version in (0..STOP_HISTORY_SCHEMA_VERSION).chain([SCHEMA_VERSION + 1, u32::MAX]) {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("runtime");
-            let worker_id = WorkerId::now_v7();
-            let fenced_worker_id = WorkerId::now_v7();
-            let worker_dir = root.join(WORKERS_DIR).join(worker_id.to_string());
-            fs::create_dir_all(worker_dir.join("session")).unwrap();
-            let runtime_path = root.join(RUNTIME_FILE);
-            let worker_path = worker_dir.join(WORKER_FILE);
-            let metadata_path = worker_dir.join(WORKER_METADATA_FILE);
-            let history_path = worker_dir.join("session/history.json");
-            let history = b"[{\"role\":\"user\",\"content\":\"retained history\"}]\n";
-            fs::write(&history_path, history).unwrap();
-            let metadata = serde_json::to_vec(&serde_json::json!({
-                "worker_name": runtime_worker_name(worker_id),
-                "workspace_id": "workspace-a",
-                "retained_extension": {"history": "must not be rewritten"}
-            }))
-            .unwrap();
-            fs::write(&metadata_path, &metadata).unwrap();
-
-            let mut runtime = serde_json::json!({
-                "schema_version": 11,
-                "display_name": "schema-11 Runtime",
-                "backend": "fs_store",
-                "status": "running",
-                "next_diagnostic_id": 2,
-                "config_bundles": {},
-                "workspace_owners": {"workspace-a": "owner-a"},
-                "subject_releases": [],
-                "diagnostics": [{
-                    "id": 1, "worker_ref": {"worker_id": worker_id},
-                    "severity": "warning", "code": "retained_history",
-                    "message": "preserve diagnostic identity"
-                }]
-            });
-            let recovery_identity = serde_json::json!({
-                "workspace_id": "workspace-a", "worker_id": fenced_worker_id,
-                "create_fingerprint": "failed-create", "operation_id": "recover-a"
-            });
-            if fence_state != "absent" {
-                runtime["subject_create_recovery_fences"] = serde_json::json!({
-                    fenced_worker_id.to_string(): {
-                        "request": recovery_identity,
-                        "response": if fence_state == "completed" {
-                            recovery_identity.clone()
-                        } else {
-                            serde_json::Value::Null
-                        }
-                    }
-                });
-            }
-            atomic_write_json(&runtime_path, &runtime, "write schema-11 fixture").unwrap();
-            let runtime_before = fs::read(&runtime_path).unwrap();
-
-            let mut request = schema_v7_worker_document(worker_id)["request"].clone();
-            request["workspace_api"] = serde_json::json!({
-                "workspace_id": "workspace-a", "base_url": "https://workspace.invalid"
-            });
-            // Serialize defaults as a schema-11 writer would, without running
-            // a migration or generating a fresh Restore guard for the fixture.
-            let request: CreateWorkerRequest = serde_json::from_value(request).unwrap();
-            let worker = serde_json::json!({
-                "schema_version": 11,
-                "restore_guard": {
-                    "observation_token": "retained-restore-token",
-                    "active_request_id": null, "owners": {}
-                },
-                "worker_ref": {"worker_id": worker_id}, "worker_id": worker_id,
-                "profile": request.profile,
-                "display_name": null,
-                "profile_source": request.profile_source.reference(),
-                "config_bundle": null,
-                "created_at_ms": 1234,
-                "status": "running",
-                "last_finished_submission_request_id": "finished-submission",
-                "workspace_id": "workspace-a",
-                "execution_state": {"state": "available", "execution": {
-                    "request": request, "binding": {}, "restore_intent": "automatic"
-                }}
-            });
-            let mut expected_worker = worker.clone();
-            atomic_write_json(&worker_path, &worker, "write schema-11 Worker").unwrap();
-            let worker_before = fs::read(&worker_path).unwrap();
-            let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("runtime-test");
-            let plan = FsRuntimeStore::migration_plan(&options).unwrap();
-            assert_eq!(plan.current_schema_version, 11);
-            assert_eq!(plan.target_schema_version, SCHEMA_VERSION);
-            assert!(plan.migration_required);
-            assert_eq!(plan.worker_count, 1);
-            assert_eq!(plan.migrated_worker_aggregate_count, 0);
-            assert!(plan.mappings.is_empty());
-            assert_eq!(fs::read(&runtime_path).unwrap(), runtime_before);
-            assert_eq!(fs::read(&worker_path).unwrap(), worker_before);
-            // The direct reader still rejects a previous schema: migration is
-            // explicit, not permissive deserialization of a newer format.
-            assert!(serde_json::from_value::<RuntimeSnapshot>(runtime.clone()).is_err());
-
-            let opened = FsRuntimeStore::open_or_create(root.clone(), "runtime-test").unwrap();
-            let state = opened.state.as_ref().unwrap();
-            let persisted_worker = state.workers.get(&worker_id).unwrap();
-            expected_worker["schema_version"] = serde_json::json!(SCHEMA_VERSION);
-            migrate_v18_lifecycle(&mut expected_worker, &worker_path).unwrap();
-            expected_worker["restore_guard"]["automatic_restore_suppressed"] =
-                serde_json::json!(false);
-            expected_worker["workdir_attachments_guard"] =
-                serde_json::to_value(&persisted_worker.workdir_attachments_guard).unwrap();
-            assert_eq!(
-                serde_json::to_value(WorkerAggregateRecord::from_persisted(persisted_worker))
-                    .unwrap(),
-                expected_worker
-            );
-            runtime["schema_version"] = serde_json::json!(SCHEMA_VERSION);
-            runtime["subject_delete_worker_fences"] = serde_json::json!({});
-            if fence_state == "absent" {
-                runtime["subject_create_recovery_fences"] = serde_json::json!({});
-            }
-            assert_eq!(
-                serde_json::to_value(&state.subject_create_recovery_fences).unwrap(),
-                runtime["subject_create_recovery_fences"]
-            );
-            assert_eq!(
-                read_json::<serde_json::Value>(&runtime_path, "read migrated Runtime").unwrap(),
-                runtime
-            );
-            assert_eq!(
-                read_json::<serde_json::Value>(&worker_path, "read migrated Worker").unwrap(),
-                expected_worker
-            );
-            // Exercise the normal writer too: it must retain intermediate fences.
-            opened.store.write_runtime_snapshot(state).unwrap();
-            drop(opened);
-            let runtime_once = fs::read(&runtime_path).unwrap();
-            let worker_once = fs::read(&worker_path).unwrap();
-            let reopened = FsRuntimeStore::open_or_create(root.clone(), "runtime-test").unwrap();
-            assert_eq!(
-                serde_json::to_value(
-                    &reopened
-                        .state
-                        .as_ref()
-                        .unwrap()
-                        .subject_create_recovery_fences
-                )
-                .unwrap(),
-                runtime["subject_create_recovery_fences"]
-            );
-            drop(reopened);
-            let plan = FsRuntimeStore::migrate(&options).unwrap();
-            assert!(!plan.migration_required);
-            assert_eq!(plan.current_schema_version, SCHEMA_VERSION);
-            assert_eq!(plan.target_schema_version, SCHEMA_VERSION);
+            write_empty_schema_v20_store(&root);
+            let path = root.join(RUNTIME_FILE);
+            let mut document: serde_json::Value = read_json(&path, "fixture").unwrap();
+            document["schema_version"] = serde_json::json!(version);
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let before = fs::read(&path).unwrap();
+            let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("test-runtime");
             assert!(
-                !FsRuntimeStore::migration_plan(&options)
-                    .unwrap()
-                    .migration_required
+                FsRuntimeStore::migration_plan(&options).is_err(),
+                "accepted {version}"
             );
-            assert_eq!(fs::read(&runtime_path).unwrap(), runtime_once);
-            assert_eq!(fs::read(&worker_path).unwrap(), worker_once);
-            assert_eq!(fs::read(&metadata_path).unwrap(), metadata);
-            assert_eq!(fs::read(&history_path).unwrap(), history);
+            assert!(FsRuntimeStore::open_or_create(root.clone(), "test-runtime").is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
             assert!(
                 !migration_sibling(&root, "schema-v13-staging")
                     .unwrap()
                     .exists()
             );
-            assert!(
-                !migration_sibling(&root, "pre-schema-v13-backup")
-                    .unwrap()
-                    .exists()
-            );
+        }
+        for corrupt in [b"{broken".as_slice(), b"{}", b"{\"schema_version\":\"22\"}"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("runtime");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join(RUNTIME_FILE), corrupt).unwrap();
+            assert!(FsRuntimeStore::open_or_create(root.clone(), "test-runtime").is_err());
+            assert_eq!(fs::read(root.join(RUNTIME_FILE)).unwrap(), corrupt);
         }
     }
 
-    #[test]
-    fn schema_v11_migration_rejects_invalid_fences_without_replacing_them() {
-        for fences in [
-            serde_json::Value::Null,
-            serde_json::json!({"invalid-worker": {}}),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().join("runtime");
-            write_empty_schema_v8_store(&root);
-            let path = root.join(RUNTIME_FILE);
-            let mut runtime: serde_json::Value = read_json(&path, "read fixture").unwrap();
-            runtime["schema_version"] = serde_json::json!(11);
-            runtime["subject_create_recovery_fences"] = fences;
-            atomic_write_json(&path, &runtime, "write invalid fence fixture").unwrap();
-            let before = fs::read(&path).unwrap();
-            assert!(FsRuntimeStore::open_or_create(root, "runtime-test").is_err());
-            assert_eq!(fs::read(&path).unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn schema_v10_startup_migrates_stopped_sessions_atomically() {
-        for corrupt in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().join("runtime");
-            write_empty_schema_v8_store(&root);
-            let mut runtime: serde_json::Value =
-                read_json(&root.join(RUNTIME_FILE), "test").unwrap();
-            runtime["schema_version"] = serde_json::json!(10);
-            atomic_write_json(&root.join(RUNTIME_FILE), &runtime, "test").unwrap();
-            let worker_id = WorkerId::now_v7();
-            let aggregate = root.join(WORKERS_DIR).join(worker_id.to_string());
-            fs::create_dir_all(&aggregate).unwrap();
-            let record = migrate_worker_record(
-                schema_v7_worker_document(worker_id),
-                7,
-                None,
-                &aggregate.join(WORKER_FILE),
-            )
-            .unwrap();
-            let mut record = legacy_lifecycle_document(serde_json::to_value(record).unwrap());
-            record["schema_version"] = serde_json::json!(10);
-            record
-                .as_object_mut()
-                .unwrap()
-                .remove("workdir_attachments_guard");
-            atomic_write_json(&aggregate.join(WORKER_FILE), &record, "test").unwrap();
-            let session = aggregate.join("session");
-            fs::create_dir_all(session.join("segments")).unwrap();
-            atomic_write_json(&session.join("session.json"), &serde_json::json!({"schema_version":3,"session_id":session_store::new_session_id()}), "test").unwrap();
-            if corrupt {
-                fs::write(
-                    session
-                        .join("segments")
-                        .join(format!("{}.jsonl", session_store::new_segment_id())),
-                    b"invalid\n",
-                )
-                .unwrap();
-            }
-            let before = fs::read(session.join("session.json")).unwrap();
-            let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("runtime-test");
-            assert!(
-                FsRuntimeStore::migration_plan(&options)
-                    .unwrap()
-                    .migration_required
-            );
-            assert_eq!(fs::read(session.join("session.json")).unwrap(), before);
-            let result = FsRuntimeStore::open_or_create(root.clone(), "runtime-test");
-            if corrupt {
-                assert!(result.is_err());
-                assert_eq!(stored_schema_version(&root), 10);
-                assert_eq!(fs::read(session.join("session.json")).unwrap(), before);
-                let record: serde_json::Value =
-                    read_json(&aggregate.join(WORKER_FILE), "test").unwrap();
-                assert_eq!(record["schema_version"], 10);
-            } else {
-                drop(result.unwrap());
-                assert_eq!(stored_schema_version(&root), u64::from(SCHEMA_VERSION));
-                session_store::WorkerSessionStore::open_read_only(&session)
-                    .expect("startup migration must admit the current Session schema");
-                let once = fs::read(session.join("session.json")).unwrap();
-                drop(FsRuntimeStore::open_or_create(root.clone(), "runtime-test").unwrap());
-                assert_eq!(fs::read(session.join("session.json")).unwrap(), once);
-            }
-        }
+    fn stored_schema_version(root: &Path) -> u64 {
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(RUNTIME_FILE)).unwrap()).unwrap();
+        document["schema_version"].as_u64().unwrap()
     }
 
     #[test]
@@ -4399,181 +2769,41 @@ mod tests {
         FsRuntimeStore::open_or_create(root, "runtime-test").unwrap();
     }
 
-    #[test]
-    fn schema_v7_migration_archives_orphan_worker_directories() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(
-            root.path().join(RUNTIME_FILE),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": PREVIOUS_SCHEMA_VERSION,
-                "display_name": null,
-                "backend": "fs_store",
-                "status": "running",
-                "next_diagnostic_id": 1,
-                "config_bundles": {},
-                "workspace_owners": {},
-                "diagnostics": []
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::create_dir_all(root.path().join(WORKERS_DIR).join("orphan").join("session")).unwrap();
-        fs::write(
-            root.path()
-                .join(WORKERS_DIR)
-                .join("orphan")
-                .join("session")
-                .join("history.json"),
-            b"[]",
-        )
-        .unwrap();
-        let (plan, _) = plan_runtime_store_migration(root.path(), "runtime-test").unwrap();
-
-        assert!(plan.migration_required);
-        assert_eq!(plan.current_schema_version, PREVIOUS_SCHEMA_VERSION);
-        assert_eq!(plan.target_schema_version, SCHEMA_VERSION);
-        assert_eq!(plan.worker_count, 0);
-        assert_eq!(plan.archived_orphan_worker_count, 1);
-
-        let opened =
-            FsRuntimeStore::open_or_create(root.path().to_path_buf(), "runtime-test").unwrap();
-
-        assert!(opened.state.unwrap().diagnostics.is_empty());
-        assert!(!root.path().join(WORKERS_DIR).join("orphan").exists());
-        assert!(
-            root.path()
-                .join(ORPHANED_WORKERS_DIR)
-                .join("orphan")
-                .join("session")
-                .join("history.json")
-                .is_file()
-        );
-    }
-
-    fn schema_v7_worker_document(worker_id: WorkerId) -> serde_json::Value {
-        serde_json::json!({
-            "schema_version": LEGACY_SCHEMA_VERSION,
-            "worker_ref": { "worker_id": worker_id },
+    fn current_worker_document(worker_id: WorkerId) -> serde_json::Value {
+        let request: CreateWorkerRequest = serde_json::from_value(serde_json::json!({
             "worker_id": worker_id,
-            "request": {
-                "worker_id": worker_id,
-                "create_fingerprint": "test-create",
-                "profile": { "kind": "builtin", "value": "builtin:coder" },
-                "profile_source": {
-                    "kind": "workspace_config",
-                    "archive": {
-                        "id": "archive-1",
-                        "digest": "sha256:archive",
-                        "size_bytes": 0,
-                        "source_graph": {
-                            "source_count": 0,
-                            "total_source_bytes": 0,
-                            "entrypoints": {},
-                            "import_count": 0
-                        }
-                    }
-                }
-            },
-            "status": "running",
-            "execution": {
-                "binding": {},
-                "restore_intent": "automatic"
-            }
-        })
-    }
-
-    pub(super) fn schema_v6_worker_document(worker_id: WorkerId) -> serde_json::Value {
-        let mut document = schema_v7_worker_document(worker_id);
-        document["schema_version"] = serde_json::json!(OLDEST_SCHEMA_VERSION);
-        document["execution"]["last_run_generation"] = serde_json::json!(7);
-        document["execution"]["binding"] = serde_json::json!({ "run_generation": 7 });
-        document
-    }
-
-    #[test]
-    fn schema_v8_singular_workdir_fields_normalize_to_one_attachment() {
-        let worker_id = WorkerId::now_v7();
-        let workdir_status = serde_json::json!({
-            "summary": {
-                "working_directory_id": "wd-legacy",
-                "repository_id": "repo",
-                "materializer_kind": "runtime_git_clone",
-                "status": "active"
-            }
-        });
-        let identity: WorkerIdentityRecord = serde_json::from_value(serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
-            "worker_ref": { "worker_id": worker_id },
-            "worker_id": worker_id,
+            "create_fingerprint": "test-create",
             "profile": { "kind": "builtin", "value": "builtin:coder" },
-            "display_name": null,
-            "profile_source": {
-                "id": "archive-1",
-                "digest": "sha256:archive",
-                "size_bytes": 0,
-                "source_graph": {
-                    "source_count": 0,
-                    "total_source_bytes": 0,
-                    "entrypoints": {},
-                    "import_count": 0
-                }
-            },
-            "config_bundle": null,
-            "status": "stopped",
-            "working_directory": workdir_status
+            "profile_source": { "kind": "workspace_config", "archive": {
+                "id": "archive-1", "digest": "sha256:archive", "size_bytes": 0,
+                "source_graph": { "source_count": 0, "total_source_bytes": 0,
+                    "entrypoints": {}, "import_count": 0 }
+            }}
         }))
         .unwrap();
-        let persisted = identity.into_persisted(PersistedWorkerExecutionState::Stopped(None));
-        assert!(persisted.logical_workdir_attachments.is_empty());
-        assert_eq!(persisted.workdir_attachments.len(), 1);
-        assert_eq!(persisted.workdir_attachments[0].alias.as_str(), "workdir");
-        assert_eq!(
-            persisted.workdir_attachments[0]
-                .working_directory
-                .summary
-                .working_directory_id,
-            "wd-legacy"
-        );
-
-        let mut request = schema_v7_worker_document(worker_id)["request"].clone();
-        request["working_directory"] = serde_json::json!({
-            "working_directory_id": "wd-legacy",
-            "relative_cwd": "crates/yoi"
-        });
-        let execution: WorkerExecutionRecord = serde_json::from_value(serde_json::json!({
+        serde_json::json!({
             "schema_version": SCHEMA_VERSION,
-            "request": request,
-            "binding": null,
-            "restore_intent": "explicit"
-        }))
-        .unwrap();
-        assert!(execution.request.workdir_attachment_requests.is_empty());
-        assert_eq!(execution.request.workdir_attachments.len(), 1);
-        let attachment = &execution.request.workdir_attachments[0];
-        assert_eq!(attachment.alias.as_str(), "workdir");
-        assert_eq!(attachment.working_directory_id, "wd-legacy");
-        assert_eq!(attachment.relative_cwd.as_deref(), Some("crates/yoi"));
-        assert_eq!(
-            attachment.capabilities,
-            workdir::WorkdirSessionCapabilities::ALL
-        );
-        let serialized = serde_json::to_value(execution).unwrap();
-        assert!(serialized["request"].get("working_directory").is_none());
+            "worker_ref": {"worker_id": worker_id}, "worker_id": worker_id,
+            "profile": request.profile, "display_name": null,
+            "profile_source": request.profile_source.reference(), "config_bundle": null,
+            "status": "running", "workdir_attachments_guard": crate::runtime::WorkdirAttachmentsGuard::default(),
+            "restore_guard": crate::runtime::RestoreGuard::default(),
+            "execution_state": {"state":"runnable", "execution":{"request":request,"binding":{}}}
+        })
     }
 
     #[test]
     fn current_attachment_claim_without_capabilities_defaults_to_read_only() {
         let worker_id = WorkerId::now_v7();
-        let mut request = schema_v7_worker_document(worker_id)["request"].clone();
+        let mut request =
+            current_worker_document(worker_id)["execution_state"]["execution"]["request"].clone();
         request["workdir_attachments"] = serde_json::json!([{
             "alias": "docs",
             "working_directory_id": "wd-docs"
         }]);
-        let execution: WorkerExecutionRecord = serde_json::from_value(serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
+        let execution: PersistedWorkerExecution = serde_json::from_value(serde_json::json!({
             "request": request,
-            "binding": {},
-            "restore_intent": "automatic"
+            "binding": {}
         }))
         .unwrap();
 
@@ -4631,7 +2861,7 @@ mod tests {
     fn startup_recovers_staging_created_before_source_backup() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
+        write_empty_schema_v20_store(&root);
         let staging = migration_sibling(&root, "schema-v13-staging").unwrap();
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("partial"), b"partial").unwrap();
@@ -4646,7 +2876,7 @@ mod tests {
     fn startup_restores_backup_when_source_was_renamed_before_activation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
+        write_empty_schema_v20_store(&root);
         let backup = migration_sibling(&root, "pre-schema-v13-backup").unwrap();
         fs::rename(&root, &backup).unwrap();
         let store = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
@@ -4660,7 +2890,7 @@ mod tests {
     fn startup_promotes_valid_staging_after_source_backup() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
+        write_empty_schema_v20_store(&root);
         let staging = migration_sibling(&root, "schema-v13-staging").unwrap();
         copy_runtime_tree(&root, &root, &staging).unwrap();
         migrate_runtime_store_in_place(&staging, "test-runtime").unwrap();
@@ -4678,7 +2908,7 @@ mod tests {
     fn startup_restores_backup_when_staging_is_incomplete() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
+        write_empty_schema_v20_store(&root);
         let staging = migration_sibling(&root, "schema-v13-staging").unwrap();
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join(RUNTIME_FILE), b"{\"schema_version\":8}").unwrap();
@@ -4697,10 +2927,10 @@ mod tests {
     fn startup_removes_backup_left_after_activation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
+        write_empty_schema_v20_store(&root);
         migrate_runtime_store_in_place(&root, "test-runtime").unwrap();
         let backup = migration_sibling(&root, "pre-schema-v13-backup").unwrap();
-        write_empty_schema_v8_store(&backup);
+        write_empty_schema_v20_store(&backup);
         let store = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
 
         store.store.load_runtime_state().unwrap();
@@ -4720,283 +2950,12 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("runtime-store");
             let backup = migration_sibling(&root, suffix).unwrap();
-            write_empty_schema_v8_store(&backup);
+            write_empty_schema_v20_store(&backup);
             let error = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap_err();
             assert!(error.to_string().contains("explicit recovery"));
             assert!(!root.exists());
             assert!(backup.join(RUNTIME_FILE).exists());
         }
-    }
-
-    #[test]
-    fn legacy_request_migration_preserves_content_and_never_invents_key_identity() {
-        let mut document = serde_json::json!({"request": {
-            "memory_settings": {"workspace_id":"workspace-a", "language":"English", "settings_revision":2},
-            "repository": {"source_revision":1, "source_fingerprint":"source-content"},
-            "materialization": {"operation_id":"op-a", "config_revision":2, "config_projection_digest":"projection-content", "ssh": {
-                "host_trust_id":"host-a", "host_trust_revision":3,
-                "credential_candidates":[{"credential_id":"credential-a", "credential_revision":4}]
-            }}
-        }});
-        migrate_legacy_request_evidence(&mut document).unwrap();
-        let request = &document["request"];
-        assert_eq!(
-            request["memory_settings"],
-            serde_json::json!({"workspace_id": "workspace-a", "language": "English"})
-        );
-        assert_eq!(
-            request["repository"]["source_fingerprint"],
-            "source-content"
-        );
-        assert_eq!(
-            request["materialization"]["config_projection_digest"],
-            "projection-content"
-        );
-        assert_eq!(
-            request["materialization"]["ssh"]["host_key_fingerprint"],
-            ""
-        );
-        assert_eq!(
-            request["materialization"]["ssh"]["credential_candidates"][0]["public_key_fingerprint"],
-            ""
-        );
-    }
-
-    #[test]
-    fn schema_v16_attachment_migration_preserves_values_without_synthesizing_receipts() {
-        let (_temp, store, worker, path) = canonical_worker_store();
-        let root = store.root.clone();
-        let mut legacy = legacy_lifecycle_document(
-            serde_json::to_value(WorkerAggregateRecord::from_persisted(&worker)).unwrap(),
-        );
-        let previous_guard = legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard")
-            .unwrap();
-        legacy["schema_version"] = serde_json::json!(ATTACHMENT_SET_SCHEMA_VERSION);
-        legacy["logical_workdir_attachments"] = serde_json::json!([{
-            "alias": "checkout", "working_directory_id": "retained-remote-workdir",
-            "capabilities": workdir::WorkdirSessionCapabilities::READ_ONLY
-        }]);
-        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
-        write_empty_schema_v8_store(&root);
-        let runtime_path = root.join(RUNTIME_FILE);
-        let mut runtime: serde_json::Value = read_json(&runtime_path, "read fixture").unwrap();
-        runtime["schema_version"] = serde_json::json!(ATTACHMENT_SET_SCHEMA_VERSION);
-        fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-        drop(store);
-        let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("test-runtime");
-        let before = fs::read(&path).unwrap();
-        assert!(
-            FsRuntimeStore::migration_plan(&options)
-                .unwrap()
-                .migration_required
-        );
-        assert_eq!(fs::read(&path).unwrap(), before);
-        let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-        let saved = opened.store.read_worker_record(&worker.worker_ref).unwrap();
-        let mut migrated: serde_json::Value = read_json(&path, "read migrated Worker").unwrap();
-        let guard = migrated
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard")
-            .unwrap();
-        assert_ne!(guard["generation"], previous_guard["generation"]);
-        assert!(
-            guard["generation"]
-                .as_str()
-                .is_some_and(|generation| !generation.is_empty())
-        );
-        assert_eq!(guard["owners"], serde_json::json!({}));
-        legacy["schema_version"] = serde_json::json!(SCHEMA_VERSION);
-        migrate_v18_lifecycle(&mut legacy, &path).unwrap();
-        assert_eq!(migrated, legacy);
-        opened.store.write_worker_record(&saved).unwrap();
-        let committed = fs::read(&path).unwrap();
-        drop(opened);
-        let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-        reopened
-            .store
-            .read_worker_record(&worker.worker_ref)
-            .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), committed);
-    }
-
-    #[test]
-    fn schema_v16_attachment_migration_canonicalizes_legacy_local_authority_once() {
-        let (_temp, store, worker, path) = canonical_worker_store();
-        let root = store.root.clone();
-        let mut legacy = legacy_lifecycle_document(
-            serde_json::to_value(WorkerAggregateRecord::from_persisted(&worker)).unwrap(),
-        );
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard");
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("logical_workdir_attachments");
-        legacy["schema_version"] = serde_json::json!(ATTACHMENT_SET_SCHEMA_VERSION);
-        legacy["workdir_attachments"] = serde_json::json!([{
-            "alias": "checkout", "working_directory": {"summary": {
-                "working_directory_id": "retained-local-workdir", "repository_id": "repo",
-                "materializer_kind": "runtime_git_clone", "status": "active"
-            }}
-        }]);
-        legacy["execution_state"]["execution"]["request"]["workdir_attachments"] = serde_json::json!([{
-            "alias": "checkout", "working_directory_id": "retained-local-workdir",
-            "capabilities": workdir::WorkdirSessionCapabilities::READ_ONLY
-        }]);
-        let statuses: Vec<WorkingDirectoryAttachmentStatus> =
-            serde_json::from_value(legacy["workdir_attachments"].clone()).unwrap();
-        legacy["workdir_attachments"] = serde_json::to_value(statuses).unwrap();
-        let request: CreateWorkerRequest =
-            serde_json::from_value(legacy["execution_state"]["execution"]["request"].clone())
-                .unwrap();
-        legacy["execution_state"]["execution"]["request"] = serde_json::to_value(request).unwrap();
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        write_empty_schema_v8_store(&root);
-        let runtime_path = root.join(RUNTIME_FILE);
-        let mut runtime: serde_json::Value = read_json(&runtime_path, "read fixture").unwrap();
-        runtime["schema_version"] = serde_json::json!(ATTACHMENT_SET_SCHEMA_VERSION);
-        fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-        drop(store);
-        let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-        let saved = opened.store.read_worker_record(&worker.worker_ref).unwrap();
-        assert_eq!(
-            saved.logical_workdir_attachments,
-            vec![LogicalWorkdirAttachment {
-                alias: workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
-                working_directory_id: "retained-local-workdir".into(),
-                capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
-            }]
-        );
-        let migrated: serde_json::Value = read_json(&path, "read migrated Worker").unwrap();
-        assert_eq!(
-            migrated["workdir_attachments_guard"]["owners"],
-            serde_json::json!({})
-        );
-        legacy["schema_version"] = serde_json::json!(SCHEMA_VERSION);
-        legacy["workdir_attachments_guard"] = migrated["workdir_attachments_guard"].clone();
-        legacy["logical_workdir_attachments"] = migrated["logical_workdir_attachments"].clone();
-        migrate_v18_lifecycle(&mut legacy, &path).unwrap();
-        assert_eq!(migrated, legacy);
-        let committed = fs::read(&path).unwrap();
-        drop(opened);
-        let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-        let reread = reopened
-            .store
-            .read_worker_record(&worker.worker_ref)
-            .unwrap();
-        assert_eq!(
-            reread.logical_workdir_attachments,
-            saved.logical_workdir_attachments
-        );
-        assert_eq!(
-            serde_json::to_value(&reread.workdir_attachments_guard).unwrap(),
-            migrated["workdir_attachments_guard"]
-        );
-        assert_eq!(fs::read(&path).unwrap(), committed);
-    }
-
-    #[test]
-    fn schema_v16_attachment_migration_failure_preserves_original_tree() {
-        let (_temp, store, worker, path) = canonical_worker_store();
-        let root = store.root.clone();
-        let mut legacy = legacy_lifecycle_document(
-            serde_json::to_value(WorkerAggregateRecord::from_persisted(&worker)).unwrap(),
-        );
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard");
-        legacy["schema_version"] = serde_json::json!(ATTACHMENT_SET_SCHEMA_VERSION);
-        legacy["execution_state"]["execution"]["request"]["worker_id"] =
-            serde_json::json!(WorkerId::now_v7());
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        write_empty_schema_v8_store(&root);
-        let runtime_path = root.join(RUNTIME_FILE);
-        let mut runtime: serde_json::Value = read_json(&runtime_path, "read fixture").unwrap();
-        runtime["schema_version"] = serde_json::json!(ATTACHMENT_SET_SCHEMA_VERSION);
-        fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-        drop(store);
-        let before = fs::read(&path).unwrap();
-        let runtime_before = fs::read(&runtime_path).unwrap();
-        assert!(FsRuntimeStore::open_or_create(root, "test-runtime").is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(fs::read(&runtime_path).unwrap(), runtime_before);
-    }
-
-    #[test]
-    fn schema_v9_restore_token_migrates_durably_without_rotating_admission_identity() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
-        let runtime_path = root.join(RUNTIME_FILE);
-        let mut runtime: serde_json::Value = read_json(&runtime_path, "read test Runtime").unwrap();
-        runtime["schema_version"] = serde_json::json!(AGGREGATE_SCHEMA_VERSION);
-        fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-        let worker_id = WorkerId::now_v7();
-        let path = root
-            .join(WORKERS_DIR)
-            .join(worker_id.to_string())
-            .join(WORKER_FILE);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let aggregate = migrate_worker_record(
-            schema_v7_worker_document(worker_id),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &path,
-        )
-        .unwrap();
-        let mut legacy = legacy_lifecycle_document(serde_json::to_value(&aggregate).unwrap());
-        let token = legacy["restore_guard"]["observation_token"].take();
-        legacy["restore_guard"]
-            .as_object_mut()
-            .unwrap()
-            .remove("observation_token");
-        legacy["restore_guard"]["generation"] = token.clone();
-        legacy["schema_version"] = serde_json::json!(AGGREGATE_SCHEMA_VERSION);
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard");
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        let store = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-        store.store.load_runtime_state().unwrap();
-        drop(store);
-        let migrated: serde_json::Value = read_json(&path, "read migrated Worker").unwrap();
-        assert_eq!(migrated["schema_version"], SCHEMA_VERSION);
-        assert_eq!(migrated["restore_guard"]["observation_token"], token);
-        assert!(migrated["restore_guard"].get("generation").is_none());
-        let store = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-        store.store.load_runtime_state().unwrap();
-        assert_eq!(
-            read_json::<serde_json::Value>(&path, "read restarted Worker").unwrap(),
-            migrated
-        );
-    }
-
-    #[test]
-    fn frozen_restore_guard_conversion_preserves_receipts_and_rejects_ambiguous_identity() {
-        let path = Path::new("worker.json");
-        let mut document = serde_json::json!({"restore_guard": {
-            "generation": "opaque-admission-token", "active_request_id": "restore-a",
-            "owners": {"restore-a": {"fingerprint": "intent", "receipt": {"accepted": true}}}
-        }});
-        let owners = document["restore_guard"]["owners"].clone();
-        migrate_v9_restore_guard(&mut document, path).unwrap();
-        assert_eq!(document["restore_guard"]["owners"], owners);
-        assert_eq!(document["restore_guard"]["active_request_id"], "restore-a");
-        assert_eq!(
-            document["restore_guard"]["observation_token"],
-            "opaque-admission-token"
-        );
-        let mut ambiguous =
-            serde_json::json!({"restore_guard": {"generation": "old", "observation_token": "new"}});
-        assert!(migrate_v9_restore_guard(&mut ambiguous, path).is_err());
     }
 
     #[test]
@@ -5061,15 +3020,11 @@ mod tests {
             .join(WORKERS_DIR)
             .join(worker_id.to_string())
             .join(WORKER_FILE);
-        let mut worker = migrate_worker_record(
-            schema_v7_worker_document(worker_id),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &aggregate_path,
-        )
-        .unwrap()
-        .validate(&aggregate_path)
-        .unwrap();
+        let mut worker =
+            serde_json::from_value::<WorkerAggregateRecord>(current_worker_document(worker_id))
+                .unwrap()
+                .validate(&aggregate_path)
+                .unwrap();
 
         opened
             .store
@@ -5104,11 +3059,7 @@ mod tests {
             "unknown write must be reconciled from the canonical record"
         );
         assert_eq!(fs::read(&aggregate_path).unwrap(), before);
-        assert!(
-            !aggregate_path
-                .with_file_name(WORKER_EXECUTION_FILE)
-                .exists()
-        );
+        assert!(!aggregate_path.with_file_name("execution.json").exists());
     }
 
     #[test]
@@ -5126,19 +3077,7 @@ mod tests {
         assert!(!path.exists());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let foreign = WorkerId::now_v7();
-        let foreign_record = migrate_worker_record(
-            schema_v7_worker_document(foreign),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &path
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(foreign.to_string())
-                .join(WORKER_FILE),
-        )
-        .unwrap();
+        let foreign_record = current_worker_document(foreign);
         let documents = [
             b"not-json".to_vec(),
             serde_json::to_vec(&foreign_record).unwrap(),
@@ -5165,34 +3104,6 @@ mod tests {
 
     // Freeze the legacy input explicitly rather than asking the current writer
     // to emit old schema. Migration expectations remain current documents.
-    fn legacy_lifecycle_document(mut document: serde_json::Value) -> serde_json::Value {
-        let automatic = document["status"] != "stopped";
-        let state = document["execution_state"]["state"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        match state.as_str() {
-            "runnable" | "stopped" => {
-                if document["execution_state"]["execution"].is_null() {
-                    document["execution_state"] = serde_json::json!({"state": "unavailable"});
-                } else {
-                    document["execution_state"]["state"] = serde_json::json!("available");
-                    document["execution_state"]["execution"]["restore_intent"] =
-                        serde_json::json!(if automatic { "automatic" } else { "explicit" });
-                }
-            }
-            "reconciliation_required"
-                if document["execution_state"]["execution"]["operation"] == "stop" =>
-            {
-                let stop = &mut document["execution_state"]["execution"]["intent"];
-                stop.as_object_mut().unwrap().remove("progress");
-                stop["restore_intent"] =
-                    serde_json::json!(if automatic { "automatic" } else { "explicit" });
-            }
-            _ => {}
-        }
-        document
-    }
 
     pub(super) fn canonical_worker_store() -> (
         tempfile::TempDir,
@@ -5206,15 +3117,9 @@ mod tests {
                 .unwrap();
         let worker_id = WorkerId::now_v7();
         let path = opened.store.worker_dir(&worker_id).join(WORKER_FILE);
-        let mut worker = migrate_worker_record(
-            schema_v7_worker_document(worker_id),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &path,
-        )
-        .unwrap()
-        .validate(&path)
-        .unwrap();
+        let aggregate: WorkerAggregateRecord =
+            serde_json::from_value(current_worker_document(worker_id)).unwrap();
+        let mut worker = aggregate.validate(&path).unwrap();
         worker.created_at_ms = Some(1);
         opened.store.write_worker_record(&worker).unwrap();
         (temp, opened.store, worker, path)
@@ -5248,561 +3153,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn schema_v9_pending_restore_migrates_conservatively_and_survives_reopen() {
-        assert_v9_pending_restore_migration(false);
-    }
-
-    #[test]
-    fn schema_v9_pending_stop_restore_migrates_conservatively_and_survives_reopen() {
-        assert_v9_pending_restore_migration(true);
-    }
-
-    fn assert_v9_pending_restore_migration(under_stop: bool) {
-        // Real store migration/open/writer/reopen, with frozen v9 operation and
-        // admission shapes. No execution backend or recovery is substituted.
-        let (_temp, store, worker, path) = canonical_worker_store();
-        let root = store.root.clone();
-        let mut legacy = legacy_lifecycle_document(
-            serde_json::to_value(WorkerAggregateRecord::from_persisted(&worker)).unwrap(),
-        );
-        let execution = legacy["execution_state"]["execution"].clone();
-        let restore_id = WorkerLifecycleOperationId::new();
-        let restore = serde_json::json!({
-            "operation_id": restore_id,
-            "mode": "explicit",
-            "request": execution["request"],
-            "binding": execution["binding"],
-            "last_settled_status": legacy["status"]
-        });
-        let operation = if under_stop {
-            serde_json::json!({"operation": "stop", "intent": {
-                "operation_id": WorkerLifecycleOperationId::new(),
-                "pending_restore": restore,
-                "request": execution["request"],
-                "binding": execution["binding"],
-                "restore_intent": execution["restore_intent"],
-                "last_settled_status": legacy["status"]
-            }})
-        } else {
-            serde_json::json!({"operation": "restore", "intent": restore})
-        };
-        legacy["execution_state"] = serde_json::json!({
-            "state": "reconciliation_required", "execution": operation
-        });
-        let token = legacy["restore_guard"]["observation_token"].clone();
-        let owner = |request_id: &str, operation_id, receipt| {
-            serde_json::json!({
-                "fingerprint": format!("intent-{request_id}"),
-                "operation_id": operation_id,
-                "request": {"expected_observation_token": token, "request_id": request_id},
-                "preparation_applied": true,
-                "execution_started": true,
-                "receipt": receipt
-            })
-        };
-        legacy["restore_guard"] = serde_json::json!({
-            "generation": token,
-            "active_request_id": "pending-restore",
-            "owners": {
-                "pending-restore": owner("pending-restore", serde_json::to_value(restore_id).unwrap(), serde_json::Value::Null),
-                "earlier-restore": owner("earlier-restore", serde_json::to_value(WorkerLifecycleOperationId::new()).unwrap(),
-                    serde_json::json!({"state": "rolled_back", "worker": null,
-                        "reason_code": "worker_restore_failed", "message": "retained failure"}))
-            }
-        });
-        legacy["schema_version"] = serde_json::json!(AGGREGATE_SCHEMA_VERSION);
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("workdir_attachments_guard");
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        write_empty_schema_v8_store(&root);
-        let runtime_path = root.join(RUNTIME_FILE);
-        let mut runtime: serde_json::Value = read_json(&runtime_path, "read fixture").unwrap();
-        runtime["schema_version"] = serde_json::json!(AGGREGATE_SCHEMA_VERSION);
-        fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-        let metadata_path = path.with_file_name(WORKER_METADATA_FILE);
-        let history_path = path.parent().unwrap().join("session/history.json");
-        fs::create_dir_all(history_path.parent().unwrap()).unwrap();
-        let metadata = serde_json::to_vec(&serde_json::json!({
-            "worker_name": runtime_worker_name(worker.worker_id),
-            "retained_extension": {"source": "unchanged"}
-        }))
-        .unwrap();
-        let history = b"[{\"role\":\"user\",\"content\":\"retained source\"}]\n";
-        fs::write(&metadata_path, &metadata).unwrap();
-        fs::write(&history_path, history).unwrap();
-        drop(store);
-
-        let mut expected = legacy;
-        expected["schema_version"] = serde_json::json!(SCHEMA_VERSION);
-        let guard = expected["restore_guard"].as_object_mut().unwrap();
-        let token = guard.remove("generation").unwrap();
-        guard.insert("observation_token".into(), token);
-        let intent = &mut expected["execution_state"]["execution"]["intent"];
-        let restore = if under_stop {
-            &mut intent["pending_restore"]
-        } else {
-            intent
-        };
-        restore["commit"] = serde_json::json!("legacy_unknown");
-        restore["source_repair_possible"] = serde_json::json!(true);
-        migrate_v18_lifecycle(&mut expected, &path).unwrap();
-        migrate_v20_stop_history(&mut expected, &path).unwrap();
-
-        let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-        let persisted = opened.store.read_worker_record(&worker.worker_ref).unwrap();
-        expected["workdir_attachments_guard"] =
-            serde_json::to_value(&persisted.workdir_attachments_guard).unwrap();
-        // Compare the aggregate, including the retained Restore operation ID,
-        // request/source references, token, pending owner and terminal receipt.
-        // The enclosing legacy Stop operation ID is deliberately not retained.
-        assert_eq!(
-            read_json::<serde_json::Value>(&path, "read migrated Worker").unwrap(),
-            expected
-        );
-        opened.store.write_worker_record(&persisted).unwrap();
-        assert_eq!(
-            read_json::<serde_json::Value>(&path, "read written Worker").unwrap(),
-            expected
-        );
-        drop(opened);
-        let bytes = fs::read(&path).unwrap();
-        let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-        reopened
-            .store
-            .read_worker_record(&worker.worker_ref)
-            .unwrap();
-        assert_eq!(
-            read_json::<serde_json::Value>(&path, "read reopened Worker").unwrap(),
-            expected
-        );
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        // v9 metadata is canonically reformatted; its retained values, unlike
-        // whitespace, are the preservation contract.
-        assert_eq!(
-            read_json::<serde_json::Value>(&metadata_path, "read retained metadata").unwrap(),
-            serde_json::from_slice::<serde_json::Value>(&metadata).unwrap()
-        );
-        assert_eq!(fs::read(&history_path).unwrap(), history);
-    }
-
-    #[test]
-    fn legacy_pending_restore_migrates_as_unknown_without_enclosing_stop_ownership() {
-        use crate::runtime::RestoreCommitFact;
-        for (source_schema, under_stop) in [
-            RESTORE_ADMISSION_SCHEMA_VERSION,
-            RESTORE_DECISION_SCHEMA_VERSION,
-        ]
-        .into_iter()
-        .flat_map(|schema| [false, true].map(move |stop| (schema, stop)))
-        {
-            let (_temp, store, mut worker, path) = canonical_worker_store();
-            let root = store.root.clone();
-            let PersistedWorkerExecutionState::Runnable(execution) = worker.execution_state.clone()
-            else {
-                panic!("fixture execution unavailable")
-            };
-            let restore = PersistedWorkerRestoreOperation {
-                operation_id: WorkerLifecycleOperationId::new(),
-                mode: PersistedWorkerRestoreMode::Explicit,
-                commit: RestoreCommitFact::Committed,
-                source_repair_possible: false,
-                request: execution.request.clone(),
-                binding: execution.binding.clone(),
-                last_settled_status: worker.status,
-            };
-            worker.execution_state = PersistedWorkerExecutionState::ReconciliationRequired(
-                PersistedWorkerLifecycleOperation::Restore(restore),
-            );
-            let mut legacy = legacy_lifecycle_document(
-                serde_json::to_value(WorkerAggregateRecord::from_persisted(&worker)).unwrap(),
-            );
-            if under_stop {
-                let restore = legacy["execution_state"]["execution"]["intent"].clone();
-                legacy["execution_state"]["execution"] = serde_json::json!({
-                    "operation": "stop", "intent": {
-                        "operation_id": WorkerLifecycleOperationId::new(),
-                        "pending_restore": restore,
-                        "request": execution.request,
-                        "binding": execution.binding,
-                        "restore_intent": "automatic",
-                        "last_settled_status": worker.status
-                    }
-                });
-            }
-            legacy["schema_version"] = serde_json::json!(source_schema);
-            legacy
-                .as_object_mut()
-                .unwrap()
-                .remove("workdir_attachments_guard");
-            let intent = &mut legacy["execution_state"]["execution"]["intent"];
-            let restore = if under_stop {
-                &mut intent["pending_restore"]
-            } else {
-                intent
-            };
-            if source_schema == RESTORE_ADMISSION_SCHEMA_VERSION {
-                restore.as_object_mut().unwrap().remove("commit");
-            }
-            restore
-                .as_object_mut()
-                .unwrap()
-                .remove("source_repair_possible");
-            let expected_request = restore["request"].clone();
-            let mut before_guard = legacy["restore_guard"].clone();
-            before_guard["automatic_restore_suppressed"] = serde_json::json!(under_stop);
-            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-            write_empty_schema_v8_store(&root);
-            let runtime_path = root.join(RUNTIME_FILE);
-            let mut runtime: serde_json::Value = read_json(&runtime_path, "read fixture").unwrap();
-            runtime["schema_version"] = serde_json::json!(source_schema);
-            fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-            drop(store);
-
-            let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-            let saved = opened.store.read_worker_record(&worker.worker_ref).unwrap();
-            let PersistedWorkerExecutionState::ReconciliationRequired(operation) =
-                saved.execution_state
-            else {
-                panic!("migration discarded pending ownership")
-            };
-            let restored = match operation {
-                PersistedWorkerLifecycleOperation::Restore(restore) => restore,
-                PersistedWorkerLifecycleOperation::Create(_) => {
-                    panic!("Restore changed operation kind")
-                }
-            };
-            assert_eq!(
-                restored.commit,
-                if source_schema == RESTORE_DECISION_SCHEMA_VERSION {
-                    RestoreCommitFact::Committed
-                } else {
-                    RestoreCommitFact::LegacyUnknown
-                }
-            );
-            assert!(
-                restored.source_repair_possible,
-                "older source-repair effects must remain possible"
-            );
-            assert_eq!(
-                serde_json::to_value(restored.request).unwrap(),
-                expected_request
-            );
-            let disk: serde_json::Value = read_json(&path, "read migrated Worker").unwrap();
-            assert_eq!(disk["restore_guard"], before_guard);
-            assert_eq!(disk["worker_ref"], legacy["worker_ref"]);
-            let settled = disk["execution_state"]["execution"]["intent"].clone();
-            let legacy_intent = &legacy["execution_state"]["execution"]["intent"];
-            let legacy_restore = if under_stop {
-                &legacy_intent["pending_restore"]
-            } else {
-                legacy_intent
-            };
-            assert_eq!(settled["operation_id"], legacy_restore["operation_id"]);
-            assert_eq!(disk["execution_state"]["execution"]["operation"], "restore");
-            assert!(disk.to_string().find("stop_owners").is_none());
-            drop(opened);
-            let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-            assert!(
-                reopened
-                    .store
-                    .read_worker_record(&worker.worker_ref)
-                    .is_ok()
-            );
-        }
-    }
-
     // Frozen legacy Stop documents exercise the real migration/writer/open path,
     // not a current enum capable of serializing the removed operation.
-    fn pre20_stop_document(
-        worker: &PersistedWorkerRecord,
-        schema: u32,
-        with_spec: bool,
-        terminated: bool,
-    ) -> serde_json::Value {
-        let mut document =
-            serde_json::to_value(WorkerAggregateRecord::from_persisted(worker)).unwrap();
-        let execution = document["execution_state"]["execution"].clone();
-        let stop_id = WorkerLifecycleOperationId::new();
-        document["schema_version"] = serde_json::json!(schema);
-        document["last_finished_submission_request_id"] = serde_json::json!("retained-input-fence");
-        document["restore_guard"]
-            .as_object_mut()
-            .unwrap()
-            .remove("automatic_restore_suppressed");
-        let token = document["restore_guard"]["observation_token"].clone();
-        let request = |id: &str| {
-            serde_json::json!({
-                "reason": "retained explicit stop",
-                "stop_intent": {"request_id": id, "expected_observation_token": token}
-            })
-        };
-        let mut ack = serde_json::json!({
-            "command": null, "replayed": false, "worker_ref": worker.worker_ref,
-            "status": "stopped", "worker_state": null
-        });
-        if schema >= LIFECYCLE_SCHEMA_VERSION {
-            ack["lifecycle"] = serde_json::json!("stopped");
-        }
-        document["restore_guard"]["stop_owners"] = serde_json::json!({
-            "interrupted": {"operation_id": stop_id, "request": request("interrupted"), "receipt": null},
-            "finished": {"operation_id": WorkerLifecycleOperationId::new(), "request": request("finished"), "receipt": ack}
-        });
-        let mut stop = serde_json::json!({
-            "operation_id": stop_id,
-            "request": if with_spec { execution["request"].clone() } else { serde_json::Value::Null },
-            "binding": if with_spec { execution["binding"].clone() } else { serde_json::Value::Null },
-            "last_settled_status": document["status"]
-        });
-        let termination = terminated.then(|| {
-            crate::execution::WorkerExecutionTermination::joined_startup_candidate(
-                worker.worker_ref.clone(),
-                stop_id,
-                uuid::Uuid::now_v7(),
-            )
-        });
-        if schema < LIFECYCLE_SCHEMA_VERSION {
-            stop["restore_intent"] = serde_json::json!("automatic");
-            if let Some(termination) = &termination {
-                document["restore_guard"]["execution_termination"] =
-                    serde_json::to_value(termination).unwrap();
-            }
-        } else {
-            stop["progress"] = if let Some(termination) = termination {
-                serde_json::json!({"phase": "scope_terminated", "termination": termination})
-            } else {
-                serde_json::json!({"phase": "awaiting_termination"})
-            };
-        }
-        document["execution_state"] = serde_json::json!({
-            "state": "reconciliation_required", "execution": {"operation": "stop", "intent": stop}
-        });
-        document
-    }
-
-    fn install_pre20_document(store: &FsRuntimeStore, path: &Path, document: &serde_json::Value) {
-        fs::write(path, serde_json::to_vec(document).unwrap()).unwrap();
-        write_empty_schema_v8_store(&store.root);
-        let runtime_path = store.root.join(RUNTIME_FILE);
-        let mut runtime: serde_json::Value = read_json(&runtime_path, "read fixture").unwrap();
-        runtime["schema_version"] = document["schema_version"].clone();
-        fs::write(runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
-    }
-
-    #[test]
-    fn schema17_and19_interrupted_stop_becomes_suspended_history_and_survives_reopen() {
-        for schema in [
-            ATTACHMENT_AUTHORITY_SCHEMA_VERSION,
-            RECEIPT_SEQUENCE_SCHEMA_VERSION,
-        ] {
-            for with_spec in [false, true] {
-                for terminated in [false, true] {
-                    let (_temp, store, worker, path) = canonical_worker_store();
-                    let root = store.root.clone();
-                    let legacy = pre20_stop_document(&worker, schema, with_spec, terminated);
-                    install_pre20_document(&store, &path, &legacy);
-                    let session = path.parent().unwrap().join("session/history.json");
-                    fs::create_dir_all(session.parent().unwrap()).unwrap();
-                    let history =
-                        b"[{\"role\":\"user\",\"content\":\"accepted input retained\"}]\n";
-                    fs::write(&session, history).unwrap();
-                    drop(store);
-                    let opened =
-                        FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-                    let saved = opened.store.read_worker_record(&worker.worker_ref).unwrap();
-                    assert!(
-                        matches!(&saved.execution_state, PersistedWorkerExecutionState::Suspended(spec) if spec.is_some() == with_spec)
-                    );
-                    assert_eq!(saved.status, worker.status); // Never claim Stopped.
-                    assert!(saved.restore_guard.automatic_restore_suppressed());
-                    let disk: serde_json::Value =
-                        read_json(&path, "read migrated Stop history").unwrap();
-                    assert_eq!(disk["schema_version"], SCHEMA_VERSION);
-                    for key in [
-                        "worker_ref",
-                        "worker_id",
-                        "profile",
-                        "profile_source",
-                        "config_bundle",
-                        "workspace_id",
-                        "workdir_attachments",
-                        "logical_workdir_attachments",
-                        "workdir_attachments_guard",
-                        "last_finished_submission_request_id",
-                    ] {
-                        assert_eq!(disk[key], legacy[key], "preserve {key}");
-                    }
-                    assert_eq!(
-                        disk["restore_guard"]["observation_token"],
-                        legacy["restore_guard"]["observation_token"]
-                    );
-                    let results = &disk["restore_guard"]["stop_results"];
-                    for id in ["interrupted", "finished"] {
-                        assert_eq!(
-                            results[id]["request"],
-                            legacy["restore_guard"]["stop_owners"][id]["request"]
-                        );
-                        assert_eq!(results[id].as_object().unwrap().len(), 2);
-                        assert!(results[id].get("operation_id").is_none());
-                    }
-                    assert!(results["interrupted"]["receipt"].is_null());
-                    assert_eq!(results["finished"]["receipt"]["lifecycle"], "stopped");
-                    assert_eq!(
-                        disk["restore_guard"]["execution_termination"].is_null(),
-                        !terminated
-                    );
-                    if with_spec {
-                        assert_eq!(
-                            disk["execution_state"]["execution"]["request"],
-                            legacy["execution_state"]["execution"]["intent"]["request"]
-                        );
-                        assert_eq!(
-                            disk["execution_state"]["execution"]["binding"],
-                            legacy["execution_state"]["execution"]["intent"]["binding"]
-                        );
-                    }
-                    let serialized = serde_json::to_string(&disk).unwrap();
-                    for removed in [
-                        "stop_owners",
-                        "pending_restore",
-                        "restore_intent",
-                        "awaiting_termination",
-                        "scope_terminated",
-                        "\"operation\":\"stop\"",
-                    ] {
-                        assert!(!serialized.contains(removed), "removed {removed}");
-                    }
-                    opened.store.write_worker_record(&saved).unwrap();
-                    assert_eq!(
-                        read_json::<serde_json::Value>(&path, "read reserialized").unwrap(),
-                        disk
-                    );
-                    let committed = fs::read(&path).unwrap();
-                    drop(opened);
-                    let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-                    let saved = reopened
-                        .store
-                        .read_worker_record(&worker.worker_ref)
-                        .unwrap();
-                    assert!(matches!(
-                        saved.execution_state,
-                        PersistedWorkerExecutionState::Suspended(_)
-                    ));
-                    assert_eq!(fs::read(&path).unwrap(), committed);
-                    assert_eq!(fs::read(&session).unwrap(), history);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn schema19_stop_preserves_unresolved_restore_and_finalization_authority() {
-        for kind in [
-            "restore",
-            "finalization",
-            "published_finalization",
-            "admission",
-            "safe_admission",
-            "terminal_receipt",
-        ] {
-            let (_temp, store, worker, path) = canonical_worker_store();
-            let root = store.root.clone();
-            let mut legacy =
-                pre20_stop_document(&worker, RECEIPT_SEQUENCE_SCHEMA_VERSION, true, false);
-            let spec = legacy["execution_state"]["execution"]["intent"].clone();
-            let restore_id = WorkerLifecycleOperationId::new();
-            let token = legacy["restore_guard"]["observation_token"].clone();
-            let receipt = serde_json::json!({"state": "superseded", "worker": null,
-                "reason_code": "retained-terminal", "message": "original terminal result"});
-            legacy["restore_guard"]["active_request_id"] = serde_json::json!("restore-owner");
-            legacy["restore_guard"]["owners"]["restore-owner"] = serde_json::json!({
-                "fingerprint": "retained-restore-intent",
-                "operation_id": restore_id,
-                "request": {"request_id": "restore-owner", "expected_observation_token": token},
-                "preparation_applied": kind != "safe_admission",
-                "execution_started": kind == "published_finalization",
-                "receipt": if kind == "finalization" || kind == "terminal_receipt" { receipt.clone() } else { serde_json::Value::Null }
-            });
-            if kind == "restore" {
-                legacy["execution_state"]["execution"]["intent"]["pending_restore"] = serde_json::json!({
-                    "operation_id": restore_id, "mode": "explicit", "commit": "legacy_unknown",
-                    "source_repair_possible": true, "request": spec["request"],
-                    "binding": spec["binding"], "last_settled_status": worker.status
-                });
-            } else if matches!(kind, "finalization" | "published_finalization") {
-                legacy["execution_state"]["execution"]["intent"]["restore_finalization"] = serde_json::json!({
-                    "operation_id": restore_id, "evidence": if kind == "finalization" { "receipt_stored" } else { "legacy_aggregate_published" },
-                    "execution": {"request": spec["request"], "binding": spec["binding"]}
-                });
-            }
-            install_pre20_document(&store, &path, &legacy);
-            drop(store);
-            let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-            let saved = opened.store.read_worker_record(&worker.worker_ref).unwrap();
-            let disk: serde_json::Value =
-                read_json(&path, "read retained Restore authority").unwrap();
-            let state = &disk["execution_state"];
-            match kind {
-                "restore" => {
-                    assert_eq!(state["execution"]["operation"], "restore");
-                    assert_eq!(
-                        state["execution"]["intent"],
-                        legacy["execution_state"]["execution"]["intent"]["pending_restore"]
-                    );
-                }
-                "finalization" | "published_finalization" => {
-                    assert_eq!(state["state"], "restore_finalization");
-                    assert_eq!(
-                        state["execution"],
-                        legacy["execution_state"]["execution"]["intent"]["restore_finalization"]
-                    );
-                }
-                "admission" => {
-                    assert_eq!(state["execution"]["operation"], "restore");
-                    assert_eq!(state["execution"]["intent"]["commit"], "legacy_unknown");
-                    assert_eq!(state["execution"]["intent"]["source_repair_possible"], true);
-                }
-                "safe_admission" | "terminal_receipt" => {
-                    assert_eq!(state["state"], "suspended");
-                    assert!(disk["restore_guard"]["active_request_id"].is_null());
-                    let stored = &disk["restore_guard"]["owners"]["restore-owner"]["receipt"];
-                    assert_eq!(stored["state"], "superseded");
-                    if kind == "terminal_receipt" {
-                        assert_eq!(stored, &receipt);
-                    }
-                }
-                _ => unreachable!(),
-            }
-            if matches!(
-                kind,
-                "restore" | "finalization" | "published_finalization" | "admission"
-            ) {
-                assert_eq!(
-                    disk["restore_guard"]["owners"],
-                    legacy["restore_guard"]["owners"]
-                );
-                assert_eq!(
-                    state["execution"]["operation_id"]
-                        .as_str()
-                        .unwrap_or_else(|| state["execution"]["intent"]["operation_id"]
-                            .as_str()
-                            .unwrap()),
-                    restore_id.to_string()
-                );
-            }
-            opened.store.write_worker_record(&saved).unwrap();
-            let committed = fs::read(&path).unwrap();
-            drop(opened);
-            let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-            reopened
-                .store
-                .read_worker_record(&worker.worker_ref)
-                .unwrap();
-            assert_eq!(fs::read(path).unwrap(), committed);
-        }
-    }
 
     #[test]
     fn current_suspended_requires_suppression_and_valid_identity_but_not_shutdown() {
@@ -5836,12 +3188,6 @@ mod tests {
                 .validate(&path)
                 .is_err()
         );
-        let mut old = pre20_stop_document(&worker, SCHEMA_VERSION, true, false);
-        old["restore_guard"]
-            .as_object_mut()
-            .unwrap()
-            .remove("stop_owners");
-        assert!(serde_json::from_value::<WorkerAggregateRecord>(old).is_err());
     }
 
     #[test]
@@ -5914,19 +3260,7 @@ mod tests {
         let (_temp, store, worker, path) = canonical_worker_store();
         let bytes = fs::read(&path).unwrap();
         let foreign = WorkerId::now_v7();
-        let foreign_record = migrate_worker_record(
-            schema_v7_worker_document(foreign),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &path
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(foreign.to_string())
-                .join(WORKER_FILE),
-        )
-        .unwrap();
+        let foreign_record = current_worker_document(foreign);
         for document in [
             b"not-json".to_vec(),
             serde_json::to_vec(&foreign_record).unwrap(),
@@ -5985,259 +3319,5 @@ mod tests {
             Err(RuntimeError::StoreCorrupt { .. })
         ));
         assert_eq!(fs::read(retained_dir.join(WORKER_FILE)).unwrap(), bytes);
-    }
-
-    #[test]
-    fn schema_v8_pair_migrates_to_one_worker_aggregate() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
-        let worker_id = WorkerId::now_v7();
-        let worker_dir = root.join(WORKERS_DIR).join(worker_id.to_string());
-        fs::create_dir_all(&worker_dir).unwrap();
-        let identity_path = worker_dir.join(WORKER_FILE);
-        let pair = migrate_worker_document(
-            schema_v7_worker_document(worker_id),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &identity_path,
-        )
-        .unwrap();
-        atomic_write_json(&identity_path, &pair.identity, "write schema-v8 identity").unwrap();
-        atomic_write_json(
-            &worker_dir.join(WORKER_EXECUTION_FILE),
-            &pair.execution,
-            "write schema-v8 execution",
-        )
-        .unwrap();
-
-        let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
-        let state = opened.state.unwrap();
-        let worker = state.workers.get(&worker_id).unwrap();
-        assert!(matches!(
-            worker.execution_state,
-            PersistedWorkerExecutionState::Runnable(_)
-        ));
-        assert!(!worker_dir.join(WORKER_EXECUTION_FILE).exists());
-        let aggregate: WorkerAggregateRecord =
-            read_bounded_json(&identity_path, "read schema-v10 aggregate").unwrap();
-        assert_eq!(aggregate.schema_version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn schema_v8_migration_fails_closed_without_execution_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("runtime-store");
-        write_empty_schema_v8_store(&root);
-        let worker_id = WorkerId::now_v7();
-        let worker_dir = root.join(WORKERS_DIR).join(worker_id.to_string());
-        fs::create_dir_all(&worker_dir).unwrap();
-        let identity_path = worker_dir.join(WORKER_FILE);
-        let pair = migrate_worker_document(
-            schema_v7_worker_document(worker_id),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &identity_path,
-        )
-        .unwrap();
-        atomic_write_json(&identity_path, &pair.identity, "write schema-v8 identity").unwrap();
-
-        let error = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap_err();
-        assert!(matches!(error, RuntimeError::StoreMissing { .. }));
-    }
-
-    #[test]
-    fn schema_v6_worker_migrates_through_v7_to_split_v8_records() {
-        let worker_id = WorkerId::now_v7();
-        let root = tempfile::tempdir().unwrap();
-        let identity_path = root
-            .path()
-            .join(WORKERS_DIR)
-            .join(worker_id.to_string())
-            .join(WORKER_FILE);
-        let migrated = migrate_worker_document(
-            schema_v6_worker_document(worker_id),
-            OLDEST_SCHEMA_VERSION,
-            None,
-            &identity_path,
-        )
-        .unwrap();
-
-        assert_eq!(migrated.identity["schema_version"], PREVIOUS_SCHEMA_VERSION);
-        assert!(migrated.identity.get("request").is_none());
-        assert!(migrated.identity.get("execution").is_none());
-        assert_eq!(
-            migrated.execution["schema_version"],
-            PREVIOUS_SCHEMA_VERSION
-        );
-        assert_eq!(
-            migrated.execution["request"]["worker_id"],
-            worker_id.to_string()
-        );
-        assert_eq!(migrated.execution["binding"], serde_json::json!({}));
-        assert!(
-            migrated.execution.get("last_run_generation").is_none(),
-            "schema 7 removed the duplicated run generation authority"
-        );
-    }
-
-    #[test]
-    fn schema_v6_stopped_worker_preserves_explicit_restore_without_binding() {
-        let worker_id = WorkerId::now_v7();
-        let root = tempfile::tempdir().unwrap();
-        let identity_path = root
-            .path()
-            .join(WORKERS_DIR)
-            .join(worker_id.to_string())
-            .join(WORKER_FILE);
-        let mut source = schema_v6_worker_document(worker_id);
-        source["status"] = serde_json::json!("stopped");
-        source["execution"]["binding"] = serde_json::Value::Null;
-        source["execution"]["restore_intent"] = serde_json::json!("explicit");
-
-        let migrated =
-            migrate_worker_document(source, OLDEST_SCHEMA_VERSION, None, &identity_path).unwrap();
-
-        assert_eq!(migrated.identity["status"], "stopped");
-        assert_eq!(migrated.execution["binding"], serde_json::Value::Null);
-        assert_eq!(migrated.execution["restore_intent"], "explicit");
-    }
-
-    #[test]
-    fn schema_v6_worker_rejects_mismatched_run_generation_authority() {
-        let worker_id = WorkerId::now_v7();
-        let mut source = schema_v6_worker_document(worker_id);
-        source["execution"]["binding"]["run_generation"] = serde_json::json!(6);
-
-        let error = migrate_worker_document(
-            source,
-            OLDEST_SCHEMA_VERSION,
-            None,
-            Path::new("worker.json"),
-        )
-        .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("does not match last_run_generation 7")
-        );
-    }
-
-    #[test]
-    fn schema_v6_runtime_store_is_migrated_in_place() {
-        let root = tempfile::tempdir().unwrap();
-        write_empty_schema_v8_store(root.path());
-        let runtime_path = root.path().join(RUNTIME_FILE);
-        let mut runtime_document: serde_json::Value =
-            read_json(&runtime_path, "read test Runtime").unwrap();
-        runtime_document["schema_version"] = serde_json::json!(OLDEST_SCHEMA_VERSION);
-        atomic_write_json(&runtime_path, &runtime_document, "write test Runtime").unwrap();
-
-        let worker_id = WorkerId::now_v7();
-        let worker_dir = root.path().join(WORKERS_DIR).join(worker_id.to_string());
-        fs::create_dir_all(&worker_dir).unwrap();
-        atomic_write_json(
-            &worker_dir.join(WORKER_FILE),
-            &schema_v6_worker_document(worker_id.clone()),
-            "write test Worker",
-        )
-        .unwrap();
-        let orphan_history = root
-            .path()
-            .join(WORKERS_DIR)
-            .join("legacy-orphan")
-            .join("session")
-            .join("history.json");
-        fs::create_dir_all(orphan_history.parent().unwrap()).unwrap();
-        fs::write(&orphan_history, b"[]").unwrap();
-
-        let opened =
-            FsRuntimeStore::open_or_create(root.path().to_path_buf(), "test-runtime").unwrap();
-
-        assert_eq!(
-            stored_schema_version(root.path()),
-            u64::from(SCHEMA_VERSION)
-        );
-        assert!(
-            opened
-                .store
-                .load_runtime_state()
-                .unwrap()
-                .workers
-                .contains_key(&worker_id)
-        );
-        assert!(!worker_dir.join(WORKER_EXECUTION_FILE).exists());
-        let aggregate: serde_json::Value = read_json(
-            &worker_dir.join(WORKER_FILE),
-            "read migrated Worker aggregate",
-        )
-        .unwrap();
-        assert_eq!(aggregate["schema_version"], SCHEMA_VERSION);
-        assert_eq!(aggregate["execution_state"]["state"], "runnable");
-        assert_eq!(
-            aggregate["execution_state"]["execution"]["binding"],
-            serde_json::json!({})
-        );
-        assert!(
-            root.path()
-                .join(ORPHANED_WORKERS_DIR)
-                .join("legacy-orphan")
-                .join("session")
-                .join("history.json")
-                .is_file()
-        );
-    }
-
-    #[test]
-    fn schema_v7_worker_migration_splits_identity_from_execution_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let worker_id = WorkerId::now_v7();
-        let worker_dir = root.path().join(WORKERS_DIR).join(worker_id.to_string());
-        fs::create_dir_all(&worker_dir).unwrap();
-        let identity_path = worker_dir.join(WORKER_FILE);
-
-        let migrated = migrate_worker_document(
-            schema_v7_worker_document(worker_id),
-            LEGACY_SCHEMA_VERSION,
-            None,
-            &identity_path,
-        )
-        .unwrap();
-
-        assert_eq!(migrated.identity["schema_version"], PREVIOUS_SCHEMA_VERSION);
-        assert_eq!(migrated.identity["status"], "running");
-        assert!(migrated.identity.get("request").is_none());
-        assert!(migrated.identity.get("execution").is_none());
-        assert_eq!(
-            migrated.execution["schema_version"],
-            PREVIOUS_SCHEMA_VERSION
-        );
-        assert_eq!(
-            migrated.execution["request"]["worker_id"],
-            worker_id.to_string()
-        );
-        assert_eq!(migrated.execution["binding"], serde_json::json!({}));
-        assert_eq!(migrated.execution["restore_intent"], "automatic");
-    }
-
-    #[test]
-    fn schema_v7_worker_migration_rejects_invalid_execution_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let worker_id = WorkerId::now_v7();
-        let worker_dir = root.path().join(WORKERS_DIR).join(worker_id.to_string());
-        fs::create_dir_all(&worker_dir).unwrap();
-        let identity_path = worker_dir.join(WORKER_FILE);
-        let mut source = schema_v7_worker_document(worker_id);
-        source["execution"]["restore_intent"] = serde_json::json!(17);
-
-        let error = migrate_worker_document(source, LEGACY_SCHEMA_VERSION, None, &identity_path)
-            .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("decode migrated Worker execution record")
-        );
     }
 }

@@ -10,18 +10,10 @@ use subjektiv_api::worker_initialization::{
 fn fixture(source: u32, attached: bool) -> (tempfile::TempDir, PathBuf, WorkerRef, Value) {
     let (temp, store, worker, path) = super::tests::canonical_worker_store();
     let root = store.root.clone();
-    let mut record: Value = if source == OLDEST_SCHEMA_VERSION {
-        super::tests::schema_v6_worker_document(worker.worker_id)
-    } else {
-        read_json(&path, "read Worker fixture").unwrap()
-    };
+    let mut record: Value = read_json(&path, "read Worker fixture").unwrap();
     record["schema_version"] = json!(source);
     record["workspace_id"] = json!("workspace-a");
-    let request = if source == OLDEST_SCHEMA_VERSION {
-        &mut record["request"]
-    } else {
-        &mut record["execution_state"]["execution"]["request"]
-    };
+    let request = &mut record["execution_state"]["execution"]["request"];
     request
         .as_object_mut()
         .unwrap()
@@ -32,7 +24,7 @@ fn fixture(source: u32, attached: bool) -> (tempfile::TempDir, PathBuf, WorkerRe
     request["memory_settings"] = json!({"workspace_id":"workspace-a", "language":"日本語"});
     request["create_fingerprint"] = json!("original-frozen-create-fingerprint");
     atomic_write_json(&path, &record, "write legacy Worker fixture").unwrap();
-    super::tests::write_empty_schema_v8_store(&root);
+    super::tests::write_empty_schema_v20_store(&root);
     let runtime_path = root.join(RUNTIME_FILE);
     let mut runtime: Value = read_json(&runtime_path, "read Runtime fixture").unwrap();
     runtime["schema_version"] = json!(source);
@@ -52,7 +44,10 @@ fn fixture(source: u32, attached: bool) -> (tempfile::TempDir, PathBuf, WorkerRe
         "write saved attribution",
     )
     .unwrap();
-    fs::create_dir_all(path.parent().unwrap().join("session")).unwrap();
+    super::tests::write_current_session(
+        &path.parent().unwrap().join("session"),
+        session.parse().unwrap(),
+    );
     fs::write(
         path.parent().unwrap().join("session/retained-history.txt"),
         b"immutable Session history\n",
@@ -82,7 +77,6 @@ fn connection(record: &Value) -> ResolvedWorkerConnection {
 #[test]
 fn legacy_confirmed_attachment_migrates_without_changing_fingerprint_history_or_attribution() {
     for source in [
-        OLDEST_SCHEMA_VERSION,
         STOP_HISTORY_SCHEMA_VERSION,
         MEMORY_RETIREMENT_SCHEMA_VERSION,
     ] {
@@ -109,11 +103,7 @@ fn legacy_confirmed_attachment_migrates_without_changing_fingerprint_history_or_
         assert_eq!(resolved.kind, WorkerConnectionKind::SubjectBody);
         resolved.validate().unwrap();
         let request = &after["execution_state"]["execution"]["request"];
-        let mut expected = if source == OLDEST_SCHEMA_VERSION {
-            original["request"].clone()
-        } else {
-            original["execution_state"]["execution"]["request"].clone()
-        };
+        let mut expected = original["execution_state"]["execution"]["request"].clone();
         expected
             .as_object_mut()
             .unwrap()
@@ -149,35 +139,6 @@ fn legacy_confirmed_attachment_migrates_without_changing_fingerprint_history_or_
                 .migration_required
         );
     }
-}
-
-#[test]
-fn split_execution_record_migrates_attachment_before_the_current_request_decoder() {
-    let (_temp, root, worker, original) = fixture(OLDEST_SCHEMA_VERSION, true);
-    let path = worker_path(&root, &worker);
-    let mut split = migrate_worker_document(original, OLDEST_SCHEMA_VERSION, None, &path).unwrap();
-    let request = &mut split.execution["request"];
-    request
-        .as_object_mut()
-        .unwrap()
-        .remove("feature_initialization");
-    request["subjektiv_attached"] = json!(true);
-    atomic_write_json(&path, &split.identity, "write old split identity").unwrap();
-    atomic_write_json(
-        &path.with_file_name(WORKER_EXECUTION_FILE),
-        &split.execution,
-        "write old split execution",
-    )
-    .unwrap();
-    let runtime_path = root.join(RUNTIME_FILE);
-    let mut runtime: Value = read_json(&runtime_path, "read split Runtime").unwrap();
-    runtime["schema_version"] = json!(PREVIOUS_SCHEMA_VERSION);
-    atomic_write_json(&runtime_path, &runtime, "write split Runtime").unwrap();
-    let opened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-    opened.store.read_worker_record(&worker).unwrap();
-    let after: Value = read_json(&path, "read migrated split Worker").unwrap();
-    assert_eq!(connection(&after).subject_id.as_deref(), Some("subject-a"));
-    assert!(!path.with_file_name(WORKER_EXECUTION_FILE).exists());
 }
 
 #[test]

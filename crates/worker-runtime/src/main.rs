@@ -1419,19 +1419,21 @@ mod tests {
     }
 
     #[test]
-    fn migration_dry_run_accepts_previous_schema_without_workers_field() {
+    fn migration_dry_run_accepts_retained_schema_without_workers_field() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         std::fs::create_dir_all(root.join("workers")).unwrap();
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": 7,
+                "schema_version": 20,
                 "display_name": "local",
                 "backend": "fs_store",
                 "status": "running",
                 "next_diagnostic_id": 1,
                 "config_bundles": {},
+                "subject_delete_worker_fences": {},
+                "subject_create_recovery_fences": {},
                 "workspace_owners": {},
                 "assignments": [],
                 "execution": [],
@@ -1458,14 +1460,14 @@ mod tests {
     }
 
     #[test]
-    fn migration_dry_run_rejects_previous_schema_that_cannot_decode_as_current() {
+    fn migration_dry_run_rejects_retained_schema_that_cannot_decode_as_current() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         std::fs::create_dir_all(root.join("workers")).unwrap();
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": 7,
+                "schema_version": 20,
                 "display_name": "local",
                 "backend": "fs_store",
                 "status": 3,

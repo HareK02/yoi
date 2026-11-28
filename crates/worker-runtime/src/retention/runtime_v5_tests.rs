@@ -69,24 +69,13 @@ fn stopped_worker(root: &Path, schema: u32) -> (WorkerId, SessionId, SegmentId) 
         "last_finished_submission_request_id": "retained-submission",
         "restore_guard": {"observation_token": "retained-token",
             "active_request_id": null, "owners": {}},
-        "execution_state": {"state": "available", "execution": {
-            "request": request, "binding": {}, "restore_intent": "explicit"
+        "execution_state": {"state": "stopped", "execution": {
+            "request": request, "binding": {}
         }}
     });
-    if schema >= 16 {
-        worker_document["workdir_attachments_guard"] =
-            serde_json::to_value(crate::runtime::WorkdirAttachmentsGuard::default()).unwrap();
-    }
-    if schema >= 17 {
-        worker_document["logical_workdir_attachments"] = json!([]);
-    }
-    if schema == SCHEMA_VERSION {
-        worker_document["execution_state"]["state"] = json!("stopped");
-        worker_document["execution_state"]["execution"]
-            .as_object_mut()
-            .unwrap()
-            .remove("restore_intent");
-    }
+    worker_document["workdir_attachments_guard"] =
+        serde_json::to_value(crate::runtime::WorkdirAttachmentsGuard::default()).unwrap();
+    worker_document["logical_workdir_attachments"] = json!([]);
     write_json(&aggregate.join("worker.json"), &worker_document);
     let (session, segment) = write_v4_session(&aggregate);
     let mut metadata = session_store::WorkerMetadata::new(
@@ -239,8 +228,8 @@ fn completed_v4_archive(
 }
 
 #[test]
-fn runtime_v11_and_current_route_v4_stopped_orphan_archive_through_staging() {
-    for runtime_schema in [11, 12, SCHEMA_VERSION] {
+fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging() {
+    for runtime_schema in [20, 21, SCHEMA_VERSION] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         let (worker, session, segment) = runtime_fixture(&root, runtime_schema);
@@ -375,7 +364,7 @@ fn runtime_v11_and_current_route_v4_stopped_orphan_archive_through_staging() {
 
 #[test]
 fn corrupt_archive_does_not_block_startup_or_healthy_session_migration_and_repair_converges() {
-    for runtime_schema in [11, 12, SCHEMA_VERSION] {
+    for runtime_schema in [20, 21, SCHEMA_VERSION] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         let (worker, session, segment) = runtime_fixture(&root, runtime_schema);
