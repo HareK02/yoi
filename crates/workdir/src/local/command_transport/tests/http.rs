@@ -242,3 +242,72 @@ async fn pipe_and_wait_faults_cross_real_http_with_prefix_and_terminal_replay() 
     .await
     .expect("bounded loopback fault projection");
 }
+
+#[tokio::test]
+async fn lost_start_response_exact_retry_recovers_one_real_command() {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    async fn lossy(
+        State((session, lose)): State<(Arc<LocalWorkdirSession>, Arc<AtomicBool>)>,
+        Json(request): Json<WorkdirSessionOperationRequest>,
+    ) -> axum::response::Response {
+        let result = dispatch_workdir_session_operation(session.as_ref(), request.operation)
+            .await
+            .unwrap();
+        if lose.swap(false, Ordering::SeqCst) {
+            // Provider accepted, but no usable handle reaches the caller.
+            return (axum::http::StatusCode::OK, "truncated response").into_response();
+        }
+        Json(result).into_response()
+    }
+    let harness = Harness::new();
+    let session = Arc::new(harness.session.clone());
+    let app = Router::new()
+        .route(
+            "/v1/working-directories/{id}/sessions",
+            post(|| async {
+                Json(OpenWorkdirSessionResponse {
+                    session_id: WorkdirSessionId::new("start-session").unwrap(),
+                    workdir_id: crate::Workdir::new("start-workdir").id().clone(),
+                    capabilities: crate::WorkdirSessionCapabilities::ALL,
+                    environment: crate::WorkdirSessionEnvironment::root(
+                        crate::WorkdirSessionCapabilities::ALL,
+                    ),
+                })
+            }),
+        )
+        .route("/v1/workdir-sessions/{id}/operations", post(lossy))
+        .with_state((session.clone(), Arc::new(AtomicBool::new(true))));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    let remote = RemoteWorkdirSession::open(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        base.parse().unwrap(),
+        "fixture-token",
+        crate::Workdir::new("start-workdir").id().clone(),
+        OpenWorkdirSessionRequest {
+            session_id: WorkdirSessionId::new("start-session").unwrap(),
+            owner_worker_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let request = Harness::request("sleep 30", 60, 100);
+    assert!(remote.start_command(request.clone()).await.is_err());
+    let recovered = remote.start_command(request.clone()).await.unwrap();
+    assert_eq!(
+        session.start_command(request.clone()).await.unwrap(),
+        recovered
+    );
+    assert_eq!(session.inner.commands.lock().await.len(), 1);
+    let mut changed = request;
+    changed.command = "true".into();
+    assert!(matches!(
+        session.start_command(changed).await,
+        Err(WorkdirError::Conflict(_))
+    ));
+    session.close().await.unwrap();
+}

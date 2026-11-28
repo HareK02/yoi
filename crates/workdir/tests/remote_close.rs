@@ -1,6 +1,7 @@
 #![cfg(feature = "http-client")]
 //! Remote close protocol tests with a loopback HTTP boundary. Requests and responses
 //! are explicitly gated; Runtime lease integration belongs to workspace-server.
+
 use std::{
     future::Future,
     sync::{
@@ -71,17 +72,19 @@ impl Provider {
                 let mut request_line = headers.lines().next().unwrap().split_whitespace();
                 let method = request_line.next().unwrap().to_string();
                 let path = request_line.next().unwrap().to_string();
-                assert!(
-                    (method == "POST" && path == "/v1/working-directories/w/sessions")
-                        || (method == "DELETE" && path.starts_with("/v1/workdir-sessions/"))
-                );
-                if method == "POST" {
+                if method == "POST" && path == "/v1/working-directories/w/sessions" {
                     let open: OpenWorkdirSessionRequest = serde_json::from_slice(&body).unwrap();
                     sessions.insert(open.session_id.as_str().to_owned());
                 } else {
+                    let id = path.strip_prefix("/v1/workdir-sessions/").unwrap();
+                    let id = match method.as_str() {
+                        "DELETE" => id,
+                        "POST" => id.strip_suffix("/operations").unwrap(),
+                        _ => panic!("unexpected method: {method}"),
+                    };
                     assert!(
-                        sessions.contains(path.strip_prefix("/v1/workdir-sessions/").unwrap()),
-                        "DELETE must address an ID from an actual open request: {path}"
+                        sessions.contains(id),
+                        "request must address an ID from an actual open request: {path}"
                     );
                 }
                 if tx

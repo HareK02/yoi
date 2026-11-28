@@ -42462,6 +42462,7 @@ mod tests {
 
         let command = session
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "touch forbidden".to_string(),
                 timeout_secs: 1,
                 transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -42626,6 +42627,7 @@ mod tests {
         let session = ExternalProviderWorkdirSession::new(connection, None);
         let denied = session
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf forbidden".to_string(),
                 timeout_secs: 30,
                 transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -42680,6 +42682,7 @@ mod tests {
             tokio::spawn(async move {
                 session
                     .start_command(workdir::CommandRequest {
+                        start_id: uuid::Uuid::now_v7().to_string(),
                         command: "printf routed".to_string(),
                         timeout_secs: 30,
                         transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -42871,6 +42874,7 @@ mod tests {
         });
         let session = Arc::new(ExternalProviderWorkdirSession::new(connection, None));
         let request = || workdir::CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "sleep 30".to_string(),
             timeout_secs: 30,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -42998,6 +43002,7 @@ mod tests {
             None,
         ));
         let request = || workdir::CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "sleep 30".to_string(),
             timeout_secs: 30,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -43946,6 +43951,7 @@ mod tests {
                 ));
                 let denied_command = session
                     .start_command(workdir::CommandRequest {
+                        start_id: uuid::Uuid::now_v7().to_string(),
                         command: "printf forbidden".to_string(),
                         timeout_secs: 30,
                         transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -43968,6 +43974,7 @@ mod tests {
                 tokio::spawn(async move {
                     session
                         .start_command(workdir::CommandRequest {
+                            start_id: uuid::Uuid::now_v7().to_string(),
                             command: "printf attached".to_string(),
                             timeout_secs: 30,
                             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -44582,6 +44589,7 @@ mod tests {
         );
         let binary_handle = broker_session
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "head -c 196609 /dev/zero".to_string(),
                 timeout_secs: 30,
                 transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -44650,6 +44658,7 @@ mod tests {
 
         let command_handle = broker_session
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "sleep 30 & child=$!; echo $child > child.pid; printf ready; wait $child"
                     .to_string(),
                 timeout_secs: 30,
@@ -46081,6 +46090,7 @@ mod tests {
         ));
         let provider_handle = source
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf ready; sleep 30".to_string(),
                 timeout_secs: 60,
                 transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -46201,6 +46211,7 @@ mod tests {
         let left = make_session(left_directory.path());
         let right = make_session(right_directory.path());
         let request = || workdir::CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "sleep 30".to_string(),
             timeout_secs: 60,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -66617,6 +66628,7 @@ mod tests {
         ));
         let provider_handle = session
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "sleep 30".to_string(),
                 timeout_secs: 60,
                 transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,

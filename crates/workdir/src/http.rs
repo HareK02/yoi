@@ -1003,10 +1003,31 @@ mod client {
             request.validate()?;
             match self
                 .operate(WorkdirSessionOperation::CommandStart(request))
-                .await?
+                .await
             {
-                WorkdirSessionOperationResult::CommandStart(result) => Ok(result),
-                _ => Err(Self::mismatch("command_start")),
+                Ok(WorkdirSessionOperationResult::CommandStart(result)) => Ok(result),
+                Ok(_) => Err(WorkdirError::OutcomeUnknown(
+                    "command start response mismatched; do not start a replacement command".into(),
+                )
+                .with_failure_reason(crate::WorkdirFailureReason::OperationResultMismatch)),
+                Err(error)
+                    if matches!(
+                        error.classification_source(),
+                        WorkdirError::Unavailable(_) | WorkdirError::Transport(_)
+                    ) =>
+                {
+                    // The provider's session still owns any accepted command.
+                    // A fresh start is not an idempotent retry; session close is
+                    // the cleanup path when no command handle was received.
+                    let outcome = WorkdirError::OutcomeUnknown(
+                        "command start response lost; retain session cleanup ownership and do not retry start".into(),
+                    );
+                    Err(match error.failure_reason() {
+                        Some(reason) => outcome.with_failure_reason(reason),
+                        None => outcome,
+                    })
+                }
+                Err(error) => Err(error),
             }
         }
 
@@ -1032,43 +1053,29 @@ mod client {
                     "command byte limit is outside transport bounds".into(),
                 ));
             }
-            loop {
-                let started = tokio::time::Instant::now();
-                match self
-                    .operate(WorkdirSessionOperation::CommandOutput(request.clone()))
-                    .await?
-                {
-                    WorkdirSessionOperationResult::CommandOutput(result) => {
-                        let size = result
-                            .chunks
-                            .iter()
-                            .try_fold(0usize, |size, chunk| size.checked_add(chunk.bytes.len()));
-                        if !result.transport_bounds_valid()
-                            || size.is_none_or(|size| {
-                                size > request.limit
-                                    || request.cursor.checked_add(size as u64)
-                                        != Some(result.next_cursor)
-                            })
-                        {
-                            return Err(Self::mismatch("bounded command byte page"));
-                        }
-                        if request.wait && result.chunks.is_empty() && result.terminal.is_none() {
-                            // A normal long-poll expiry is not a transport failure.
-                            // Continue at the same cursor, without spending the caller's
-                            // error retry budget or acknowledging any bytes. Pace peers
-                            // that return empty pages immediately; a real long poll has
-                            // already consumed this delay. The caller owns cancellation
-                            // and the overall deadline.
-                            tokio::time::sleep_until(
-                                started + std::time::Duration::from_millis(100),
-                            )
-                            .await;
-                            continue;
-                        }
-                        return Ok(result);
+            match self
+                .operate(WorkdirSessionOperation::CommandOutput(request.clone()))
+                .await?
+            {
+                WorkdirSessionOperationResult::CommandOutput(result) => {
+                    let size = result
+                        .chunks
+                        .iter()
+                        .try_fold(0usize, |size, chunk| size.checked_add(chunk.bytes.len()));
+                    if !result.transport_bounds_valid()
+                        || size.is_none_or(|size| {
+                            size > request.limit
+                                || request.cursor.checked_add(size as u64)
+                                    != Some(result.next_cursor)
+                        })
+                    {
+                        return Err(Self::mismatch("bounded command byte page"));
                     }
-                    _ => return Err(Self::mismatch("command_output")),
+                    // Empty nonterminal pages are healthy bounded observations.
+                    // Do not hide them in an unbounded client-side long poll.
+                    Ok(result)
                 }
+                _ => Err(Self::mismatch("command_output")),
             }
         }
 

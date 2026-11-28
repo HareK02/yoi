@@ -5,6 +5,11 @@
 //! Per-execution handles and nonces prevent cancellation of another command. Dropping a future
 //! does not confirm termination. Registrations remain during bounded cancellation/drain cleanup;
 //! an unconfirmed provider outcome leaves partial evidence, never a fabricated terminal fence.
+//!
+//! Long commands remain one supervised Tool execution instead of becoming detached jobs.
+//! The finite command lifetime is independent of bounded output observations: quiet
+//! successful reads renew observation, while failed/hung reads spend a finite retry budget
+//! and enter cancel/drain cleanup. Console telemetry does not own lossless collection.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -21,8 +26,14 @@ use workdir::{
 
 mod cleanup;
 
+#[cfg(test)]
+mod tests;
+
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
-const MAX_TIMEOUT_SECS: u64 = 600;
+// The provider enforces the same finite lifetime; this is not a read/RPC timeout.
+const MAX_TIMEOUT_SECS: u64 = workdir::MAX_COMMAND_TIMEOUT_SECS;
+const OBSERVATION_GRACE_SECS: u64 = 30;
+const READ_TIMEOUT_SECS: u64 = 15;
 const INLINE_BYTE_BUDGET: usize = 12 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -35,7 +46,10 @@ struct BashParams {
     #[schemars(with = "String")]
     cwd: WorkdirPath,
     command: String,
+    /// Command execution lifetime in seconds (not milliseconds or an output-read wait).
+    /// Omitted/null uses 120 seconds. Allowed: 1..=86400 (24 hours); invalid values are rejected, never clamped.
     #[serde(default)]
+    #[schemars(range(min = 1, max = MAX_TIMEOUT_SECS))]
     timeout: Option<u64>,
 }
 
@@ -100,7 +114,18 @@ async fn command_page(
     request: CommandOutputRequest,
 ) -> Result<workdir::CommandOutput, workdir::WorkdirError> {
     for attempt in 0..3 {
-        match session.command_output(request.clone()).await {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(READ_TIMEOUT_SECS),
+            session.command_output(request.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(workdir::WorkdirError::OutcomeUnknown(
+                "command output observation wait expired; execution outcome is unknown".into(),
+            )
+            .with_failure_reason(workdir::WorkdirFailureReason::ProviderOperationTimeout))
+        });
+        match result {
             Err(error)
                 if attempt < 2
                     && matches!(
@@ -116,6 +141,42 @@ async fn command_page(
         }
     }
     unreachable!("bounded retry loop returns its last result")
+}
+
+// Start retries retain the caller-owned identity and exact request. Providers must
+// deduplicate that identity before launch; never allocate a replacement on response loss.
+async fn command_start(
+    session: &WorkdirSessionHandle,
+    request: CommandRequest,
+) -> Result<CommandHandle, workdir::WorkdirError> {
+    for attempt in 0..3 {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.start_command(request.clone()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(
+                workdir::WorkdirError::OutcomeUnknown("command start observation expired".into())
+                    .with_failure_reason(workdir::WorkdirFailureReason::ProviderOperationTimeout),
+            )
+        });
+        match result {
+            Err(error)
+                if attempt < 2
+                    && matches!(
+                        error.classification_source(),
+                        workdir::WorkdirError::Transport(_)
+                            | workdir::WorkdirError::Unavailable(_)
+                            | workdir::WorkdirError::OutcomeUnknown(_)
+                    ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("bounded start replay returns its last result")
 }
 
 impl BashTool {
@@ -138,6 +199,12 @@ impl BashTool {
     ) -> Result<BashResult, ToolError> {
         let params: BashParams = serde_json::from_str(input_json)
             .map_err(|error| ToolError::InvalidArgument(format!("invalid Bash input: {error}")))?;
+        let timeout_secs = params.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
+        if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+            return Err(ToolError::InvalidArgument(format!(
+                "Bash timeout is in seconds and must be 1..={MAX_TIMEOUT_SECS}; omitted/null defaults to {DEFAULT_TIMEOUT_SECS}s (received {timeout_secs})"
+            )));
+        }
         let retained = self.output.begin().map_err(ToolError::ExecutionFailed)?;
         let selected = crate::routing::resolve_session(
             &self.router,
@@ -145,10 +212,6 @@ impl BashTool {
             workdir::WorkdirSessionCapability::Command,
         )?;
         let session = selected.session;
-        let timeout_secs = params
-            .timeout
-            .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .clamp(1, MAX_TIMEOUT_SECS);
         let cmd_summary = truncate_for_summary(&params.command);
         let execution_id = ctx.execution_id();
         let call_id = ctx.call_id;
@@ -166,54 +229,70 @@ impl BashTool {
             cursor: 0,
             retained: Some(retained),
         };
-        let handle = session
-            .start_command(CommandRequest {
-                command: params.command,
-                timeout_secs,
-                transport_byte_budget: self.output.byte_budget(),
-                cwd: params.cwd,
-                tool_call_id: Some(call_id.clone()),
-            })
-            .await
-            .map_err(|error| {
-                crate::WorkdirToolError::operation(
-                    workdir::failure::WorkdirFailureOperation::CommandStart,
-                    error,
-                )
-            })?;
-        let cancel_after_start = {
-            let mut state = self.state.lock().unwrap();
-            state.active.insert(
-                execution_id.clone(),
-                ActiveCommand {
-                    call_id: call_id.clone(),
-                    execution_nonce,
-                    session: session.clone(),
-                    handle: handle.clone(),
-                },
-            );
-            state.cancellation_requested.contains(&execution_id)
-                || state.legacy_cancellation_requested.contains(&call_id)
+        let request = CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
+            command: params.command,
+            timeout_secs,
+            transport_byte_budget: self.output.byte_budget(),
+            cwd: params.cwd,
+            tool_call_id: Some(call_id.clone()),
         };
-        guard.handle = Some(handle.clone());
-        if cancel_after_start {
-            session
-                .cancel_command(handle.clone())
+        // Dropping the caller while start is in flight must not drop ownership
+        // between provider admission and local registration. This short owner
+        // finishes recovery; an unclaimed returned guard then cancels and drains.
+        let startup_call_id = call_id.clone();
+        let startup = tokio::spawn(async move {
+            let call_id = startup_call_id;
+            let handle = command_start(&guard.session, request)
                 .await
+                .map_err(|error| {
+                    crate::WorkdirToolError::operation(
+                        workdir::failure::WorkdirFailureOperation::CommandStart,
+                        error,
+                    )
+                })?;
+            guard.handle = Some(handle.clone());
+            let cancel_after_start = {
+                let mut state = guard.state.lock().unwrap();
+                state.active.insert(
+                    guard.execution_id.clone(),
+                    ActiveCommand {
+                        call_id: call_id.clone(),
+                        execution_nonce,
+                        session: guard.session.clone(),
+                        handle: handle.clone(),
+                    },
+                );
+                state.cancellation_requested.contains(&guard.execution_id)
+                    || state.legacy_cancellation_requested.contains(&call_id)
+            };
+            if cancel_after_start {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    guard.session.cancel_command(handle.clone()),
+                )
+                .await
+                .map_err(|_| {
+                    ToolError::ExecutionFailed("command cancellation observation expired".into())
+                })?
                 .map_err(|error| {
                     crate::WorkdirToolError::operation(
                         workdir::failure::WorkdirFailureOperation::CommandCancel,
                         error,
                     )
                 })?;
-        }
+            }
+            Ok::<_, ToolError>((guard, handle))
+        });
+        let (mut guard, handle) = startup
+            .await
+            .map_err(|_| ToolError::ExecutionFailed("command startup owner failed".into()))??;
         let mut cursor = 0;
         let mut stdout_preview = Vec::new();
         let mut stderr_preview = Vec::new();
         let mut seen = [0_u64; 2];
-        let mut empty_polls = 0;
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs + 30);
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(timeout_secs + OBSERVATION_GRACE_SECS);
         let terminal = loop {
             let page = tokio::time::timeout_at(
                 deadline,
@@ -287,15 +366,10 @@ impl BashTool {
                     "command byte transport cursor does not fence the page".into(),
                 ));
             }
+            // A successful empty bounded read observes a live, silent command.
+            // Pace providers that return immediately; silence is not transport failure.
             if page.chunks.is_empty() && page.terminal.is_none() {
-                empty_polls += 1;
-                if empty_polls > 32 {
-                    return Err(ToolError::ExecutionFailed(
-                        "command byte transport made no progress after bounded polls".into(),
-                    ));
-                }
-            } else {
-                empty_polls = 0;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             cursor = page.next_cursor;
             guard.cursor = cursor;
@@ -381,6 +455,7 @@ impl BashTool {
             preview_omitted: terminal.stdout_bytes.saturating_add(terminal.stderr_bytes)
                 > (stdout_preview.len() + stderr_preview.len()) as u64,
             metadata,
+            timeout_secs,
             cancelled: cancellation_requested
                 || terminal.status == workdir::CommandStatus::Cancelled,
         })
@@ -394,6 +469,8 @@ pub struct BashResult {
     pub stderr_preview: String,
     pub preview_omitted: bool,
     pub metadata: BashOutputMetadata,
+    /// Validated execution lifetime, distinct from bounded observation waits.
+    pub timeout_secs: u64,
     pub cancelled: bool,
 }
 
@@ -411,6 +488,7 @@ impl BashResult {
         let content = serde_json::json!({
             "stdout_preview": self.stdout_preview, "stderr_preview": self.stderr_preview,
             "preview_omitted": self.preview_omitted, "output": self.metadata,
+            "timeout_secs": self.timeout_secs,
             "stdout_entry": self.stdout_entry(), "stderr_entry": self.stderr_entry(), "order_entry": self.order_entry(),
         });
         ToolOutput {

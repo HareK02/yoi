@@ -4,6 +4,8 @@
 use super::*;
 use tempfile::TempDir;
 
+mod lifetime;
+
 #[tokio::test]
 async fn missing_terminal_is_diagnosed_without_changing_error_classification() {
     let (sender, receiver) = mpsc::channel(1);
@@ -61,6 +63,7 @@ impl Harness {
 
     fn request(command: &str, timeout_secs: u64, budget: u64) -> CommandRequest {
         CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: budget,
             command: command.into(),
             timeout_secs,
@@ -1588,7 +1591,7 @@ exec "$YOI_R2_REAL_CTL" "$@"
         {
             return;
         }
-        for loss in ["sender", "receiver", "session"] {
+        for loss in ["sender", "receiver", "session", "abort"] {
             let host = crate::CommandHost::systemd(MEMORY, 1).unwrap();
             let harness = harness(host.clone());
             let handle = harness.start(&detached_script(), 15).await;
@@ -1602,8 +1605,33 @@ exec "$YOI_R2_REAL_CTL" "$@"
                 (command.transport.clone(), command.status.clone())
             };
             if loss == "session" {
-                // Inner Drop aborts (it does not gracefully cancel) its tasks.
-                // Retain existing bytes, but do NOT invent a terminal fence.
+                drop(harness);
+                let (chunks, terminal) = retained_output(&transport, &handle).await;
+                assert_eq!(stream_bytes(&chunks, CommandStream::Stdout), b"ready");
+                assert_eq!(terminal.status, CommandStatus::Cancelled);
+                assert!(
+                    matches!(
+                        terminal.resource_outcome,
+                        Some(crate::CommandResourceOutcome::Systemd {
+                            cleanup_confirmed: true,
+                            ..
+                        })
+                    ),
+                    "{terminal:?}"
+                );
+                assert!(
+                    host.admit().is_ok(),
+                    "graceful owner must release confirmed reservation"
+                );
+                gone(&unit, Some(&cgroup)).await;
+                continue;
+            }
+            if loss == "abort" {
+                // Explicit task abort still cannot invent a terminal fence or
+                // release a reservation without confirmed cleanup.
+                harness.session.inner.commands.lock().await[&handle.0]
+                    .task
+                    .abort();
                 drop(harness);
                 tokio::time::timeout(Duration::from_secs(5), status.changed())
                     .await

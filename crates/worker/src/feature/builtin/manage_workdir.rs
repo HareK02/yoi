@@ -2254,6 +2254,7 @@ mod tests {
         let client = Arc::new(RecordingWorkspaceClient::new(responses));
         let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "checkout");
         let (handle, notices) = workdir::audit::capture(session.start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "true".into(),
             timeout_secs: 1,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -2317,6 +2318,7 @@ mod tests {
 
         let handle = session
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "true".to_string(),
                 timeout_secs: 120,
 
@@ -2608,6 +2610,7 @@ mod tests {
             .session(&alias)
             .unwrap()
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf done".to_string(),
                 timeout_secs: 5,
 

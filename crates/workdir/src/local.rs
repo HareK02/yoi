@@ -646,6 +646,7 @@ struct LocalWorkdirSessionInner {
     checkout_lock: StdMutex<()>,
     next_command_id: AtomicU64,
     commands: Mutex<HashMap<String, LocalCommand>>,
+    command_starts: StdMutex<HashMap<String, (CommandRequest, CommandHandle)>>,
     command_telemetry: CommandTelemetry,
     command_environment: BTreeMap<String, String>,
     command_host: Arc<crate::CommandHost>,
@@ -656,7 +657,14 @@ impl Drop for LocalWorkdirSessionInner {
     fn drop(&mut self) {
         if let Ok(mut commands) = self.commands.try_lock() {
             for (_, command) in commands.drain() {
-                command.task.abort();
+                // Keep the supervisor alive to kill/reap its exact process group
+                // and finish its owned unit. Aborting here would discard cleanup
+                // confirmation and strand the host's fail-closed reservation.
+                let _ = command.cancel.send(true);
+                if let Ok(mut transport) = command.transport.try_lock() {
+                    transport.close();
+                }
+                // Dropping JoinHandle detaches, rather than aborts, that owner.
             }
         }
     }
@@ -1040,6 +1048,7 @@ impl LocalWorkdirSession {
                 checkout_lock: StdMutex::new(()),
                 next_command_id: AtomicU64::new(1),
                 commands: Mutex::new(HashMap::new()),
+                command_starts: StdMutex::new(HashMap::new()),
                 command_telemetry: CommandTelemetry::new(),
                 command_environment,
                 command_host: Arc::new(crate::CommandHost::default()),
@@ -1872,12 +1881,30 @@ impl WorkdirSession for LocalWorkdirSession {
     }
 
     async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
-        request.validate()?;
         self.ensure_capability(WorkdirSessionCapability::Command)?;
         // Command admission, resource capture and registration must be atomic
         // with terminal close, which drains commands and releases resources.
         let _admission = self.inner.close_lock.lock().await;
         self.ensure_open()?;
+        {
+            let starts = self.inner.command_starts.lock().unwrap();
+            if let Some((previous, handle)) = starts.get(&request.start_id) {
+                return if previous == &request {
+                    Ok(handle.clone())
+                } else {
+                    Err(WorkdirError::Conflict(
+                        "command start_id was used with a different request".into(),
+                    ))
+                };
+            }
+            // Never evict identities and accidentally execute a retry again.
+            if starts.len() >= 4096 {
+                return Err(WorkdirError::Unavailable(
+                    "session command start identity capacity reached".into(),
+                ));
+            }
+        }
+        request.validate()?;
         let cwd = self.resolve(&request.cwd);
         let scope = self.inner.scope.snapshot();
         if !scope.is_readable(&cwd)
@@ -1918,6 +1945,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let permit = self.inner.command_host.admit()?;
+        let retained_request = request.clone();
         let command = command_transport::start(
             cwd,
             request,
@@ -1929,6 +1957,10 @@ impl WorkdirSession for LocalWorkdirSession {
             permit,
         );
         commands.insert(handle.0.clone(), command);
+        self.inner.command_starts.lock().unwrap().insert(
+            retained_request.start_id.clone(),
+            (retained_request, handle.clone()),
+        );
         Ok(handle)
     }
 
@@ -2580,6 +2612,7 @@ mod tests {
         let command = WorkdirSession::start_command(
             &session,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30".to_owned(),
                 timeout_secs: 60,
@@ -3286,6 +3319,7 @@ mod tests {
         let handle = WorkdirSession::start_command(
             &workdir,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "pwd && printf provider-command".into(),
                 timeout_secs: 5,
@@ -3389,6 +3423,7 @@ mod tests {
         let error = WorkdirSession::start_command(
             &workdir,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf hidden".into(),
                 timeout_secs: 5,
@@ -3413,6 +3448,7 @@ mod tests {
         let handle = WorkdirSession::start_command(
             &workdir,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf ready; printf warning >&2; sleep 0.2; printf done".into(),
                 timeout_secs: 5,
@@ -3519,6 +3555,7 @@ mod tests {
         let handle = WorkdirSession::start_command(
             &workdir,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf ready; exec tail -f /dev/null".into(),
                 timeout_secs: 1,
@@ -3600,6 +3637,7 @@ mod tests {
             WorkdirSession::start_command(
                 start_session.as_ref(),
                 CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                     command: "true".into(),
                     timeout_secs: 5,
@@ -3658,6 +3696,7 @@ mod tests {
         WorkdirSession::start_command(
             &session,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "true".into(),
                 timeout_secs: 5,
@@ -3670,14 +3709,14 @@ mod tests {
         .await
         .unwrap();
         // The sole executor has not polled the command task, so dropping the
-        // session schedules its abort but cannot yet complete cancellation.
+        // session requests cleanup but cannot yet complete cancellation.
         drop(session);
         assert!(
             matches!(
                 release.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ),
-            "resources released before the aborted command future was dropped"
+            "resources released before the command supervisor completed cleanup"
         );
         tokio::time::timeout(Duration::from_secs(5), release)
             .await
@@ -3718,6 +3757,7 @@ mod tests {
         let handle = WorkdirSession::start_command(
             &workdir,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "(sleep 0.4; echo leaked > child-marker) & echo ready > child-ready; wait"
                     .into(),
@@ -3767,6 +3807,7 @@ mod tests {
         let handle = WorkdirSession::start_command(
             &workdir,
             CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30".into(),
                 timeout_secs: 60,

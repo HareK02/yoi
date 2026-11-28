@@ -497,6 +497,7 @@ async fn shutdown_closes_bound_workdir_session() {
     ));
     let command = session
         .start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "sleep 30".to_owned(),
             timeout_secs: 60,
 
@@ -545,6 +546,7 @@ async fn controller_filters_workdir_command_not_owned_by_worker() {
 
     let command = session
         .start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "sleep 0.2".to_owned(),
             timeout_secs: 5,
 
@@ -795,6 +797,7 @@ async fn controller_startup_failure_closes_bound_workdir_session() {
     assert!(matches!(
         session
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf unreachable".to_owned(),
                 timeout_secs: 5,
 
@@ -1016,6 +1019,7 @@ mod registry_startup_failure {
         assert!(matches!(
             session
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     command: "printf unreachable".to_owned(),
                     timeout_secs: 5,
                     transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,

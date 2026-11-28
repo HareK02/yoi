@@ -45,13 +45,12 @@ async fn observed_command_operation(
                     .block_on(async move {
                         let started = tokio::time::Instant::now();
                         let result = tokio::time::timeout(
-                            Duration::from_secs(21),
+                            workdir::COMMAND_READ_WAIT + Duration::from_secs(1),
                             run_workdir_session_operation(state, path, auth, body),
                         )
                         .await
-                        .expect("production long poll must expire within its virtual deadline")?;
-                        assert!(started.elapsed() >= Duration::from_secs(20));
-                        assert!(started.elapsed() < Duration::from_secs(21));
+                        .expect("production bounded observation must expire within its virtual deadline")?;
+                        assert_eq!(started.elapsed(), workdir::COMMAND_READ_WAIT);
                         let WorkdirSessionOperationResult::CommandOutput(output) = &result.0 else {
                             panic!("expected command output");
                         };
@@ -245,7 +244,7 @@ impl Harness {
 }
 
 #[tokio::test]
-async fn real_http_waiting_command_survives_long_poll_expiry() {
+async fn real_http_bounded_observation_returns_empty_without_expiring_or_restarting_command() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (observed, mut polls) = tokio::sync::mpsc::unbounded_channel();
         let probe = Arc::new(LongPollProbe {
@@ -256,11 +255,12 @@ async fn real_http_waiting_command_survives_long_poll_expiry() {
         let harness = Harness::with_long_poll_probe(
             tempfile::tempdir().unwrap(),
             BTreeMap::new(),
-            Some(probe),
+            Some(probe.clone()),
         ).await;
         let handle = harness
             .remote
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: 1024,
                 command: "printf ready; while [ ! -e release ]; do sleep 0.05; done; printf after; printf err >&2; exit 7".into(),
                 timeout_secs: 40,
@@ -280,25 +280,26 @@ async fn real_http_waiting_command_survives_long_poll_expiry() {
         assert!(ready.terminal.is_none());
         request.cursor = ready.next_cursor;
 
-        // Observe the initial silent read and its continuation after the real
-        // handler's virtual 20-second expiry. Reaching the second request proves
-        // the client consumed the empty page without returning it to the caller.
-        let waiting = harness.remote.command_output(request.clone());
-        tokio::pin!(waiting);
-        for _ in 0..2 {
-            tokio::select! {
-                biased;
-                result = &mut waiting => panic!("waiting read ended before release: {result:?}"),
-                observed = polls.recv() => assert_eq!(observed.unwrap(), request),
-            }
-        }
+        // The healthy empty observation is returned to the caller. No hidden
+        // client loop spends the command lifetime waiting for output; the caller
+        // retains the exact handle and cursor for continuation or cancellation.
+        let empty = harness.remote.command_output(request.clone()).await.unwrap();
+        assert_eq!(polls.recv().await.unwrap(), request);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert!(empty.chunks.is_empty());
+        assert!(empty.terminal.is_none());
+        assert_eq!(empty.next_cursor, request.cursor);
+        assert_eq!(harness.remote.command_status(request.handle.clone()).await.unwrap(), workdir::CommandStatus::Running);
         std::fs::write(harness._root.path().join("release"), b"").unwrap();
-        let mut page = waiting.await.unwrap();
+        let mut page = harness.remote.command_output(request.clone()).await.unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let terminal = loop {
-            // The retry cursor still replays the exact nonempty/terminal page.
-            assert_eq!(harness.remote.command_output(request.clone()).await.unwrap(), page);
+            // Only byte/terminal pages are retained; empty observations must not
+            // stick to the cursor and suppress later output.
+            if !page.chunks.is_empty() || page.terminal.is_some() {
+                assert_eq!(harness.remote.command_output(request.clone()).await.unwrap(), page);
+            }
             for chunk in &page.chunks {
                 assert_eq!(chunk.sequence, request.cursor);
                 request.cursor += chunk.bytes.len() as u64;
@@ -348,6 +349,7 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
         let handle = harness
             .remote
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: 1024,
                 command: command.clone(),
                 timeout_secs: 5,
@@ -441,6 +443,8 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
                     "terminal": {
                         "status": "failed",
                         "exit_code": null,
+                        "signal": null,
+                        "resource_outcome": {"kind": "unconfined"},
                         "process_failure": {"stage": "spawn", "reason": "not_found", "os_code": libc::ENOENT},
                         "output_collection": {"state": "not_started"},
                         "stdout_bytes": 0,
@@ -498,6 +502,8 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
             serde_json::json!({
                 "status": "failed",
                 "exit_code": null,
+                "signal": null,
+                "resource_outcome": {"kind": "unconfined"},
                 "process_failure": {"stage": "spawn", "reason": "not_found", "os_code": libc::ENOENT},
                 "output_collection": {"state": "not_started"},
                 "transport_complete": false
@@ -560,6 +566,7 @@ async fn real_http_closed_session_retains_failure_reason() {
     let handle = harness
         .remote
         .start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: 1024,
             command: "printf done".into(),
             timeout_secs: 5,
@@ -595,6 +602,7 @@ async fn real_http_command_pages_preserve_binary_streams_replay_and_nonzero_exit
     tokio::time::timeout(Duration::from_secs(20), async {
         let harness = Harness::new().await;
         let handle = harness.remote.start_command(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
             command: "head -c 2097152 /dev/zero | tr '\\0' x; printf '\\342\\202\\254\\377\\000'; printf 'stderr\\346\\227\\245' >&2; exit 9".into(),
             timeout_secs: 15, cwd: WorkdirPath::root(), tool_call_id: Some("http-tool-call".into()),
@@ -655,6 +663,7 @@ async fn real_http_cancel_drains_tail_before_terminal_and_timeout_is_distinct() 
             let handle = harness
                 .remote
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
                     command: command.into(),
                     timeout_secs: timeout,
@@ -723,6 +732,7 @@ async fn real_http_command_budget_bounds_unique_payload_and_reports_larger_seen_
             let handle = harness
                 .remote
                 .start_command(CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
                     command: "head -c 1048576 /dev/zero; head -c 65536 /dev/zero >&2; exit 9"
                         .into(),
                     timeout_secs: 10,
@@ -820,6 +830,7 @@ async fn real_http_rejects_invalid_or_legacy_budget_requests_before_process_star
     tokio::time::timeout(Duration::from_secs(10), async {
         let harness = Harness::new().await;
         let request = CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "touch must-not-exist".into(),
             timeout_secs: 1,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES + 1,

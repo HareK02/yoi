@@ -244,6 +244,7 @@ mod tests {
 
     fn command(cwd: &str) -> WorkdirSessionOperation {
         WorkdirSessionOperation::CommandStart(CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "cd ..; cat secret".into(),
             timeout_secs: 1,
             transport_byte_budget: 1024,

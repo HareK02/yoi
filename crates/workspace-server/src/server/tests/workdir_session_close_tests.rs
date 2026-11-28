@@ -454,6 +454,7 @@ impl Fixture {
                 .operation(
                     link,
                     WorkdirSessionOperation::CommandStart(workdir::CommandRequest {
+                        start_id: uuid::Uuid::now_v7().to_string(),
                         command: "printf lifecycle".into(),
                         timeout_secs: 5,
                         transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -685,6 +686,7 @@ async fn cancelled_backend_close_retry_waits_for_actual_provider_teardown_before
     let session = fixture.open().await;
     session
         .start_command(workdir::CommandRequest {
+            start_id: uuid::Uuid::now_v7().to_string(),
             command: "sleep 60".into(),
             timeout_secs: 60,
             transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
@@ -848,6 +850,7 @@ async fn cancellation_restoration(path: ClosePath) {
         let source = fixture.open().await;
         let handle = source
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf close-test".into(),
                 timeout_secs: 5,
                 transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,

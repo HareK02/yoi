@@ -127,6 +127,7 @@ async fn live_command_cleanup_failure_is_classified_and_explicit_retry_does_not_
             .session;
         let command = session
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf started >> cleanup-marker; printf started; exec sleep 20".into(),
                 cwd: FsPath::root(),
                 timeout_secs: 25,

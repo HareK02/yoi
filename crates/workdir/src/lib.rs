@@ -283,6 +283,11 @@ pub trait WorkdirSession: std::fmt::Debug + Send + Sync {
     async fn list(&self, request: ListRequest) -> Result<ListResult, WorkdirError>;
     async fn glob(&self, request: GlobRequest) -> Result<GlobResult, WorkdirError>;
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, WorkdirError>;
+    /// Start under session cleanup ownership using the caller's UUID.
+    /// Exact replay returns the same handle; changed fields under the same ID
+    /// conflict. Retry an uncertain response only with the exact request/ID.
+    /// Brokers privately namespace IDs. Identity tombstones survive output
+    /// eviction until close: expired handles never cause another execution.
     async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError>;
     async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError>;
     async fn command_output(

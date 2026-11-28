@@ -1012,6 +1012,7 @@ async fn detach_and_reattach_same_alias_requires_a_fresh_read() {
 struct ExternalValidatingSession {
     inner: LocalWorkdirSession,
     truncate_first_binary_response: bool,
+    command_start_losses: std::sync::atomic::AtomicUsize,
     command_response_losses: std::sync::atomic::AtomicUsize,
     lose_terminal_only: bool,
     collection_override: Option<workdir::CommandOutputCollection>,
@@ -1119,7 +1120,21 @@ impl workdir::WorkdirSession for ExternalValidatingSession {
         &self,
         request: workdir::CommandRequest,
     ) -> Result<workdir::CommandHandle, workdir::WorkdirError> {
-        self.inner.start_command(request).await
+        let handle = self.inner.start_command(request).await?;
+        if self
+            .command_start_losses
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(workdir::WorkdirError::OutcomeUnknown(
+                "accepted start response lost".into(),
+            ));
+        }
+        Ok(handle)
     }
 
     async fn command_status(
@@ -1176,6 +1191,7 @@ async fn external_view_image_uses_a_protocol_bounded_request() {
     let session: WorkdirSessionHandle = Arc::new(ExternalValidatingSession {
         inner: LocalWorkdirSession::new(scope, dir.path().to_path_buf()),
         truncate_first_binary_response: false,
+        command_start_losses: std::sync::atomic::AtomicUsize::new(0),
         command_response_losses: std::sync::atomic::AtomicUsize::new(0),
         lose_terminal_only: false,
         collection_override: None,
@@ -1202,6 +1218,7 @@ async fn external_view_image_rejects_truncated_and_cross_version_chunks() {
     let truncated: WorkdirSessionHandle = Arc::new(ExternalValidatingSession {
         inner: LocalWorkdirSession::new(scope.clone(), dir.path().to_path_buf()),
         truncate_first_binary_response: true,
+        command_start_losses: std::sync::atomic::AtomicUsize::new(0),
         command_response_losses: std::sync::atomic::AtomicUsize::new(0),
         lose_terminal_only: false,
         collection_override: None,
@@ -1220,6 +1237,7 @@ async fn external_view_image_rejects_truncated_and_cross_version_chunks() {
     let changing: WorkdirSessionHandle = Arc::new(ExternalValidatingSession {
         inner: LocalWorkdirSession::new(scope, dir.path().to_path_buf()),
         truncate_first_binary_response: false,
+        command_start_losses: std::sync::atomic::AtomicUsize::new(0),
         command_response_losses: std::sync::atomic::AtomicUsize::new(0),
         lose_terminal_only: false,
         collection_override: None,
@@ -1915,7 +1933,7 @@ async fn timeout_terminal_fences_retained_stdout_and_stderr() {
 // Integration: real process pipes and provider replay into the production Bash collector.
 // Only response delivery is fault-injected; Runtime's HTTP suite covers actual wire routing.
 #[tokio::test]
-async fn lost_page_and_terminal_responses_replay_without_restarting_or_double_appending() {
+async fn lost_start_page_and_terminal_responses_replay_without_restarting_or_double_appending() {
     for lose_terminal_only in [false, true] {
         let dir = TempDir::new().unwrap();
         let session = Arc::new(ExternalValidatingSession {
@@ -1925,6 +1943,7 @@ async fn lost_page_and_terminal_responses_replay_without_restarting_or_double_ap
             ),
             truncate_first_binary_response: false,
             mutate_after_first_binary_response: None,
+            command_start_losses: std::sync::atomic::AtomicUsize::new(1),
             command_response_losses: std::sync::atomic::AtomicUsize::new(1),
             lose_terminal_only,
             collection_override: None,
@@ -1992,6 +2011,7 @@ async fn exit_zero_with_incomplete_output_keeps_partial_bytes_and_safe_failure_i
             ),
             truncate_first_binary_response: false,
             mutate_after_first_binary_response: None,
+            command_start_losses: std::sync::atomic::AtomicUsize::new(0),
             command_response_losses: std::sync::atomic::AtomicUsize::new(0),
             lose_terminal_only: false,
             collection_override: Some(collection),

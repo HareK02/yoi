@@ -1002,6 +1002,7 @@ mod tests {
         );
         assert!(
             old.start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf forbidden".into(),
                 timeout_secs: 5,
@@ -1017,6 +1018,7 @@ mod tests {
             .unwrap();
         let command = old
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30".into(),
                 timeout_secs: 60,
@@ -1103,6 +1105,7 @@ mod tests {
             .unwrap();
         let handle = routed
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "printf done".to_string(),
                 timeout_secs: 5,
@@ -1138,6 +1141,7 @@ mod tests {
         let routed = router.attach(alias, Arc::clone(&underlying)).unwrap();
         let handle = routed
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30".to_string(),
                 timeout_secs: 60,
@@ -1166,6 +1170,7 @@ mod tests {
         let routed = router.attach(alias.clone(), session("wd", &dir)).unwrap();
         let handle = routed
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
                 command: "sleep 30".to_string(),
                 timeout_secs: 60,

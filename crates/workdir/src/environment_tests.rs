@@ -162,6 +162,7 @@ async fn remote_environment_matches_scoped_readonly_operations_without_rebasing_
     assert!(
         selected
             .start_command(CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "touch escaped".into(),
                 cwd: WorkdirPath::root(),
                 timeout_secs: 5,

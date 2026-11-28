@@ -952,6 +952,7 @@ async fn waiting_remote_command_paces_empty_responses_and_keeps_cursor_until_out
         let remote = f.open(TOKEN).await.unwrap();
         let handle = remote
             .start_command(workdir::CommandRequest {
+                start_id: uuid::Uuid::now_v7().to_string(),
                 command: "printf done; exit 7".into(),
                 cwd: WorkdirPath::root(),
                 timeout_secs: 5,
