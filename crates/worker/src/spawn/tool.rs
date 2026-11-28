@@ -19,7 +19,7 @@ use manifest::{
     ProfileSelector, ScopeConfig, ScopeRule, SessionConfigPartial, SymlinkPolicy,
     ToolOutputLimitsPartial, WorkerManifest, WorkerManifestConfig, WorkerMetaConfig,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use workdir::{
     WorkdirToolBrokerRouter, WorkdirToolScope, WorkdirToolScopePermission, WorkdirToolScopeRule,
@@ -28,10 +28,10 @@ use workdir::{
 use crate::PromptCatalogSource;
 use crate::controller::register_worker_tools;
 use crate::feature::builtin::drive::delegation::restrict_internal_child_drive;
-#[cfg(test)]
 use crate::internal_worker::InternalWorkerSessionStatus;
 use crate::internal_worker::{
-    EphemeralSessionStore, InternalWorkerVisibility, prepare_internal_worker_session,
+    EphemeralSessionStore, InternalSessionRecovery, InternalWorkerVisibility,
+    prepare_internal_worker_session_with_recovery,
 };
 use crate::prompt::catalog::PromptCatalog;
 use crate::spawn::registry::SpawnedWorkerRegistry;
@@ -41,7 +41,7 @@ use crate::worker::{
 };
 use protocol::Method;
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 struct SubWorkerSpawnInput {
     /// Identifier for the spawned Internal SubWorker. Must be unique among this Worker's direct children.
     name: String,
@@ -77,13 +77,13 @@ struct SubWorkerSpawnInput {
     review: Option<ReviewerHandoffInput>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 struct ReviewerHandoffInput {
     ticket_id: String,
     merge_request_id: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 struct ScopeRuleInput {
     /// Worker-local alias of the parent Workdir attachment. May be omitted only
     /// when the parent has exactly one attachment.
@@ -104,7 +104,7 @@ struct ScopeRuleInput {
     symlink_policy: SymlinkPolicyInput,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema, Clone, Copy)]
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 enum SymlinkPolicyInput {
     #[default]
@@ -121,7 +121,7 @@ impl From<SymlinkPolicyInput> for SymlinkPolicy {
     }
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 enum PermissionInput {
     Read,
@@ -318,26 +318,24 @@ impl ParentNotificationTarget {
         }
     }
 
+    fn notify_lifecycle_once(
+        &self,
+        child_name: &str,
+        event: &crate::internal_worker::InternalWorkerLifecycleEvent,
+    ) -> std::io::Result<()> {
+        self.notify(
+            event.session_id.clone(),
+            event.source_id.clone(),
+            lifecycle_notification_message(child_name, event),
+        )
+    }
+
     pub(crate) fn notify_lifecycle(
         &self,
         child_name: &str,
         event: crate::internal_worker::InternalWorkerLifecycleEvent,
     ) {
-        let child_name: String = child_name
-            .chars()
-            .filter(|ch| !ch.is_control() && *ch != '`')
-            .take(128)
-            .collect();
-        let message = format!(
-            "SubWorker `{child_name}` lifecycle {:?}; session={}, source={}, input={:?}, timestamp_ms={}, terminal_entry={:?}, source_recorded={}. This is an execution fact, not task fulfillment. Stopped refers to the actor and its Feature runtime, not registry removal or descendant/scope cleanup. Session observation is available only while the parent retains this ephemeral child; removal/restart may make it unavailable.",
-            event.fact,
-            event.session_id,
-            event.source_id,
-            event.input_id,
-            event.timestamp_ms,
-            event.terminal_entry_id,
-            event.source_recorded,
-        );
+        let message = lifecycle_notification_message(child_name, &event);
         if self
             .notify(
                 event.session_id.clone(),
@@ -372,10 +370,39 @@ impl ParentNotificationTarget {
     }
 }
 
+fn lifecycle_notification_message(
+    child_name: &str,
+    event: &crate::internal_worker::InternalWorkerLifecycleEvent,
+) -> String {
+    let child_name: String = child_name
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '`')
+        .take(128)
+        .collect();
+    format!(
+        "SubWorker `{child_name}` lifecycle {:?}; session={}, source={}, input={:?}, timestamp_ms={}, terminal_entry={:?}, source_recorded={}. This is an execution fact, not task fulfillment. Stopped refers to the actor and its Feature runtime, not registry removal or descendant/scope cleanup. Session observation and execution availability must be checked from the current child record; a retained lifecycle source is not a current execution grant.",
+        event.fact,
+        event.session_id,
+        event.source_id,
+        event.input_id,
+        event.timestamp_ms,
+        event.terminal_entry_id,
+        event.source_recorded,
+    )
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreationCheckpoint {
+    Reserved,
+    Materialized,
+    Registered,
+}
+
 /// Runtime dependencies the `SubWorkerSpawn` tool needs in order to launch a
 /// child SubWorker and record the handoff locally. Constructed by the Worker
 /// controller once per Worker lifetime.
-pub struct SubWorkerSpawnTool {
+pub(crate) struct SubWorkerSpawnTool {
     /// Spawner's own Worker name, used for direct-child identity collision checks.
     spawner_name: String,
     workspace_context: crate::worker::WorkerWorkspaceContext,
@@ -401,12 +428,27 @@ pub struct SubWorkerSpawnTool {
     /// Compact selector list shared by tool description and diagnostics.
     available_profiles: AvailableProfiles,
     internal_client_override: Option<Box<dyn agen::llm_client::LlmClient>>,
+    restore_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    creation_fault: std::sync::Mutex<Option<CreationCheckpoint>>,
     #[cfg(test)]
     installed_child_workspace_client:
         std::sync::Mutex<Option<Arc<dyn crate::worker::WorkspaceClient>>>,
 }
 
 impl SubWorkerSpawnTool {
+    #[cfg(test)]
+    fn fail_creation_at(&self, checkpoint: CreationCheckpoint) -> Result<(), ToolError> {
+        let mut fault = self.creation_fault.lock().unwrap();
+        if *fault == Some(checkpoint) {
+            *fault = None;
+            return Err(ToolError::ExecutionFailed(format!(
+                "injected creation checkpoint {checkpoint:?}"
+            )));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn with_internal_client(mut self, client: Box<dyn agen::llm_client::LlmClient>) -> Self {
         self.internal_client_override = Some(client);
@@ -440,9 +482,541 @@ impl SubWorkerSpawnTool {
             prompt_loader,
             available_profiles,
             internal_client_override,
+            restore_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            creation_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             installed_child_workspace_client: std::sync::Mutex::new(None),
         }
+    }
+}
+
+impl SubWorkerSpawnTool {
+    async fn build_child_record<St>(
+        &self,
+        child_name: String,
+        child_manifest: WorkerManifest,
+        child_workspace_context: crate::worker::WorkerWorkspaceContext,
+        store: St,
+        workdir_scope: Arc<workdir::WorkdirScopeLeaseSet>,
+        scope_allow: Vec<ScopeRule>,
+        restore: bool,
+    ) -> Result<crate::spawn::registry::InternalSpawnedWorkerRecord, ToolError>
+    where
+        St: session_store::Store
+            + session_store::WorkerMetadataStore
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        let recovery = if restore {
+            let metadata = store
+                .read_by_name(&child_name)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
+                .ok_or_else(|| ToolError::ExecutionFailed("known child metadata missing".into()))?;
+            if metadata.resolved_manifest_snapshot.is_none() {
+                return Err(ToolError::ExecutionFailed("known child saved manifest is missing; current parent configuration is not a restore fallback".into()));
+            }
+            let active = metadata
+                .active
+                .ok_or_else(|| ToolError::ExecutionFailed("known child Session missing".into()))?;
+            let segment = active
+                .segment_id
+                .ok_or_else(|| ToolError::ExecutionFailed("known child Segment missing".into()))?;
+            let entries = store
+                .read_all(active.session_id, segment)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            let state = session_store::collect_state(&entries);
+            use crate::internal_worker::InternalWorkerLifecycleFact as Fact;
+            let sources =
+                crate::internal_worker::recovered_sources(&active.session_id.to_string(), &entries)
+                    .map_err(|error| {
+                        ToolError::ExecutionFailed(format!(
+                            "invalid saved child lifecycle source: {error}"
+                        ))
+                    })?;
+            let last_fact = sources.iter().rev().find_map(|event| match event.fact {
+                Fact::Stopped {
+                    reason: "activation_preparation_failed",
+                } => Some(Fact::RunFailed),
+                Fact::Stopped { .. } => None,
+                fact => Some(fact),
+            });
+            if state.last_run_interrupted {
+                InternalSessionRecovery::Interrupted
+            } else {
+                match last_fact {
+                    Some(Fact::RunFinished) | None => InternalSessionRecovery::Idle,
+                    Some(Fact::RunFailed | Fact::ExecutionUnknown | Fact::StopUnconfirmed) => {
+                        InternalSessionRecovery::Failed(
+                            "previous child execution failed or was unconfirmed".into(),
+                        )
+                    }
+                    Some(_) => InternalSessionRecovery::Interrupted,
+                }
+            }
+        } else {
+            InternalSessionRecovery::Idle
+        };
+        if let InternalSessionRecovery::Failed(error) = &recovery {
+            if let Some(persistence) = self.registry.persistence() {
+                let row = persistence
+                    .get(&child_name)
+                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
+                    .ok_or_else(|| {
+                        ToolError::ExecutionFailed("missing child reservation".into())
+                    })?;
+                // Terminal history is observable without materializing Features
+                // or recursively restoring executable descendants. Reuse the
+                // same qualified readers as explicit Stop and failed admission.
+                workdir_scope.close().await.map_err(|error| {
+                    ToolError::ExecutionFailed(format!(
+                        "close terminal restored child scope: {error}"
+                    ))
+                })?;
+                return self.retained_child(&persistence, &row, Some(error.clone()));
+            }
+        }
+        let child_workdir_tool_broker = workdir_scope.broker_router();
+        let filesystem_authority = WorkerFilesystemAuthority::None;
+        let mut child = if restore {
+            Worker::<Box<dyn agen::llm_client::LlmClient>, St>::prepare_restored_from_worker_metadata_with_context_and_model_client(
+                &child_name, child_manifest, store.clone(), self.prompt_loader.clone(),
+                child_workspace_context, filesystem_authority,
+                self.internal_client_override.as_ref().map(|client| client.clone_boxed()),
+            ).await.map_err(|error| ToolError::ExecutionFailed(format!("prepare Internal restore: {error}")))?
+                .activate_internal().await.map_err(|error| ToolError::ExecutionFailed(format!("activate Internal restore: {error}")))?
+        } else {
+            Worker::<Box<dyn agen::llm_client::LlmClient>, St>::from_internal_manifest_with_context(
+                child_manifest,
+                store.clone(),
+                self.prompt_loader.clone(),
+                child_workspace_context,
+                filesystem_authority,
+                self.internal_client_override
+                    .as_ref()
+                    .map(|client| client.clone_boxed()),
+            )
+            .await
+            .map_err(|error| {
+                ToolError::ExecutionFailed(format!("build Internal Worker: {error}"))
+            })?
+        };
+        // Admission can be committed before Invoke/command delivery. Native
+        // restore reconstructs that queue; it is not proof of an idle producer
+        // or permission to wake it automatically after the Host was lost.
+        let recovery = if restore
+            && recovery == InternalSessionRecovery::Idle
+            && child.pending_submissions().head_id.is_some()
+        {
+            InternalSessionRecovery::Interrupted
+        } else {
+            recovery
+        };
+        let child_scope = child.scope().clone();
+        child.bind_workdir_sessions(workdir_scope.session_router());
+        let child_registry = SpawnedWorkerRegistry::new_internal(child_name.clone(), child_scope);
+        let durable = self
+            .registry
+            .persistence()
+            .map(|persistence| {
+                let row = persistence
+                    .get(&child_name)?
+                    .ok_or_else(|| std::io::Error::other("missing child reservation"))?;
+                child_registry.bind_persistence(persistence.child(row.id)?);
+                Ok::<_, std::io::Error>((persistence, row))
+            })
+            .transpose()
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        let output_lease = workdir_scope.clone();
+        child_registry.inherit_bash_output(
+            self.registry
+                .bash_output()
+                .child(Arc::new(move || output_lease.is_active())),
+        );
+        register_worker_tools(
+            &mut child,
+            self.runtime_base.clone(),
+            child_registry.clone(),
+            None,
+            Some(child_workdir_tool_broker.clone()),
+        )
+        .await
+        .map_err(|error| {
+            ToolError::ExecutionFailed(format!("install Internal Worker features: {error}"))
+        })?;
+        child
+            .materialize_durable_session_head()
+            .await
+            .map_err(|error| {
+                ToolError::ExecutionFailed(format!("materialize Internal Session: {error}"))
+            })?;
+        let child_change_tracker = child.tracker().cloned();
+        #[cfg(test)]
+        let installed_tools = {
+            let server = child.engine().tool_server_handle();
+            server.flush_pending();
+            server
+                .tool_definitions_sorted()
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect()
+        };
+        let lifecycle_child_name = child_name.clone();
+        let registry = Arc::downgrade(&self.registry);
+        let parent_notifications = self.parent_notifications.clone();
+        let notification_persistence = durable
+            .as_ref()
+            .map(|(persistence, row)| (persistence.clone(), row.id));
+        let session_result = prepare_internal_worker_session_with_recovery(
+            child,
+            store,
+            InternalWorkerVisibility::ParentClient,
+            Some(child_registry.clone()),
+            Some(Arc::new(move |event| {
+                if !matches!(
+                    event.fact,
+                    crate::internal_worker::InternalWorkerLifecycleFact::RunFinished
+                        | crate::internal_worker::InternalWorkerLifecycleFact::Stopped { .. }
+                ) {
+                    if let Some(registry) = registry.upgrade() {
+                        let lifecycle_child_name = lifecycle_child_name.clone();
+                        let lifecycle_session_id = event.session_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = registry.close_internal_scope(&lifecycle_child_name, &lifecycle_session_id).await {
+                                tracing::warn!(
+                                    lifecycle_child_name,
+                                    %error,
+                                    "failed to close parent-owned Workdir tools after Internal SubWorker failure"
+                                );
+                            }
+                        });
+                    }
+                }
+                if let Some((persistence, id)) = &notification_persistence {
+                    if event.source_recorded {
+                        if let Err(error) = flush_child_notifications(persistence, *id, &parent_notifications) {
+                            tracing::warn!(child_id = %id, %error, "SubWorker lifecycle notification remains unconfirmed in its durable source");
+                        }
+                    } else {
+                        parent_notifications.notify_lifecycle(&lifecycle_child_name, event);
+                    }
+                } else { parent_notifications.notify_lifecycle(&lifecycle_child_name, event); }
+            })),
+            Some(child_workdir_tool_broker.clone()),
+            recovery,
+        )
+        .await;
+        let session = session_result.map_err(|error| {
+            ToolError::ExecutionFailed(format!("prepare Internal Worker session: {error}"))
+        })?;
+        let workdir_scope = if restore
+            && matches!(
+                session.status(),
+                InternalWorkerSessionStatus::Failed | InternalWorkerSessionStatus::Stopped
+            ) {
+            workdir_scope.close().await.map_err(|error| {
+                ToolError::ExecutionFailed(format!(
+                    "close non-runnable restored child scope: {error}"
+                ))
+            })?;
+            Arc::new(workdir::WorkdirScopeLeaseSet::empty())
+        } else {
+            workdir_scope
+        };
+        child_registry
+            .attach_parent_protocol(session.protocol_sender(), session.session_id_string());
+
+        let record = crate::spawn::registry::InternalSpawnedWorkerRecord::new(
+            child_name.clone(),
+            scope_allow,
+            workdir_scope,
+            #[cfg(test)]
+            installed_tools,
+            session.clone(),
+            child_registry,
+            child_change_tracker,
+        );
+        let mut record = record;
+        record.durable_id = durable.as_ref().map(|(_, row)| row.id);
+        Ok(record)
+    }
+}
+
+fn flush_child_notifications(
+    persistence: &crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
+    id: uuid::Uuid,
+    target: &ParentNotificationTarget,
+) -> std::io::Result<()> {
+    use session_store::{Store, WorkerMetadataStore};
+    let _guard = persistence.notification_guard()?;
+    let row = persistence
+        .rows()?
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| std::io::Error::other("notification child identity missing"))?;
+    let store = persistence.child_store(id, false)?;
+    let metadata = store
+        .read_by_name(&row.name)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("notification child metadata missing"))?;
+    let active = metadata
+        .active
+        .ok_or_else(|| std::io::Error::other("notification child Session missing"))?;
+    let mut segments = store
+        .list_segments(active.session_id)
+        .map_err(std::io::Error::other)?;
+    segments.reverse();
+    let mut entries = Vec::new();
+    for segment in segments {
+        entries.extend(
+            store
+                .read_all(active.session_id, segment)
+                .map_err(std::io::Error::other)?,
+        );
+    }
+    let events =
+        crate::internal_worker::recovered_sources(&active.session_id.to_string(), &entries)?;
+    let start = match row.last_notified_source {
+        Some(source) => events
+            .iter()
+            .position(|event| event.source_id == source)
+            .map(|index| index + 1)
+            .ok_or_else(|| std::io::Error::other("saved notification cursor source is missing"))?,
+        None => 0,
+    };
+    for event in &events[start..] {
+        target.notify_lifecycle_once(&row.name, event)?;
+        persistence.mark_notified(id, &event.source_id)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSpawnConfig {
+    input: SubWorkerSpawnInput,
+    attachments: BTreeMap<String, String>,
+}
+
+fn spawn_output(summary: String) -> ToolOutput {
+    ToolOutput {
+        summary,
+        content: None,
+        attachments: Vec::new(),
+    }
+}
+
+impl SubWorkerSpawnTool {
+    fn attachment_identities(
+        &self,
+        input: &SubWorkerSpawnInput,
+    ) -> Result<BTreeMap<String, String>, ToolError> {
+        let broker = require_workdir_tool_broker(self.workdir_tool_broker.as_ref())?;
+        let mut identities = BTreeMap::new();
+        for rule in &input.scope {
+            let selected = broker
+                .sessions()
+                .resolve(rule.target_workdir.as_deref())
+                .map_err(|error| ToolError::InvalidArgument(error.to_string()))?;
+            identities.insert(
+                selected.alias.as_str().to_owned(),
+                selected.session.workdir().id().to_string(),
+            );
+        }
+        Ok(identities)
+    }
+
+    pub(crate) async fn restore_children(&self) -> Result<(), ToolError> {
+        let _guard = self.restore_lock.lock().await;
+        let Some(persistence) = self.registry.persistence() else {
+            return Ok(());
+        };
+        let rows = persistence
+            .rows()
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        for row in rows {
+            if row.stop_requested {
+                // Historical identity is independent of the reusable active name.
+                // Never reconstruct a Worker or delegated Workdir lease here.
+                let known = self
+                    .registry
+                    .list_observable_internal()
+                    .iter()
+                    .any(|record| record.durable_id == Some(row.id));
+                if !known {
+                    match self.retained_child(&persistence, &row, row.last_error.clone()) {
+                        Ok(record) => {
+                            self.registry.retain_internal_observation(record);
+                            self.registry.clear_sub_worker_restore_diagnostic(row.id);
+                        }
+                        Err(error) => {
+                            persistence
+                                .record_error(row.id, Some(error.to_string()))
+                                .map_err(|save| ToolError::ExecutionFailed(save.to_string()))?;
+                            self.publish_unavailable_child(&persistence, &row);
+                        }
+                    }
+                }
+                if row.registered {
+                    let _ =
+                        flush_child_notifications(&persistence, row.id, &self.parent_notifications);
+                }
+                continue;
+            }
+            if self.registry.get_internal(&row.name).is_some() {
+                if row.registered {
+                    let _ =
+                        flush_child_notifications(&persistence, row.id, &self.parent_notifications);
+                }
+                continue;
+            }
+            let result = self.restore_child(&persistence, &row).await;
+            if row.registered {
+                let _ = flush_child_notifications(&persistence, row.id, &self.parent_notifications);
+            }
+            if let Err(error) = result {
+                persistence
+                    .record_error(row.id, Some(error.to_string()))
+                    .map_err(|save| {
+                        ToolError::ExecutionFailed(format!("save child restore diagnostic: {save}"))
+                    })?;
+                // Retained history remains observable without an execution or filesystem grant.
+                if row.registered {
+                    match self.retained_child(&persistence, &row, Some(error.to_string())) {
+                        Ok(record) => {
+                            if let Ok(reservation) =
+                                self.registry.reserve_internal_name(row.name.clone())
+                            {
+                                reservation.commit(record).await.map_err(|error| {
+                                    ToolError::ExecutionFailed(error.to_string())
+                                })?;
+                                self.registry.clear_sub_worker_restore_diagnostic(row.id);
+                            }
+                        }
+                        Err(_) => self.publish_unavailable_child(&persistence, &row),
+                    }
+                } else if row.creation_started {
+                    self.publish_unavailable_child(&persistence, &row);
+                }
+            } else {
+                self.registry.clear_sub_worker_restore_diagnostic(row.id);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_unavailable_child(
+        &self,
+        persistence: &crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
+        row: &crate::feature::builtin::sub_worker::persistence::ChildRecord,
+    ) {
+        // Inspect metadata without opening a Session or granting scope. Do not
+        // copy private paths, saved prompts or damaged bytes into public errors.
+        let error = if persistence.read_child_metadata(row.id).is_err() {
+            "Saved child metadata is missing or unreadable; execution and history are unavailable."
+        } else {
+            "Saved child Session or history is missing or unreadable; execution and history are unavailable."
+        };
+        self.registry
+            .record_sub_worker_restore_diagnostic(row.id, &row.name, error);
+    }
+
+    async fn restore_child(
+        &self,
+        persistence: &crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
+        row: &crate::feature::builtin::sub_worker::persistence::ChildRecord,
+    ) -> Result<(), ToolError> {
+        if row.stop_requested {
+            // Name reuse belongs to a later identity; never register old stopped rows over it.
+            return Ok(());
+        }
+        if !row.registered && !row.creation_started {
+            // An unused reservation has no canonical manifest/Session to restore.
+            // Only exact spawn replay can resolve its original profile and create it.
+            return Ok(());
+        }
+        let saved: SavedSpawnConfig =
+            serde_json::from_value(row.config.clone()).map_err(|error| {
+                ToolError::ExecutionFailed(format!("invalid saved spawn configuration: {error}"))
+            })?;
+        if saved.input.name != row.name
+            || self.attachment_identities(&saved.input)? != saved.attachments
+        {
+            return Err(ToolError::ExecutionFailed(
+                "saved SubWorker attachment identity no longer matches the parent".into(),
+            ));
+        }
+        if saved.input.review.is_some() {
+            return Err(ToolError::ExecutionFailed("saved Reviewer child requires a current independent review capability; not reissued from saved authority".into()));
+        }
+        let store = persistence
+            .child_store(row.id, false)
+            .map_err(|error| ToolError::ExecutionFailed(format!("open retained child: {error}")))?;
+        let reservation = self
+            .registry
+            .reserve_internal_name(row.name.clone())
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        let broker = require_workdir_tool_broker(self.workdir_tool_broker.as_ref())?;
+        let scopes = routed_workdir_tool_scopes(
+            broker,
+            saved.input.cwd.as_deref(),
+            parse_workdir_scope(&saved.input.scope)?,
+            saved.input.command,
+        )?;
+        let lease = Arc::new(broker.scope(scopes).await.map_err(|error| {
+            ToolError::ExecutionFailed(format!("restore delegated Workdir tools: {error}"))
+        })?);
+        let mut fallback = self.spawner_manifest.clone();
+        fallback.worker.name = row.name.clone();
+        let context = restrict_internal_child_drive(self.workspace_context.clone());
+        let record = match self
+            .build_child_record(
+                row.name.clone(),
+                fallback,
+                context,
+                store,
+                lease.clone(),
+                Vec::new(),
+                true,
+            )
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                lease.close().await.map_err(|close| {
+                    ToolError::ExecutionFailed(format!(
+                        "{error}; restore scope cleanup failed: {close}"
+                    ))
+                })?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = persistence.mark_registered(row.id) {
+            let _ = record.session.stop().await;
+            let _ = lease.close().await;
+            return Err(ToolError::ExecutionFailed(error.to_string()));
+        }
+        let diagnostic = record.session.protocol_snapshot().error;
+        reservation
+            .commit(record)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        persistence
+            .record_error(row.id, diagnostic)
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        Ok(())
+    }
+
+    fn retained_child(
+        &self,
+        persistence: &crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
+        row: &crate::feature::builtin::sub_worker::persistence::ChildRecord,
+        error: Option<String>,
+    ) -> Result<crate::spawn::registry::InternalSpawnedWorkerRecord, ToolError> {
+        super::retained::child(&persistence.retained_view(), row.id, error)
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))
     }
 }
 
@@ -482,7 +1056,7 @@ impl Tool for SubWorkerSpawnTool {
     async fn execute(
         &self,
         input_json: &str,
-        _ctx: agen::tool::ToolExecutionContext,
+        ctx: agen::tool::ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let input: SubWorkerSpawnInput = serde_json::from_str(input_json).map_err(|e| {
             ToolError::InvalidArgument(format!("invalid SubWorkerSpawn input: {e}"))
@@ -498,6 +1072,63 @@ impl Tool for SubWorkerSpawnTool {
             )));
         }
         validate_reviewer_handoff(&input)?;
+        let persistence = self.registry.persistence();
+        let durable = if let Some(persistence) = &persistence {
+            let operation = ctx.logical_call_id.as_deref().ok_or_else(|| {
+                ToolError::InvalidArgument(
+                    "durable SubWorkerSpawn requires the committed logical tool-call identity"
+                        .into(),
+                )
+            })?;
+            let config = SavedSpawnConfig {
+                input: input.clone(),
+                attachments: self.attachment_identities(&input)?,
+            };
+            let row = persistence
+                .reserve(
+                    operation,
+                    &input.name,
+                    serde_json::to_value(config).expect("saved spawn configuration"),
+                )
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            if row.stop_requested {
+                return Ok(spawn_output(format!(
+                    "SubWorker {} was explicitly stopped (child={})",
+                    row.name, row.id
+                )));
+            }
+            self.restore_children().await?;
+            if let Some(existing) = self.registry.get_internal(&input.name) {
+                if existing.durable_id != Some(row.id) {
+                    return Err(ToolError::ExecutionFailed(
+                        "SubWorker name belongs to another saved identity".into(),
+                    ));
+                }
+                existing
+                    .session
+                    .send_with_id(
+                        row.initial_input_id,
+                        reviewer_initial_task(input.task, input.review.as_ref()),
+                    )
+                    .await
+                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                return Ok(spawn_output(format!(
+                    "retained Internal SubWorker {} (child={})",
+                    input.name, row.id
+                )));
+            }
+            if row.registered || row.creation_started {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "saved child {} is unavailable; inspect restore diagnostic rather than respawn it",
+                    row.id
+                )));
+            }
+            Some(row)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        self.fail_creation_at(CreationCheckpoint::Reserved)?;
         let name_reservation = self
             .registry
             .reserve_internal_name(input.name.clone())
@@ -518,7 +1149,6 @@ impl Tool for SubWorkerSpawnTool {
                 ToolError::InvalidArgument(format!("scope parent-owned Workdir tools: {error}"))
             })?;
         let workdir_scope = Arc::new(workdir_scope);
-        let child_workdir_tool_broker = workdir_scope.broker_router();
 
         let spawn_selector =
             parse_spawn_profile_selector(input.profile.as_deref()).map_err(|msg| {
@@ -612,87 +1242,54 @@ impl Tool for SubWorkerSpawnTool {
             *self.installed_child_workspace_client.lock().unwrap() =
                 Some(child_workspace_context.client_handle());
         }
-        let store = EphemeralSessionStore::default();
-        let filesystem_authority = WorkerFilesystemAuthority::None;
-        let mut child = Worker::<Box<dyn agen::llm_client::LlmClient>, EphemeralSessionStore>::from_internal_manifest_with_context(
-            child_manifest,
-            store.clone(),
-            self.prompt_loader.clone(),
-            child_workspace_context,
-            filesystem_authority,
-            self.internal_client_override
-                .as_ref()
-                .map(|client| client.clone_boxed()),
-        )
-        .await
-        .map_err(|error| ToolError::ExecutionFailed(format!("build Internal Worker: {error}")))?;
-        let child_scope = child.scope().clone();
-        child.bind_workdir_sessions(workdir_scope.session_router());
-        let child_registry = SpawnedWorkerRegistry::new_internal(input.name.clone(), child_scope);
-        let output_lease = workdir_scope.clone();
-        child_registry.inherit_bash_output(
-            self.registry
-                .bash_output()
-                .child(Arc::new(move || output_lease.is_active())),
-        );
-        register_worker_tools(
-            &mut child,
-            self.runtime_base.clone(),
-            child_registry.clone(),
-            None,
-            Some(child_workdir_tool_broker.clone()),
-        )
-        .await
-        .map_err(|error| {
-            ToolError::ExecutionFailed(format!("install Internal Worker features: {error}"))
-        })?;
-        let child_change_tracker = child.tracker().cloned();
-        #[cfg(test)]
-        let installed_tools = {
-            let server = child.engine().tool_server_handle();
-            server.flush_pending();
-            server
-                .tool_definitions_sorted()
-                .into_iter()
-                .map(|definition| definition.name)
-                .collect()
+        let record = if let (Some(persistence), Some(row)) = (&persistence, &durable) {
+            let store = persistence.child_store(row.id, true).map_err(|error| {
+                ToolError::ExecutionFailed(format!("open reserved child: {error}"))
+            })?;
+            // Fence publication before the Worker can write metadata or a Session.
+            // Allocation alone only makes an empty store. Once this is saved,
+            // exact replay must validate its canonical data, never recreate it.
+            if let Err(error) = persistence.mark_creation_started(row.id) {
+                workdir_scope.close().await.map_err(|close| {
+                    ToolError::ExecutionFailed(format!(
+                        "{error}; close reserved child scope: {close}"
+                    ))
+                })?;
+                return Err(ToolError::ExecutionFailed(error.to_string()));
+            }
+            self.build_child_record(
+                input.name.clone(),
+                child_manifest,
+                child_workspace_context,
+                store,
+                workdir_scope.clone(),
+                scope_allow,
+                row.registered,
+            )
+            .await?
+        } else {
+            self.build_child_record(
+                input.name.clone(),
+                child_manifest,
+                child_workspace_context,
+                EphemeralSessionStore::default(),
+                workdir_scope.clone(),
+                scope_allow,
+                false,
+            )
+            .await?
         };
-        let child_name = input.name.clone();
-        let registry = Arc::downgrade(&self.registry);
-        let parent_notifications = self.parent_notifications.clone();
-        let session_result = prepare_internal_worker_session(
-            child,
-            store,
-            InternalWorkerVisibility::ParentClient,
-            Some(child_registry.clone()),
-            Some(Arc::new(move |event| {
-                if !matches!(
-                    event.fact,
-                    crate::internal_worker::InternalWorkerLifecycleFact::RunFinished
-                ) {
-                    if let Some(registry) = registry.upgrade() {
-                        let child_name = child_name.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = registry.close_internal_scope(&child_name).await {
-                                tracing::warn!(
-                                    child_name,
-                                    %error,
-                                    "failed to close parent-owned Workdir tools after Internal SubWorker failure"
-                                );
-                            }
-                        });
-                    }
-                }
-                parent_notifications.notify_lifecycle(&child_name, event);
-            })),
-            Some(child_workdir_tool_broker.clone()),
-        )
-        .await;
-        let session = session_result.map_err(|error| {
-            ToolError::ExecutionFailed(format!("prepare Internal Worker session: {error}"))
-        })?;
-        child_registry
-            .attach_parent_protocol(session.protocol_sender(), session.session_id_string());
+        let session = record.session.clone();
+        #[cfg(test)]
+        if let Err(error) = self.fail_creation_at(CreationCheckpoint::Materialized) {
+            session.stop().await.map_err(|stop| {
+                ToolError::ExecutionFailed(format!("{error}; stop checkpoint child: {stop}"))
+            })?;
+            workdir_scope.close().await.map_err(|close| {
+                ToolError::ExecutionFailed(format!("{error}; close checkpoint scope: {close}"))
+            })?;
+            return Err(error);
+        }
 
         if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability {
             let workspace_id = self.workspace_context.workspace_id().ok_or_else(|| {
@@ -757,23 +1354,23 @@ impl Tool for SubWorkerSpawnTool {
             }
         }
 
-        let record = crate::spawn::registry::InternalSpawnedWorkerRecord::new(
-            input.name.clone(),
-            scope_allow,
-            workdir_scope,
-            #[cfg(test)]
-            installed_tools,
-            session.clone(),
-            child_registry,
-            child_change_tracker,
-        );
+        if let (Some(persistence), Some(row)) = (&persistence, &durable) {
+            persistence
+                .mark_registered(row.id)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        }
         if let Err(error) = name_reservation.commit(record).await {
             return Err(ToolError::ExecutionFailed(format!(
                 "register Internal Worker session: {error}"
             )));
         }
+        #[cfg(test)]
+        self.fail_creation_at(CreationCheckpoint::Registered)?;
         let task = reviewer_initial_task(input.task, input.review.as_ref());
-        if let Err(error) = session.send(task).await {
+        let input_id = durable
+            .map(|row| row.initial_input_id)
+            .unwrap_or_else(protocol::new_submission_request_id);
+        if let Err(error) = session.send_with_id(input_id, task).await {
             let _ = session.stop().await;
             let _ = self.registry.remove_internal(&input.name).await;
             return Err(ToolError::ExecutionFailed(format!(
@@ -1114,18 +1711,41 @@ pub(crate) fn sub_worker_spawn_tool(
     registry: Arc<SpawnedWorkerRegistry>,
     spawner_manifest: WorkerManifest,
     prompts: Arc<ArcSwap<PromptCatalog>>,
-) -> ToolDefinition {
-    sub_worker_spawn_tool_impl(
+) -> (ToolDefinition, Arc<SubWorkerSpawnTool>) {
+    let available_profiles = AvailableProfiles::discover(&workspace_root);
+    let manager = Arc::new(SubWorkerSpawnTool::new(
         spawner_name,
         workspace_context,
         parent_notifications,
         runtime_base,
-        workspace_root,
+        workspace_root.clone(),
         workdir_tool_broker,
         registry,
         spawner_manifest,
-        prompts,
-    )
+        prompts.load_full().source(),
+        available_profiles,
+    ));
+    let tool = manager.clone();
+    let definition: ToolDefinition = Arc::new(move || {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(SubWorkerSpawnInput)).expect("spawn schema");
+        let description = prompts
+            .load_full()
+            .sub_worker_spawn_tool_description(
+                &tool.available_profiles.compact_list(),
+                &tool.available_profiles.default_label(),
+                tool.available_profiles.diagnostic(),
+            )
+            .unwrap_or_else(|error| format!("SubWorkerSpawn description unavailable: {error}"));
+        let implementation: Arc<dyn Tool> = tool.clone();
+        (
+            ToolMeta::new("SubWorkerSpawn")
+                .description(description)
+                .input_schema(schema),
+            implementation,
+        )
+    });
+    (definition, manager)
 }
 
 fn sub_worker_spawn_tool_impl(
@@ -1179,6 +1799,7 @@ fn sub_worker_spawn_tool_impl(
 #[cfg(test)]
 mod tests {
     mod environment;
+    mod persistence;
 
     use super::*;
 
@@ -1735,6 +2356,7 @@ thread = true
             );
         let observed_child = crate::feature::contracts::WorkerObservationSubjectRef::SubWorker {
             name: "reviewer-child".to_string(),
+            session_id: record.session.session_id_string(),
         };
         let first_capture =
             crate::feature::contracts::WorkerObservationProvider::capture_worker_session(

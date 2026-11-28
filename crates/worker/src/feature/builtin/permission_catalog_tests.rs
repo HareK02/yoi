@@ -157,13 +157,6 @@ const CONVERSATION_KEYS: &[&str] = &[
 
 const WORK_COORDINATION_KEYS: &[&str] = &[
     "notification.diagnostics.read",
-    "objective.query",
-    "objective.create",
-    "objective.read",
-    "objective.edit",
-    "objective.set_state",
-    "objective.link_ticket",
-    "objective.unlink_ticket",
     "worker.list",
     "worker.discover",
     "worker.observe.list",
@@ -222,8 +215,6 @@ const WORK_EXECUTION_KEYS: &[&str] = &[
     "bash.execute",
     "web.fetch",
     "web.search",
-    "objective.query",
-    "objective.read",
     "repository.list",
     "repository.read",
     "workdir.read",
@@ -363,7 +354,14 @@ fn semantic_sets_keep_ownership_and_exclusions_separate() {
         PermissionReference::Set(PermissionSetId::parse(WORK_COORDINATION_PERMISSION_SET).unwrap());
     let policy = assignment(WORK_COORDINATION_PERMISSION_SET);
     assert!(allows(&registry, &policy, "worker", "worker.create"));
-    assert!(allows(&registry, &policy, "objective", "objective.read"));
+    assert!(
+        registry
+            .namespace_handle(
+                &FeatureId::builtin("objective"),
+                &NamespaceId::parse("objective").unwrap()
+            )
+            .is_none()
+    );
     assert!(!allows(&registry, &policy, "bash", "bash.execute"));
     assert!(!allows(&registry, &policy, "subjektiv-chat", "chat.send"));
     assert!(
@@ -530,7 +528,12 @@ fn shared_sets_are_feature_contributions_and_callee_handles_cannot_be_substitute
     let companion = assignment(COMPANION_PERMISSION_SET);
     let implementer = assignment(IMPLEMENTER_PERMISSION_SET);
     assert!(allows(&registry, &companion, "ticket", "ticket.query"));
-    assert!(allows(&registry, &companion, "objective", "objective.read"));
+    assert!(allows(
+        &registry,
+        &companion,
+        "merge-request",
+        "merge_request.read"
+    ));
     assert!(!allows(&registry, &companion, "bash", "bash.execute"));
     assert!(allows(&registry, &implementer, "bash", "bash.execute"));
     assert!(
@@ -551,7 +554,7 @@ fn shared_sets_are_feature_contributions_and_callee_handles_cannot_be_substitute
         registry
             .namespace_handle(
                 &FeatureId::builtin("ticket"),
-                &NamespaceId::parse("objective").unwrap()
+                &NamespaceId::parse("merge_request").unwrap()
             )
             .is_none()
     );
@@ -559,7 +562,7 @@ fn shared_sets_are_feature_contributions_and_callee_handles_cannot_be_substitute
         registry.host().allows(
             ticket,
             &registry.host().resolve(Some(&companion)),
-            &PermissionKey::parse("objective.read").unwrap()
+            &PermissionKey::parse("merge_request.read").unwrap()
         ),
         Err(PermissionError::Ownership(_))
     ));

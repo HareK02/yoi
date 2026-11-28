@@ -189,26 +189,39 @@ impl SessionRetentionStore {
         intent: SessionDeletionIntent,
         remove: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.delete_prepared(session, intent, |_| Ok(()), |()| remove())
+    }
+
+    /// Prepare durable cleanup ownership while publication is excluded, before
+    /// saving the erase fence. Preparation receives the current erased state
+    /// under that lock and must reconcile an existing fence. Failure here never
+    /// authorizes removal or changes retention intent.
+    pub fn delete_prepared<P, T>(
+        &self,
+        session: SessionId,
+        intent: SessionDeletionIntent,
+        prepare: impl FnOnce(bool) -> Result<P, StoreError>,
+        remove: impl FnOnce(P) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let _guard = self.lock(session)?;
         let mut state = self.read(session)?;
-        match intent {
-            SessionDeletionIntent::Ordinary => {
-                if state.erased {
-                    return Err(StoreError::SessionErased(session));
-                }
-                if !state.pins.is_empty() {
-                    return Err(StoreError::SessionPinned(session));
-                }
+        if intent == SessionDeletionIntent::Ordinary {
+            if state.erased {
+                return Err(StoreError::SessionErased(session));
             }
-            SessionDeletionIntent::ErasePermanently => {
-                if !state.erased || !state.pins.is_empty() {
-                    state.erased = true;
-                    state.pins.clear();
-                    self.save(session, &state)?;
-                }
+            if !state.pins.is_empty() {
+                return Err(StoreError::SessionPinned(session));
             }
         }
-        remove()
+        let prepared = prepare(state.erased)?;
+        if intent == SessionDeletionIntent::ErasePermanently
+            && (!state.erased || !state.pins.is_empty())
+        {
+            state.erased = true;
+            state.pins.clear();
+            self.save(session, &state)?;
+        }
+        remove(prepared)
     }
 }
 
@@ -220,6 +233,60 @@ pub(crate) fn fs_retention(root: &Path) -> SessionRetentionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_preparation_precedes_fence_and_retry_observes_same_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionRetentionStore::new(temp.path().join("controls"));
+        let session = crate::new_session_id();
+        let ownership = temp.path().join("cleanup.json");
+        assert!(
+            store
+                .delete_prepared(
+                    session,
+                    SessionDeletionIntent::ErasePermanently,
+                    |erased| {
+                        assert!(!erased);
+                        Err::<(), _>(std::io::Error::other("prepare failed").into())
+                    },
+                    |()| -> Result<(), StoreError> { panic!("failed preparation cannot remove") }
+                )
+                .is_err()
+        );
+        store.ensure_live(session).unwrap();
+        assert!(store.delete_prepared(session, SessionDeletionIntent::ErasePermanently,
+            |erased| { assert!(!erased); fs::write(&ownership, b"exact owned route")?; Ok(ownership.clone()) },
+            |path| -> Result<(), StoreError> { assert_eq!(fs::read(path)?, b"exact owned route");
+                assert!(matches!(store.ensure_live(session), Err(StoreError::SessionErased(id)) if id == session));
+                Err(std::io::Error::other("physical cleanup interrupted").into()) }).is_err());
+        let reopened = SessionRetentionStore::new(temp.path().join("controls"));
+        reopened
+            .delete_prepared(
+                session,
+                SessionDeletionIntent::ErasePermanently,
+                |erased| {
+                    assert!(erased);
+                    Ok(fs::read(&ownership)?)
+                },
+                |saved| {
+                    assert_eq!(saved, b"exact owned route");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            reopened
+                .delete_prepared(
+                    session,
+                    SessionDeletionIntent::Ordinary,
+                    |_| -> Result<(), StoreError> {
+                        panic!("ordinary retry cannot prepare an erased source")
+                    },
+                    |()| Ok(())
+                )
+                .is_err()
+        );
+    }
 
     #[test]
     fn publication_intent_survives_reopen_without_attesting_missing_originals() {

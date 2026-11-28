@@ -983,6 +983,7 @@ mod tests {
                     state: protocol::WorkerStateSnapshot::initial(),
                     in_flight: Default::default(),
                     internal_workers: vec![],
+                    sub_worker_restore_diagnostics: Vec::new(),
                 })
                 .unwrap();
             drop(event_sender);

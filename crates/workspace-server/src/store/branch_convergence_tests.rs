@@ -80,7 +80,11 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
             "public preflight changed source receipts"
         );
         assert_eq!(
-            plan.migrations.last().unwrap().name,
+            plan.migrations
+                .iter()
+                .find(|m| m.version == 145)
+                .unwrap()
+                .name,
             if hare {
                 branch_convergence::HARE_NAME
             } else {
@@ -103,7 +107,10 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(&after[..before.len()], before.as_slice());
-        assert_eq!(current_schema_version(&conn).unwrap(), 145);
+        assert_eq!(
+            current_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION
+        );
         assert!(
             !workspace_schema_migration_plan(&conn)
                 .unwrap()
@@ -111,7 +118,7 @@ fn published_branches_converge_preserving_exact_receipts_and_non_target_data() {
         );
         assert_eq!(
             conn.query_row(
-                "SELECT body_md FROM objectives WHERE objective_id='keep'",
+                "SELECT e.body FROM ticket_objective_origins o JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE o.objective_id='keep' AND e.event_index=-1",
                 [],
                 |r| r.get::<_, String>(0)
             )
@@ -337,6 +344,23 @@ fn develop_convergence_failure_rolls_back_missing_branch_and_preserves_current_d
         .unwrap();
     branch_convergence::migrate(&conn).unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 145);
+    let pending = workspace_schema_migration_plan(&conn).unwrap();
+    assert_eq!(pending.migrations.len(), 2);
+    assert_eq!(pending.migrations[0].version, 146);
+    assert_eq!(
+        pending.migrations[0].name,
+        worker_management::MIGRATION_NAME
+    );
+    assert_eq!(pending.migrations[1].version, 147);
+    assert_eq!(
+        pending.migrations[1].name,
+        objective_retirement::MIGRATION_NAME
+    );
+    apply_migrations(&conn).unwrap();
+    assert_eq!(
+        current_schema_version(&conn).unwrap(),
+        LATEST_SCHEMA_VERSION
+    );
     assert!(
         !workspace_schema_migration_plan(&conn)
             .unwrap()

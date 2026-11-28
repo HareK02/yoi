@@ -27,6 +27,23 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 impl SqliteWorkspaceStore {
+    pub(crate) fn worker_feature_initializations(
+        &self,
+        workspace: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Option<FeatureInitializations>> {
+        self.with_conn(|conn| {
+            let saved = conn.query_row(
+                "SELECT allocation_key,feature_initialization_json FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND feature_initialization_json IS NOT NULL",
+                params![workspace,worker.runtime_id,worker.worker_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+            let Some((allocation,_))=saved else { return Ok(None); };
+            // Retained initialization is immutable origin evidence even after the
+            // controller was removed. It does not authorize replay of that create.
+            read_saved_with_retention(conn,workspace,&allocation,true)
+
+        })
+    }
+
     /// Host-only saved evidence for replay before resolving current defaults.
     /// This neither authorizes creation nor checks caller input; the caller must
     /// validate the original operation and current owner/domain authority.
@@ -44,6 +61,15 @@ pub(super) fn read_saved(
     workspace: &str,
     allocation: &str,
 ) -> Result<Option<FeatureInitializations>> {
+    read_saved_with_retention(conn, workspace, allocation, false)
+}
+
+fn read_saved_with_retention(
+    conn: &Connection,
+    workspace: &str,
+    allocation: &str,
+    retained: bool,
+) -> Result<Option<FeatureInitializations>> {
     let saved = conn.query_row(
         "SELECT request_fingerprint,create_fingerprint,initialization_binding,feature_initialization_json,state,runtime_id,worker_id
          FROM worker_create_reservations WHERE workspace_id=?1 AND allocation_key=?2",
@@ -55,7 +81,7 @@ pub(super) fn read_saved(
     let Some((request, create, _binding, initialization, state, runtime, worker)) = saved else {
         return Ok(None);
     };
-    if state == "removed" {
+    if state == "removed" && !retained {
         return Err(Error::RepositoryConflict(
             "original Worker create allocation was terminally removed".into(),
         ));

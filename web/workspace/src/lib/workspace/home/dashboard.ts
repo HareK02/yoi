@@ -2,18 +2,17 @@ import type { TicketListItemSummary } from "#lib/generated/ticket-api.ts";
 import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import {
   parseMergeRequestListResponse,
-  parseObjectiveListResponse,
   parseTicketDetail,
   parseTicketListResponse,
   TICKET_BROWSER_API_LOAD_POLICY,
 } from "#lib/workspace/api/ticket-browser.ts";
 import { mergeRequestPagePath } from "#lib/workspace/api/merge-requests.ts";
-import { objectiveHref, ticketHref } from "#lib/workspace/resource-links.ts";
+import { ticketHref } from "#lib/workspace/resource-links.ts";
 
 export const HOME_LIMIT = 5;
 export type DashboardRow = {
   key: string;
-  kind: "Ticket" | "Objective" | "Merge Request";
+  kind: "Ticket" | "Merge Request";
   reference: string;
   title: string;
   href: string;
@@ -113,10 +112,6 @@ export function loadDashboard(
     );
   const activeResult = tickets("open");
   const closedResult = tickets("closed");
-  const objectivesResult = get(
-    `/objectives?limit=${HOME_LIMIT}`,
-    parseObjectiveListResponse,
-  );
   const reviewsResult = get(
     `/merge-requests?state=open&limit=${HOME_LIMIT}`,
     parseMergeRequestListResponse,
@@ -219,34 +214,18 @@ export function loadDashboard(
           : undefined,
       };
     }),
-    recent: Promise.all([closedResult, objectivesResult]).then((
-      [closed, objectives],
-    ): DashboardFeed => ({
-      rows: recentRows([
-        ...(closed.data?.items ?? []).map((ticket) =>
-          ticketRow(workspaceId, ticket)
-        ),
-        ...(objectives.data?.items ?? []).map((objective): DashboardRow => ({
-          key: `objective:${objective.resource_key}`,
-          kind: "Objective",
-          reference: objective.resource_key,
-          title: objective.title,
-          href: objectiveHref(workspaceId, objective),
-          status: states[objective.state] ?? objective.state,
-          updatedAt: objective.updated_at,
-        })),
-      ]),
+    recent: closedResult.then((closed): DashboardFeed => ({
+      rows: recentRows(
+        (closed.data?.items ?? []).map((ticket) => ticketRow(workspaceId, ticket)),
+      ),
       errors: [
         ...(!closed.data ? [failure("Closed tickets", closed.error)] : []),
-        ...(!objectives.data ? [failure("Objectives", objectives.error)] : []),
-        ...([closed.data, objectives.data].some((data) =>
-            data?.invalid_records.length
-          )
+        ...(closed.data?.invalid_records.length
           ? ["Some records could not be read."]
           : []),
       ],
-      notice: [closed.data, objectives.data].some((data) => data?.items.length)
-        ? "Up to 5 latest updates to closed tickets and Objectives."
+      notice: closed.data?.items.length
+        ? "Up to 5 latest updates to closed tickets."
         : undefined,
     })),
   };

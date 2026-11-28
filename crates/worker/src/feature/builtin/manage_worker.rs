@@ -66,13 +66,27 @@ impl WorkspaceWorkerControlService {
             return Ok(Vec::new());
         };
         registry
-            .list_internal()
+            .list_observable_internal()
             .into_iter()
             .map(|internal| {
+                let active = registry
+                    .get_internal(&internal.worker_name)
+                    .is_some_and(|record| {
+                        record.session.session_id_string() == internal.session.session_id_string()
+                    });
+                let permissions = if active {
+                    vec!["send_input", "stop", "observe"]
+                } else {
+                    vec!["observe"]
+                };
                 Ok(serde_json::json!({
-                    "subject": { "kind": "sub_worker", "name": internal.worker_name },
+                    "subject": {
+                        "kind": "sub_worker",
+                        "name": internal.worker_name,
+                        "session_id": internal.session.session_id_string(),
+                    },
                     "relation": "direct_child",
-                    "permissions": ["send_input", "stop", "observe"],
+                    "permissions": permissions,
                     "display_name": internal.worker_name,
                     "state": subworker_list_state(internal.session.status()),
                 }))
@@ -197,6 +211,12 @@ impl WorkerControlService for WorkspaceWorkerControlService {
             items.truncate(limit);
             payload["truncated"] = serde_json::Value::Bool(true);
         }
+        if let Some(registry) = &self.registry {
+            // Parent diagnostics are not actionable Session targets.
+            payload["sub_worker_restore_diagnostics"] =
+                serde_json::to_value(registry.sub_worker_restore_diagnostics())
+                    .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
+        }
         Ok(WorkspaceResponse {
             content_type: response.content_type,
             status: response.status,
@@ -270,14 +290,17 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                     },
                 )
             }
-            WorkerControlSubject::SubWorker { name } => {
+            WorkerControlSubject::SubWorker { name, session_id } => {
                 if kind != WorkerControlInputKind::User {
                     return Err(WorkspaceClientError::Request(
                         "notify is not available for parent-owned subworkers".to_string(),
                     ));
                 }
                 self.ensure_permission(
-                    &WorkerObservationSubjectRef::SubWorker { name: name.clone() },
+                    &WorkerObservationSubjectRef::SubWorker {
+                        name: name.clone(),
+                        session_id: session_id.clone(),
+                    },
                     "send_input",
                 )
                 .await?;
@@ -285,6 +308,7 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                     .registry
                     .as_ref()
                     .and_then(|registry| registry.get_internal(&name))
+                    .filter(|record| record.session.session_id_string() == session_id)
                     .ok_or_else(|| {
                         WorkspaceClientError::Request(
                             "unknown Worker or permission not granted".to_string(),
@@ -299,7 +323,7 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                     content_type: None,
                     status: 200,
                     body: serde_json::json!({
-                        "subject": { "kind": "sub_worker", "name": name }
+                        "subject": { "kind": "sub_worker", "name": name, "session_id": session_id }
                     })
                     .to_string(),
                 })
@@ -348,14 +372,17 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 };
                 self.client.execute_server_operation(operation)
             }
-            WorkerControlSubject::SubWorker { name } => {
+            WorkerControlSubject::SubWorker { name, session_id } => {
                 if kind != WorkerControlStopKind::Stop {
                     return Err(WorkspaceClientError::Request(
                         "cancel is not available for parent-owned subworkers".to_string(),
                     ));
                 }
                 self.ensure_permission(
-                    &WorkerObservationSubjectRef::SubWorker { name: name.clone() },
+                    &WorkerObservationSubjectRef::SubWorker {
+                        name: name.clone(),
+                        session_id: session_id.clone(),
+                    },
                     "stop",
                 )
                 .await?;
@@ -364,8 +391,16 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                         "unknown Worker or permission not granted".to_string(),
                     )
                 })?;
+                if !registry
+                    .get_internal(&name)
+                    .is_some_and(|record| record.session.session_id_string() == session_id)
+                {
+                    return Err(WorkspaceClientError::Request(
+                        "unknown Worker or permission not granted".to_string(),
+                    ));
+                }
                 let summary = registry
-                    .remove_internal(&name)
+                    .remove_internal_exact(&name, &session_id)
                     .await
                     .map_err(|error| WorkspaceClientError::Request(error.to_string()))?
                     .ok_or_else(|| {
@@ -437,12 +472,18 @@ impl WorkerControlService for WorkspaceWorkerControlService {
         permission: &str,
     ) -> Result<(), WorkspaceClientError> {
         match subject {
-            WorkerObservationSubjectRef::SubWorker { name } => {
-                let known = self
-                    .registry
-                    .as_ref()
-                    .and_then(|registry| registry.get_internal(name))
-                    .is_some();
+            WorkerObservationSubjectRef::SubWorker { name, session_id } => {
+                let known = self.registry.as_ref().is_some_and(|registry| {
+                    if permission == "observe" {
+                        registry
+                            .get_internal_observation(name, session_id)
+                            .is_some()
+                    } else {
+                        registry
+                            .get_internal(name)
+                            .is_some_and(|record| record.session.session_id_string() == *session_id)
+                    }
+                });
                 if known && matches!(permission, "send_input" | "stop" | "observe") {
                     // The direct-child registry is the ownership authority.
                     Ok(())
@@ -764,6 +805,7 @@ enum WorkerTargetInput {
     },
     SubWorker {
         name: String,
+        session_id: String,
     },
 }
 
@@ -795,15 +837,17 @@ struct WorkerRestoreInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum DirectSubWorkerTargetInput {
-    SubWorker { name: String },
+    SubWorker { name: String, session_id: String },
 }
 
 impl From<DirectSubWorkerTargetInput> for WorkerTargetInput {
     fn from(target: DirectSubWorkerTargetInput) -> Self {
         match target {
-            DirectSubWorkerTargetInput::SubWorker { name } => Self::SubWorker { name },
+            DirectSubWorkerTargetInput::SubWorker { name, session_id } => {
+                Self::SubWorker { name, session_id }
+            }
         }
     }
 }
@@ -1146,8 +1190,9 @@ fn worker_control_subject(target: WorkerTargetInput) -> Result<WorkerControlSubj
             runtime_id: authority_id(&runtime_id, "runtime_id")?,
             worker_id: authority_id(&worker_id, "worker_id")?,
         }),
-        WorkerTargetInput::SubWorker { name } => Ok(WorkerControlSubject::SubWorker {
+        WorkerTargetInput::SubWorker { name, session_id } => Ok(WorkerControlSubject::SubWorker {
             name: authority_id(&name, "name")?,
+            session_id: authority_id(&session_id, "session_id")?,
         }),
     }
 }
@@ -1869,7 +1914,7 @@ mod tests {
             kind: WorkerControlInputKind,
             segments: Option<Vec<protocol::Segment>>,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-            let WorkerControlSubject::SubWorker { name } = subject else {
+            let WorkerControlSubject::SubWorker { name, session_id } = subject else {
                 return Err(WorkspaceClientError::Request(
                     "expected subworker subject".to_string(),
                 ));
@@ -1880,12 +1925,13 @@ mod tests {
                     "expected user input".to_string(),
                 ));
             }
+            assert_eq!(session_id, "review-session");
             self.sent.lock().unwrap().push((name.clone(), content));
             Ok(WorkspaceResponse {
                 content_type: None,
                 status: 200,
                 body: serde_json::json!({
-                    "subject": { "kind": "sub_worker", "name": name }
+                    "subject": { "kind": "sub_worker", "name": name, "session_id": session_id }
                 })
                 .to_string(),
             })
@@ -1897,7 +1943,7 @@ mod tests {
             kind: WorkerControlStopKind,
             _reason: Option<String>,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-            let WorkerControlSubject::SubWorker { name } = subject else {
+            let WorkerControlSubject::SubWorker { name, session_id } = subject else {
                 return Err(WorkspaceClientError::Request(
                     "expected subworker subject".to_string(),
                 ));
@@ -1910,7 +1956,7 @@ mod tests {
                 content_type: None,
                 status: 200,
                 body: serde_json::to_string(&SubWorkerStopSummary {
-                    session_id: "review-session".into(),
+                    session_id,
                     display_name: name,
                     outcome: crate::spawn::registry::SubWorkerFinalOutcome::Done,
                     elapsed_ms: 0,
@@ -2583,7 +2629,7 @@ mod tests {
         assert!(auth.iter().all(|a| a.operation == "worker.list"));
         assert!(
             serde_json::from_value::<WorkerDetailsInput>(
-                serde_json::json!({"target":{"kind":"sub_worker","name":"child"}})
+                serde_json::json!({"target":{"kind":"sub_worker","name":"child","session_id":"child-session"}})
             )
             .is_err()
         );
@@ -2676,6 +2722,7 @@ mod tests {
             .send_input(
                 WorkerControlSubject::SubWorker {
                     name: "missing-reviewer".to_string(),
+                    session_id: "missing-session".to_string(),
                 },
                 "continue".to_string(),
                 WorkerControlInputKind::User,
@@ -2743,7 +2790,7 @@ mod tests {
 
         let sent = send_tool
             .execute(
-                r#"{"target":{"kind":"sub_worker","name":"reviewer"},"content":"continue"}"#,
+                r#"{"target":{"kind":"sub_worker","name":"reviewer","session_id":"review-session"},"content":"continue"}"#,
                 ToolExecutionContext::new("call-send", "batch-control", 0),
             )
             .await
@@ -2757,11 +2804,11 @@ mod tests {
         assert!(input_receipt.get("subject").is_none());
         assert_eq!(
             input_receipt["target"],
-            serde_json::json!({"kind":"sub_worker","name":"reviewer"})
+            serde_json::json!({"kind":"sub_worker","name":"reviewer","session_id":"review-session"})
         );
         let stopped = stop_tool
             .execute(
-                r#"{"target":{"kind":"sub_worker","name":"reviewer"},"reason":"review completed"}"#,
+                r#"{"target":{"kind":"sub_worker","name":"reviewer","session_id":"review-session"},"reason":"review completed"}"#,
                 ToolExecutionContext::new("call-stop", "batch-control", 1),
             )
             .await
@@ -2923,7 +2970,7 @@ mod tests {
 
         for target in [
             serde_json::json!({"kind":"runtime_worker", "runtime_id":"r", "worker_id":"w"}),
-            serde_json::json!({"kind":"sub_worker", "name":"child"}),
+            serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":"child-session"}),
         ] {
             let message = serde_json::json!({"target":target, "content":"continue"});
             check::<WorkerMessageInput>(message.clone());
@@ -2936,11 +2983,51 @@ mod tests {
             "target":runtime, "expected_observation_token":"observed"
         }));
         check::<WorkerRemoveInput>(serde_json::json!({"target":runtime, "reason":"retire"}));
-        let child = serde_json::json!({"kind":"sub_worker", "name":"child"});
+        let child =
+            serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":"child-session"});
         check::<DirectSubWorkerMessageInput>(serde_json::json!({
             "target":child, "content":"continue"
         }));
         check::<DirectSubWorkerStopInput>(serde_json::json!({"target":child}));
+    }
+
+    #[test]
+    fn subworker_control_inputs_require_session_identity() {
+        fn check<I: for<'de> Deserialize<'de> + JsonSchema>(input: serde_json::Value) {
+            let schema = serde_json::to_value(schemars::schema_for!(I)).unwrap();
+            assert!(jsonschema::is_valid(&schema, &input));
+            assert!(serde_json::from_value::<I>(input.clone()).is_ok());
+            for session_id in [
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!(7)),
+            ] {
+                let mut invalid = input.clone();
+                let target = invalid["target"].as_object_mut().unwrap();
+                target.remove("session_id");
+                if let Some(session_id) = session_id {
+                    target.insert("session_id".into(), session_id);
+                }
+                assert!(!jsonschema::is_valid(&schema, &invalid), "{invalid}");
+                assert!(serde_json::from_value::<I>(invalid).is_err());
+            }
+        }
+        let target = serde_json::json!({
+            "kind":"sub_worker", "name":"child", "session_id":"child-session"
+        });
+        let message = serde_json::json!({"target":target, "content":"continue"});
+        check::<WorkerMessageInput>(message.clone());
+        check::<WorkerSubmitInput>(message.clone());
+        check::<DirectSubWorkerMessageInput>(message);
+        check::<WorkerStopInput>(serde_json::json!({"target":target}));
+        check::<DirectSubWorkerStopInput>(serde_json::json!({"target":target}));
+        assert!(
+            worker_control_subject(WorkerTargetInput::SubWorker {
+                name: "child".into(),
+                session_id: " ".into(),
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -3445,7 +3532,7 @@ mod tests {
             .is_err()
         );
         let mut sub = args;
-        sub["target"] = serde_json::json!({"kind":"sub_worker","name":"reviewer"});
+        sub["target"] = serde_json::json!({"kind":"sub_worker","name":"reviewer","session_id":"review-session"});
         assert!(
             WorkspaceWorkerTool {
                 operation: WorkerOperation::SendInput,
@@ -3837,7 +3924,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_control_and_capture_use_only_the_owning_registry() {
+    async fn internal_control_and_capture_reject_stale_targets_after_name_reuse() {
         use crate::feature::builtin::worker_observation::{
             CompositeWorkerObservationProvider, SpawnedSubWorkerObservationProvider,
             WorkspaceClientWorkerObservationProvider,
@@ -3876,6 +3963,7 @@ mod tests {
             .unwrap();
         let (session, _events) =
             test_internal_worker_session(InternalWorkerVisibility::ParentClient);
+        let session_id = session.session_id_string();
         registry
             .reserve_internal_name("child".into())
             .unwrap()
@@ -3908,6 +3996,7 @@ mod tests {
         };
         let subject = WorkerObservationSubjectRef::SubWorker {
             name: "child".into(),
+            session_id: session_id.clone(),
         };
         for permission in ["send_input", "stop", "observe"] {
             control
@@ -3934,7 +4023,7 @@ mod tests {
             serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
         assert_eq!(
             listed["items"][0]["target"],
-            serde_json::json!({"kind":"sub_worker", "name":"child"})
+            serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":session_id})
         );
         assert!(listed["items"][0].get("subject").is_none());
         // Even a Server provider placed first must not receive a child selector.
@@ -3949,6 +4038,7 @@ mod tests {
             .stop_worker(
                 WorkerControlSubject::SubWorker {
                     name: "child".into(),
+                    session_id: session_id.clone(),
                 },
                 WorkerControlStopKind::Stop,
                 None,
@@ -3962,6 +4052,120 @@ mod tests {
                 .is_err()
         );
         assert!(provider.capture_worker_session(&subject).await.is_err());
+
+        let replacement_lease = source
+            .scope(WorkdirToolScope {
+                rules: vec![WorkdirToolScopeRule {
+                    target: WorkdirPath::root(),
+                    permission: WorkdirToolScopePermission::Read,
+                    recursive: true,
+                    symlink_policy: Default::default(),
+                }],
+                cwd: WorkdirPath::root(),
+                command: false,
+            })
+            .await
+            .unwrap();
+        let (replacement, _replacement_events) =
+            test_internal_worker_session(InternalWorkerVisibility::ParentClient);
+        let replacement_id = replacement.session_id_string();
+        assert_ne!(session_id, replacement_id);
+        registry
+            .reserve_internal_name("child".into())
+            .unwrap()
+            .commit(InternalSpawnedWorkerRecord::new(
+                "child".into(),
+                Vec::new(),
+                Arc::new(
+                    WorkdirScopeLeaseSet::from_single(
+                        WorkdirAttachmentAlias::new("workdir").unwrap(),
+                        replacement_lease,
+                    )
+                    .unwrap(),
+                ),
+                Vec::new(),
+                replacement,
+                SpawnedWorkerRegistry::new_for_internal_services(),
+                None,
+            ))
+            .await
+            .unwrap();
+        for permission in ["send_input", "stop", "observe"] {
+            assert!(
+                control
+                    .ensure_permission(&subject, permission)
+                    .await
+                    .is_err()
+            );
+        }
+        let stale_control = WorkerControlSubject::SubWorker {
+            name: "child".into(),
+            session_id: session_id.clone(),
+        };
+        let error = control
+            .send_input(
+                stale_control.clone(),
+                "must not reach replacement".into(),
+                WorkerControlInputKind::User,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown Worker or permission not granted")
+        );
+        assert!(
+            control
+                .stop_worker(stale_control, WorkerControlStopKind::Stop, None)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            provider.capture_worker_session(&subject).await,
+            Err(crate::feature::contracts::WorkerObservationError::NotFound)
+        ));
+        assert_eq!(
+            registry
+                .get_internal("child")
+                .unwrap()
+                .session
+                .session_id_string(),
+            replacement_id
+        );
+        let fresh = WorkerObservationSubjectRef::SubWorker {
+            name: "child".into(),
+            session_id: replacement_id.clone(),
+        };
+        control.ensure_permission(&fresh, "observe").await.unwrap();
+        let fresh_capture = provider.capture_worker_session(&fresh).await.unwrap();
+        assert_eq!(
+            fresh_capture.segment_id,
+            format!("subworker:{replacement_id}")
+        );
+        let listed = control.list_workers().await.unwrap();
+        let output = tool_output(WorkerOperation::List, listed).unwrap();
+        let listed: serde_json::Value =
+            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            listed["items"][0]["target"],
+            serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":replacement_id})
+        );
+        let summary = control
+            .stop_worker(
+                WorkerControlSubject::SubWorker {
+                    name: "child".into(),
+                    session_id: replacement_id.clone(),
+                },
+                WorkerControlStopKind::Stop,
+                None,
+            )
+            .await
+            .unwrap();
+        let summary: SubWorkerStopSummary = serde_json::from_str(&summary.body).unwrap();
+        assert_eq!(summary.session_id, replacement_id);
+        assert!(registry.get_internal("child").is_none());
         assert!(client.bound_authorizations.lock().unwrap().is_empty());
         assert!(client.authorizations.lock().unwrap().is_empty());
         assert!(client.requests.lock().unwrap().is_empty());
@@ -3986,7 +4190,8 @@ mod tests {
                 control
                     .ensure_permission(
                         &WorkerObservationSubjectRef::SubWorker {
-                            name: "child".into()
+                            name: "child".into(),
+                            session_id: "missing-session".into(),
                         },
                         permission,
                     )

@@ -312,6 +312,7 @@ mod observation_sync_tests {
                             state: running(1),
                             in_flight: lost.in_flight.clone(),
                             internal_workers: vec![],
+                            sub_worker_restore_diagnostics: Vec::new(),
                         }),
                     })
                     .unwrap();

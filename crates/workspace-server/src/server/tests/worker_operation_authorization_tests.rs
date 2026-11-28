@@ -332,12 +332,13 @@ async fn execute_tool(
 }
 
 fn tool_arguments(name: &str, target: &RuntimeWorkerRef) -> Value {
-    let mut args = json!({"subject":subject_value(target)});
+    let mut args = json!({"target":subject_value(target)});
     match name {
         "WorkerSendInput" | "WorkerNotify" => args["content"] = json!("public tool input"),
         "WorkerRemove" => args["reason"] = json!("must not remove"),
         "WorkerRestore" => {
-            args["expected_observation_token"] = json!("not-used-before-authorization")
+            args["expected_observation_token"] = json!("not-used-before-authorization");
+            args["request_id"] = json!("denied-restore-intent")
         }
         _ => {}
     }
@@ -410,22 +411,22 @@ async fn installed_observation_needs_only_observe_and_target_grant_not_collectio
     let overview = execute_tool(
         &host,
         "ViewSessionOverview",
-        json!({"subject":subject_value(&target)}),
+        json!({"target":subject_value(&target)}),
     )
     .await;
     let entry_ref = overview["entries"][0]["entry_ref"].as_str().unwrap();
     let tools = [
         (
             "ViewSessionOverview",
-            json!({"subject":subject_value(&target)}),
+            json!({"target":subject_value(&target)}),
         ),
         (
             "SearchSessionEntries",
-            json!({"subject":subject_value(&target), "query":"observed"}),
+            json!({"target":subject_value(&target), "query":"observed"}),
         ),
         (
             "ReadSessionEntry",
-            json!({"subject":subject_value(&target), "entry_ref":entry_ref}),
+            json!({"target":subject_value(&target), "entry_ref":entry_ref}),
         ),
     ];
     client.requests.lock().unwrap().clear();
@@ -471,7 +472,7 @@ async fn installed_observation_needs_only_observe_and_target_grant_not_collectio
         for (name, input) in &tools {
             let mut input = input.clone();
             if missing == "target" {
-                input["subject"]["worker_id"] = json!("unknown-target");
+                input["target"]["worker_id"] = json!("unknown-target");
             }
             let error = execute_tool_result(&host, name, input)
                 .unwrap_err()
@@ -711,19 +712,62 @@ async fn installed_worker_tools_register_without_authority_and_enforce_operation
     ] {
         let before = effects(&f);
         client.requests.lock().unwrap().clear();
-        assert!(
-            execute_tool_result(&host, name, tool_arguments(name, &target)).is_err(),
-            "missing operation {name}"
+        client.authorization_requests.lock().unwrap().clear();
+        let mut args = tool_arguments(name, &target);
+        if name == "WorkerRestore" {
+            args["expected_observation_token"] = json!(
+                f.api
+                    .runtime
+                    .worker(&target)
+                    .unwrap()
+                    .restore_observation_token
+                    .unwrap()
+            );
+        }
+        let error = execute_tool_result(&host, name, args).unwrap_err();
+        let agen::tool::ToolError::ExecutionFailure(output) = error else {
+            panic!("{name} must reach authorization, not local argument rejection: {error:?}");
+        };
+        let report: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        let encoded = serde_json::to_vec(&report["failure"]).unwrap();
+        let error_contract::DecodeFailure::Known(failure) =
+            error_contract::decode_failure::<protocol::control_failure::RuntimeControlCause>(
+                &encoded,
+                error_contract::Budget::new(65536, 65536),
+            )
+        else {
+            panic!("{name} needs a typed control verdict");
+        };
+        assert_eq!(
+            *failure.facts().cause(),
+            protocol::control_failure::RuntimeControlCause::AuthorizationFailed
+        );
+        let operation = match name {
+            "WorkerNotify" => "worker.messaging",
+            "WorkerSendInput" => "worker.send_input",
+            "WorkerCancel" => "worker.cancel",
+            "WorkerStop" => "worker.stop",
+            "WorkerRestore" => "worker.restore",
+            "WorkerRemove" => "worker.remove",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            *client.authorization_requests.lock().unwrap(),
+            vec![server_api::authorization::OperationAuthorizationRequest {
+                operation: operation.into(),
+                resource: PermissionResource::WorkerOperation {
+                    workspace_id: TEST_WORKSPACE_ID.into()
+                },
+            }]
         );
         assert_eq!(effects(&f), before);
-        assert!(
-            client
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|(_, path)| path == &authorization_path()),
-            "{name} must refuse before the control backend"
+        assert_eq!(
+            *client.requests.lock().unwrap(),
+            vec![("POST".into(), authorization_path())],
+            "{name} must attempt authorization exactly once and refuse before control"
+        );
+        eprintln!(
+            "TOOL_AUTH_FACTS {name} valid target -> {operation}/WorkerOperation -> typed AuthorizationFailed -> no Runtime effects"
         );
     }
 }
@@ -783,7 +827,7 @@ async fn installed_public_spawn_notify_stop_and_child_reply_use_real_backend_gra
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["subject"] == subject_value(&child))
+            .any(|item| item["target"] == subject_value(&child))
     );
     let notified = execute_tool(
         &host,
@@ -797,7 +841,7 @@ async fn installed_public_spawn_notify_stop_and_child_reply_use_real_backend_gra
     let reply = execute_tool(
         &child_host,
         "WorkerNotify",
-        json!({"subject":subject_value(&f.source),"content":"completed child result"}),
+        json!({"target":subject_value(&f.source),"content":"completed child result"}),
     )
     .await;
     assert_eq!(reply["state"], "accepted");
@@ -861,7 +905,7 @@ async fn installed_public_spawn_notify_stop_and_child_reply_use_real_backend_gra
         execute_tool_result(
             &child_host,
             "WorkerNotify",
-            json!({"subject":subject_value(&f.source),"content":"revoked reply"})
+            json!({"target":subject_value(&f.source),"content":"revoked reply"})
         )
         .is_err()
     );
@@ -947,6 +991,7 @@ async fn replaced_policy_and_body_never_revive_delegated_worker_control() {
         backend_operation(&f, &current, &target, "notify").await.0,
         StatusCode::OK
     );
+    f.assert_management_list_denied();
     let store = open_subjektiv_store(&f.api).unwrap();
     let attribution = store
         .subject_session_attributions(&f.subject)
@@ -989,6 +1034,15 @@ async fn replaced_policy_and_body_never_revive_delegated_worker_control() {
     .await
     .unwrap();
     assert_ne!(replacement.worker_id, f.source.worker_id);
+    assert_eq!(
+        f.check(
+            &RuntimeWorkerRef::new(&f.source.runtime_id, &replacement.worker_id),
+            &workspace_permission("worker.list")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
     assert_backend_denied(&f, &current, &target, None).await;
     assert_backend_denied(&f, &f.source, &target, Some(StatusCode::UNAUTHORIZED)).await;
 }

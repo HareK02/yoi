@@ -147,6 +147,7 @@ async fn model_worker(
         worker: target.clone(),
         handle: tokio::runtime::Handle::current(),
         requests: Mutex::new(vec![]),
+        authorization_requests: Mutex::new(vec![]),
     });
     let mut manifest = local_task_manifest();
     manifest.worker.name = format!("signed-job-supply-{}", Uuid::now_v7());

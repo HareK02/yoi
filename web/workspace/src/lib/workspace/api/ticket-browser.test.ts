@@ -4,7 +4,7 @@ declare const Deno: {
 
 import type { TicketBrowseQueryResponse } from "#lib/generated/ticket-api.ts";
 import { loadJson } from "./http.ts";
-import { fixturePost } from "../home/dashboard.test-fixtures.ts";
+import { fixturePost, fixtureDetail as migratedTicketFixture } from "../home/dashboard.test-fixtures.ts";
 import { mergeRequestListFixture as currentMRListFixture, mergeRequestFindingsFixture } from "../merge-request.test-fixtures.ts";
 import {
   TICKET_BROWSER_API_LOAD_POLICY,
@@ -12,7 +12,6 @@ import {
   parseAssignmentTrackingProjection,
   parseMergeRequestDetailResponse,
   parseMergeRequestListResponse,
-  parseObjectiveListResponse,
   parseTicketDetail,
   parseTicketListResponse,
   parseTicketBrowseQueryResponse,
@@ -325,7 +324,6 @@ function ticketDetailFixture() {
     },
     implementation_reports: [],
     content_digest: "a".repeat(64),
-    linked_objectives: [],
     merge_request: null,
     merge_requests: [],
     priority: "P2",
@@ -612,25 +610,13 @@ Deno.test("Ticket Browser parser validates Ticket create responses", () => {
   );
 });
 
-Deno.test("Ticket Browser parser accepts the generated Objective list shape", () => {
-  const parsed = parseObjectiveListResponse({
-    workspace_id: "workspace-a",
-    limit: 100,
-    items: [{
-      id: "objective-id",
-      resource_key: "O-1",
-      title: "Objective",
-      state: "active",
-      created_at: null,
-      updated_at: null,
-      summary: "Summary",
-      linked_tickets: ["T-1"],
-      record_source: "sqlite",
-    }],
-    invalid_records: [],
-    record_authority: "sqlite",
-  });
-  assertEquals(parsed.items[0]?.resource_key, "O-1");
+Deno.test("Ticket migration origin remains optional and rejects incomplete metadata", () => {
+  const fixture = migratedTicketFixture();
+  assertEquals(parseTicketDetail(fixture).migration_origin, undefined);
+  assertEquals(parseTicketDetail({ ...fixture, migration_origin: null }).migration_origin, null);
+  const origin = { objective_id: "original-id", resource_key: "O-17", state: "paused", created_at: "original-created", updated_at: "original-updated" };
+  assertEquals(parseTicketDetail({ ...fixture, migration_origin: origin }).migration_origin, origin);
+  assertThrows(() => parseTicketDetail({ ...fixture, migration_origin: { resource_key: "O-17" } }), "must be a string");
 });
 
 function mergeRequestDetailFixture() {

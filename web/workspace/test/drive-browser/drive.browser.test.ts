@@ -175,7 +175,7 @@ Deno.test("production Drive sidebar aligns with peer resource links", async (t) 
           await drive.waitFor();
           const geometry = [];
           for (
-            const name of ["Tickets", "Objectives", "Merge Requests", "Drive"]
+            const name of ["Tickets", "Merge Requests", "Drive"]
           ) {
             const link = navigation.getByRole("link", { name, exact: true });
             const box = await link.boundingBox();

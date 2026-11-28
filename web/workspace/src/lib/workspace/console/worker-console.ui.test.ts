@@ -323,9 +323,6 @@ Deno.test("workspace Tickets surface provides query list and lifecycle controls"
   const ticketsNav = await Deno.readTextFile(
     new URL("../sidebar/TicketsNavSection.svelte", import.meta.url),
   );
-  const objectivesNav = await Deno.readTextFile(
-    new URL("../sidebar/ObjectivesNavSection.svelte", import.meta.url),
-  );
   const mergeRequestsNav = await Deno.readTextFile(
     new URL("../sidebar/MergeRequestsNavSection.svelte", import.meta.url),
   );
@@ -376,17 +373,12 @@ Deno.test("workspace Tickets surface provides query list and lifecycle controls"
       ticketsNav.includes(">Tickets</a>") &&
       !ticketsNav.includes("Open Tickets") &&
       !ticketsNav.includes("workspace tickets") &&
-      objectivesNav.includes("sidebar-nav-section--resource") &&
-      objectivesNav.includes('class="sidebar-link"') &&
-      objectivesNav.includes(">Objectives</a>") &&
-      !objectivesNav.includes("Open Objectives") &&
-      !objectivesNav.includes("workspace objectives") &&
       mergeRequestsNav.includes("sidebar-nav-section--resource") &&
       mergeRequestsNav.includes('class="sidebar-link"') &&
       mergeRequestsNav.includes(">Merge Requests</a>") &&
       !mergeRequestsNav.includes("All Merge Requests") &&
       !mergeRequestsNav.includes("review and integration resources"),
-    "Tickets, Objectives, and Merge Requests should each be a single primary sidebar link",
+    "Tickets and Merge Requests should each be a single primary sidebar link",
   );
   // クエリ・ページングの振舞いはticket-search.testとTicket browser suiteで検証する。
   assert(

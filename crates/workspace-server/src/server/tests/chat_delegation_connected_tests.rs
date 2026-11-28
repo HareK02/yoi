@@ -445,7 +445,7 @@ impl agen::llm_client::LlmClient for DelegationModel {
                     if workdir {
                         call("work-read", "Read", json!({"file_path":"README.md"}))
                     } else {
-                        call("work-query", "QueryObjective", json!({"limit":1}))
+                        call("work-query", "QueryTicket", json!({"limit":1}))
                     }
                 }
                 1 if workdir => {
@@ -491,7 +491,7 @@ impl agen::llm_client::LlmClient for DelegationModel {
                             if workdir {
                                 "README read/write"
                             } else {
-                                "bounded objective query"
+                                "bounded ticket query"
                             }
                         )
                     };
@@ -865,7 +865,7 @@ async fn connected_chat_delegation(scenario: Scenario) {
         }
         context.lock().unwrap().workdir = Some(id);
     } else {
-        child_permissions.push(operation("objective.query", true));
+        child_permissions.push(operation("ticket.query", true));
     }
     let store = open_subjektiv_store(&h.api).unwrap();
     let subject = store

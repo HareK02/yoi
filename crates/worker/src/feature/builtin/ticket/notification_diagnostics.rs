@@ -295,7 +295,6 @@ mod authorization_tests {
             ),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::new(Mutex::new(TicketObservationState::default())),
         };
         let args = BTreeMap::from([(
@@ -367,7 +366,6 @@ mod authorization_tests {
             ),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::new(Mutex::new(TicketObservationState::default())),
         };
         let args = BTreeMap::from([(

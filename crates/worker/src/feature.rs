@@ -2589,7 +2589,6 @@ mod tests {
             "flow",
             "worker",
             "workspace_worker_discovery",
-            "objective",
             "manage_workdir",
             "workdir_catalog",
             "workspace_config",

@@ -336,6 +336,19 @@ pub(crate) fn remove_archived_session_copies(
             Err(error) => return Err(error.into()),
         };
         if let Some(owner) = owner {
+            let external = archive_external_bindings(&entry.path(), &owner)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            for binding in external
+                .iter()
+                .filter(|binding| binding.session_id == Some(session))
+            {
+                erase_archived_diagnostics(runtime_root, &owner)?;
+                match fs::remove_dir_all(binding.aggregate(&session_root)) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
             if owner
                 .retained_sessions
                 .iter()
@@ -440,6 +453,8 @@ fn erase_removal_session_copies(
         if saved != *archive {
             return Err(std::io::Error::other("Removal archive copy identity mismatch").into());
         }
+        validate_archive_layout(&entry.path())
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         // This helper is only for explicit whole-Subject erasure of the exact
         // completed removal, not erasure of the primary Session in isolation.
         match fs::remove_dir_all(entry.path().join("session")) {
@@ -553,56 +568,465 @@ fn delete_sessions<T>(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum AdditionalEraseRoute {
+    Retained,
+    External {
+        namespace: String,
+        child_id: uuid::Uuid,
+    },
+}
+
+impl AdditionalEraseRoute {
+    fn path(
+        &self,
+        worker: &Path,
+        session: session_store::SessionId,
+    ) -> Result<PathBuf, RuntimeError> {
+        let path = match self {
+            Self::Retained => worker.join("retained-sessions").join(session.to_string()),
+            Self::External {
+                namespace,
+                child_id,
+            } => {
+                validate_id("external namespace", namespace)?;
+                worker
+                    .join("external")
+                    .join(namespace)
+                    .join("children")
+                    .join(child_id.to_string())
+            }
+        };
+        // Saved identity replaces destroyed payload evidence, not path safety.
+        // Reject replaced ancestors before remove_dir_all can traverse them.
+        let parent = worker
+            .parent()
+            .ok_or_else(|| external_corrupt(worker, "erase owner route missing"))?;
+        external_directory(parent)?;
+        let mut current = parent.to_path_buf();
+        for component in path
+            .strip_prefix(parent)
+            .map_err(|_| external_corrupt(worker, "erase route escaped owner"))?
+            .components()
+        {
+            current.push(component.as_os_str());
+            external_directory(&current)?;
+        }
+        Ok(path)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdditionalEraseRecord {
+    schema_version: u32,
+    workspace_id: String,
+    worker_id: WorkerId,
+    session_id: session_store::SessionId,
+    route: AdditionalEraseRoute,
+}
+
+/// The caller holds the owner publication lock and rechecks current authority.
+/// Only an erased Session may resume from saved ownership instead of payload
+/// validation: partial removal can destroy the metadata which originally proved it.
+#[cfg(feature = "fs-store")]
+pub(crate) fn live_additional_erase_path(
+    root: &Path,
+    workspace: &str,
+    worker: WorkerId,
+    session: session_store::SessionId,
+) -> Result<Option<PathBuf>, RuntimeError> {
+    let record_path = root
+        .join("retention/additional-erases")
+        .join(worker.to_string())
+        .join(format!("{session}.json"));
+    let worker_root = root.join("workers").join(worker.to_string());
+    let saved = match File::open(&record_path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(65537)
+                .read_to_end(&mut bytes)
+                .map_err(|source| RuntimeError::StoreIo {
+                    operation: "read additional Session erase ownership",
+                    path: record_path.clone(),
+                    source,
+                })?;
+            if bytes.len() > 65536 {
+                return Err(external_corrupt(
+                    &record_path,
+                    "erase ownership record exceeds limit",
+                ));
+            }
+            let record: AdditionalEraseRecord = serde_json::from_slice(&bytes)
+                .map_err(|_| external_corrupt(&record_path, "invalid erase ownership record"))?;
+            if record.schema_version != 1
+                || record.workspace_id != workspace
+                || record.worker_id != worker
+                || record.session_id != session
+            {
+                return Err(external_corrupt(&record_path, "erase ownership mismatch"));
+            }
+            Some(record)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(RuntimeError::StoreIo {
+                operation: "read additional Session erase ownership",
+                path: record_path.clone(),
+                source,
+            });
+        }
+    };
+    if let Some(record) = &saved {
+        match runtime_session_retention(root).ensure_live(session) {
+            Err(session_store::StoreError::SessionErased(_)) => {
+                return record.route.path(&worker_root, session).map(Some);
+            }
+            Err(error) => return Err(retention_error(error)),
+            Ok(()) => (),
+        }
+    }
+    let binding = crate::worker_backend::live_additional_session_material_binding(
+        root,
+        workspace,
+        &crate::identity::WorkerRef::new(worker),
+        session,
+    )
+    .map_err(|error| external_corrupt(&worker_root, &error.to_string()))?;
+    let Some(binding) = binding else {
+        return Ok(None);
+    };
+    let selected = binding.source_path(session);
+    let route = if selected
+        == worker_root
+            .join("retained-sessions")
+            .join(session.to_string())
+    {
+        AdditionalEraseRoute::Retained
+    } else {
+        let relative = selected
+            .strip_prefix(worker_root.join("external"))
+            .map_err(|_| external_corrupt(&worker_root, "unmapped additional erase route"))?;
+        let parts = relative.iter().collect::<Vec<_>>();
+        if parts.len() != 3 || parts[1] != "children" {
+            return Err(external_corrupt(
+                &worker_root,
+                "invalid external erase route",
+            ));
+        }
+        let namespace = parts[0]
+            .to_str()
+            .ok_or_else(|| external_corrupt(&selected, "invalid erase namespace"))?
+            .to_owned();
+        let child_id = parts[2]
+            .to_str()
+            .and_then(|id| id.parse::<uuid::Uuid>().ok())
+            .ok_or_else(|| external_corrupt(&selected, "invalid erase child identity"))?;
+        let route = AdditionalEraseRoute::External {
+            namespace,
+            child_id,
+        };
+        if route.path(&worker_root, session)? != selected {
+            return Err(external_corrupt(&selected, "noncanonical erase route"));
+        }
+        route
+    };
+    if saved.as_ref().is_some_and(|saved| saved.route != route) {
+        return Err(external_corrupt(
+            &record_path,
+            "additional erase route changed",
+        ));
+    }
+    if saved.is_none() {
+        atomic_write_json(
+            &record_path,
+            &AdditionalEraseRecord {
+                schema_version: 1,
+                workspace_id: workspace.into(),
+                worker_id: worker,
+                session_id: session,
+                route,
+            },
+            "save additional Session erase ownership",
+        )?;
+    }
+    Ok(Some(selected))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerEraseRecord {
+    schema_version: u32,
+    worker_id: WorkerId,
+    workspace_id: String,
+    sessions: Vec<session_store::SessionId>,
+}
+
+fn worker_erase_record_path(root: &Path, worker: &Path) -> Result<PathBuf, RuntimeError> {
+    let id: WorkerId = worker
+        .file_name()
+        .and_then(|id| id.to_str())
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| external_corrupt(worker, "invalid Worker erase owner"))?;
+    if worker != root.join("workers").join(id.to_string()) {
+        return Err(external_corrupt(worker, "Worker erase route mismatch"));
+    }
+    Ok(root
+        .join("retention/worker-erases")
+        .join(format!("{id}.json")))
+}
+
+fn remove_worker_erase_sources(
+    root: &Path,
+    worker: &Path,
+    sessions: &[session_store::SessionId],
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), session_store::StoreError> {
+    for session in sessions {
+        remove_archived_session_copies(root, *session)?;
+    }
+    match remove(worker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Direct Worker deletion cannot bypass pins. Purge policy is not erase intent.
 pub(crate) fn delete_worker_aggregate(
     runtime_root: &Path,
     worker_dir: &Path,
     intent: session_store::retention::SessionDeletionIntent,
 ) -> Result<(), RuntimeError> {
+    delete_worker_aggregate_with_cleanup(runtime_root, worker_dir, intent, |path| {
+        fs::remove_dir_all(path)
+    })
+}
+
+fn delete_worker_aggregate_with_cleanup(
+    runtime_root: &Path,
+    worker_dir: &Path,
+    intent: session_store::retention::SessionDeletionIntent,
+    cleanup: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), RuntimeError> {
+    if intent == session_store::retention::SessionDeletionIntent::ErasePermanently {
+        let path = worker_erase_record_path(runtime_root, worker_dir)?;
+        let saved = match File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(65537).read_to_end(&mut bytes).map_err(|source| {
+                    RuntimeError::StoreIo {
+                        operation: "read Worker erase ownership",
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+                if bytes.len() > 65536 {
+                    return Err(external_corrupt(&path, "Worker erase record exceeds limit"));
+                }
+                Some(
+                    serde_json::from_slice::<WorkerEraseRecord>(&bytes)
+                        .map_err(|_| external_corrupt(&path, "invalid Worker erase record"))?,
+                )
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(RuntimeError::StoreIo {
+                    operation: "read Worker erase ownership",
+                    path,
+                    source,
+                });
+            }
+        };
+        if let Some(saved) = saved {
+            if saved.schema_version != 1
+                || saved.sessions.is_empty()
+                || saved.sessions.len() > 1024
+                || saved.workspace_id.is_empty()
+                || worker_dir
+                    .file_name()
+                    .and_then(|id| id.to_str())
+                    .and_then(|id| id.parse::<WorkerId>().ok())
+                    != Some(saved.worker_id)
+                || saved
+                    .sessions
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != saved.sessions.len()
+            {
+                return Err(external_corrupt(&path, "Worker erase identity mismatch"));
+            }
+            // A saved checkpoint replaces only payload evidence already destroyed
+            // by this erase. Current caller authority is still checked by Runtime.
+            external_directory(&runtime_root.join("workers"))?;
+            external_directory(worker_dir)?;
+            let identity = worker_dir.join("worker.json");
+            match fs::read(&identity) {
+                Ok(bytes) => {
+                    external_file(&identity)?;
+                    let current: WorkerAggregateSnapshot =
+                        serde_json::from_slice(&bytes).map_err(|_| {
+                            external_corrupt(&identity, "invalid surviving Worker ownership")
+                        })?;
+                    if current.workspace_id.as_deref() != Some(saved.workspace_id.as_str()) {
+                        return Err(external_corrupt(
+                            &identity,
+                            "Worker erase Workspace mismatch",
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(source) => {
+                    return Err(RuntimeError::StoreIo {
+                        operation: "check Worker erase ownership",
+                        path: identity,
+                        source,
+                    });
+                }
+            }
+            let retention = runtime_session_retention(runtime_root);
+            for session in &saved.sessions {
+                match retention.ensure_live(*session) {
+                    Err(session_store::StoreError::SessionErased(_)) => (),
+                    Err(error) => return Err(retention_error(error)),
+                    Ok(()) => {
+                        return Err(external_corrupt(
+                            &path,
+                            "Worker erase checkpoint has live member",
+                        ));
+                    }
+                }
+            }
+            return delete_sessions(&retention, &saved.sessions, intent, || {
+                remove_worker_erase_sources(runtime_root, worker_dir, &saved.sessions, cleanup)
+            })
+            .map_err(retention_error);
+        }
+    }
     if !worker_dir.exists() {
         return Ok(());
     }
-    let session = aggregate_session_id(worker_dir)?;
+    let primary = aggregate_session_id(worker_dir)?;
     let retention = runtime_session_retention(runtime_root);
     let workspace = read_json::<WorkerAggregateSnapshot>(
         &worker_dir.join("worker.json"),
         "inspect retained Worker ownership",
     )?
     .workspace_id;
-    let mut sessions = match workspace.as_deref() {
-        Some(workspace) => retained_bindings(runtime_root, worker_dir, workspace)?
-            .into_iter()
-            .map(|binding| binding.session_id)
-            .collect::<Vec<_>>(),
-        None if worker_dir.join("retained-sessions").exists() => {
-            return Err(RuntimeError::InvalidRequest(
-                "Retained Session owner unavailable".into(),
-            ));
-        }
-        None => Vec::new(),
-    };
-    sessions.extend(session);
-    sessions.sort();
-    sessions.dedup();
-    let remove = || -> Result<(), session_store::StoreError> {
-        for session in &sessions {
-            // Explicit whole-owner erase covers all copies. Resuming one
-            // Session's existing tombstone never grants erase authority over
-            // its live siblings (including siblings with Journal pins).
-            match retention.ensure_live(*session) {
-                Err(session_store::StoreError::SessionErased(_)) => {
-                    remove_archived_session_copies(runtime_root, *session)?;
+    // External publishers take the parent first. Inventory must be taken inside
+    // that guard, not before it, or a newly published child could evade pins.
+    let remove_children = || -> Result<(), session_store::StoreError> {
+        let invalid = |error: RuntimeError| {
+            session_store::StoreError::Io(std::io::Error::other(error.to_string()))
+        };
+        let mut sessions = match workspace.as_deref() {
+            Some(workspace) => {
+                let mut sessions = retained_bindings(runtime_root, worker_dir, workspace)
+                    .map_err(invalid)?
+                    .into_iter()
+                    .map(|binding| binding.session_id)
+                    .collect::<Vec<_>>();
+                let external = external_session_bindings(worker_dir, workspace).map_err(invalid)?;
+                if primary.is_none()
+                    && external_directory(&worker_dir.join("external")).map_err(invalid)?
+                {
+                    return Err(invalid(external_corrupt(
+                        worker_dir,
+                        "external owner Session unavailable",
+                    )));
                 }
-                result => result?,
+                sessions.extend(
+                    external
+                        .into_iter()
+                        .filter_map(|binding| binding.session_id),
+                );
+                sessions
             }
+            None if worker_dir.join("retained-sessions").exists()
+                || external_directory(&worker_dir.join("external")).map_err(invalid)? =>
+            {
+                return Err(invalid(external_corrupt(
+                    worker_dir,
+                    "retained Session owner unavailable",
+                )));
+            }
+            None => Vec::new(),
+        };
+        // Never recursively lock an aliased parent. External aliasing is rejected
+        // during archive validation too, rather than treating it as another child.
+        if sessions.iter().any(|session| Some(*session) == primary) {
+            return Err(invalid(external_corrupt(
+                worker_dir,
+                "child Session aliases its parent",
+            )));
         }
-        match fs::remove_dir_all(worker_dir) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        sessions.sort();
+        sessions.dedup();
+        let remove = || -> Result<(), session_store::StoreError> {
+            if intent == session_store::retention::SessionDeletionIntent::ErasePermanently {
+                let all = primary
+                    .iter()
+                    .chain(sessions.iter())
+                    .copied()
+                    .collect::<Vec<_>>();
+                if let (Some(workspace), Some(_)) = (workspace.as_deref(), primary) {
+                    if all.len() > 1024 {
+                        return Err(invalid(external_corrupt(
+                            worker_dir,
+                            "Worker erase membership exceeds limit",
+                        )));
+                    }
+                    let path =
+                        worker_erase_record_path(runtime_root, worker_dir).map_err(invalid)?;
+                    let worker_id = worker_dir
+                        .file_name()
+                        .and_then(|id| id.to_str())
+                        .and_then(|id| id.parse().ok())
+                        .ok_or_else(|| {
+                            invalid(external_corrupt(worker_dir, "Worker erase owner missing"))
+                        })?;
+                    // Every member's durable fence is established under the nested
+                    // locks before saving membership and starting physical cleanup.
+                    atomic_write_json(
+                        &path,
+                        &WorkerEraseRecord {
+                            schema_version: 1,
+                            worker_id,
+                            workspace_id: workspace.into(),
+                            sessions: all.clone(),
+                        },
+                        "save Worker erase ownership",
+                    )
+                    .map_err(invalid)?;
+                }
+                return remove_worker_erase_sources(runtime_root, worker_dir, &all, cleanup);
+            }
+            for session in primary.iter().chain(sessions.iter()) {
+                match retention.ensure_live(*session) {
+                    Err(session_store::StoreError::SessionErased(_)) => {
+                        remove_archived_session_copies(runtime_root, *session)?;
+                    }
+                    result => result?,
+                }
+            }
+            match cleanup(worker_dir) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        };
+        delete_sessions(&retention, &sessions, intent, remove)
     };
-    delete_sessions(&retention, &sessions, intent, remove).map_err(retention_error)
+    delete_sessions(
+        &retention,
+        &primary.into_iter().collect::<Vec<_>>(),
+        intent,
+        remove_children,
+    )
+    .map_err(retention_error)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -774,6 +1198,11 @@ impl FsWorkerRetentionProvider {
             }
             sessions.push(binding.session_id);
         }
+        sessions.extend(
+            archive_external_bindings(&archive_dir, archive)?
+                .into_iter()
+                .filter_map(|binding| binding.session_id),
+        );
         Ok(sessions)
     }
 
@@ -802,17 +1231,46 @@ impl FsWorkerRetentionProvider {
             validate_existing_archive(&archive_dir, archive, false)?;
             return Ok(());
         }
+        let external = archive_external_bindings(&archive_dir, archive)?;
         for session in live {
+            let external_binding = external
+                .iter()
+                .find(|binding| binding.session_id == Some(session));
             let binding = archive
                 .retained_sessions
                 .iter()
                 .find(|b| b.session_id == session);
-            let root = match binding {
-                Some(_) => archive_dir
+            let root = match (external_binding, binding) {
+                (Some(external), _) => external
+                    .aggregate(&archive_dir.join("session"))
+                    .join("session"),
+                (_, Some(_)) => archive_dir
                     .join("session/retained-sessions")
                     .join(session.to_string()),
-                None => archive_dir.join("session"),
+                _ => archive_dir.join("session"),
             };
+            if let Some(external) = external_binding.filter(|binding| !binding.materialized) {
+                let aggregate = external.aggregate(&archive_dir.join("session"));
+                external_file(&aggregate.join("metadata.json"))?;
+                let metadata: session_store::WorkerMetadata = read_json(
+                    &aggregate.join("metadata.json"),
+                    "inspect pending removal Session",
+                )?;
+                if !external_directory(&root)?
+                    || !collect_files(&root, "inspect pending removal Session")?.is_empty()
+                    || metadata
+                        .active
+                        .as_ref()
+                        .map(|active| (active.session_id, active.segment_id))
+                        != Some((session, None))
+                {
+                    return Err(external_corrupt(
+                        &aggregate,
+                        "pending removal Session material mismatch",
+                    ));
+                }
+                continue;
+            }
             let identity: CanonicalSessionManifest =
                 read_json(&root.join("session.json"), "inspect live removal Session")?;
             if identity.session_id != session.to_string() {
@@ -823,9 +1281,14 @@ impl FsWorkerRetentionProvider {
             let store = session_store::WorkerSessionStore::open_read_only(&root)
                 .map_err(retention_error)?;
             let segments = store.list_segments(session).map_err(retention_error)?;
-            let active = binding
-                .map(|b| b.active_segment_id)
-                .or(archive.source_active_segment_id);
+            let active = external_binding
+                .and_then(|binding| binding.active_segment_id)
+                .or_else(|| binding.map(|b| b.active_segment_id))
+                .or_else(|| {
+                    (external_binding.is_none() && binding.is_none())
+                        .then_some(archive.source_active_segment_id)
+                        .flatten()
+                });
             if segments.is_empty() || active.is_some_and(|id| !segments.contains(&id)) {
                 return Err(retention_error(
                     session_store::StoreError::SessionSourceMissing(session),
@@ -1224,9 +1687,7 @@ impl FsWorkerRetentionProvider {
         &self,
         archive_id: &str,
     ) -> Result<(WorkerSessionArchiveManifest, PathBuf), RuntimeError> {
-        let (manifest, session_root) = self.session_archive_identity(archive_id)?;
-        let archive_dir = self.archive_dir(archive_id)?;
-        let manifest = validate_existing_archive(&archive_dir, &manifest, false)?;
+        let (manifest, session_root) = self.session_archive_contents(archive_id)?;
         session_store::WorkerSessionStore::open_read_only(&session_root).map_err(|_| {
             RuntimeError::StoreCorrupt {
                 operation: "read Worker Session archive",
@@ -1234,6 +1695,19 @@ impl FsWorkerRetentionProvider {
                 message: "archive Session is unavailable in the current schema".into(),
             }
         })?;
+        Ok((manifest, session_root))
+    }
+
+    /// Verify aggregate integrity without requiring a materialized primary.
+    /// Each selected Session reader still admits only its own current schema;
+    /// a pending parent must not make a materialized child unavailable.
+    pub(crate) fn session_archive_contents(
+        &self,
+        archive_id: &str,
+    ) -> Result<(WorkerSessionArchiveManifest, PathBuf), RuntimeError> {
+        let (manifest, session_root) = self.session_archive_identity(archive_id)?;
+        let archive_dir = self.archive_dir(archive_id)?;
+        let manifest = validate_existing_archive(&archive_dir, &manifest, false)?;
         Ok((manifest, session_root))
     }
 
@@ -1278,6 +1752,33 @@ impl WorkerRetentionProvider for FsWorkerRetentionProvider {
         if worker.workspace_id.as_deref() != Some(workspace_id) {
             return Err(RuntimeError::WorkerNotFound { worker_id });
         }
+        let retention = runtime_session_retention(&self.runtime_root);
+        let primary = aggregate_session_id(&worker_dir)?;
+        let _parent = primary
+            .map(|session| retention.lock_live(session))
+            .transpose()
+            .map_err(retention_error)?;
+        let external = external_session_bindings(&worker_dir, workspace_id)?;
+        if primary.is_none() && external_directory(&worker_dir.join("external"))? {
+            return Err(external_corrupt(
+                &worker_dir,
+                "external owner Session unavailable",
+            ));
+        }
+        for binding in &external {
+            if let Some(session) = binding.session_id {
+                retention.ensure_live(session).map_err(retention_error)?;
+            }
+        }
+        let external_bytes = collect_files(
+            &worker_dir.join("external"),
+            "inventory external Feature Sessions",
+        )?
+        .into_iter()
+        .try_fold(0_u64, |total, (_, path)| {
+            file_len(&path, "inventory external Feature Sessions")
+                .map(|size| total.saturating_add(size))
+        })?;
         let session_dir = worker_dir.join("session");
         let (session_id, segment_ids, session_bytes) =
             if unmaterialized_session(&worker_dir, workspace_id)?.is_some() {
@@ -1320,7 +1821,7 @@ impl WorkerRetentionProvider for FsWorkerRetentionProvider {
             worker_id,
             session_id,
             segment_ids,
-            session_bytes,
+            session_bytes: session_bytes.saturating_add(external_bytes),
             diagnostics_bytes,
         })
     }
@@ -1423,19 +1924,46 @@ impl FsWorkerRetentionProvider {
         // purge instead uses ordinary deletion and must reject outstanding pins.
         let retention = runtime_session_retention(&self.runtime_root);
         let transfer_guard = if request.session_disposition == SessionDisposition::Archive {
+            let primary = aggregate_session_id(&worker_dir)?;
+            let mut guards = primary
+                .map(|session| retention.lock_live(session))
+                .transpose()
+                .map_err(retention_error)?
+                .into_iter()
+                .collect::<Vec<_>>();
+            let external = external_session_bindings(&worker_dir, &request.workspace_id)?;
+            if primary.is_none() && external_directory(&worker_dir.join("external"))? {
+                return Err(external_corrupt(
+                    &worker_dir,
+                    "external owner Session unavailable",
+                ));
+            }
             let mut sessions =
                 retained_bindings(&self.runtime_root, &worker_dir, &request.workspace_id)?
                     .into_iter()
                     .map(|binding| binding.session_id)
                     .collect::<Vec<_>>();
-            sessions.extend(aggregate_session_id(&worker_dir)?);
+            sessions.extend(
+                external
+                    .into_iter()
+                    .filter_map(|binding| binding.session_id),
+            );
+            if sessions.iter().any(|session| Some(*session) == primary) {
+                return Err(external_corrupt(
+                    &worker_dir,
+                    "child Session aliases its parent",
+                ));
+            }
             sessions.sort();
             sessions.dedup();
-            sessions
-                .into_iter()
-                .map(|session| retention.lock_live(session))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(retention_error)?
+            guards.extend(
+                sessions
+                    .into_iter()
+                    .map(|session| retention.lock_live(session))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(retention_error)?,
+            );
+            guards
         } else {
             Vec::new()
         };
@@ -1813,6 +2341,346 @@ fn retained_bindings(
     .map_err(retention_error)
 }
 
+/// Host inventory only: namespace and child slots are storage routes, not Feature
+/// registry state or spawn authority. In particular grandchildren occupy ordinary
+/// slots in the same namespace. Never allocate an identity while inspecting them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalSessionBinding {
+    pub(crate) namespace: String,
+    pub(crate) child_id: uuid::Uuid,
+    pub(crate) session_id: Option<session_store::SessionId>,
+    pub(crate) active_segment_id: Option<session_store::SegmentId>,
+    pub(crate) materialized: bool,
+}
+
+impl ExternalSessionBinding {
+    pub(crate) fn aggregate(&self, owner: &Path) -> PathBuf {
+        owner
+            .join("external")
+            .join(&self.namespace)
+            .join("children")
+            .join(self.child_id.to_string())
+    }
+}
+
+fn external_corrupt(path: &Path, message: &str) -> RuntimeError {
+    RuntimeError::StoreCorrupt {
+        operation: "inventory external Feature Sessions",
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
+}
+
+/// Unlike Path::is_dir, absence is the only empty case; links and wrong types
+/// must not turn an existing external source into a successful omission.
+fn external_directory(path: &Path) -> Result<bool, RuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(external_corrupt(
+            path,
+            "external source is not a real directory",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(RuntimeError::StoreIo {
+            operation: "inventory external Feature Sessions",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn external_entries(path: &Path) -> Result<Vec<fs::DirEntry>, RuntimeError> {
+    let mut entries = fs::read_dir(path)
+        .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+        .map_err(|source| RuntimeError::StoreIo {
+            operation: "inventory external Feature Sessions",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    entries.sort_by_key(|entry| entry.file_name());
+    Ok(entries)
+}
+
+fn external_file(path: &Path) -> Result<(), RuntimeError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| RuntimeError::StoreIo {
+        operation: "inventory external Feature Sessions",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(external_corrupt(
+            path,
+            "external material is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Read existing generic slots only. Live callers must hold the root Session's
+/// retention guard (before child guards), or the exclusive private migration tree
+/// lock. Do not acquire the namespace writer lease: running Feature handles own
+/// it, and their publications are serialized by that same parent Session guard.
+pub(crate) fn external_session_bindings(
+    owner: &Path,
+    workspace: &str,
+) -> Result<Vec<ExternalSessionBinding>, RuntimeError> {
+    external_session_bindings_for(owner, workspace, ExternalInventoryPurpose::Retention)
+}
+
+#[derive(Clone, Copy)]
+enum ExternalInventoryPurpose {
+    Retention,
+    MigrationDiscovery,
+}
+
+fn external_session_bindings_for(
+    owner: &Path,
+    workspace: &str,
+    purpose: ExternalInventoryPurpose,
+) -> Result<Vec<ExternalSessionBinding>, RuntimeError> {
+    let external = owner.join("external");
+    if !external_directory(&external)? {
+        return Ok(Vec::new());
+    }
+    if matches!(purpose, ExternalInventoryPurpose::Retention) {
+        // Retention/erase must account for every byte, including damaged children.
+        collect_files(&external, "inventory external Feature Sessions")?;
+    }
+    let mut bindings = Vec::new();
+    let mut identities = BTreeSet::new();
+    for namespace in external_entries(&external)? {
+        let path = namespace.path();
+        let name = namespace
+            .file_name()
+            .into_string()
+            .map_err(|_| external_corrupt(&path, "external namespace is not UTF-8"))?;
+        validate_id("external namespace", &name)?;
+        if !external_directory(&path)? {
+            return Err(external_corrupt(&path, "external namespace disappeared"));
+        }
+        for entry in external_entries(&path)? {
+            match entry.file_name().to_str() {
+                Some("registry.json" | ".writer.lock") => external_file(&entry.path())?,
+                Some(name) if session_store::external_storage::FeatureExternalStorage::is_registry_publication_temporary_name(name) => {
+                    // These bytes are not registry authority. Inventory preserves
+                    // them; only a new Feature owner reconciles under its writer
+                    // lease and parent fence. Never accept a link or arbitrary prefix.
+                    external_file(&entry.path())?;
+                }
+                Some("children") if external_directory(&entry.path())? => (),
+                _ => {
+                    return Err(external_corrupt(
+                        &entry.path(),
+                        "unmapped external namespace material",
+                    ));
+                }
+            }
+        }
+        let children = path.join("children");
+        if !external_directory(&children)? {
+            continue;
+        }
+        let slots = external_entries(&children)?;
+        if !slots.is_empty() {
+            // Registry bytes remain opaque. Its absence is not an empty registry.
+            external_file(&path.join("registry.json"))?;
+        }
+        for slot in slots {
+            let aggregate = slot.path();
+            let child_id = slot
+                .file_name()
+                .to_str()
+                .and_then(|id| id.parse::<uuid::Uuid>().ok())
+                .filter(|id| slot.file_name().to_str() == Some(id.to_string().as_str()))
+                .ok_or_else(|| external_corrupt(&aggregate, "invalid external child slot"))?;
+            let binding = match external_child_binding(&aggregate, &name, child_id, workspace) {
+                Ok(binding) => binding,
+                Err(error) => match purpose {
+                    ExternalInventoryPurpose::Retention => return Err(error),
+                    ExternalInventoryPurpose::MigrationDiscovery => {
+                        // Owner, namespace and stable slot validation above is not
+                        // deferred. Only this child's metadata/Session material failed.
+                        // Preserve bytes/identity for Feature-owned local recovery.
+                        tracing::warn!(
+                            namespace = %name,
+                            child_id = %child_id,
+                            code = "external_child_migration_unavailable",
+                            "External child material is unavailable; deferring to Feature recovery"
+                        );
+                        continue;
+                    }
+                },
+            };
+            if let Some(id) = binding.session_id {
+                if !identities.insert(id) {
+                    return Err(external_corrupt(
+                        &aggregate,
+                        "duplicate external Session identity",
+                    ));
+                }
+            }
+            bindings.push(binding);
+        }
+    }
+    Ok(bindings)
+}
+
+// Validate one known slot's material, not its enclosing owner's authority or
+// namespace topology. Migration may defer this local failure; retention,
+// archive and erase always require the complete strict inventory.
+fn external_child_binding(
+    aggregate: &Path,
+    namespace: &str,
+    child_id: uuid::Uuid,
+    workspace: &str,
+) -> Result<ExternalSessionBinding, RuntimeError> {
+    // Refuse a link before walking or reading any child-owned material.
+    if !external_directory(aggregate)? {
+        return Err(external_corrupt(
+            aggregate,
+            "external child slot disappeared",
+        ));
+    }
+    for entry in external_entries(aggregate)? {
+        match entry.file_name().to_str() {
+            Some("metadata.json") => external_file(&entry.path())?,
+            Some("session") if external_directory(&entry.path())? => (),
+            _ => {
+                return Err(external_corrupt(
+                    &entry.path(),
+                    "unmapped external child material",
+                ));
+            }
+        }
+    }
+    collect_files(aggregate, "inventory external child material")?;
+    external_file(&aggregate.join("metadata.json"))?;
+    let metadata: session_store::WorkerMetadata = read_json(
+        &aggregate.join("metadata.json"),
+        "inventory external child metadata",
+    )?;
+    session_store::validate_worker_name(&metadata.worker_name)
+        .map_err(|_| external_corrupt(aggregate, "invalid external child metadata name"))?;
+    if metadata
+        .workspace_id
+        .as_deref()
+        .is_some_and(|id| id != workspace)
+    {
+        return Err(external_corrupt(
+            &aggregate,
+            "external child workspace mismatch",
+        ));
+    }
+    let session_root = aggregate.join("session");
+    if !external_directory(&session_root)? {
+        return Err(external_corrupt(
+            &session_root,
+            "external child Session directory missing",
+        ));
+    }
+    let material = collect_files(&session_root, "inventory external child Session")?;
+    let manifest_path = session_root.join("session.json");
+    let materialized = material
+        .iter()
+        .any(|(relative, _)| relative == Path::new("session.json"));
+    let session_id = if materialized {
+        external_file(&manifest_path)?;
+        let manifest: CanonicalSessionManifest =
+            read_json(&manifest_path, "inventory external child Session")?;
+        let id = manifest
+            .session_id
+            .parse::<session_store::SessionId>()
+            .map_err(|_| external_corrupt(&manifest_path, "invalid external Session identity"))?;
+        if metadata
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session_id != id)
+        {
+            return Err(external_corrupt(
+                &manifest_path,
+                "external metadata and Session disagree",
+            ));
+        }
+        // Store-owned versioned validation catches corrupt complete logs.
+        // It is read-only and also admits convertible historical Sessions.
+        session_store::WorkerSessionStore::validate_migration(&session_root)
+            .map_err(retention_error)?;
+        if !external_directory(&session_root.join("segments"))?
+            || !material.iter().any(|(relative, _)| {
+                relative.parent() == Some(Path::new("segments"))
+                    && relative
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_suffix(".jsonl"))
+                        .is_some_and(|id| id.parse::<session_store::SegmentId>().is_ok())
+            })
+        {
+            return Err(external_corrupt(
+                &session_root,
+                "materialized external Session has no Segments",
+            ));
+        }
+        for (relative, path) in &material {
+            if relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".trace.jsonl"))
+            {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(File::open(path).map_err(|source| {
+                    RuntimeError::StoreIo {
+                        operation: "validate external Session trace",
+                        path: path.clone(),
+                        source,
+                    }
+                })?);
+                for line in reader.lines() {
+                    let line = line.map_err(|source| RuntimeError::StoreIo {
+                        operation: "validate external Session trace",
+                        path: path.clone(),
+                        source,
+                    })?;
+                    serde_json::from_str::<session_store::TraceEntry>(&line)
+                        .map_err(|_| external_corrupt(path, "corrupt external Session trace"))?;
+                }
+            }
+        }
+        if let Some(segment) = metadata
+            .active
+            .as_ref()
+            .and_then(|active| active.segment_id)
+        {
+            external_file(
+                &session_root
+                    .join("segments")
+                    .join(format!("{segment}.jsonl")),
+            )?;
+        }
+        Some(id)
+    } else {
+        if !material.is_empty()
+            || metadata
+                .active
+                .as_ref()
+                .is_some_and(|active| active.segment_id.is_some())
+        {
+            return Err(external_corrupt(
+                &session_root,
+                "external Session material or active Segment has no manifest",
+            ));
+        }
+        metadata.active.as_ref().map(|active| active.session_id)
+    };
+    Ok(ExternalSessionBinding {
+        namespace: namespace.to_owned(),
+        child_id,
+        session_id,
+        materialized,
+        active_segment_id: metadata.active.and_then(|active| active.segment_id),
+    })
+}
+
 fn commit_session_archive(
     provider: &FsWorkerRetentionProvider,
     request: &WorkerRetentionExecutionRequest,
@@ -1850,6 +2718,21 @@ fn commit_session_archive(
             PathBuf::from("retained-session-bindings").join(relative),
             path,
         ));
+    }
+    let external_sessions = external_directory(&worker_dir.join("external"))?
+        .then(|| external_session_bindings(worker_dir, &request.workspace_id))
+        .transpose()?;
+    if external_directory(&session_dir.join("external"))? {
+        return Err(external_corrupt(
+            &session_dir,
+            "external material is not at its aggregate route",
+        ));
+    }
+    for (relative, path) in collect_files(
+        &worker_dir.join("external"),
+        "archive external Feature Sessions",
+    )? {
+        source_files.push((PathBuf::from("external").join(relative), path));
     }
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
     let (checksum, bytes, count) = checksum_files(&source_files, "archive Worker Session")?;
@@ -1937,12 +2820,32 @@ fn commit_session_archive(
             &manifest,
             "archive Worker Session",
         )?;
+        if let Some(bindings) = &external_sessions {
+            atomic_write_json(
+                &staging.join(ARCHIVE_STORAGE_FILE),
+                &MigratedArchiveStorage {
+                    schema_version: 1,
+                    ingestion: manifest.clone(),
+                    checksum_sha256: manifest.content_checksum_sha256.clone(),
+                    bytes: manifest.content_bytes,
+                    file_count: manifest.content_file_count,
+                    external_sessions: Some(bindings.clone()),
+                },
+                "archive external Session inventory",
+            )?;
+        }
         let target_session = staging.join("session");
         fs::create_dir(&target_session).map_err(|source| RuntimeError::StoreIo {
             operation: "archive Worker Session",
             path: target_session.clone(),
             source,
         })?;
+        if external_sessions.is_some() {
+            copy_external_directories(
+                &worker_dir.join("external"),
+                &target_session.join("external"),
+            )?;
+        }
         copy_files(&source_files, &target_session, "archive Worker Session")?;
         sync_tree(&staging, "archive Worker Session")?;
         fs::rename(&staging, &archive_dir).map_err(|source| RuntimeError::StoreIo {
@@ -1970,6 +2873,11 @@ struct MigratedArchiveStorage {
     checksum_sha256: String,
     bytes: u64,
     file_count: u64,
+    /// Host routes are separate from retained_sessions, whose canonical reader
+    /// only resolves session/retained-sessions/<SessionId>. Some(empty) attests
+    /// an external tree without materialized children; None is the legacy form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_sessions: Option<Vec<ExternalSessionBinding>>,
 }
 
 const ARCHIVE_STORAGE_FILE: &str = "session-storage.json";
@@ -1994,6 +2902,33 @@ fn archive_storage(
                     message: "archive storage attestation does not match ingestion receipt".into(),
                 });
             }
+            let mut routes = BTreeSet::new();
+            let mut sessions = BTreeSet::new();
+            let primary = ingestion
+                .source_session_id
+                .parse::<session_store::SessionId>()
+                .map_err(|_| external_corrupt(&path, "invalid archive primary identity"))?;
+            sessions.insert(primary);
+            sessions.extend(
+                ingestion
+                    .retained_sessions
+                    .iter()
+                    .map(|binding| binding.session_id),
+            );
+            for binding in storage.external_sessions.iter().flatten() {
+                validate_id("external namespace", &binding.namespace)?;
+                if !routes.insert((binding.namespace.clone(), binding.child_id))
+                    || binding.session_id.is_some_and(|id| !sessions.insert(id))
+                    || (binding.session_id.is_none() && binding.active_segment_id.is_some())
+                    || (binding.materialized && binding.session_id.is_none())
+                    || (!binding.materialized && binding.active_segment_id.is_some())
+                {
+                    return Err(external_corrupt(
+                        &path,
+                        "contradictory external archive inventory",
+                    ));
+                }
+            }
             Ok(Some(storage))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -2002,6 +2937,64 @@ fn archive_storage(
             path,
             source,
         }),
+    }
+}
+
+fn validate_archive_layout(archive_dir: &Path) -> Result<(), RuntimeError> {
+    for entry in external_entries(archive_dir)? {
+        match entry.file_name().to_str() {
+            Some("manifest.json" | "session-storage.json") => external_file(&entry.path())?,
+            Some("session") if external_directory(&entry.path())? => (),
+            _ => {
+                return Err(external_corrupt(
+                    &entry.path(),
+                    "unmapped Worker archive material",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Identity survives payload erasure in the existing storage attestation. Raw
+/// external bytes in an old/unmapped archive are never silently adopted or lost.
+pub(crate) fn archive_external_bindings(
+    archive_dir: &Path,
+    manifest: &WorkerSessionArchiveManifest,
+) -> Result<Vec<ExternalSessionBinding>, RuntimeError> {
+    validate_archive_layout(archive_dir)?;
+    let has_external = external_directory(&archive_dir.join("session/external"))?;
+    // Erasure of legacy primary bytes must not depend on an unrelated migration
+    // attestation; normal archive access validates that attestation separately.
+    if !has_external {
+        match fs::read(archive_dir.join(ARCHIVE_STORAGE_FILE)) {
+            Ok(bytes) => {
+                let storage: MigratedArchiveStorage =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        external_corrupt(archive_dir, "invalid archive storage inventory")
+                    })?;
+                if storage.external_sessions.is_none() {
+                    return Ok(Vec::new());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(RuntimeError::StoreIo {
+                    operation: "read archive external inventory",
+                    path: archive_dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    let storage = archive_storage(archive_dir, manifest)?;
+    match storage.and_then(|storage| storage.external_sessions) {
+        Some(bindings) => Ok(bindings),
+        None if has_external => Err(external_corrupt(
+            archive_dir,
+            "archive external material has no Host inventory",
+        )),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -2045,7 +3038,24 @@ fn for_each_live_session(
                         source,
                     })?
                 {
-                    return Ok(None);
+                    return if is_archive {
+                        let manifest: WorkerSessionArchiveManifest = read_json(
+                            &aggregate.join("manifest.json"),
+                            "read pending archive migration identity",
+                        )?;
+                        validate_archive_identity(&aggregate, &manifest)?;
+                        if manifest.source_active_segment_id.is_some() {
+                            return Err(external_corrupt(
+                                &aggregate,
+                                "archive primary Session manifest missing",
+                            ));
+                        }
+                        manifest.source_session_id.parse().map(Some).map_err(|_| {
+                            external_corrupt(&aggregate, "archive Session identity is invalid")
+                        })
+                    } else {
+                        aggregate_session_id(&aggregate)
+                    };
                 }
                 let identity: CanonicalSessionManifest = read_json(
                     &session.join("session.json"),
@@ -2056,8 +3066,7 @@ fn for_each_live_session(
                 })
             })();
             let session_id = match identity {
-                Ok(Some(session_id)) => session_id,
-                Ok(None) => continue,
+                Ok(session_id) => session_id,
                 Err(error) if is_archive => {
                     warn_unavailable_archive(
                         &aggregate,
@@ -2067,12 +3076,15 @@ fn for_each_live_session(
                 }
                 Err(error) => return Err(error),
             };
-            match runtime_session_retention(root).ensure_live(session_id) {
-                Ok(()) => {}
-                // Retention-ledger failures are not archive-local. Never bypass
-                // erasure authority while isolating an unreadable archive.
-                Err(session_store::StoreError::SessionErased(_)) => continue,
-                Err(error) => return Err(retention_error(error)),
+            if let Some(session_id) = session_id {
+                match runtime_session_retention(root).ensure_live(session_id) {
+                    Ok(()) => {}
+                    // Retention-ledger failures are not archive-local.
+                    Err(session_store::StoreError::SessionErased(_)) => continue,
+                    Err(error) => return Err(retention_error(error)),
+                }
+            } else if is_archive {
+                continue;
             }
             if is_archive {
                 if let Err(failure) = validate_archive_migration(&aggregate) {
@@ -2143,10 +3155,15 @@ fn safe_io_reason(error: &std::io::Error) -> &'static str {
 }
 
 fn validate_archive_migration(aggregate: &Path) -> Result<(), ArchiveMigrationFailure> {
+    validate_archive_layout(aggregate)
+        .map_err(|error| ArchiveMigrationFailure::runtime("archive_layout", &error))?;
     let session = aggregate.join("session");
     // Current archives need no conversion. Their payload integrity is checked
     // on access, not by scanning every retained byte during Runtime startup.
-    if session_store::WorkerSessionStore::open_read_only(&session).is_ok() {
+    if session_store::WorkerSessionStore::open_read_only(&session).is_ok()
+        && !external_directory(&session.join("external"))
+            .map_err(|error| ArchiveMigrationFailure::runtime("external_inventory", &error))?
+    {
         return Ok(());
     }
     let manifest: WorkerSessionArchiveManifest = read_json(
@@ -2156,8 +3173,16 @@ fn validate_archive_migration(aggregate: &Path) -> Result<(), ArchiveMigrationFa
     .map_err(|error| ArchiveMigrationFailure::runtime("archive_manifest", &error))?;
     validate_existing_archive(aggregate, &manifest, false)
         .map_err(|error| ArchiveMigrationFailure::runtime("archive_integrity", &error))?;
-    session_store::WorkerSessionStore::validate_migration(&session)
-        .map_err(ArchiveMigrationFailure::conversion)
+    if session.join("session.json").exists() {
+        session_store::WorkerSessionStore::validate_migration(&session)
+            .map_err(ArchiveMigrationFailure::conversion)?;
+    } else if manifest.source_active_segment_id.is_some() {
+        return Err(ArchiveMigrationFailure {
+            stage: "session_identity",
+            reason: "not_found",
+        });
+    }
+    Ok(())
 }
 
 fn warn_unavailable_archive(aggregate: &Path, failure: ArchiveMigrationFailure) {
@@ -2174,11 +3199,101 @@ fn warn_unavailable_archive(aggregate: &Path, failure: ArchiveMigrationFailure) 
 /// Read-only admission probe. Only convertible archives request a staged pass;
 /// unreadable originals remain available for archive-local diagnostics/recovery.
 /// Never create a writable Session store or rewrite archive attestations here.
+fn migration_session_roots(
+    root: &Path,
+    aggregate: &Path,
+    is_archive: bool,
+) -> Result<Vec<PathBuf>, RuntimeError> {
+    let primary = aggregate.join("session");
+    let mut sessions = Vec::new();
+    if primary
+        .join("session.json")
+        .try_exists()
+        .map_err(|source| RuntimeError::StoreIo {
+            operation: "inspect primary Session migration",
+            path: primary.clone(),
+            source,
+        })?
+    {
+        sessions.push(primary);
+    } else if !is_archive {
+        // A pending primary is not a materialized migration target, but its
+        // aggregate can still own historical materialized external Sessions.
+        let identity = aggregate_session_id(aggregate)?;
+        if let Some(identity) = identity {
+            let metadata: session_store::WorkerMetadata = read_json(
+                &aggregate.join("metadata.json"),
+                "read pending migration owner",
+            )?;
+            let workspace = metadata.workspace_id.as_deref().ok_or_else(|| {
+                external_corrupt(aggregate, "pending migration Workspace unavailable")
+            })?;
+            if unmaterialized_session(aggregate, workspace)? != Some(identity) {
+                return Err(external_corrupt(
+                    aggregate,
+                    "primary Session manifest missing",
+                ));
+            }
+            runtime_session_retention(root)
+                .ensure_live(identity)
+                .map_err(retention_error)?;
+        } else if external_directory(&aggregate.join("external"))? {
+            return Err(external_corrupt(
+                aggregate,
+                "external owner Session unavailable",
+            ));
+        }
+    }
+    let owner = if is_archive {
+        aggregate.join("session")
+    } else {
+        aggregate.to_path_buf()
+    };
+    if !external_directory(&owner.join("external"))? {
+        return Ok(sessions);
+    }
+    let workspace = if is_archive {
+        read_json::<WorkerSessionArchiveManifest>(
+            &aggregate.join("manifest.json"),
+            "read external archive owner",
+        )?
+        .workspace_id
+    } else {
+        read_json::<WorkerAggregateSnapshot>(
+            &aggregate.join("worker.json"),
+            "read external Session owner",
+        )?
+        .workspace_id
+        .ok_or_else(|| external_corrupt(aggregate, "external Session owner unavailable"))?
+    };
+    for binding in external_session_bindings_for(
+        &owner,
+        &workspace,
+        ExternalInventoryPurpose::MigrationDiscovery,
+    )? {
+        if let Some(session) = binding.session_id {
+            match runtime_session_retention(root).ensure_live(session) {
+                Ok(()) => {}
+                // Fenced descendants are not conversion targets. Ledger failures
+                // still abort admission, as they do for the primary Session.
+                Err(session_store::StoreError::SessionErased(_)) => continue,
+                Err(error) => return Err(retention_error(error)),
+            }
+        }
+        let session = binding.aggregate(&owner).join("session");
+        if session.join("session.json").is_file() {
+            sessions.push(session);
+        }
+    }
+    Ok(sessions)
+}
+
 pub(crate) fn sessions_require_migration(root: &Path) -> Result<bool, RuntimeError> {
     let mut required = false;
-    for_each_live_session(root, |aggregate, _| {
-        required |=
-            session_store::WorkerSessionStore::open_read_only(aggregate.join("session")).is_err();
+    for_each_live_session(root, |aggregate, is_archive| {
+        for session in migration_session_roots(root, aggregate, is_archive)? {
+            required |= session_store::WorkerSessionStore::open_read_only(session).is_err();
+        }
         Ok(())
     })?;
     Ok(required)
@@ -2189,9 +3304,12 @@ pub(crate) fn sessions_require_migration(root: &Path) -> Result<bool, RuntimeErr
 pub(crate) fn migrate_staged_sessions(root: &Path) -> Result<(), RuntimeError> {
     for_each_live_session(root, |aggregate, is_archive| {
         let session = aggregate.join("session");
-        // Current Sessions need no writable admission, and their storage
-        // attestations must remain byte-for-byte unchanged.
-        if session_store::WorkerSessionStore::open_read_only(&session).is_ok() {
+        let migrations = migration_session_roots(root, aggregate, is_archive)?
+            .into_iter()
+            .filter(|session| session_store::WorkerSessionStore::open_read_only(session).is_err())
+            .collect::<Vec<_>>();
+        // A current parent can still contain a historical external child.
+        if migrations.is_empty() {
             return Ok(());
         }
         let archive = if is_archive {
@@ -2203,13 +3321,23 @@ pub(crate) fn migrate_staged_sessions(root: &Path) -> Result<(), RuntimeError> {
         } else {
             None
         };
-        session_store::WorkerSessionStore::new(&session).map_err(|error| {
-            RuntimeError::StoreCorrupt {
-                operation: "migrate Session schema",
-                path: session.clone(),
-                message: error.to_string(),
-            }
-        })?;
+        let external_sessions = archive
+            .as_ref()
+            .map(|ingestion| {
+                archive_storage(aggregate, ingestion)
+                    .map(|storage| storage.and_then(|storage| storage.external_sessions))
+            })
+            .transpose()?
+            .flatten();
+        for session in migrations {
+            session_store::WorkerSessionStore::new(&session).map_err(|error| {
+                RuntimeError::StoreCorrupt {
+                    operation: "migrate Session schema",
+                    path: session.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+        }
         if let Some(ingestion) = archive {
             let (checksum_sha256, bytes, file_count) = checksum_files(
                 &collect_files(&session, "migrate archive storage")?,
@@ -2223,6 +3351,7 @@ pub(crate) fn migrate_staged_sessions(root: &Path) -> Result<(), RuntimeError> {
                     checksum_sha256,
                     bytes,
                     file_count,
+                    external_sessions,
                 },
                 "commit migrated archive storage",
             )?;
@@ -2235,6 +3364,7 @@ fn validate_archive_identity(
     archive_dir: &Path,
     manifest: &WorkerSessionArchiveManifest,
 ) -> Result<(), RuntimeError> {
+    validate_archive_layout(archive_dir)?;
     if manifest.schema_version != ARCHIVE_SCHEMA_VERSION
         || archive_dir.file_name().and_then(|name| name.to_str()) != Some(&manifest.archive_id)
     {
@@ -2294,6 +3424,14 @@ fn validate_existing_archive(
             path: archive_dir.to_path_buf(),
             message: "archive checksum or content summary mismatch".to_string(),
         });
+    }
+    let external = archive_external_bindings(archive_dir, &existing)?;
+    let observed = external_session_bindings(&archive_dir.join("session"), &existing.workspace_id)?;
+    if observed != external {
+        return Err(external_corrupt(
+            archive_dir,
+            "archive external inventory does not match retained material",
+        ));
     }
     Ok(existing)
 }
@@ -2486,8 +3624,23 @@ fn collect_files(
         }
         Ok(())
     }
-    if !root.is_dir() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_dir() => (),
+        Ok(_) => {
+            return Err(RuntimeError::StoreCorrupt {
+                operation,
+                path: root.to_path_buf(),
+                message: "retention source is not a real directory".into(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(RuntimeError::StoreIo {
+                operation,
+                path: root.to_path_buf(),
+                source,
+            });
+        }
     }
     let mut files = Vec::new();
     visit(root, root, operation, &mut files)?;
@@ -2534,6 +3687,32 @@ fn checksum_files(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     Ok((checksum, total, files.len() as u64))
+}
+
+// Preserve empty pending Session directories as well as files; their absence is
+// otherwise indistinguishable from a damaged child slot on archive validation.
+fn copy_external_directories(source: &Path, target: &Path) -> Result<(), RuntimeError> {
+    fs::create_dir_all(target).map_err(|source| RuntimeError::StoreIo {
+        operation: "archive external directories",
+        path: target.to_path_buf(),
+        source,
+    })?;
+    for entry in external_entries(source)? {
+        let kind = entry.file_type().map_err(|source| RuntimeError::StoreIo {
+            operation: "archive external directories",
+            path: entry.path(),
+            source,
+        })?;
+        if kind.is_dir() {
+            copy_external_directories(&entry.path(), &target.join(entry.file_name()))?;
+        } else if !kind.is_file() {
+            return Err(external_corrupt(
+                &entry.path(),
+                "unsupported external copy source",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn copy_files(
@@ -2771,6 +3950,1111 @@ mod tests {
             session_disposition: disposition,
             diagnostics_disposition: DiagnosticsDisposition::Purge,
         }
+    }
+
+    fn seed_external_test_session(
+        store: &impl session_store::Store,
+        session: session_store::SessionId,
+        segment: session_store::SegmentId,
+    ) {
+        store
+            .create_segment(
+                session,
+                segment,
+                &[session_store::LogEntry::AnnotatedSegmentStart {
+                    ts: 1,
+                    session_id: session,
+                    system_prompt: None,
+                    config: Default::default(),
+                    history: Vec::new(),
+                    forked_from: None,
+                    compacted_from: None,
+                }],
+            )
+            .unwrap();
+    }
+
+    /// Use the actual Host capability and child publication wrappers, not a mock
+    /// registry decoder. Both descendants deliberately occupy flat sibling slots.
+    fn external_source(
+        root: &Path,
+        worker: WorkerId,
+    ) -> (session_store::SessionId, Vec<ExternalSessionBinding>) {
+        use session_store::WorkerMetadataStore;
+        let aggregate = root.join("workers").join(worker.to_string());
+        write_json(
+            &aggregate.join("worker.json"),
+            &serde_json::json!({"workspace_id": "workspace-a"}),
+        );
+        let parent = session_store::new_session_id();
+        let segment = session_store::new_segment_id();
+        let store = session_store::WorkerSessionStore::new(aggregate.join("session")).unwrap();
+        seed_external_test_session(&store, parent, segment);
+        let mut metadata = session_store::WorkerMetadata::new(
+            worker.to_string(),
+            Some(session_store::WorkerActiveSegmentRef::active_segment(
+                parent, segment,
+            )),
+        );
+        metadata.workspace_id = Some("workspace-a".into());
+        write_json(&aggregate.join("metadata.json"), &metadata);
+        let namespace = "builtin.sub-worker";
+        let storage = session_store::external_storage::FeatureExternalStorage::open(
+            aggregate.join("external").join(namespace),
+        )
+        .unwrap()
+        .with_parent_retention(runtime_session_retention(root), parent);
+        // Opaque, intentionally not JSON: Host retention must not decode Feature state.
+        storage
+            .publish_registry(b"\xffopaque Feature registry\n")
+            .unwrap();
+        let mut bindings = Vec::new();
+        for name in ["child", "grandchild"] {
+            let child_id = uuid::Uuid::now_v7();
+            let session = session_store::new_session_id();
+            let segment = session_store::new_segment_id();
+            let store = storage.child_store(child_id, name, true).unwrap();
+            seed_external_test_session(&store, session, session_store::new_segment_id());
+            seed_external_test_session(&store, session, segment);
+            let mut metadata = session_store::WorkerMetadata::new(
+                name,
+                Some(session_store::WorkerActiveSegmentRef::active_segment(
+                    session, segment,
+                )),
+            );
+            metadata.workspace_id = Some("workspace-a".into());
+            store.write(&metadata).unwrap();
+            bindings.push(ExternalSessionBinding {
+                namespace: namespace.into(),
+                child_id,
+                session_id: Some(session),
+                active_segment_id: Some(segment),
+                materialized: true,
+            });
+        }
+        bindings.sort_by_key(|binding| binding.child_id);
+        (parent, bindings)
+    }
+
+    #[test]
+    fn external_inventory_rejects_temp_lookalikes_and_nonregular_publisher_names() {
+        for kind in ["unknown", "bad-pid", "bad-uuid", "directory", "symlink"] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            external_source(temp.path(), worker);
+            let aggregate = temp.path().join("workers").join(worker.to_string());
+            let namespace = aggregate.join("external/builtin.sub-worker");
+            let id = uuid::Uuid::now_v7();
+            let name = match kind {
+                "unknown" => "unmapped.swp".to_owned(),
+                "bad-pid" => format!(".registry.tmp-01-{id}"),
+                "bad-uuid" => format!(".registry.tmp-1-{}", uuid::Uuid::nil()),
+                _ => format!(".registry.tmp-1-{id}"),
+            };
+            let path = namespace.join(name);
+            let outside = temp.path().join("outside");
+            fs::write(&outside, b"must remain unchanged").unwrap();
+            match kind {
+                "directory" => fs::create_dir(&path).unwrap(),
+                "symlink" => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&outside, &path).unwrap();
+                    #[cfg(not(unix))]
+                    continue;
+                }
+                _ => fs::write(&path, b"unmapped bytes").unwrap(),
+            }
+            let canonical = fs::read(namespace.join("registry.json")).unwrap();
+            for purpose in [
+                ExternalInventoryPurpose::Retention,
+                ExternalInventoryPurpose::MigrationDiscovery,
+            ] {
+                assert!(
+                    external_session_bindings_for(&aggregate, "workspace-a", purpose).is_err(),
+                    "{kind}"
+                );
+                assert_eq!(
+                    fs::read(namespace.join("registry.json")).unwrap(),
+                    canonical
+                );
+                assert_eq!(fs::read(&outside).unwrap(), b"must remain unchanged");
+                assert!(fs::symlink_metadata(&path).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn external_archive_preserves_actual_unpublished_registry_temp_without_promotion() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (_, bindings) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        let aggregate = provider.worker_dir(worker);
+        let namespace = aggregate.join("external/builtin.sub-worker");
+        let storage =
+            session_store::external_storage::FeatureExternalStorage::open(&namespace).unwrap();
+        let canonical = storage.read_registry().unwrap().unwrap();
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured = observed.clone();
+        storage
+            .after_registry_temp_sync(move |path| {
+                *captured.lock().unwrap() = Some(path.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "actual publisher post-sync fault",
+                ))
+            })
+            .unwrap();
+        assert!(
+            storage
+                .publish_registry(b"unpublished, never canonical")
+                .is_err()
+        );
+        let temporary = observed.lock().unwrap().take().unwrap();
+        let relative = temporary
+            .strip_prefix(aggregate.join("external"))
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(
+            fs::read(namespace.join("registry.json")).unwrap(),
+            canonical
+        );
+        drop(storage);
+        assert_eq!(
+            external_session_bindings(&aggregate, "workspace-a").unwrap(),
+            bindings
+        );
+        let result = provider
+            .execute(&request(worker, SessionDisposition::Archive))
+            .unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        assert_eq!(
+            archive_external_bindings(&archive, result.archive.as_ref().unwrap()).unwrap(),
+            bindings
+        );
+        assert_eq!(
+            fs::read(archive.join("session/external").join(relative)).unwrap(),
+            b"unpublished, never canonical"
+        );
+        assert_eq!(
+            fs::read(archive.join("session/external/builtin.sub-worker/registry.json")).unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
+    fn external_parent_archive_preserves_child_grandchild_and_opaque_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (_, bindings) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        let aggregate = provider.worker_dir(worker);
+        let originals = collect_files(&aggregate.join("external"), "test")
+            .unwrap()
+            .into_iter()
+            .map(|(relative, path)| (relative, fs::read(path).unwrap()))
+            .collect::<Vec<_>>();
+        let inventory = provider
+            .inventory("workspace-a", "runtime-a", worker)
+            .unwrap();
+        let external_bytes = originals
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum::<u64>();
+        assert!(inventory.session_bytes > external_bytes);
+        let request = request(worker, SessionDisposition::Archive);
+        let result = provider.execute(&request).unwrap();
+        let manifest = result.archive.as_ref().unwrap();
+        assert!(manifest.retained_sessions.is_empty());
+        let archive = provider.archive_dir("archive-a").unwrap();
+        assert_eq!(
+            archive_external_bindings(&archive, manifest).unwrap(),
+            bindings
+        );
+        for (relative, bytes) in originals {
+            assert_eq!(
+                fs::read(archive.join("session/external").join(relative)).unwrap(),
+                bytes
+            );
+        }
+        assert!(!aggregate.exists());
+        assert_eq!(provider.execute(&request).unwrap(), result);
+        // Child bytes participate in the same whole-archive checksum as the parent.
+        let child = &bindings[0];
+        fs::write(
+            child
+                .aggregate(&archive.join("session"))
+                .join("session/segments")
+                .join(format!("{}.jsonl", child.active_segment_id.unwrap())),
+            b"tampered\n",
+        )
+        .unwrap();
+        assert!(provider.session_archive("archive-a").is_err());
+        assert!(provider.completed_for(&request).is_err());
+    }
+
+    #[test]
+    fn external_child_and_grandchild_pins_block_ordinary_parent_purge() {
+        use session_store::retention::{SessionDeletionIntent, SessionRetentionPin};
+        for pinned_child in 0..2 {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            let (_, bindings) = external_source(temp.path(), worker);
+            let provider = FsWorkerRetentionProvider::new(temp.path());
+            let aggregate = provider.worker_dir(worker);
+            let pinned = bindings[pinned_child].session_id.unwrap();
+            let retention = runtime_session_retention(temp.path());
+            let pin = SessionRetentionPin(uuid::Uuid::now_v7());
+            retention.pin(pinned, pin, || Ok(true)).unwrap();
+            assert!(
+                delete_worker_aggregate(temp.path(), &aggregate, SessionDeletionIntent::Ordinary)
+                    .is_err()
+            );
+            assert!(
+                provider
+                    .execute(&request(worker, SessionDisposition::Purge))
+                    .is_err()
+            );
+            assert!(aggregate.join("external").exists());
+            assert_eq!(retention.pins(pinned).unwrap(), [pin]);
+            // Transfer is not destruction: a pinned child can move intact to an archive.
+            let mut archive_request = request(worker, SessionDisposition::Archive);
+            archive_request.operation_id = "archive-pinned".into();
+            assert!(provider.execute(&archive_request).unwrap().source_removed);
+            assert_eq!(retention.pins(pinned).unwrap(), [pin]);
+        }
+    }
+
+    #[test]
+    fn whole_worker_erase_retries_partial_cleanup_from_exact_fenced_membership() {
+        use session_store::retention::SessionDeletionIntent;
+        for missing in [
+            "metadata.json",
+            "session/session.json",
+            "active_segment",
+            "worker.json",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            let (parent, children) = external_source(temp.path(), worker);
+            let aggregate = temp.path().join("workers").join(worker.to_string());
+            let child = children[0].aggregate(&aggregate);
+            let damaged = match missing {
+                "worker.json" => aggregate.join("worker.json"),
+                "active_segment" => child
+                    .join("session/segments")
+                    .join(format!("{}.jsonl", children[0].active_segment_id.unwrap())),
+                path => child.join(path),
+            };
+            assert!(
+                delete_worker_aggregate_with_cleanup(
+                    temp.path(),
+                    &aggregate,
+                    SessionDeletionIntent::ErasePermanently,
+                    |_| {
+                        fs::remove_file(&damaged)?;
+                        Err(std::io::Error::other("injected partial Worker cleanup"))
+                    }
+                )
+                .is_err()
+            );
+            let record = worker_erase_record_path(temp.path(), &aggregate).unwrap();
+            assert!(record.is_file());
+            let retention = runtime_session_retention(temp.path());
+            for session in
+                std::iter::once(parent).chain(children.iter().filter_map(|child| child.session_id))
+            {
+                assert!(
+                    matches!(retention.ensure_live(session), Err(session_store::StoreError::SessionErased(id)) if id == session)
+                );
+            }
+            let other = temp
+                .path()
+                .join("workers")
+                .join(WorkerId::now_v7().to_string());
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join("sentinel"), b"unrelated").unwrap();
+            let other_record = worker_erase_record_path(temp.path(), &other).unwrap();
+            fs::copy(&record, other_record).unwrap();
+            assert!(
+                delete_worker_aggregate(
+                    temp.path(),
+                    &other,
+                    SessionDeletionIntent::ErasePermanently
+                )
+                .is_err()
+            );
+            assert!(other.join("sentinel").is_file());
+            if missing != "worker.json" {
+                write_json(
+                    &aggregate.join("worker.json"),
+                    &serde_json::json!({"workspace_id":"wrong-workspace"}),
+                );
+                assert!(
+                    delete_worker_aggregate(
+                        temp.path(),
+                        &aggregate,
+                        SessionDeletionIntent::ErasePermanently
+                    )
+                    .is_err()
+                );
+                write_json(
+                    &aggregate.join("worker.json"),
+                    &serde_json::json!({"workspace_id":"workspace-a"}),
+                );
+            }
+            delete_worker_aggregate(
+                temp.path(),
+                &aggregate,
+                SessionDeletionIntent::ErasePermanently,
+            )
+            .unwrap();
+            assert!(!aggregate.exists());
+            delete_worker_aggregate(
+                temp.path(),
+                &aggregate,
+                SessionDeletionIntent::ErasePermanently,
+            )
+            .unwrap();
+            assert!(
+                matches!(retention.lock_live(parent), Err(session_store::StoreError::SessionErased(id)) if id == parent)
+            );
+        }
+    }
+
+    #[test]
+    fn external_whole_parent_erase_removes_originals_and_interrupted_archive_copies() {
+        use session_store::retention::{SessionDeletionIntent, SessionRetentionPin};
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (parent, bindings) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        let aggregate = provider.worker_dir(worker);
+        let storage = session_store::external_storage::FeatureExternalStorage::open(
+            aggregate.join("external/builtin.sub-worker"),
+        )
+        .unwrap()
+        .with_parent_retention(runtime_session_retention(temp.path()), parent);
+        let child_metadata: session_store::WorkerMetadata = read_json(
+            &bindings[0].aggregate(&aggregate).join("metadata.json"),
+            "test",
+        )
+        .unwrap();
+        let stale_child = storage
+            .child_store(bindings[0].child_id, &child_metadata.worker_name, false)
+            .unwrap();
+        // Model the crash window after archive publication but before source removal.
+        let manifest = commit_session_archive(
+            &provider,
+            &request(worker, SessionDisposition::Archive),
+            &aggregate,
+        )
+        .unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        let staging = archive.with_file_name(format!(".archive-a.tmp-{}-777", std::process::id()));
+        fs::create_dir(&staging).unwrap();
+        copy_files(&collect_files(&archive, "test").unwrap(), &staging, "test").unwrap();
+        let retention = runtime_session_retention(temp.path());
+        for session in bindings.iter().filter_map(|binding| binding.session_id) {
+            retention
+                .pin(session, SessionRetentionPin(uuid::Uuid::now_v7()), || {
+                    Ok(true)
+                })
+                .unwrap();
+        }
+        delete_worker_aggregate(
+            temp.path(),
+            &aggregate,
+            SessionDeletionIntent::ErasePermanently,
+        )
+        .unwrap();
+        assert!(!aggregate.exists());
+        use session_store::Store;
+        assert!(
+            matches!(stale_child.append(bindings[0].session_id.unwrap(), bindings[0].active_segment_id.unwrap(),
+            &session_store::LogEntry::TurnEnd { ts: 2, turn_count: 1 }),
+            Err(session_store::StoreError::SessionErased(id)) if id == parent)
+        );
+        assert!(!aggregate.exists());
+        for copy in [&archive, &staging] {
+            assert!(!copy.join("session/external").exists());
+            assert!(!copy.join("session/session.json").exists());
+            // The immutable route/identity attestation remains for erasure recovery.
+            assert_eq!(
+                archive_external_bindings(copy, &manifest).unwrap(),
+                bindings
+            );
+        }
+        for session in
+            std::iter::once(parent).chain(bindings.iter().filter_map(|binding| binding.session_id))
+        {
+            assert!(
+                matches!(retention.ensure_live(session), Err(session_store::StoreError::SessionErased(id)) if id == session)
+            );
+        }
+    }
+
+    #[test]
+    fn erasing_archived_parent_alone_also_erases_external_subtree() {
+        use session_store::retention::SessionDeletionIntent;
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (parent, _) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        provider
+            .execute(&request(worker, SessionDisposition::Archive))
+            .unwrap();
+        runtime_session_retention(temp.path())
+            .delete(parent, SessionDeletionIntent::ErasePermanently, || {
+                remove_archived_session_copies(temp.path(), parent)
+            })
+            .unwrap();
+        assert!(
+            !provider
+                .archive_dir("archive-a")
+                .unwrap()
+                .join("session/external")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn external_pending_slots_keep_observed_ids_without_inventing_sessions() {
+        use session_store::WorkerMetadataStore;
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (parent, _) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        let aggregate = provider.worker_dir(worker);
+        let storage = session_store::external_storage::FeatureExternalStorage::open(
+            aggregate.join("external/builtin.sub-worker"),
+        )
+        .unwrap()
+        .with_parent_retention(runtime_session_retention(temp.path()), parent);
+        let pending = session_store::new_session_id();
+        let mut slots = Vec::new();
+        for (name, active) in [
+            (
+                "pending",
+                Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                    pending,
+                )),
+            ),
+            ("unseeded", None),
+        ] {
+            let child_id = uuid::Uuid::now_v7();
+            let child = storage.child_store(child_id, name, true).unwrap();
+            child
+                .write(&session_store::WorkerMetadata::new(name, active))
+                .unwrap();
+            slots.push(child_id);
+        }
+        drop(storage);
+        let observed = external_session_bindings(&aggregate, "workspace-a").unwrap();
+        assert_eq!(
+            observed
+                .iter()
+                .find(|binding| binding.child_id == slots[0])
+                .unwrap()
+                .session_id,
+            Some(pending)
+        );
+        assert_eq!(
+            observed
+                .iter()
+                .find(|binding| binding.child_id == slots[1])
+                .unwrap()
+                .session_id,
+            None
+        );
+        let manifest = provider
+            .execute(&request(worker, SessionDisposition::Archive))
+            .unwrap()
+            .archive
+            .unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        assert_eq!(
+            archive_external_bindings(&archive, &manifest).unwrap(),
+            observed
+        );
+        for id in slots {
+            let slot = archive
+                .join("session/external/builtin.sub-worker/children")
+                .join(id.to_string());
+            assert!(slot.join("session/segments").is_dir());
+            assert!(!slot.join("session/session.json").exists());
+        }
+        assert!(provider.session_archive("archive-a").is_ok());
+    }
+
+    #[test]
+    fn external_corruption_and_unmapped_material_refuse_archive_and_purge() {
+        use session_store::retention::SessionDeletionIntent;
+        for case in [
+            "metadata_missing",
+            "metadata_corrupt",
+            "manifest_missing",
+            "manifest_corrupt",
+            "active_segment_missing",
+            "segment_corrupt",
+            "identity_mismatch",
+            "registry_missing",
+            "unmapped",
+            "namespace_file",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            let (_, bindings) = external_source(temp.path(), worker);
+            let provider = FsWorkerRetentionProvider::new(temp.path());
+            let aggregate = provider.worker_dir(worker);
+            let child = bindings[0].aggregate(&aggregate);
+            let segment = child
+                .join("session/segments")
+                .join(format!("{}.jsonl", bindings[0].active_segment_id.unwrap()));
+            match case {
+                "metadata_missing" => fs::remove_file(child.join("metadata.json")).unwrap(),
+                "metadata_corrupt" => fs::write(child.join("metadata.json"), b"not JSON").unwrap(),
+                "manifest_missing" => fs::remove_file(child.join("session/session.json")).unwrap(),
+                "manifest_corrupt" => {
+                    fs::write(child.join("session/session.json"), b"not JSON").unwrap()
+                }
+                "active_segment_missing" => fs::remove_file(segment).unwrap(),
+                "segment_corrupt" => fs::write(segment, b"not JSON\n").unwrap(),
+                "identity_mismatch" => {
+                    let path = child.join("metadata.json");
+                    let mut metadata: session_store::WorkerMetadata =
+                        read_json(&path, "test").unwrap();
+                    metadata.active.as_mut().unwrap().session_id = session_store::new_session_id();
+                    write_json(&path, &metadata);
+                }
+                "registry_missing" => {
+                    fs::remove_file(aggregate.join("external/builtin.sub-worker/registry.json"))
+                        .unwrap()
+                }
+                "unmapped" => fs::write(
+                    aggregate.join("external/builtin.sub-worker/unmapped.json"),
+                    b"unknown",
+                )
+                .unwrap(),
+                "namespace_file" => {
+                    fs::write(aggregate.join("external/unmapped-feature"), b"unknown").unwrap()
+                }
+                _ => unreachable!(),
+            }
+            let before =
+                checksum_files(&collect_files(&aggregate, "test").unwrap(), "test").unwrap();
+            assert!(
+                provider
+                    .inventory("workspace-a", "runtime-a", worker)
+                    .is_err(),
+                "{case}"
+            );
+            assert!(
+                provider
+                    .execute(&request(worker, SessionDisposition::Archive))
+                    .is_err(),
+                "{case}"
+            );
+            assert!(
+                delete_worker_aggregate(temp.path(), &aggregate, SessionDeletionIntent::Ordinary)
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                checksum_files(&collect_files(&aggregate, "test").unwrap(), "test").unwrap(),
+                before,
+                "{case}"
+            );
+            assert!(
+                !provider.archive_dir("archive-a").unwrap().exists(),
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_symlinks_are_not_followed_or_treated_as_absent() {
+        use std::os::unix::fs::symlink;
+        for route in [
+            "external",
+            "external/builtin.sub-worker",
+            "metadata",
+            "session",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            let (_, bindings) = external_source(temp.path(), worker);
+            let provider = FsWorkerRetentionProvider::new(temp.path());
+            let aggregate = provider.worker_dir(worker);
+            let path = match route {
+                "metadata" => bindings[0].aggregate(&aggregate).join("metadata.json"),
+                "session" => bindings[0].aggregate(&aggregate).join("session"),
+                _ => aggregate.join(route),
+            };
+            if path.is_dir() {
+                fs::remove_dir_all(&path).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            symlink(outside.path().join("missing"), &path).unwrap();
+            assert!(
+                provider
+                    .execute(&request(worker, SessionDisposition::Archive))
+                    .is_err(),
+                "{route}"
+            );
+            assert!(aggregate.exists());
+            assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn damaged_child_is_excluded_from_migration_but_not_from_strict_retention_inventory() {
+        use crate::fs_store::{FsRuntimeStore, SCHEMA_VERSION};
+        // Generic Host inventory/migration boundary, not ordinary Spawn coverage.
+        // The controller/Feature connection is covered by worker_backend regressions.
+        for (relative, missing) in [
+            ("metadata.json", false),
+            ("metadata.json", true),
+            ("session/session.json", false),
+            ("session/session.json", true),
+            ("active_log", false),
+            ("active_log", true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("runtime");
+            let (worker, _, _) = super::runtime_v5_tests::runtime_fixture(&root, SCHEMA_VERSION);
+            drop(FsRuntimeStore::open_or_create(root.clone(), "runtime-a").unwrap());
+            let aggregate = root.join("workers").join(worker.to_string());
+            let scratch = tempfile::tempdir().unwrap();
+            let (_, children) = external_source(scratch.path(), worker);
+            let external = scratch
+                .path()
+                .join("workers")
+                .join(worker.to_string())
+                .join("external");
+            fs::create_dir_all(aggregate.join("external")).unwrap();
+            copy_files(
+                &collect_files(&external, "test").unwrap(),
+                &aggregate.join("external"),
+                "test",
+            )
+            .unwrap();
+            let damaged = if relative == "active_log" {
+                children[0]
+                    .aggregate(&aggregate)
+                    .join("session/segments")
+                    .join(format!("{}.jsonl", children[0].active_segment_id.unwrap()))
+            } else {
+                children[0].aggregate(&aggregate).join(relative)
+            };
+            if missing {
+                fs::remove_file(&damaged).unwrap();
+            } else {
+                fs::write(&damaged, b"invalid child bytes\n").unwrap();
+            }
+            let original = fs::read(&damaged).ok();
+            let healthy = children[1].aggregate(&aggregate).join("session");
+            let marker = healthy.join("session.json");
+            let mut historical: serde_json::Value = read_json(&marker, "test").unwrap();
+            historical["schema_version"] = serde_json::json!(5);
+            write_json(&marker, &historical);
+            assert!(external_session_bindings(&aggregate, "workspace-a").is_err());
+            assert!(sessions_require_migration(&root).unwrap());
+            drop(FsRuntimeStore::open_or_create(root.clone(), "runtime-a").unwrap());
+            session_store::WorkerSessionStore::open_read_only(&healthy).unwrap();
+            assert_eq!(fs::read(&damaged).ok(), original);
+            assert!(!sessions_require_migration(&root).unwrap());
+            assert!(external_session_bindings(&aggregate, "workspace-a").is_err());
+            let provider = FsWorkerRetentionProvider::new(&root);
+            assert!(
+                commit_session_archive(
+                    &provider,
+                    &request(worker, SessionDisposition::Archive),
+                    &aggregate
+                )
+                .is_err()
+            );
+            assert!(aggregate.exists());
+            assert_eq!(fs::read(&damaged).ok(), original);
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn pending_primary_migrates_external_child_through_runtime_staging() {
+        use crate::fs_store::{FsRuntimeStore, FsRuntimeStoreOptions, SCHEMA_VERSION};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime");
+        let (worker, parent, _) = super::runtime_v5_tests::runtime_fixture(&root, SCHEMA_VERSION);
+        let aggregate = root.join("workers").join(worker.to_string());
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, children) = external_source(scratch.path(), worker);
+        let external = scratch
+            .path()
+            .join("workers")
+            .join(worker.to_string())
+            .join("external");
+        fs::create_dir_all(aggregate.join("external")).unwrap();
+        copy_files(
+            &collect_files(&external, "test").unwrap(),
+            &aggregate.join("external"),
+            "test",
+        )
+        .unwrap();
+        fs::remove_dir_all(aggregate.join("session")).unwrap();
+        let mut metadata: session_store::WorkerMetadata =
+            read_json(&aggregate.join("metadata.json"), "test").unwrap();
+        metadata.active = Some(session_store::WorkerActiveSegmentRef::pending_segment(
+            parent,
+        ));
+        write_json(&aggregate.join("metadata.json"), &metadata);
+        let pending_before = serde_json::to_value(&metadata).unwrap();
+        let child = children[0].aggregate(&aggregate).join("session");
+        let marker = child.join("session.json");
+        let mut historical: serde_json::Value = read_json(&marker, "test").unwrap();
+        historical["schema_version"] = serde_json::json!(5);
+        write_json(&marker, &historical);
+        let segment = children[0].active_segment_id.unwrap();
+        let log = child.join("segments").join(format!("{segment}.jsonl"));
+        let original = fs::read(&log).unwrap();
+        let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("runtime-a");
+        assert!(
+            FsRuntimeStore::migration_plan(&options)
+                .unwrap()
+                .migration_required
+        );
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            serde_json::to_vec_pretty(&historical).unwrap()
+        );
+        FsRuntimeStore::migrate(&options).unwrap();
+        let store = session_store::WorkerSessionStore::open_read_only(&child).unwrap();
+        use session_store::Store;
+        assert_eq!(
+            store
+                .read_all_read_only(children[0].session_id.unwrap(), segment)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fs::read(log).unwrap(), original);
+        let pending_after: session_store::WorkerMetadata =
+            read_json(&aggregate.join("metadata.json"), "test").unwrap();
+        assert_eq!(serde_json::to_value(pending_after).unwrap(), pending_before);
+        assert!(!aggregate.join("session/session.json").exists());
+        assert!(
+            !FsRuntimeStore::migration_plan(&options)
+                .unwrap()
+                .migration_required
+        );
+        FsRuntimeStore::migrate(&options).unwrap();
+        assert!(!aggregate.join("session/session.json").exists());
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn pending_primary_archive_migrates_external_child_without_materializing_parent() {
+        use crate::fs_store::{FsRuntimeStore, FsRuntimeStoreOptions, SCHEMA_VERSION};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime");
+        let (worker, parent, _) = super::runtime_v5_tests::runtime_fixture(&root, SCHEMA_VERSION);
+        let aggregate = root.join("workers").join(worker.to_string());
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, children) = external_source(scratch.path(), worker);
+        let external = scratch
+            .path()
+            .join("workers")
+            .join(worker.to_string())
+            .join("external");
+        fs::create_dir_all(aggregate.join("external")).unwrap();
+        copy_files(
+            &collect_files(&external, "test").unwrap(),
+            &aggregate.join("external"),
+            "test",
+        )
+        .unwrap();
+        fs::remove_dir_all(aggregate.join("session")).unwrap();
+        let mut metadata: session_store::WorkerMetadata =
+            read_json(&aggregate.join("metadata.json"), "test").unwrap();
+        metadata.active = Some(session_store::WorkerActiveSegmentRef::pending_segment(
+            parent,
+        ));
+        write_json(&aggregate.join("metadata.json"), &metadata);
+        let marker = children[0]
+            .aggregate(&aggregate)
+            .join("session/session.json");
+        let mut historical: serde_json::Value = read_json(&marker, "test").unwrap();
+        historical["schema_version"] = serde_json::json!(5);
+        write_json(&marker, &historical);
+        let provider = FsWorkerRetentionProvider::new(&root);
+        let request = request(worker, SessionDisposition::Archive);
+        let manifest = commit_session_archive(&provider, &request, &aggregate).unwrap();
+        assert!(manifest.source_active_segment_id.is_none());
+        // Only the archive contains the historical child; the live owner stays pending.
+        fs::remove_dir_all(aggregate.join("external")).unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        let archive_manifest = fs::read(archive.join("manifest.json")).unwrap();
+        let child = children[0]
+            .aggregate(&archive.join("session"))
+            .join("session");
+        let segment = children[0].active_segment_id.unwrap();
+        let log = child.join("segments").join(format!("{segment}.jsonl"));
+        let committed = fs::read(&log).unwrap();
+        assert!(session_store::WorkerSessionStore::open_read_only(&child).is_err());
+        let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("runtime-a");
+        assert!(
+            FsRuntimeStore::migration_plan(&options)
+                .unwrap()
+                .migration_required
+        );
+        FsRuntimeStore::migrate(&options).unwrap();
+        let store = session_store::WorkerSessionStore::open_read_only(&child).unwrap();
+        assert_eq!(
+            store
+                .read_all_read_only(children[0].session_id.unwrap(), segment)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fs::read(log).unwrap(), committed);
+        assert_eq!(
+            fs::read(archive.join("manifest.json")).unwrap(),
+            archive_manifest
+        );
+        assert!(!archive.join("session/session.json").exists());
+        assert!(!aggregate.join("session/session.json").exists());
+        provider.session_archive_contents("archive-a").unwrap();
+        assert!(
+            !FsRuntimeStore::migration_plan(&options)
+                .unwrap()
+                .migration_required
+        );
+        FsRuntimeStore::migrate(&options).unwrap();
+        assert!(!archive.join("session/session.json").exists());
+    }
+
+    #[test]
+    fn external_migration_does_not_hide_missing_or_malformed_primary() {
+        for malformed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            external_source(temp.path(), worker);
+            let manifest = temp
+                .path()
+                .join("workers")
+                .join(worker.to_string())
+                .join("session/session.json");
+            if malformed {
+                fs::write(&manifest, b"invalid JSON").unwrap();
+            } else {
+                fs::remove_file(&manifest).unwrap();
+            }
+            assert!(sessions_require_migration(temp.path()).is_err());
+            assert!(migrate_staged_sessions(temp.path()).is_err());
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn live_additional_erase_resumes_exact_partial_tree_without_adopting_corruption() {
+        use session_store::retention::SessionDeletionIntent;
+        for missing in ["metadata.json", "session/session.json", "active_segment"] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            let (parent, children) = external_source(temp.path(), worker);
+            let aggregate = temp.path().join("workers").join(worker.to_string());
+            let mut metadata: session_store::WorkerMetadata =
+                read_json(&aggregate.join("metadata.json"), "test").unwrap();
+            metadata.worker_name = format!("worker-runtime-{worker}");
+            write_json(&aggregate.join("metadata.json"), &metadata);
+            let child_metadata: session_store::WorkerMetadata = read_json(
+                &children[0].aggregate(&aggregate).join("metadata.json"),
+                "test",
+            )
+            .unwrap();
+            let storage = session_store::external_storage::FeatureExternalStorage::open(
+                aggregate.join("external/builtin.sub-worker"),
+            )
+            .unwrap()
+            .with_parent_retention(runtime_session_retention(temp.path()), parent);
+            let stale_child = storage
+                .child_store(children[0].child_id, &child_metadata.worker_name, false)
+                .unwrap();
+            let session = children[0].session_id.unwrap();
+            let selected = {
+                let owner = session_store::worker_sources::WorkerSessionSources::new(
+                    temp.path(),
+                    session_store::worker_sources::WorkerSessionOwner {
+                        workspace_id: "workspace-a".into(),
+                        worker_id: worker.to_string(),
+                    },
+                )
+                .unwrap();
+                let _publication = owner.lock_exclusive().unwrap();
+                live_additional_erase_path(temp.path(), "workspace-a", worker, session)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(selected, children[0].aggregate(&aggregate));
+            let damaged = if missing == "active_segment" {
+                selected
+                    .join("session/segments")
+                    .join(format!("{}.jsonl", children[0].active_segment_id.unwrap()))
+            } else {
+                selected.join(missing)
+            };
+            let retention = runtime_session_retention(temp.path());
+            let result: Result<(), session_store::StoreError> =
+                retention.delete(session, SessionDeletionIntent::ErasePermanently, || {
+                    fs::remove_file(&damaged)?;
+                    Err(std::io::Error::other("injected partial directory cleanup failure").into())
+                });
+            assert!(result.is_err());
+            assert!(external_session_bindings(&aggregate, "workspace-a").is_err());
+            assert!(
+                live_additional_erase_path(temp.path(), "other-workspace", worker, session)
+                    .is_err()
+            );
+            let record = temp
+                .path()
+                .join("retention/additional-erases")
+                .join(worker.to_string())
+                .join(format!("{session}.json"));
+            let other_worker = WorkerId::now_v7();
+            let wrong_record = temp
+                .path()
+                .join("retention/additional-erases")
+                .join(other_worker.to_string())
+                .join(format!("{session}.json"));
+            fs::create_dir_all(wrong_record.parent().unwrap()).unwrap();
+            fs::copy(&record, &wrong_record).unwrap();
+            assert!(
+                live_additional_erase_path(temp.path(), "workspace-a", other_worker, session)
+                    .is_err()
+            );
+            let resumed = live_additional_erase_path(temp.path(), "workspace-a", worker, session)
+                .unwrap()
+                .unwrap();
+            assert_eq!(resumed, selected);
+            retention
+                .delete(session, SessionDeletionIntent::ErasePermanently, || {
+                    fs::remove_dir_all(&resumed)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!selected.exists());
+            use session_store::Store;
+            assert!(
+                matches!(stale_child.append(session, children[0].active_segment_id.unwrap(),
+                &session_store::LogEntry::TurnEnd { ts: 2, turn_count: 1 }),
+                Err(session_store::StoreError::SessionErased(id)) if id == session)
+            );
+            assert!(!selected.exists());
+            assert!(children[1].aggregate(&aggregate).exists());
+            assert!(
+                matches!(retention.lock_live(session), Err(session_store::StoreError::SessionErased(id)) if id == session)
+            );
+            assert!(
+                live_additional_erase_path(temp.path(), "workspace-a", worker, session)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn additional_erase_requires_valid_payload_until_erasure_is_durable() {
+        for checkpointed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = WorkerId::now_v7();
+            let (_, children) = external_source(temp.path(), worker);
+            let aggregate = temp.path().join("workers").join(worker.to_string());
+            let mut metadata: session_store::WorkerMetadata =
+                read_json(&aggregate.join("metadata.json"), "test").unwrap();
+            metadata.worker_name = format!("worker-runtime-{worker}");
+            write_json(&aggregate.join("metadata.json"), &metadata);
+            if checkpointed {
+                assert!(
+                    live_additional_erase_path(
+                        temp.path(),
+                        "workspace-a",
+                        worker,
+                        children[0].session_id.unwrap()
+                    )
+                    .unwrap()
+                    .is_some()
+                );
+            }
+            fs::remove_file(children[0].aggregate(&aggregate).join("metadata.json")).unwrap();
+            assert!(
+                live_additional_erase_path(
+                    temp.path(),
+                    "workspace-a",
+                    worker,
+                    children[0].session_id.unwrap()
+                )
+                .is_err()
+            );
+            assert_eq!(
+                temp.path().join("retention/additional-erases").exists(),
+                checkpointed
+            );
+        }
+    }
+
+    #[test]
+    fn external_child_only_migration_updates_storage_not_ingestion_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        let (_, bindings) = external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        let aggregate = provider.worker_dir(worker);
+        let child_manifest = bindings[0]
+            .aggregate(&aggregate)
+            .join("session/session.json");
+        let mut historical: serde_json::Value = read_json(&child_manifest, "test").unwrap();
+        historical["schema_version"] = serde_json::json!(5);
+        write_json(&child_manifest, &historical);
+        assert!(sessions_require_migration(temp.path()).unwrap());
+        let request = request(worker, SessionDisposition::Archive);
+        provider.execute(&request).unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        let ingestion = fs::read(archive.join("manifest.json")).unwrap();
+        assert!(sessions_require_migration(temp.path()).unwrap());
+        migrate_staged_sessions(temp.path()).unwrap();
+        assert!(!sessions_require_migration(temp.path()).unwrap());
+        assert_eq!(fs::read(archive.join("manifest.json")).unwrap(), ingestion);
+        let (manifest, _) = provider.session_archive("archive-a").unwrap();
+        assert_eq!(
+            archive_external_bindings(&archive, &manifest).unwrap(),
+            bindings
+        );
+        assert_eq!(
+            provider.execute(&request).unwrap().archive.as_ref(),
+            Some(&manifest)
+        );
+    }
+
+    #[test]
+    fn archive_external_bytes_without_host_mapping_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker = WorkerId::now_v7();
+        external_source(temp.path(), worker);
+        let provider = FsWorkerRetentionProvider::new(temp.path());
+        provider
+            .execute(&request(worker, SessionDisposition::Archive))
+            .unwrap();
+        let archive = provider.archive_dir("archive-a").unwrap();
+        // Removing the initial attestation leaves the same valid ingestion checksum;
+        // a checksum alone must not authorize dropping unmapped child identities.
+        fs::remove_file(archive.join(ARCHIVE_STORAGE_FILE)).unwrap();
+        assert!(provider.session_archive("archive-a").is_err());
+        assert!(validate_archive_migration(&archive).is_err());
     }
 
     fn old_compacted_source(root: &Path, worker_id: WorkerId) -> session_store::SegmentId {

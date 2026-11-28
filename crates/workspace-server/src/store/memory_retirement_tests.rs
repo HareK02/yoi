@@ -105,7 +105,7 @@ mod memory_retirement_contract {
                 );
                 assert_eq!(
                     conn.query_row(
-                        "SELECT body_md FROM objectives WHERE objective_id='objective-keep'",
+                        "SELECT e.body FROM ticket_objective_origins o JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE o.objective_id='objective-keep' AND e.event_index=-1",
                         [],
                         |r| r.get::<_, String>(0)
                     )?,
@@ -311,8 +311,11 @@ mod memory_retirement_contract {
             conn.execute_batch("DROP TRIGGER reject_removed_backfill;")
                 .unwrap();
             apply_migrations(&conn).unwrap();
-            assert_eq!(current_schema_version(&conn).unwrap(), 145);
-            storage_formats::verify_history(&conn, 145).unwrap();
+            assert_eq!(
+                current_schema_version(&conn).unwrap(),
+                LATEST_SCHEMA_VERSION
+            );
+            storage_formats::verify_history(&conn, LATEST_SCHEMA_VERSION).unwrap();
             assert_eq!(guard(), original_guard);
             for (key, hash, language) in [
                 ("subject-create", subject_hash, Some("日本語".to_owned())),
@@ -341,7 +344,7 @@ mod memory_retirement_contract {
             );
             assert_eq!(
                 conn.query_row(
-                    "SELECT body_md FROM objectives WHERE objective_id='objective-keep'",
+                    "SELECT e.body FROM ticket_objective_origins o JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE o.objective_id='objective-keep' AND e.event_index=-1",
                     [],
                     |r| r.get::<_, String>(0)
                 )

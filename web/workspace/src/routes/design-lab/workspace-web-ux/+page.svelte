@@ -106,7 +106,7 @@
         <span class="status"><span class="status__marker status__marker--loading" data-tone="accent"></span>Loading Merge Requests…</span>
       </div>
       <div class="feedback">
-        <strong>No Objectives.</strong>
+        <strong>No Tickets.</strong>
       </div>
       <div class="feedback feedback--error" role="alert">
         <div>

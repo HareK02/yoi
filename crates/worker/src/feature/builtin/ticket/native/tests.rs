@@ -16,9 +16,23 @@ fn converted(op: &str, value: Value, bound: Option<&str>) -> Value {
         bound.map(|_| "ticket"),
         "/cases",
         "/changes",
-        "/goals",
     )
     .unwrap_or_else(|_| panic!("native {op} rejected"))
+}
+
+#[test]
+fn query_rejects_retired_objective_filter() {
+    assert!(
+        input(
+            "query",
+            &arguments(json!({"filter":{"objective":"/goals/O-9"}})),
+            None,
+            None,
+            "/cases",
+            "/changes"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -101,7 +115,6 @@ fn closure_judgment_compound_union_preserves_domain_reason_and_observed_null() {
                 Some("ticket"),
                 "/cases",
                 "/changes",
-                "/goals"
             )
             .is_err()
         );
@@ -142,7 +155,6 @@ fn editing_choices_and_implementation_targets_produce_closed_domain_commands() {
                 None,
                 "/cases",
                 "/changes",
-                "/goals"
             )
             .is_err()
         );
@@ -159,12 +171,19 @@ fn native_entry_inputs_use_allocated_namespace_and_never_subject_argument_ids() 
         ),
         json!({"ticket":"T-42","kind":"depends_on","target":"T-9"})
     );
+    assert_eq!(
+        converted(
+            "record_relation",
+            json!({"kind":"related","target":"/cases/O-9"}),
+            Some("T-42")
+        ),
+        json!({"ticket":"T-42","kind":"related","target":"O-9"})
+    );
     for target in [
         "T-9",
         "/tickets/T-9",
         "/cases-extra/T-9",
         "/changes/T-9",
-        "/cases/O-9",
         "/cases/T-9/child",
         "/cases/T-9%2Fchild",
     ] {
@@ -176,7 +195,6 @@ fn native_entry_inputs_use_allocated_namespace_and_never_subject_argument_ids() 
                 Some("ticket"),
                 "/cases",
                 "/changes",
-                "/goals"
             )
             .is_err(),
             "{target}"
@@ -190,7 +208,6 @@ fn native_entry_inputs_use_allocated_namespace_and_never_subject_argument_ids() 
             Some("ticket"),
             "",
             "/changes",
-            "/goals"
         )
         .is_err()
     );
@@ -219,7 +236,6 @@ fn assignment_principal_and_cas_are_declared_compounds_not_opaque_json() {
                 Some("ticket"),
                 "/cases",
                 "/changes",
-                "/goals"
             )
             .is_err()
         );
@@ -249,7 +265,6 @@ fn assignment_principal_and_cas_are_declared_compounds_not_opaque_json() {
                 Some("ticket"),
                 "/cases",
                 "/changes",
-                "/goals"
             )
             .is_err()
         );
@@ -257,7 +272,6 @@ fn assignment_principal_and_cas_are_declared_compounds_not_opaque_json() {
     let declaration = contract("orchestrator_assign").declaration(&ReferenceRoots {
         ticket: "/cases",
         merge_request: "/changes",
-        objective: "/goals",
     });
     assert!(
         declaration

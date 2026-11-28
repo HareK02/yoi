@@ -21,7 +21,6 @@ feature = {
     flow = { enabled = false; };
     worker = { enabled = false; direct_spawn = false; };
     workspace_worker_discovery = { enabled = false; };
-    objective = { enabled = false; };
     manage_workdir = { enabled = false; };
     workspace_config = { enabled = false; };
     ticket = { enabled = false; authoring = false; thread = false; intake = false; workflow = false; };

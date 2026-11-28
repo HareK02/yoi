@@ -251,6 +251,7 @@ mod tests {
             state: WorkerStateSnapshot::from(WorkerStatus::Idle),
             in_flight: InFlightSnapshot::default(),
             internal_workers: vec![],
+            sub_worker_restore_diagnostics: Vec::new(),
             greeting: Greeting {
                 worker_name: "unit".into(),
                 cwd: ".".into(),

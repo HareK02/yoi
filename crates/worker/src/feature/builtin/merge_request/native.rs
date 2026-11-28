@@ -35,16 +35,11 @@ use crate::feature::builtin::native_contract::{Destination, Input, ReferenceKind
 pub(super) struct ReferenceRoots {
     ticket: String,
     merge_request: String,
-    objective: String,
 }
 
 pub(super) fn reference_roots(registry: &WipMountRegistry) -> ReferenceRoots {
     ReferenceRoots {
         ticket: registry.namespace_root("ticket").unwrap_or_default().into(),
-        objective: registry
-            .namespace_root("objective")
-            .unwrap_or_default()
-            .into(),
         merge_request: registry
             .namespace_root("merge-request")
             .unwrap_or_default()
@@ -231,7 +226,6 @@ impl ReferenceRoots {
         crate::feature::builtin::native_contract::ReferenceRoots {
             ticket: &self.ticket,
             merge_request: &self.merge_request,
-            objective: &self.objective,
         }
     }
 }

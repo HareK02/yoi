@@ -52,6 +52,7 @@ async fn assert_check(
 }
 
 async fn successor_body(f: &Fixture) -> RuntimeWorkerRef {
+    f.assert_management_list_denied();
     // This Runtime fixture has no live Controller. Release its real empty writer
     // through the domain before replacing the body; releasing a lease is not
     // equivalent to releasing Journal ownership.
@@ -107,6 +108,7 @@ async fn successor_body(f: &Fixture) -> RuntimeWorkerRef {
     .unwrap();
     let successor = RuntimeWorkerRef::new(created.runtime_id, created.worker_id);
     assert_ne!(successor, f.source);
+    assert_check(f, &successor, "worker.list", StatusCode::FORBIDDEN).await;
     assert!(
         f.api
             .store

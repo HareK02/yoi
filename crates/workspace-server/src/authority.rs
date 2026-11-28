@@ -1,4 +1,4 @@
-//! Projects Workspace Tickets and Objectives from domain records to API resources.
+//! Projects Workspace Tickets from domain records to API resources.
 //!
 //! Normal Backend reads use Workspace-scoped SQLite/domain authority, not a Ticket backend
 //! chosen from Worker cwd or legacy repository file layouts. The ticket crate owns case state,
@@ -19,12 +19,10 @@
 use std::{path::PathBuf, sync::Arc};
 
 #[cfg(test)]
-use chrono::DateTime;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use merge_request::{
     MergeRequest, MergeRequestState, MergeRequestStore, MergeRequestThreadEvent, ReviewDecision,
 };
-use project_record::{allocate_record_id, unix_epoch_millis_now};
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 
 use ticket::{
@@ -34,18 +32,16 @@ use ticket::{
 };
 
 use crate::records::{
-    ObjectiveDetail, ObjectiveEventDetail, ObjectiveLinkSummary, ObjectiveLinkedTicketSummary,
-    ObjectiveQueryItem, ObjectiveQueryRequest, ObjectiveQueryResponse, ObjectiveResourceSummary,
-    ObjectiveShowRequest, ObjectiveSummary, ProjectRecordList, QueryPage, TicketActionEligibility,
-    TicketAssignmentPrincipalSummary, TicketAssignmentSummary, TicketDetail, TicketEventDetail,
-    TicketEvidenceEvent, TicketEvidenceSummary, TicketListProjectionRequest,
-    TicketMergeRequestSummary, TicketQueryItem, TicketQueryRequest, TicketQueryResponse,
+    ProjectRecordList, QueryPage, TicketActionEligibility, TicketAssignmentPrincipalSummary,
+    TicketAssignmentSummary, TicketDetail, TicketEventDetail, TicketEvidenceEvent,
+    TicketEvidenceSummary, TicketListProjectionRequest, TicketMergeRequestSummary,
+    TicketMigrationOrigin, TicketQueryItem, TicketQueryRequest, TicketQueryResponse,
     TicketRoleAssignmentSummary, TicketShowRequest, TicketSummary, TicketSummaryPage,
-    summarize_body, ticket_relation_view_from_domain, truncate_body,
+    ticket_relation_view_from_domain, truncate_body,
 };
 use crate::store::{
-    ControlPlaneStore, ObjectiveEventRecord, ObjectiveRecord, ObjectiveTicketLinkRecord,
-    SqliteWorkspaceStore, TicketAssignmentPrincipal, TicketAssignmentRole, WorkspaceResourceKind,
+    ControlPlaneStore, SqliteWorkspaceStore, TicketAssignmentPrincipal, TicketAssignmentRole,
+    WorkspaceResourceKind,
 };
 use crate::{Error, Result};
 
@@ -62,9 +58,9 @@ const RECORD_SOURCE_WORKSPACE_SQLITE: &str = "workspace-sqlite";
 /// Normal Backend API handlers should depend on this authority abstraction, not
 /// on legacy filesystem layouts. Filesystem readers belong in explicitly
 /// temporary migration/repair tools and tests, not normal runtime authority paths.
-pub trait WorkspaceAuthority: ObjectiveAuthority + TicketAuthority {}
+pub trait WorkspaceAuthority: TicketAuthority {}
 
-impl<T> WorkspaceAuthority for T where T: ObjectiveAuthority + TicketAuthority {}
+impl<T> WorkspaceAuthority for T where T: TicketAuthority {}
 
 pub trait TicketAuthority {
     fn list_tickets(&self, limit: usize) -> Result<ProjectRecordList<TicketSummary>>;
@@ -72,34 +68,6 @@ pub trait TicketAuthority {
     fn query_tickets(&self, query: TicketQueryRequest) -> Result<TicketQueryResponse>;
     fn ticket(&self, id: &str) -> Result<TicketDetail>;
     fn show_ticket(&self, id: &str, query: TicketShowRequest) -> Result<TicketDetail>;
-}
-
-pub trait ObjectiveAuthority {
-    fn list_objectives(&self, limit: usize) -> Result<ProjectRecordList<ObjectiveSummary>>;
-    fn query_objectives(&self, query: ObjectiveQueryRequest) -> Result<ObjectiveQueryResponse>;
-    fn objective(&self, id: &str) -> Result<ObjectiveDetail>;
-    fn show_objective(&self, id: &str, query: ObjectiveShowRequest) -> Result<ObjectiveDetail>;
-    fn create_objective(&self, input: ObjectiveCreateInput) -> Result<ObjectiveDetail>;
-    fn edit_objective(&self, id: &str, input: ObjectiveEditInput) -> Result<ObjectiveDetail>;
-    fn set_objective_state(&self, id: &str, state: &str) -> Result<ObjectiveDetail>;
-    fn link_objective_ticket(&self, id: &str, ticket_id: &str) -> Result<ObjectiveDetail>;
-    fn unlink_objective_ticket(&self, id: &str, ticket_id: &str) -> Result<ObjectiveDetail>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectiveCreateInput {
-    pub title: String,
-    pub body_md: String,
-    pub state: String,
-    pub linked_tickets: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ObjectiveEditInput {
-    pub title: Option<String>,
-    pub old_string: Option<String>,
-    pub new_string: Option<String>,
-    pub replace_all: bool,
 }
 
 #[derive(Clone)]
@@ -247,130 +215,6 @@ impl SqliteWorkspaceAuthority {
         self
     }
 
-    fn resource_key(&self, kind: WorkspaceResourceKind, resource_id: &str) -> Result<String> {
-        self.store
-            .resource_key(&self.workspace_id, kind, resource_id)?
-            .ok_or_else(|| Error::Store(format!("missing resource key for {resource_id}")))
-    }
-
-    fn objective_record(&self, reference: &str) -> Result<ObjectiveRecord> {
-        let id = self
-            .store
-            .resolve_resource_reference(
-                &self.workspace_id,
-                WorkspaceResourceKind::Objective,
-                reference,
-            )?
-            .ok_or_else(|| unknown_objective_error(reference))?;
-        self.store
-            .get_objective(&self.workspace_id, &id)?
-            .ok_or_else(|| unknown_objective_error(reference))
-    }
-
-    fn objective_detail_from_record(&self, record: ObjectiveRecord) -> Result<ObjectiveDetail> {
-        let linked_tickets = self
-            .store
-            .list_objective_ticket_links(&self.workspace_id, &record.objective_id)?
-            .into_iter()
-            .map(|link| link.ticket_id)
-            .collect::<Vec<_>>();
-        let linked_ticket_summaries = self
-            .list_tickets(1_000)?
-            .items
-            .into_iter()
-            .filter(|ticket| linked_tickets.iter().any(|id| id == &ticket.id))
-            .map(|ticket| ObjectiveLinkedTicketSummary {
-                id: ticket.id,
-                resource_key: ticket.resource_key,
-                title: ticket.title,
-                state: ticket.state.as_str().into(),
-            })
-            .collect::<Vec<_>>();
-        let resources = self
-            .store
-            .list_objective_resources(&self.workspace_id, &record.objective_id)?
-            .into_iter()
-            .map(|resource| ObjectiveResourceSummary {
-                path: resource.resource_path,
-                media_type: resource.media_type,
-                bytes: resource.body.len(),
-                updated_at: resource.updated_at,
-            })
-            .collect();
-        let (body, body_truncated) = truncate_body(&record.body_md, DETAIL_BODY_LIMIT);
-        let all_events = self
-            .store
-            .list_objective_events(&self.workspace_id, &record.objective_id)?;
-        let event_start = all_events.len().saturating_sub(TICKET_EVENT_LIMIT);
-        let events = all_events[event_start..]
-            .iter()
-            .map(|event| ObjectiveEventDetail {
-                event_ref: event.event_id.clone(),
-                kind: event.kind.clone(),
-                body: event
-                    .body_md
-                    .as_deref()
-                    .map(|body| truncate_body(body, TICKET_EVENT_BODY_LIMIT).0),
-                created_at: event.created_at.clone(),
-            })
-            .collect::<Vec<_>>();
-        Ok(ObjectiveDetail {
-            resource_key: self
-                .resource_key(WorkspaceResourceKind::Objective, &record.objective_id)?,
-            id: record.objective_id,
-            title: record.title,
-            state: record.state,
-            created_at: Some(record.created_at),
-            updated_at: Some(record.updated_at),
-            linked_tickets,
-            linked_ticket_summaries,
-            resources,
-            body,
-            body_truncated,
-            events,
-            event_page: QueryPage {
-                limit: TICKET_EVENT_LIMIT,
-                returned: all_events.len() - event_start,
-                has_more: event_start > 0,
-                next_cursor: (event_start > 0).then(|| event_start.to_string()),
-                sort: "sequence_desc".to_string(),
-                source_limit: None,
-                source_truncated: false,
-            },
-            record_source: RECORD_SOURCE_WORKSPACE_SQLITE.to_string(),
-        })
-    }
-
-    fn insert_objective_event(
-        &self,
-        objective_id: &str,
-        kind: &str,
-        body_md: Option<&str>,
-    ) -> Result<()> {
-        let event_id = allocate_record_id(
-            unix_epoch_millis_now().map_err(|err| {
-                invalid_objective_error(format!("failed to read objective event clock: {err}"))
-            })?,
-            |candidate| {
-                self.store
-                    .list_objective_events(&self.workspace_id, objective_id)
-                    .map(|events| events.iter().any(|event| event.event_id == candidate))
-                    .unwrap_or(true)
-            },
-        )
-        .map_err(|err| {
-            invalid_objective_error(format!("failed to allocate objective event id: {err}"))
-        })?;
-        self.store.insert_objective_event(&ObjectiveEventRecord {
-            workspace_id: self.workspace_id.clone(),
-            objective_id: objective_id.to_string(),
-            event_id,
-            kind: kind.to_string(),
-            body_md: body_md.map(str::to_string),
-            created_at: now_rfc3339(),
-        })
-    }
-
     fn normalize_parent_filter(
         &self,
         parent: &mut Option<ticket::TicketParentFilter>,
@@ -512,10 +356,6 @@ impl SqliteWorkspaceAuthority {
             let value = bind(SqlValue::Text(value.clone()));
             predicates.push(format!("COALESCE(t.updated_at,'')<{value}"));
         }
-        if let Some(value) = &query.linked_objective_id {
-            let value = bind(SqlValue::Text(value.clone()));
-            predicates.push(format!("EXISTS (SELECT 1 FROM objective_ticket_links link WHERE link.workspace_id=t.workspace_id AND link.ticket_id=t.ticket_id AND link.objective_id={value})"));
-        }
         if query.related_ticket_id.is_some() || query.relation_kind.is_some() {
             let related = query
                 .related_ticket_id
@@ -622,117 +462,6 @@ impl SqliteWorkspaceAuthority {
         })
     }
 
-    fn query_objective_candidate_ids(
-        &self,
-        query: &ObjectiveQueryRequest,
-        sort: ObjectiveQuerySort,
-        after: Option<&(String, String)>,
-        limit: usize,
-    ) -> Result<Vec<String>> {
-        let mut values = vec![SqlValue::Text(self.workspace_id.clone())];
-        let mut predicates = vec!["o.workspace_id=?1".to_string()];
-        let mut bind = |value: SqlValue| {
-            values.push(value);
-            format!("?{}", values.len())
-        };
-        if !query.states.is_empty() {
-            let states = query
-                .states
-                .iter()
-                .map(|state| bind(SqlValue::Text(state.clone())))
-                .collect::<Vec<_>>();
-            predicates.push(format!("o.state IN ({})", states.join(",")));
-        }
-        if let Some(text) = query.query.as_deref().filter(|text| !text.is_empty()) {
-            let pattern = bind(SqlValue::Text(format!("%{}%", text.to_lowercase())));
-            predicates.push(format!(
-                "(lower(o.title) LIKE {pattern} OR lower(o.body_md) LIKE {pattern})"
-            ));
-        }
-        if let Some(value) = &query.updated_after {
-            let value = bind(SqlValue::Text(value.clone()));
-            predicates.push(format!("o.updated_at>{value}"));
-        }
-        if let Some(value) = &query.updated_before {
-            let value = bind(SqlValue::Text(value.clone()));
-            predicates.push(format!("o.updated_at<{value}"));
-        }
-        if let Some(value) = &query.linked_ticket_id {
-            let resolved = self
-                .store
-                .resolve_resource_reference(
-                    &self.workspace_id,
-                    WorkspaceResourceKind::Ticket,
-                    value,
-                )?
-                .ok_or_else(|| invalid_objective_error("linked Ticket was not found"))?;
-            let value = bind(SqlValue::Text(resolved));
-            predicates.push(format!("EXISTS (SELECT 1 FROM objective_ticket_links link WHERE link.workspace_id=o.workspace_id AND link.objective_id=o.objective_id AND link.ticket_id={value})"));
-        }
-        let relevance_rank = if let Some(text) =
-            query.query.as_deref().filter(|text| !text.is_empty())
-        {
-            let pattern = bind(SqlValue::Text(format!("%{}%", text.to_lowercase())));
-            format!(
-                "CASE WHEN lower(o.title) LIKE {pattern} THEN 0 WHEN lower(o.body_md) LIKE {pattern} THEN 1 ELSE 2 END"
-            )
-        } else {
-            "2".to_string()
-        };
-        if let Some((key, id)) = after {
-            match sort {
-                ObjectiveQuerySort::UpdatedDesc => {
-                    let key = bind(SqlValue::Text(key.clone()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!(
-                        "(o.updated_at<{key} OR (o.updated_at={key} AND o.objective_id>{id}))"
-                    ));
-                }
-                ObjectiveQuerySort::CreatedDesc => {
-                    let key = bind(SqlValue::Text(key.clone()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!(
-                        "(o.created_at<{key} OR (o.created_at={key} AND o.objective_id>{id}))"
-                    ));
-                }
-                ObjectiveQuerySort::Title => {
-                    let key = bind(SqlValue::Text(key.clone()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!(
-                        "(lower(o.title)>{key} OR (lower(o.title)={key} AND o.objective_id>{id}))"
-                    ));
-                }
-                ObjectiveQuerySort::Relevance => {
-                    let (rank, updated_at) = key.split_once('|').unwrap_or(("9", ""));
-                    let rank = bind(SqlValue::Integer(rank.parse::<i64>().unwrap_or(9)));
-                    let updated_at = bind(SqlValue::Text(updated_at.to_string()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!("({relevance_rank}>{rank} OR ({relevance_rank}={rank} AND (o.updated_at<{updated_at} OR (o.updated_at={updated_at} AND o.objective_id>{id}))))"));
-                }
-            }
-        }
-        let order = match sort {
-            ObjectiveQuerySort::Title => {
-                "o.title COLLATE NOCASE ASC, o.objective_id ASC".to_string()
-            }
-            ObjectiveQuerySort::CreatedDesc => "o.created_at DESC, o.objective_id ASC".to_string(),
-            ObjectiveQuerySort::UpdatedDesc => "o.updated_at DESC, o.objective_id ASC".to_string(),
-            ObjectiveQuerySort::Relevance => {
-                format!("{relevance_rank} ASC, o.updated_at DESC, o.objective_id ASC")
-            }
-        };
-        let limit = bind(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-        let sql = format!(
-            "SELECT o.objective_id FROM objectives o WHERE {} ORDER BY {order} LIMIT {limit}",
-            predicates.join(" AND ")
-        );
-        self.store.with_conn(|connection| {
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(params_from_iter(values.iter()), |row| row.get(0))?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-        })
-    }
-
     fn read_ticket_detail(
         &self,
         reference: &str,
@@ -757,6 +486,22 @@ impl SqliteWorkspaceAuthority {
             .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(reference.to_string())))?;
         let ticket = backend.show(TicketIdOrSlug::Id(id))?;
         self.ticket_detail_from_ticket(ticket, request, backend)
+    }
+
+    fn ticket_migration_origin(&self, ticket_id: &str) -> Result<Option<TicketMigrationOrigin>> {
+        self.store.with_conn(|connection| {
+            Ok(connection.query_row(
+                "SELECT objective_id, resource_key, state, created_at, updated_at FROM ticket_objective_origins WHERE workspace_id=?1 AND ticket_id=?2",
+                params![self.workspace_id, ticket_id],
+                |row| Ok(TicketMigrationOrigin {
+                    objective_id: row.get(0)?,
+                    resource_key: row.get(1)?,
+                    state: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                }),
+            ).optional()?)
+        })
     }
 
     fn ticket_detail_from_ticket(
@@ -798,20 +543,6 @@ impl SqliteWorkspaceAuthority {
             .enumerate()
             .map(|(index, event)| ticket_event_detail(event_start + index, event))
             .collect::<Vec<_>>();
-        let linked_objectives = self
-            .store
-            .list_objectives_for_ticket(&self.workspace_id, id, 1_000)?
-            .into_iter()
-            .map(|objective| {
-                Ok::<_, Error>(ObjectiveLinkSummary {
-                    resource_key: self
-                        .resource_key(WorkspaceResourceKind::Objective, &objective.objective_id)?,
-                    id: objective.objective_id,
-                    title: objective.title,
-                    state: objective.state,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let implementation_reports = subsequent_events
             .iter()
             .enumerate()
@@ -1022,6 +753,7 @@ impl SqliteWorkspaceAuthority {
             .ticket_backend
             .get_ticket_parent(ticket.meta.id.clone().into())?;
         Ok(TicketDetail {
+            migration_origin: self.ticket_migration_origin(id)?,
             parent_link,
             initial_post,
             created_by: ticket.meta.created_by,
@@ -1064,7 +796,6 @@ impl SqliteWorkspaceAuthority {
                 .map(|artifact| artifact.relative_path.display().to_string())
                 .collect(),
             relations,
-            linked_objectives,
             implementation_reports,
             assignments,
             current_worker,
@@ -1291,356 +1022,6 @@ impl TicketAuthority for SqliteWorkspaceAuthority {
     }
 }
 
-impl ObjectiveAuthority for SqliteWorkspaceAuthority {
-    fn list_objectives(&self, limit: usize) -> Result<ProjectRecordList<ObjectiveSummary>> {
-        let mut items = Vec::new();
-        for record in self.store.list_objectives(&self.workspace_id, limit)? {
-            let linked_tickets = self
-                .store
-                .list_objective_ticket_links(&self.workspace_id, &record.objective_id)?
-                .into_iter()
-                .map(|link| link.ticket_id)
-                .collect::<Vec<_>>();
-            items.push(ObjectiveSummary {
-                resource_key: self
-                    .resource_key(WorkspaceResourceKind::Objective, &record.objective_id)?,
-                id: record.objective_id,
-                title: record.title,
-                state: record.state,
-                created_at: Some(record.created_at),
-                updated_at: Some(record.updated_at),
-                summary: summarize_body(&record.body_md),
-                linked_tickets,
-                record_source: RECORD_SOURCE_WORKSPACE_SQLITE.to_string(),
-            });
-        }
-        Ok(ProjectRecordList {
-            items,
-            invalid_records: Vec::new(),
-            record_authority: RECORD_SOURCE_WORKSPACE_SQLITE.to_string(),
-        })
-    }
-
-    fn query_objectives(&self, query: ObjectiveQueryRequest) -> Result<ObjectiveQueryResponse> {
-        validate_time_bounds(
-            query.updated_after.as_deref(),
-            query.updated_before.as_deref(),
-        )?;
-        let limit = query.limit.unwrap_or(50).clamp(1, 100);
-        let sort = normalize_objective_sort(query.sort.as_deref(), query.query.is_some())?;
-        let fingerprint = objective_query_fingerprint(&query, sort);
-        let cursor = query
-            .cursor
-            .as_deref()
-            .map(|cursor| parse_bound_query_cursor(cursor, &fingerprint))
-            .transpose()?;
-        let candidate_limit = limit.saturating_add(1);
-        let objective_ids =
-            self.query_objective_candidate_ids(&query, sort, cursor.as_ref(), candidate_limit)?;
-        let source_truncated = objective_ids.len() == candidate_limit;
-        let mut items = Vec::new();
-        for objective_id in objective_ids {
-            let record = self.objective_record(&objective_id)?;
-            let linked_tickets = self
-                .store
-                .list_objective_ticket_links(&self.workspace_id, &objective_id)?
-                .into_iter()
-                .map(|link| link.ticket_id)
-                .collect::<Vec<_>>();
-            let linked_ticket_keys = linked_tickets
-                .iter()
-                .map(|ticket_id| self.resource_key(WorkspaceResourceKind::Ticket, ticket_id))
-                .collect::<Result<Vec<_>>>()?;
-            let body_md = record.body_md.clone();
-            let objective = ObjectiveSummary {
-                resource_key: self
-                    .resource_key(WorkspaceResourceKind::Objective, &record.objective_id)?,
-                id: record.objective_id,
-                title: record.title,
-                state: record.state,
-                created_at: Some(record.created_at),
-                updated_at: Some(record.updated_at),
-                summary: summarize_body(&body_md),
-                linked_tickets: linked_tickets.clone(),
-                record_source: RECORD_SOURCE_WORKSPACE_SQLITE.to_string(),
-            };
-            items.push(objective_query_item(
-                objective,
-                linked_tickets,
-                linked_ticket_keys,
-                query.query.as_deref(),
-                &body_md,
-            ));
-        }
-        sort_objective_query_items(&mut items, sort);
-        if let Some(cursor) = cursor {
-            items.retain(|item| objective_item_after_cursor(item, sort, &cursor));
-        }
-        let has_more = items.len() > limit;
-        items.truncate(limit);
-        let next_cursor = has_more
-            .then(|| {
-                items
-                    .last()
-                    .map(|item| make_objective_cursor(item, sort, &fingerprint))
-            })
-            .flatten();
-        Ok(ObjectiveQueryResponse {
-            page: QueryPage {
-                limit,
-                returned: items.len(),
-                has_more,
-                next_cursor,
-                sort: sort.to_string(),
-                source_limit: Some(candidate_limit),
-                source_truncated,
-            },
-            items,
-            record_authority: RECORD_SOURCE_WORKSPACE_SQLITE.to_string(),
-        })
-    }
-
-    fn objective(&self, reference: &str) -> Result<ObjectiveDetail> {
-        let record = self.objective_record(reference)?;
-        self.objective_detail_from_record(record)
-    }
-
-    fn show_objective(
-        &self,
-        reference: &str,
-        query: ObjectiveShowRequest,
-    ) -> Result<ObjectiveDetail> {
-        let mut detail = self.objective(reference)?;
-        let objective_id = detail.id.clone();
-        let all_events = self
-            .store
-            .list_objective_events(&self.workspace_id, &objective_id)?;
-        let event_limit = query
-            .event_limit
-            .unwrap_or(TICKET_EVENT_LIMIT)
-            .clamp(1, TICKET_EVENT_LIMIT);
-        let event_end = query
-            .event_cursor
-            .as_deref()
-            .map(|cursor| parse_offset_cursor(cursor, "event_cursor"))
-            .transpose()?
-            .unwrap_or(all_events.len())
-            .min(all_events.len());
-        let event_start = event_end.saturating_sub(event_limit);
-        detail.events = all_events[event_start..event_end]
-            .iter()
-            .map(|event| ObjectiveEventDetail {
-                event_ref: event.event_id.clone(),
-                kind: event.kind.clone(),
-                body: event
-                    .body_md
-                    .as_deref()
-                    .map(|body| truncate_body(body, TICKET_EVENT_BODY_LIMIT).0),
-                created_at: event.created_at.clone(),
-            })
-            .collect();
-        detail.event_page = QueryPage {
-            limit: event_limit,
-            returned: event_end - event_start,
-            has_more: event_start > 0,
-            next_cursor: (event_start > 0).then(|| event_start.to_string()),
-            sort: "sequence_desc".to_string(),
-            source_limit: None,
-            source_truncated: false,
-        };
-        Ok(detail)
-    }
-
-    fn create_objective(&self, input: ObjectiveCreateInput) -> Result<ObjectiveDetail> {
-        validate_objective_title(&input.title)?;
-        validate_objective_state(&input.state)?;
-        let linked_tickets = input
-            .linked_tickets
-            .iter()
-            .map(|ticket_reference| {
-                self.store
-                    .resolve_resource_reference(
-                        &self.workspace_id,
-                        WorkspaceResourceKind::Ticket,
-                        ticket_reference,
-                    )?
-                    .ok_or_else(|| invalid_objective_error("linked Ticket was not found"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let now = now_rfc3339();
-        let objective_id = allocate_record_id(
-            unix_epoch_millis_now().map_err(|err| {
-                invalid_objective_error(format!("failed to read objective clock: {err}"))
-            })?,
-            |candidate| {
-                self.store
-                    .get_objective(&self.workspace_id, candidate)
-                    .map(|record| record.is_some())
-                    .unwrap_or(true)
-            },
-        )
-        .map_err(|err| {
-            invalid_objective_error(format!("failed to allocate objective id: {err}"))
-        })?;
-        let record = ObjectiveRecord {
-            workspace_id: self.workspace_id.clone(),
-            objective_id: objective_id.clone(),
-            title: input.title.trim().to_string(),
-            state: input.state.trim().to_string(),
-            body_md: input.body_md,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        };
-        self.store.upsert_objective(&record)?;
-        let links = linked_tickets
-            .into_iter()
-            .map(|ticket_id| ObjectiveTicketLinkRecord {
-                workspace_id: self.workspace_id.clone(),
-                objective_id: objective_id.clone(),
-                ticket_id,
-                kind: "linked".to_string(),
-                created_at: now.clone(),
-            })
-            .collect::<Vec<_>>();
-        self.store
-            .replace_objective_ticket_links(&self.workspace_id, &objective_id, &links)?;
-        self.insert_objective_event(&objective_id, "create", Some(&record.body_md))?;
-        self.objective(&objective_id)
-    }
-
-    fn edit_objective(
-        &self,
-        reference: &str,
-        input: ObjectiveEditInput,
-    ) -> Result<ObjectiveDetail> {
-        let mut record = self.objective_record(reference)?;
-        let mut changed = false;
-        if let Some(title) = input.title {
-            validate_objective_title(&title)?;
-            let title = title.trim().to_string();
-            if title != record.title {
-                record.title = title;
-                changed = true;
-            }
-        }
-        match (input.old_string, input.new_string) {
-            (Some(old_string), Some(new_string)) => {
-                if old_string.is_empty() {
-                    return Err(invalid_objective_error("old_string must not be empty"));
-                }
-                let matches = record.body_md.matches(&old_string).count();
-                if matches == 0 {
-                    return Err(invalid_objective_error(
-                        "old_string was not found in objective body",
-                    ));
-                }
-                if matches > 1 && !input.replace_all {
-                    return Err(invalid_objective_error(format!(
-                        "old_string matched {matches} times; set replace_all = true or provide a unique string"
-                    )));
-                }
-                record.body_md = if input.replace_all {
-                    record.body_md.replace(&old_string, &new_string)
-                } else {
-                    record.body_md.replacen(&old_string, &new_string, 1)
-                };
-                changed = true;
-            }
-            (None, None) => {}
-            _ => {
-                return Err(invalid_objective_error(
-                    "old_string and new_string must be provided together",
-                ));
-            }
-        }
-        if !changed {
-            return Err(invalid_objective_error(
-                "objective edit must change title or body",
-            ));
-        }
-        record.updated_at = now_rfc3339();
-        let objective_id = record.objective_id.clone();
-        self.store.upsert_objective(&record)?;
-        self.insert_objective_event(&objective_id, "edit", None)?;
-        self.objective(&objective_id)
-    }
-
-    fn set_objective_state(&self, reference: &str, state: &str) -> Result<ObjectiveDetail> {
-        validate_objective_state(state)?;
-        let mut record = self.objective_record(reference)?;
-        record.state = state.trim().to_string();
-        record.updated_at = now_rfc3339();
-        let objective_id = record.objective_id.clone();
-        self.store.upsert_objective(&record)?;
-        self.insert_objective_event(&objective_id, "state", Some(&record.state))?;
-        self.objective(&objective_id)
-    }
-
-    fn link_objective_ticket(
-        &self,
-        objective_reference: &str,
-        ticket_reference: &str,
-    ) -> Result<ObjectiveDetail> {
-        let objective_id = self.objective_record(objective_reference)?.objective_id;
-        let ticket_id = self
-            .store
-            .resolve_resource_reference(
-                &self.workspace_id,
-                WorkspaceResourceKind::Ticket,
-                ticket_reference,
-            )?
-            .ok_or_else(|| {
-                Error::Ticket(ticket::TicketError::NotFound(ticket_reference.to_string()))
-            })?;
-        let now = now_rfc3339();
-        let mut links = self
-            .store
-            .list_objective_ticket_links(&self.workspace_id, &objective_id)?;
-        if !links.iter().any(|link| link.ticket_id == ticket_id) {
-            links.push(ObjectiveTicketLinkRecord {
-                workspace_id: self.workspace_id.clone(),
-                objective_id: objective_id.clone(),
-                ticket_id: ticket_id.clone(),
-                kind: "linked".to_string(),
-                created_at: now,
-            });
-            self.store
-                .replace_objective_ticket_links(&self.workspace_id, &objective_id, &links)?;
-            self.insert_objective_event(&objective_id, "link_ticket", Some(&ticket_id))?;
-        }
-        self.objective(&objective_id)
-    }
-
-    fn unlink_objective_ticket(
-        &self,
-        objective_reference: &str,
-        ticket_reference: &str,
-    ) -> Result<ObjectiveDetail> {
-        let objective_id = self.objective_record(objective_reference)?.objective_id;
-        let ticket_id = self
-            .store
-            .resolve_resource_reference(
-                &self.workspace_id,
-                WorkspaceResourceKind::Ticket,
-                ticket_reference,
-            )?
-            .ok_or_else(|| {
-                Error::Ticket(ticket::TicketError::NotFound(ticket_reference.to_string()))
-            })?;
-        let mut links = self
-            .store
-            .list_objective_ticket_links(&self.workspace_id, &objective_id)?;
-        let original_len = links.len();
-        links.retain(|link| link.ticket_id != ticket_id);
-        if links.len() != original_len {
-            self.store
-                .replace_objective_ticket_links(&self.workspace_id, &objective_id, &links)?;
-            self.insert_objective_event(&objective_id, "unlink_ticket", Some(&ticket_id))?;
-        }
-        self.objective(&objective_id)
-    }
-}
-
 #[derive(Clone, Copy)]
 enum TicketQuerySort {
     Relevance,
@@ -1657,25 +1038,6 @@ impl std::fmt::Display for TicketQuerySort {
             Self::UpdatedDesc => "updated_desc",
             Self::CreatedDesc => "created_desc",
             Self::Priority => "priority",
-            Self::Title => "title",
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ObjectiveQuerySort {
-    Relevance,
-    UpdatedDesc,
-    CreatedDesc,
-    Title,
-}
-
-impl std::fmt::Display for ObjectiveQuerySort {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Relevance => "relevance",
-            Self::UpdatedDesc => "updated_desc",
-            Self::CreatedDesc => "created_desc",
             Self::Title => "title",
         })
     }
@@ -2113,22 +1475,6 @@ fn normalize_ticket_sort(sort: Option<&str>, has_query: bool) -> Result<TicketQu
     }
 }
 
-fn normalize_objective_sort(sort: Option<&str>, has_query: bool) -> Result<ObjectiveQuerySort> {
-    match sort.unwrap_or(if has_query {
-        "relevance"
-    } else {
-        "updated_desc"
-    }) {
-        "relevance" => Ok(ObjectiveQuerySort::Relevance),
-        "updated_desc" => Ok(ObjectiveQuerySort::UpdatedDesc),
-        "created_desc" => Ok(ObjectiveQuerySort::CreatedDesc),
-        "title" => Ok(ObjectiveQuerySort::Title),
-        other => Err(Error::InvalidRecordId(format!(
-            "unsupported Objective query sort `{other}`"
-        ))),
-    }
-}
-
 fn parse_offset_cursor(cursor: &str, field: &str) -> Result<usize> {
     cursor
         .parse::<usize>()
@@ -2154,14 +1500,6 @@ fn ticket_query_fingerprint(query: &TicketQueryRequest, sort: TicketQuerySort) -
     query.limit = None;
     query.sort = Some(sort.to_string());
     serde_json::to_string(&query).expect("ticket query fingerprint must serialize")
-}
-
-fn objective_query_fingerprint(query: &ObjectiveQueryRequest, sort: ObjectiveQuerySort) -> String {
-    let mut query = query.clone();
-    query.cursor = None;
-    query.limit = None;
-    query.sort = Some(sort.to_string());
-    serde_json::to_string(&query).expect("objective query fingerprint must serialize")
 }
 
 fn make_query_cursor(key: &str, id: &str) -> String {
@@ -2323,14 +1661,6 @@ fn ticket_matches_query(
     }) {
         return false;
     }
-    if query.linked_objective_id.as_ref().is_some_and(|id| {
-        !detail
-            .linked_objectives
-            .iter()
-            .any(|objective| &objective.id == id)
-    }) {
-        return false;
-    }
     if (query.related_ticket_id.is_some() || query.relation_kind.is_some())
         && !detail.relations.outgoing.iter().any(|relation| {
             query
@@ -2450,16 +1780,6 @@ fn ticket_query_item(
         matched_fields,
         snippet: snippet.map(|value| truncate_body(&value, 512).0),
         matching_event,
-        linked_objective_ids: detail
-            .linked_objectives
-            .iter()
-            .map(|objective| objective.id.clone())
-            .collect(),
-        linked_objective_keys: detail
-            .linked_objectives
-            .iter()
-            .map(|objective| objective.resource_key.clone())
-            .collect(),
         relation_count: detail.relations.outgoing.len() + detail.relations.incoming.len(),
         blocker_count: detail.relations.blockers.len(),
         unresolved_blocker_count: detail.relations.blockers.len(),
@@ -2575,152 +1895,6 @@ fn ticket_item_after_cursor(
     }
 }
 
-fn objective_query_item(
-    objective: ObjectiveSummary,
-    linked_tickets: Vec<String>,
-    linked_ticket_keys: Vec<String>,
-    text: Option<&str>,
-    body_md: &str,
-) -> ObjectiveQueryItem {
-    let mut matched_fields = Vec::new();
-    let mut snippet = None;
-    if let Some(text) = text {
-        let needle = text.to_lowercase();
-        if objective.title.to_lowercase().contains(&needle) {
-            matched_fields.push("title".to_string());
-            snippet = Some(objective.title.clone());
-        }
-        if body_md.to_lowercase().contains(&needle) {
-            matched_fields.push("body".to_string());
-            snippet.get_or_insert_with(|| matching_snippet(body_md, text));
-        }
-    }
-    ObjectiveQueryItem {
-        id: objective.id,
-        resource_key: objective.resource_key,
-        title: objective.title,
-        state: objective.state,
-        created_at: objective.created_at,
-        updated_at: objective.updated_at,
-        matched_fields,
-        snippet,
-        linked_ticket_count: linked_tickets.len(),
-        linked_tickets,
-        linked_ticket_keys,
-    }
-}
-
-fn objective_match_rank(item: &ObjectiveQueryItem) -> usize {
-    if item.matched_fields.iter().any(|field| field == "title") {
-        0
-    } else if item.matched_fields.iter().any(|field| field == "body") {
-        1
-    } else {
-        2
-    }
-}
-
-fn objective_sort_key(item: &ObjectiveQueryItem, sort: ObjectiveQuerySort) -> String {
-    match sort {
-        ObjectiveQuerySort::Relevance => format!(
-            "{}|{}",
-            objective_match_rank(item),
-            item.updated_at.as_deref().unwrap_or("")
-        ),
-        ObjectiveQuerySort::UpdatedDesc => item.updated_at.clone().unwrap_or_default(),
-        ObjectiveQuerySort::CreatedDesc => item.created_at.clone().unwrap_or_default(),
-        ObjectiveQuerySort::Title => item.title.to_lowercase(),
-    }
-}
-
-fn sort_objective_query_items(items: &mut [ObjectiveQueryItem], sort: ObjectiveQuerySort) {
-    items.sort_by(|left, right| match sort {
-        ObjectiveQuerySort::Relevance => objective_match_rank(left)
-            .cmp(&objective_match_rank(right))
-            .then_with(|| right.updated_at.cmp(&left.updated_at))
-            .then_with(|| left.id.cmp(&right.id)),
-        ObjectiveQuerySort::UpdatedDesc => right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then_with(|| left.id.cmp(&right.id)),
-        ObjectiveQuerySort::CreatedDesc => right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| left.id.cmp(&right.id)),
-        ObjectiveQuerySort::Title => left
-            .title
-            .to_lowercase()
-            .cmp(&right.title.to_lowercase())
-            .then_with(|| left.id.cmp(&right.id)),
-    });
-}
-
-fn make_objective_cursor(
-    item: &ObjectiveQueryItem,
-    sort: ObjectiveQuerySort,
-    fingerprint: &str,
-) -> String {
-    make_bound_query_cursor(fingerprint, &objective_sort_key(item, sort), &item.id)
-}
-
-fn objective_item_after_cursor(
-    item: &ObjectiveQueryItem,
-    sort: ObjectiveQuerySort,
-    cursor: &(String, String),
-) -> bool {
-    let key = objective_sort_key(item, sort);
-    match sort {
-        ObjectiveQuerySort::UpdatedDesc | ObjectiveQuerySort::CreatedDesc => {
-            key < cursor.0 || (key == cursor.0 && item.id > cursor.1)
-        }
-        ObjectiveQuerySort::Relevance => {
-            let (rank, updated) = key.split_once('|').unwrap_or(("9", ""));
-            let (cursor_rank, cursor_updated) = cursor.0.split_once('|').unwrap_or(("9", ""));
-            rank > cursor_rank
-                || (rank == cursor_rank
-                    && (updated < cursor_updated
-                        || (updated == cursor_updated && item.id > cursor.1)))
-        }
-        ObjectiveQuerySort::Title => key > cursor.0 || (key == cursor.0 && item.id > cursor.1),
-    }
-}
-
-fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
-fn validate_objective_title(title: &str) -> Result<()> {
-    if title.trim().is_empty() {
-        Err(invalid_objective_error("objective title must not be empty"))
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_objective_state(state: &str) -> Result<()> {
-    if state.trim().is_empty() {
-        Err(invalid_objective_error("objective state must not be empty"))
-    } else {
-        Ok(())
-    }
-}
-
-fn invalid_objective_error(message: impl Into<String>) -> Error {
-    Error::RuntimeOperationFailed {
-        runtime_id: "workspace-authority".to_string(),
-        code: "invalid_objective_request".to_string(),
-        message: message.into(),
-    }
-}
-
-fn unknown_objective_error(id: &str) -> Error {
-    Error::RuntimeOperationFailed {
-        runtime_id: "workspace-authority".to_string(),
-        code: "unknown_objective".to_string(),
-        message: format!("unknown objective `{id}`"),
-    }
-}
-
 fn ticket_summary_from_ticket(ticket: &ticket::Ticket) -> Result<TicketSummary> {
     let summary = ticket::TicketSummary {
         id: ticket.meta.id.clone(),
@@ -2826,7 +2000,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::store::{ObjectiveRecord, ObjectiveTicketLinkRecord, WorkspaceRecord};
+    use crate::store::WorkspaceRecord;
 
     fn actor() -> merge_request::WorkerIdentity {
         merge_request::WorkerIdentity {
@@ -3586,40 +2760,6 @@ VALUES ('workspace-test', 'ticket', 4);
 "#,
             )
             .unwrap();
-        store
-            .upsert_objective(&ObjectiveRecord {
-                workspace_id: "workspace-test".to_string(),
-                objective_id: "00000000001J3".to_string(),
-                title: "Control plane".to_string(),
-                state: "active".to_string(),
-                body_md: format!(
-                    "Objective body. {}\n\nDeep objective marker.\n",
-                    "x".repeat(300)
-                ),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        store
-            .replace_objective_ticket_links(
-                "workspace-test",
-                "00000000001J3",
-                &[ObjectiveTicketLinkRecord {
-                    workspace_id: "workspace-test".to_string(),
-                    objective_id: "00000000001J3".to_string(),
-                    ticket_id: "00000000001J2".to_string(),
-                    kind: "linked".to_string(),
-                    created_at: "2026-01-01T00:00:00Z".to_string(),
-                }],
-            )
-            .unwrap();
-        write_objective(
-            dir.path(),
-            "00000000001J4",
-            "Filesystem-only objective",
-            "active",
-        );
-
         let authority = SqliteWorkspaceAuthority::new(&db_path, "workspace-test").unwrap();
         authority
             .ticket_backend
@@ -3697,13 +2837,11 @@ VALUES ('workspace-test', 'ticket', 4);
         assert!(ticket.body_truncated);
         assert!(!ticket.body.contains("Deep Ticket marker"));
         assert!(!ticket.content_digest.is_empty());
-        assert_eq!(ticket.linked_objectives[0].id, "00000000001J3");
         assert_eq!(ticket.event_page.returned, ticket.events.len());
         let ticket_query = authority
             .query_tickets(TicketQueryRequest {
                 query: Some("Deep Ticket marker".to_string()),
                 states: vec![ticket::TicketState::Open],
-                linked_objective_id: Some("00000000001J3".to_string()),
                 attention: vec![server_api::TicketAttention::MissingCommit],
                 limit: Some(1),
                 ..TicketQueryRequest::default()
@@ -3856,66 +2994,10 @@ VALUES ('workspace-test', 'ticket', 4);
             .unwrap();
         assert_eq!(third_page.items.len(), 1);
         assert!(!third_page.page.has_more);
-
-        let objectives = authority.list_objectives(20).unwrap();
-        assert_eq!(objectives.record_authority, "workspace-sqlite");
-        assert_eq!(objectives.items.len(), 1);
-        assert_eq!(objectives.items[0].id, "00000000001J3");
-        assert_eq!(objectives.items[0].linked_tickets, vec!["00000000001J2"]);
-        let objective_by_key = authority
-            .objective(&objectives.items[0].resource_key)
-            .unwrap();
-        assert_eq!(objective_by_key.id, objectives.items[0].id);
-        assert_eq!(
-            authority
-                .show_objective(
-                    &objectives.items[0].resource_key,
-                    ObjectiveShowRequest::default(),
-                )
-                .unwrap()
-                .id,
-            objectives.items[0].id
-        );
-
-        let objective = authority.objective("00000000001J3").unwrap();
-        assert!(objective.body.contains("Objective body"));
-        assert_eq!(objective.linked_ticket_summaries[0].id, "00000000001J2");
-        assert_eq!(objective.linked_ticket_summaries[0].state, "open");
-        let linked_ticket_key = objective.linked_ticket_summaries[0].resource_key.clone();
-        let objective_query = authority
-            .query_objectives(ObjectiveQueryRequest {
-                query: Some("Control plane".to_string()),
-                linked_ticket_id: Some(linked_ticket_key.clone()),
-                limit: Some(1),
-                ..ObjectiveQueryRequest::default()
-            })
-            .unwrap();
-        assert_eq!(objective_query.items.len(), 1);
-        assert_eq!(objective_query.items[0].linked_ticket_count, 1);
-        assert_eq!(
-            objective_query.items[0].linked_ticket_keys,
-            vec![linked_ticket_key]
-        );
-        assert_eq!(objective_query.page.limit, 1);
-        let body_query = authority
-            .query_objectives(ObjectiveQueryRequest {
-                query: Some("Deep objective marker".to_string()),
-                limit: Some(1),
-                ..ObjectiveQueryRequest::default()
-            })
-            .unwrap();
-        assert_eq!(body_query.items.len(), 1);
-        assert_eq!(body_query.items[0].matched_fields, vec!["body"]);
-        assert!(
-            body_query.items[0]
-                .snippet
-                .as_deref()
-                .is_some_and(|snippet| snippet.contains("Deep objective marker"))
-        );
     }
 
     #[tokio::test]
-    async fn objective_mutations_write_sqlite_records_and_audit_events() {
+    async fn ticket_reads_and_queries_respect_workspace_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&db_path).unwrap();
@@ -3956,59 +3038,93 @@ VALUES ('workspace-test', 'ticket', 3);
             .unwrap();
         let authority = SqliteWorkspaceAuthority::new(&db_path, "workspace-test").unwrap();
 
-        let created = authority
-            .create_objective(ObjectiveCreateInput {
-                title: "Create Objective".to_string(),
-                body_md: "Alpha body".to_string(),
-                state: "active".to_string(),
-                linked_tickets: vec!["T-1".to_string()],
+        let ticket = authority.ticket("T-1").unwrap();
+        assert_eq!(ticket.id, "00000000001J2");
+        assert_eq!(ticket.title, "Ticket J2");
+        assert_eq!(ticket.state.as_str(), "open");
+        assert!(ticket.migration_origin.is_none());
+        let old_fixture = serde_json::to_value(&ticket).unwrap();
+        assert!(old_fixture.get("migration_origin").is_none());
+        assert!(
+            serde_json::from_value::<TicketDetail>(old_fixture.clone())
+                .unwrap()
+                .migration_origin
+                .is_none()
+        );
+        let mut null_fixture = old_fixture;
+        null_fixture["migration_origin"] = serde_json::Value::Null;
+        assert!(
+            serde_json::from_value::<TicketDetail>(null_fixture)
+                .unwrap()
+                .migration_origin
+                .is_none()
+        );
+        store.with_conn(|connection| {
+            connection.execute(
+                "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params!["workspace-test", "retired-origin", &ticket.id, "O-17", "paused", "2025-01-01T00:00:00Z", "2025-02-01T00:00:00Z"],
+            )?;
+            Ok(())
+        }).unwrap();
+        let migrated = authority
+            .show_ticket("T-1", TicketShowRequest::default())
+            .unwrap();
+        assert_eq!(migrated.title, ticket.title);
+        assert_eq!(migrated.initial_post, ticket.initial_post);
+        assert_eq!(migrated.state, ticket.state);
+        let origin_wire = serde_json::json!({
+            "objective_id":"retired-origin", "resource_key":"O-17", "state":"paused",
+            "created_at":"2025-01-01T00:00:00Z", "updated_at":"2025-02-01T00:00:00Z"
+        });
+        assert_eq!(
+            serde_json::to_value(&migrated.migration_origin).unwrap(),
+            origin_wire
+        );
+        assert_eq!(
+            serde_json::from_value::<TicketDetail>(serde_json::to_value(&migrated).unwrap())
+                .unwrap(),
+            migrated
+        );
+        assert!(authority.ticket("T-2").unwrap().migration_origin.is_none());
+        assert_eq!(
+            authority
+                .show_ticket("T-2", TicketShowRequest::default())
+                .unwrap()
+                .id,
+            "00000000001J3"
+        );
+        let query = authority
+            .query_tickets(TicketQueryRequest {
+                query: Some("Ticket J2".to_string()),
+                ..TicketQueryRequest::default()
             })
             .unwrap();
-        assert_eq!(created.title, "Create Objective");
-        assert_eq!(created.linked_tickets, vec!["00000000001J2"]);
-
-        let edited = authority
-            .edit_objective(
-                &created.id,
-                ObjectiveEditInput {
-                    title: Some("Edited Objective".to_string()),
-                    old_string: Some("Alpha".to_string()),
-                    new_string: Some("Beta".to_string()),
-                    replace_all: false,
-                },
-            )
-            .unwrap();
-        assert_eq!(edited.title, "Edited Objective");
-        assert_eq!(edited.body, "Beta body");
-
-        let state = authority
-            .set_objective_state(&created.id, "paused")
-            .unwrap();
-        assert_eq!(state.state, "paused");
-        assert_eq!(
-            authority
-                .link_objective_ticket(&created.id, "T-2")
-                .unwrap()
-                .linked_tickets,
-            vec!["00000000001J2", "00000000001J3"]
-        );
-        assert_eq!(
-            authority
-                .unlink_objective_ticket(&created.id, "T-1")
-                .unwrap()
-                .linked_tickets,
-            vec!["00000000001J3"]
-        );
-
-        let events = store
-            .list_objective_events("workspace-test", &created.id)
-            .unwrap();
-        assert_eq!(
-            events
+        assert_eq!(query.items.len(), 1);
+        assert_eq!(query.items[0].id, ticket.id);
+        assert!(
+            query.items[0]
+                .matched_fields
                 .iter()
-                .map(|event| event.kind.as_str())
-                .collect::<Vec<_>>(),
-            vec!["create", "edit", "state", "link_ticket", "unlink_ticket"]
+                .any(|field| field == "title")
+        );
+
+        let other = SqliteWorkspaceAuthority::new(&db_path, "workspace-other").unwrap();
+        assert!(other.ticket_migration_origin(&ticket.id).unwrap().is_none());
+        assert!(matches!(
+            other.ticket("T-1"),
+            Err(Error::Ticket(ticket::TicketError::NotFound(_)))
+        ));
+        assert!(matches!(
+            other.ticket(&ticket.id),
+            Err(Error::Ticket(ticket::TicketError::NotFound(_)))
+        ));
+        assert!(other.list_tickets(20).unwrap().items.is_empty());
+        assert!(
+            other
+                .query_tickets(TicketQueryRequest::default())
+                .unwrap()
+                .items
+                .is_empty()
         );
     }
 
@@ -4049,26 +3165,5 @@ Deep Ticket marker.
         )
         .unwrap();
         fs::write(ticket_dir.join("thread.md"), "").unwrap();
-    }
-
-    fn write_objective(root: &Path, id: &str, title: &str, state: &str) {
-        let objective_dir = root.join(".yoi/objectives").join(id);
-        fs::create_dir_all(&objective_dir).unwrap();
-        fs::write(
-            objective_dir.join("item.md"),
-            format!(
-                r#"---
-title: "{title}"
-state: "{state}"
-created_at: "2026-01-01T00:00:00Z"
-updated_at: "2026-01-02T00:00:00Z"
-linked_tickets: ["00000000001J2"]
----
-
-Objective body.
-"#,
-            ),
-        )
-        .unwrap();
     }
 }

@@ -48,17 +48,6 @@ export function ticketHref(
   }`;
 }
 
-export function objectiveHref(
-  workspaceId: string,
-  objective: { resource_key: string; title: string },
-): string {
-  return `/w/${encodeURIComponent(workspaceId)}/objectives/${
-    encodeURIComponent(
-      canonicalResourceReference(objective.resource_key, objective.title),
-    )
-  }`;
-}
-
 export function workerHref(
   workspaceId: string,
   worker: { resource_key: string; display_name: string },

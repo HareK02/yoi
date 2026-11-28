@@ -57,6 +57,7 @@ CREATE TABLE "artifacts" (
     created_by_source_key TEXT,
     ticket_id TEXT,
     objective_id TEXT,
+    objective_ticket_id TEXT,
     event_id TEXT,
     worker_ref_kind TEXT,
     worker_ref_key TEXT,
@@ -70,7 +71,9 @@ CREATE TABLE "artifacts" (
     FOREIGN KEY (workspace_id, ticket_id)
         REFERENCES typed_tickets(workspace_id, ticket_id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, objective_id)
-        REFERENCES objectives(workspace_id, objective_id) ON DELETE CASCADE,
+        REFERENCES ticket_objective_origins(workspace_id, objective_id) ON DELETE RESTRICT,
+    FOREIGN KEY (workspace_id, objective_ticket_id)
+        REFERENCES typed_tickets(workspace_id, ticket_id) ON DELETE RESTRICT,
     FOREIGN KEY (workspace_id, repository_id)
         REFERENCES repositories(workspace_id, repository_id) ON DELETE RESTRICT
 );
@@ -146,52 +149,6 @@ CREATE TABLE flow_sources (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (workspace_id, flow_id),
     UNIQUE (workspace_id, source_kind, name),
-    FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-);
-CREATE TABLE "objective_events" (
-    workspace_id TEXT NOT NULL,
-    objective_id TEXT NOT NULL,
-    event_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    body_md TEXT,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, event_id),
-    FOREIGN KEY (workspace_id, objective_id)
-        REFERENCES objectives(workspace_id, objective_id) ON DELETE CASCADE
-);
-CREATE TABLE "objective_resources" (
-    workspace_id TEXT NOT NULL,
-    objective_id TEXT NOT NULL,
-    resource_path TEXT NOT NULL,
-    body TEXT NOT NULL,
-    media_type TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, objective_id, resource_path),
-    FOREIGN KEY (workspace_id, objective_id)
-        REFERENCES objectives(workspace_id, objective_id) ON DELETE CASCADE
-);
-CREATE TABLE "objective_ticket_links" (
-    workspace_id TEXT NOT NULL,
-    objective_id TEXT NOT NULL,
-    ticket_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, objective_id, ticket_id, kind),
-    FOREIGN KEY (workspace_id, objective_id)
-        REFERENCES objectives(workspace_id, objective_id) ON DELETE CASCADE,
-    FOREIGN KEY (workspace_id, ticket_id)
-        REFERENCES typed_tickets(workspace_id, ticket_id) ON DELETE CASCADE
-);
-CREATE TABLE "objectives" (
-    workspace_id TEXT NOT NULL,
-    objective_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    state TEXT NOT NULL,
-    body_md TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, objective_id),
     FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
 );
 CREATE TABLE passkey_credentials (
@@ -627,26 +584,26 @@ CREATE TABLE workdir_removal_operations (
     PRIMARY KEY (workspace_id, operation_id),
     FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
 );
-CREATE TABLE "worker_control_grants" (
-            grant_id TEXT NOT NULL,
-            workspace_id TEXT NOT NULL,
-            controller_runtime_id TEXT NOT NULL,
-            controller_worker_id TEXT NOT NULL,
-            subject_runtime_id TEXT NOT NULL,
-            subject_worker_id TEXT NOT NULL,
-            relation TEXT NOT NULL,
-            origin TEXT NOT NULL,
-            permissions_json TEXT NOT NULL,
-            operation_id TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            revoked_at TEXT,
-            PRIMARY KEY (workspace_id, grant_id),
-            UNIQUE (workspace_id, controller_runtime_id, controller_worker_id, operation_id),
-            FOREIGN KEY (workspace_id, controller_runtime_id, controller_worker_id)
-                REFERENCES "worker_registry"(workspace_id, runtime_id, worker_id) ON DELETE CASCADE,
-            FOREIGN KEY (workspace_id, subject_runtime_id, subject_worker_id)
-                REFERENCES "worker_registry"(workspace_id, runtime_id, worker_id) ON DELETE CASCADE
-        );
+CREATE TABLE worker_control_grants (
+    grant_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
+    controller_runtime_id TEXT NOT NULL, controller_worker_id TEXT NOT NULL,
+    subject_runtime_id TEXT NOT NULL, subject_worker_id TEXT NOT NULL,
+    relation TEXT NOT NULL, origin TEXT NOT NULL, permissions_json TEXT NOT NULL,
+    operation_id TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT,
+    continuation_key TEXT, continuation_side TEXT, continuation_connection_json TEXT,
+    PRIMARY KEY(workspace_id,grant_id),
+    UNIQUE(workspace_id,controller_runtime_id,controller_worker_id,operation_id),
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    CHECK ((continuation_key IS NULL AND continuation_side IS NULL AND continuation_connection_json IS NULL)
+        OR (continuation_key IS NOT NULL AND continuation_side IS NOT NULL AND continuation_side IN ('controller','recipient')
+            AND continuation_connection_json IS NOT NULL AND json_valid(continuation_connection_json)))
+);
+CREATE INDEX worker_control_grants_controller ON worker_control_grants(
+    workspace_id,controller_runtime_id,controller_worker_id,revoked_at);
+CREATE INDEX worker_control_grants_subject ON worker_control_grants(
+    workspace_id,subject_runtime_id,subject_worker_id,revoked_at);
+CREATE INDEX worker_control_grants_continuation ON worker_control_grants(
+    workspace_id,continuation_key,continuation_side,revoked_at);
 CREATE TABLE worker_create_reservations (
             workspace_id TEXT NOT NULL,
             allocation_key TEXT NOT NULL,
@@ -825,6 +782,41 @@ CREATE INDEX backend_job_attempts_recovery
         ON backend_job_attempts(workspace_id, state, deadline_at);
 CREATE INDEX backend_job_attempts_worker_cleanup
         ON backend_job_attempts(workspace_id, worker_cleanup_state, updated_at);
+CREATE TRIGGER worker_control_grant_live_endpoints BEFORE INSERT ON worker_control_grants
+WHEN NOT EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=NEW.workspace_id
+    AND controller_runtime_id=NEW.controller_runtime_id AND controller_worker_id=NEW.controller_worker_id
+    AND operation_id=NEW.operation_id)
+AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
+    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
+BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
+CREATE TRIGGER worker_control_grant_endpoint_changed
+BEFORE UPDATE OF workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id ON worker_control_grants
+WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.controller_runtime_id<>OLD.controller_runtime_id
+    OR NEW.controller_worker_id<>OLD.controller_worker_id OR NEW.subject_runtime_id<>OLD.subject_runtime_id
+    OR NEW.subject_worker_id<>OLD.subject_worker_id)
+AND (NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.controller_runtime_id AND worker_id=NEW.controller_worker_id)
+    OR NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id=NEW.workspace_id
+    AND runtime_id=NEW.subject_runtime_id AND worker_id=NEW.subject_worker_id))
+BEGIN SELECT RAISE(ABORT,'Worker control endpoints must exist'); END;
+CREATE TRIGGER worker_control_grant_registry_identity_changed
+BEFORE UPDATE OF workspace_id,runtime_id,worker_id ON worker_registry
+WHEN (NEW.workspace_id<>OLD.workspace_id OR NEW.runtime_id<>OLD.runtime_id OR NEW.worker_id<>OLD.worker_id)
+AND EXISTS (SELECT 1 FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
+    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id)
+        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id)))
+BEGIN SELECT RAISE(ABORT,'Referenced Worker identity cannot change'); END;
+CREATE TRIGGER worker_control_grant_endpoint_removed AFTER DELETE ON worker_registry
+BEGIN
+    DELETE FROM worker_control_grants WHERE workspace_id=OLD.workspace_id
+    AND ((controller_runtime_id=OLD.runtime_id AND controller_worker_id=OLD.worker_id
+            AND COALESCE(continuation_side,'')<>'controller')
+        OR (subject_runtime_id=OLD.runtime_id AND subject_worker_id=OLD.worker_id
+            AND COALESCE(continuation_side,'')<>'recipient'));
+END;
+
 CREATE TABLE worker_registry_observations (
     workspace_id TEXT NOT NULL,
     runtime_id TEXT NOT NULL,
@@ -1050,16 +1042,6 @@ CREATE INDEX idx_artifacts_workspace_created
     ON artifacts(workspace_id, created_at DESC);
 CREATE INDEX idx_browser_sessions_token_hash ON browser_sessions(token_hash);
 CREATE INDEX idx_device_login_user_code ON device_login_flows(user_code);
-CREATE INDEX idx_objective_events_workspace_created
-    ON objective_events(workspace_id, created_at DESC);
-CREATE INDEX idx_objective_resources_workspace_objective
-    ON objective_resources(workspace_id, objective_id);
-CREATE INDEX idx_objective_ticket_links_workspace_objective
-    ON objective_ticket_links(workspace_id, objective_id);
-CREATE INDEX idx_objective_ticket_links_workspace_ticket
-    ON objective_ticket_links(workspace_id, ticket_id);
-CREATE INDEX idx_objectives_workspace_updated
-    ON objectives(workspace_id, updated_at DESC);
 CREATE INDEX idx_repository_secret_audit_workspace_created
             ON repository_secret_audit_events(workspace_id, created_at, event_id);
 CREATE INDEX idx_repository_ssh_credentials_workspace_status
@@ -1106,14 +1088,8 @@ CREATE INDEX typed_ticket_events_workspace_kind_ticket
             ON typed_ticket_events(workspace_id, kind, ticket_id, event_index);
 CREATE UNIQUE INDEX ux_worker_workdir_attachment_reservation_id
     ON worker_workdir_attachment_reservations(workspace_id, reservation_id);
-CREATE INDEX worker_control_grants_controller
-            ON worker_control_grants(
-                workspace_id, controller_runtime_id, controller_worker_id, revoked_at
-            );
-CREATE INDEX worker_control_grants_subject
-            ON worker_control_grants(
-                workspace_id, subject_runtime_id, subject_worker_id, revoked_at
-            );
+
+
 CREATE INDEX worker_create_reservations_worker
             ON worker_create_reservations(workspace_id, worker_id);
 CREATE INDEX worker_registry_runtime

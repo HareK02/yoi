@@ -1,4 +1,6 @@
 #[cfg(feature = "fs-store")]
+mod parent_erase;
+#[cfg(feature = "fs-store")]
 mod removal;
 mod subject_delete;
 pub(crate) use subject_delete::SubjectDeleteWorkerFence;
@@ -6155,15 +6157,10 @@ impl Runtime {
         let session = expected_session_id
             .parse::<session_store::SessionId>()
             .map_err(|_| RuntimeError::InvalidRequest("Invalid Session identity".into()))?;
-        if let Some((root, segment)) =
-            self.additional_session_binding_scoped(scope, source, session)?
-        {
+        if let Some(binding) = self.additional_session_binding_scoped(scope, source, session)? {
             return self
                 .session_retention_store()?
-                .pin(session, pin, || {
-                    session_store::FsStore::read_retained_segment(&root, session, segment, u64::MAX)
-                        .map(|_| true)
-                })
+                .pin(session, pin, || binding.verify(session))
                 .map_err(crate::retention::retention_error);
         }
         let (root, _) = self.resolve_session_public_source(scope, source)?;
@@ -6240,6 +6237,9 @@ impl Runtime {
         expected_session_id: &str,
         intent: session_store::retention::SessionDeletionIntent,
     ) -> Result<(), RuntimeError> {
+        if self.erase_parent_source_scoped(scope, source, expected_session_id, intent)? {
+            return Ok(());
+        }
         if self.delete_additional_session_source_scoped(
             scope,
             source,
@@ -6298,53 +6298,16 @@ impl Runtime {
                 "Session source identity mismatch".into(),
             ));
         }
-        crate::retention::runtime_session_retention(store.runtime_dir())
-            .delete(session, intent, || {
-                let saved = match archive.as_ref() {
-                    Some(manifest) => manifest
-                        .source_session_id
-                        .parse::<session_store::SessionId>()
-                        .ok(),
-                    None => crate::retention::aggregate_session_id(
-                        root.parent()
-                            .ok_or(session_store::StoreError::SessionSourceMissing(session))?,
-                    )
-                    .map_err(|error| {
-                        session_store::StoreError::Io(std::io::Error::other(error.to_string()))
-                    })?,
-                };
-                if saved != Some(session) {
-                    return Err(session_store::StoreError::SessionSourceMissing(session));
-                }
-                if intent == session_store::retention::SessionDeletionIntent::ErasePermanently {
-                    crate::retention::remove_archived_session_copies(store.runtime_dir(), session)?;
-                    let original = store
-                        .runtime_dir()
-                        .join("workers")
-                        .join(owner.to_string())
-                        .join("session");
-                    if original != root
-                        && original.is_dir()
-                        && session_store::WorkerSessionStore::open_read_only(&original)?
-                            .session_id()?
-                            == Some(session)
-                    {
-                        std::fs::remove_dir_all(original)?;
-                    }
-                }
-                if archive
-                    .as_ref()
-                    .is_some_and(|manifest| !manifest.retained_sessions.is_empty())
-                {
-                    return crate::retention::erase_archive_primary(&root).map_err(Into::into);
-                }
-                match std::fs::remove_dir_all(&root) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error.into()),
-                }
-            })
-            .map_err(crate::retention::retention_error)
+        delete_parent_session_source(
+            store.runtime_dir(),
+            &root,
+            archive.as_ref(),
+            owner,
+            &scope.workspace_id,
+            session,
+            intent,
+        )
+        .map_err(crate::retention::retention_error)
     }
 
     /// Freeze committed original public bodies once; no catalog/read pagination
@@ -6673,20 +6636,18 @@ impl Runtime {
             }
             (runtime_api::SessionPublicSource::Archived { .. }, Some(manifest)) => {
                 if manifest.source_session_id != expected_session_id {
-                    let member = manifest
-                        .retained_sessions
-                        .iter()
-                        .find(|member| {
-                            member.session_id.to_string() == expected_session_id
-                                && member.owner.workspace_id == scope.workspace_id
-                                && member.owner.worker_id == manifest.source_worker_id.to_string()
-                        })
+                    let session = expected_session_id
+                        .parse()
+                        .map_err(|_| Source("Invalid Session identity".into()))?;
+                    let binding =
+                        crate::worker_backend::archived_additional_session_material_binding(
+                            &session_root,
+                            &manifest,
+                            session,
+                        )?
                         .ok_or_else(|| Source("Archive Session identity mismatch".into()))?;
-                    SessionPublicMaterialReader::open_fs_with_retention(
-                        &session_root.join("retained-sessions"),
-                        member.session_id,
-                        member.active_segment_id,
-                        PublicMaterialLimits::default(),
+                    binding.open_reader(
+                        session,
                         self.session_retention_store()
                             .map_err(|error| Source(error.to_string()))?,
                     )?
@@ -6830,7 +6791,7 @@ impl Runtime {
                 })?;
                 let provider = FsWorkerRetentionProvider::new(store.runtime_dir());
                 let (manifest, session_root) = if verify_archive {
-                    provider.session_archive(archive_id)?
+                    provider.session_archive_contents(archive_id)?
                 } else {
                     provider.session_archive_identity(archive_id)?
                 };
@@ -9963,6 +9924,190 @@ fn subscription_worker_state(status: WorkerStatus) -> SubscriptionWorkerState {
     }
 }
 
+// Parent deletion also owns the external sibling tree, but only for this exact
+// aggregate Session. The caller holds the Worker operation/lifecycle exclusion;
+// generic external publishers and deletion additionally share the parent fence.
+#[cfg(feature = "fs-store")]
+fn delete_parent_session_source(
+    runtime_root: &std::path::Path,
+    root: &std::path::Path,
+    archive: Option<&crate::retention::WorkerSessionArchiveManifest>,
+    owner: WorkerId,
+    workspace: &str,
+    session: session_store::SessionId,
+    intent: session_store::retention::SessionDeletionIntent,
+) -> Result<(), session_store::StoreError> {
+    use session_store::retention::{SessionDeletionIntent, SessionRetentionStore};
+    use session_store::{SessionId, StoreError};
+    let invalid = |error: RuntimeError| StoreError::Io(std::io::Error::other(error.to_string()));
+    let retention = crate::retention::runtime_session_retention(runtime_root);
+    // Nested callbacks retain every guard until physical removal has finished.
+    fn descendants(
+        retention: &SessionRetentionStore,
+        sessions: &[SessionId],
+        intent: SessionDeletionIntent,
+        remove: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        match sessions.split_first() {
+            Some((session, rest)) => retention.delete(*session, intent, || {
+                descendants(retention, rest, intent, remove)
+            }),
+            None => remove(),
+        }
+    }
+    fn remove_directory(path: &std::path::Path) -> Result<(), StoreError> {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    retention.delete(session, intent, || {
+        let aggregate = root
+            .parent()
+            .ok_or(StoreError::SessionSourceMissing(session))?;
+        let saved = match archive {
+            Some(manifest) => manifest.source_session_id.parse().ok(),
+            None => crate::retention::aggregate_session_id(aggregate).map_err(invalid)?,
+        };
+        if saved != Some(session) {
+            return Err(StoreError::SessionSourceMissing(session));
+        }
+        let erase = intent == SessionDeletionIntent::ErasePermanently;
+        let mut children = Vec::new();
+        if let Some(manifest) = archive {
+            children.extend(
+                crate::retention::archive_external_bindings(aggregate, manifest)
+                    .map_err(invalid)?
+                    .into_iter()
+                    .filter_map(|binding| binding.session_id),
+            );
+        } else {
+            children.extend(
+                crate::retention::external_session_bindings(aggregate, workspace)
+                    .map_err(invalid)?
+                    .into_iter()
+                    .filter_map(|binding| binding.session_id),
+            );
+        }
+        let original = runtime_root.join("workers").join(owner.to_string());
+        let original_owned = if erase && original != aggregate {
+            // A stopped Worker with the same name/id may now point at another
+            // Session. Its metadata, Session and external tree must remain intact.
+            if crate::retention::aggregate_session_id(&original).map_err(invalid)? == Some(session)
+            {
+                let metadata: session_store::WorkerMetadata =
+                    serde_json::from_slice(&std::fs::read(original.join("metadata.json"))?)?;
+                if metadata.workspace_id.as_deref() != Some(workspace) {
+                    return Err(StoreError::SessionSourceMissing(session));
+                }
+                children.extend(
+                    crate::retention::external_session_bindings(&original, workspace)
+                        .map_err(invalid)?
+                        .into_iter()
+                        .filter_map(|binding| binding.session_id),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if erase {
+            // Permanent erasure also removes interrupted/published archive copies.
+            // Discover their descendants before any copy is removed, under the
+            // parent fence, so no archived child pin or late publisher escapes.
+            let archives = runtime_root.join("archives/workers");
+            let entries = match std::fs::read_dir(&archives) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries.into_iter().flatten() {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let bytes = match std::fs::read(entry.path().join("manifest.json")) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // Legacy interrupted copies have only a canonical Session
+                        // identity. The eraser below also recognizes this form.
+                        let session_root = entry.path().join("session");
+                        let identity = match std::fs::read(session_root.join("session.json")) {
+                            Ok(bytes) => bytes,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error.into()),
+                        };
+                        #[derive(serde::Deserialize)]
+                        struct Identity {
+                            session_id: String,
+                        }
+                        let identity: Identity = serde_json::from_slice(&identity)?;
+                        if identity.session_id == session.to_string() {
+                            children.extend(
+                                crate::retention::external_session_bindings(
+                                    &session_root,
+                                    workspace,
+                                )
+                                .map_err(invalid)?
+                                .into_iter()
+                                .filter_map(|binding| binding.session_id),
+                            );
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let manifest: crate::retention::WorkerSessionArchiveManifest =
+                    serde_json::from_slice(&bytes)?;
+                if manifest.source_session_id != session.to_string() {
+                    continue;
+                }
+                if manifest.source_worker_id != owner || manifest.workspace_id != workspace {
+                    return Err(StoreError::SessionSourceMissing(session));
+                }
+                children.extend(
+                    crate::retention::archive_external_bindings(&entry.path(), &manifest)
+                        .map_err(invalid)?
+                        .into_iter()
+                        .filter_map(|binding| binding.session_id),
+                );
+            }
+        }
+        if children.contains(&session) {
+            return Err(StoreError::Io(std::io::Error::other(
+                "External Session aliases parent",
+            )));
+        }
+        children.sort();
+        children.dedup();
+        descendants(&retention, &children, intent, || {
+            if erase {
+                // Erase children first while the complete route inventory still
+                // exists. Parent cleanup may remove all of session/external.
+                for child in &children {
+                    crate::retention::remove_archived_session_copies(runtime_root, *child)?;
+                }
+                crate::retention::remove_archived_session_copies(runtime_root, session)?;
+                if original_owned {
+                    remove_directory(&original.join("external"))?;
+                    remove_directory(&original.join("session"))?;
+                }
+            }
+            if archive.is_none() {
+                remove_directory(&aggregate.join("external"))?;
+            }
+            if archive.is_some_and(|manifest| !manifest.retained_sessions.is_empty()) {
+                crate::retention::erase_archive_primary(root).map_err(Into::into)
+            } else {
+                remove_directory(root)
+            }
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     include!("runtime/lifecycle_tests.rs");
@@ -10028,6 +10173,424 @@ mod tests {
     #[cfg(feature = "fs-store")]
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+    #[cfg(feature = "fs-store")]
+    mod external_session_deletion_tests {
+        //! Real Runtime source deletion, Host external storage and durable fences.
+        //! Only execution startup is the existing fixture; no model or Feature
+        //! registry decoder participates. Runs in the normal library test target.
+        use super::*;
+        use session_store::WorkerMetadataStore;
+        use session_store::retention::{SessionDeletionIntent, SessionRetentionPin};
+
+        fn seed_external(
+            root: &std::path::Path,
+            worker: WorkerId,
+            parent: session_store::SessionId,
+        ) -> (
+            session_store::external_storage::FeatureExternalStorage,
+            Vec<session_store::SessionId>,
+        ) {
+            let aggregate = root.join("workers").join(worker.to_string());
+            std::fs::create_dir_all(aggregate.join("session")).unwrap();
+            let mut metadata = session_store::WorkerMetadata::new(
+                crate::worker_backend::ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(
+                    &WorkerRef::new(worker),
+                ),
+                Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                    parent,
+                )),
+            );
+            metadata.workspace_id = Some("workspace-a".into());
+            std::fs::write(
+                aggregate.join("metadata.json"),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
+            let storage = session_store::external_storage::FeatureExternalStorage::open(
+                aggregate.join("external/builtin.sub-worker"),
+            )
+            .unwrap()
+            .with_parent_retention(crate::retention::runtime_session_retention(root), parent);
+            storage.publish_registry(b"\xffopaque registry").unwrap();
+            let mut children = Vec::new();
+            for name in ["child", "grandchild"] {
+                let session = session_store::new_session_id();
+                let child = storage
+                    .child_store(uuid::Uuid::now_v7(), name, true)
+                    .unwrap();
+                let mut metadata = session_store::WorkerMetadata::new(
+                    name,
+                    Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                        session,
+                    )),
+                );
+                metadata.workspace_id = Some("workspace-a".into());
+                child.write(&metadata).unwrap();
+                children.push(session);
+            }
+            (storage, children)
+        }
+
+        #[test]
+        fn parent_source_erase_reopens_after_fence_and_torn_child_without_touching_replacements() {
+            use crate::runtime::parent_erase::{FailurePoint, inject_failure};
+            for archived in [false, true] {
+                for point in [FailurePoint::ParentFenced, FailurePoint::PartialChild] {
+                    let root = tempfile::tempdir().unwrap();
+                    let runtime = Runtime::with_fs_store_and_execution_backend(
+                        FsRuntimeStoreOptions::new(root.path()).with_runtime_id("runtime-a"),
+                        Arc::new(TestExecutionBackend::default()),
+                    )
+                    .unwrap();
+                    runtime.bind_runtime_identity("runtime-a").unwrap();
+                    runtime.store_config_bundle(test_bundle()).unwrap();
+                    let scope = scope("workspace-a", "server-a");
+                    let worker = runtime
+                        .create_worker_scoped(
+                            &scope,
+                            scoped_task_request("retry parent erase", "workspace-a"),
+                        )
+                        .unwrap();
+                    runtime
+                        .stop_worker_scoped(&scope, &worker.worker_ref, None)
+                        .unwrap();
+                    let owner = worker.worker_ref.worker_id;
+                    let parent = session_store::new_session_id();
+                    let (storage, children) = seed_external(root.path(), owner, parent);
+                    let aggregate = root.path().join("workers").join(owner.to_string());
+                    let request = WorkerRetentionExecutionRequest {
+                        operation_id: "parent-retry-freeze".into(),
+                        input_fingerprint: "parent-retry-input".into(),
+                        archive_id: Some("parent-retry-archive".into()),
+                        workspace_id: "workspace-a".into(),
+                        source_runtime_id: "runtime-a".into(),
+                        worker_id: owner,
+                        source_created_at: "2026-01-01T00:00:00Z".into(),
+                        removed_at: "2026-01-02T00:00:00Z".into(),
+                        effective_profile: None,
+                        retention_class: None,
+                        policy_id: "test".into(),
+                        session_disposition: crate::retention::SessionDisposition::Archive,
+                        diagnostics_disposition: crate::retention::DiagnosticsDisposition::Purge,
+                    };
+                    let freeze = runtime_api::WorkerRemovalFreeze {
+                        operation_id: request.operation_id.clone(),
+                        input_fingerprint: request.input_fingerprint.clone(),
+                        workspace_id: request.workspace_id.clone(),
+                        source_runtime_id: request.source_runtime_id.clone(),
+                        worker_id: owner,
+                        members: std::iter::once(parent)
+                            .chain(children.iter().copied())
+                            .map(|session_id| runtime_api::WorkerRemovalSessionMember {
+                                session_id,
+                                active_segment_id: None,
+                                materialized: false,
+                                end: Default::default(),
+                                descriptors: Vec::new(),
+                            })
+                            .collect(),
+                    };
+                    FsWorkerRetentionProvider::new(root.path())
+                        .publish_frozen_archive(&request, &freeze)
+                        .unwrap();
+                    let source = if archived {
+                        runtime_api::SessionPublicSource::Archived {
+                            archive_id: "parent-retry-archive".into(),
+                        }
+                    } else {
+                        runtime_api::SessionPublicSource::Retained { worker_id: owner }
+                    };
+                    let unrelated_parent = session_store::new_session_id();
+                    let unrelated_worker = runtime
+                        .create_worker_scoped(
+                            &scope,
+                            scoped_task_request("unrelated parent erase source", "workspace-a"),
+                        )
+                        .unwrap();
+                    runtime
+                        .stop_worker_scoped(&scope, &unrelated_worker.worker_ref, None)
+                        .unwrap();
+                    let (unrelated_storage, unrelated_children) = seed_external(
+                        root.path(),
+                        unrelated_worker.worker_ref.worker_id,
+                        unrelated_parent,
+                    );
+                    let unrelated_registry = unrelated_storage.read_registry().unwrap().unwrap();
+                    inject_failure(point);
+                    let interruption = runtime
+                        .delete_session_public_source_scoped(
+                            &scope,
+                            &source,
+                            &parent.to_string(),
+                            SessionDeletionIntent::ErasePermanently,
+                        )
+                        .unwrap_err();
+                    assert!(
+                        interruption
+                            .to_string()
+                            .contains("injected parent erase interruption"),
+                        "archived={archived} phase={}: {interruption:?}",
+                        point as u8
+                    );
+                    let retention = crate::retention::runtime_session_retention(root.path());
+                    assert!(
+                        matches!(retention.ensure_live(parent), Err(session_store::StoreError::SessionErased(id)) if id == parent)
+                    );
+                    assert!(aggregate.join("external").exists());
+                    drop(storage);
+                    drop(runtime);
+                    let replacement = if archived {
+                        std::fs::remove_dir_all(aggregate.join("external")).unwrap();
+                        std::fs::remove_dir_all(aggregate.join("session")).unwrap();
+                        let replacement = session_store::new_session_id();
+                        let (storage, children) = seed_external(root.path(), owner, replacement);
+                        Some((storage, replacement, children))
+                    } else {
+                        None
+                    };
+                    let reopened = Runtime::with_fs_store_and_execution_backend(
+                        FsRuntimeStoreOptions::new(root.path()).with_runtime_id("runtime-a"),
+                        Arc::new(TestExecutionBackend::default()),
+                    )
+                    .unwrap();
+                    reopened.bind_runtime_identity("runtime-a").unwrap();
+                    // A foreign Workspace and an ordinary-delete intent cannot adopt
+                    // the erased source checkpoint to bypass current authority.
+                    assert!(
+                        reopened
+                            .delete_session_public_source_scoped(
+                                &super::scope("workspace-other", "server-a"),
+                                &source,
+                                &parent.to_string(),
+                                SessionDeletionIntent::ErasePermanently
+                            )
+                            .is_err()
+                    );
+                    assert!(
+                        reopened
+                            .delete_session_public_source_scoped(
+                                &scope,
+                                &source,
+                                &parent.to_string(),
+                                SessionDeletionIntent::Ordinary
+                            )
+                            .is_err()
+                    );
+                    for _ in 0..2 {
+                        reopened
+                            .delete_session_public_source_scoped(
+                                &scope,
+                                &source,
+                                &parent.to_string(),
+                                SessionDeletionIntent::ErasePermanently,
+                            )
+                            .unwrap();
+                    }
+                    assert!(
+                        !root
+                            .path()
+                            .join("archives/workers/parent-retry-archive/session")
+                            .exists()
+                    );
+                    for session in std::iter::once(parent).chain(children) {
+                        assert!(
+                            matches!(retention.ensure_live(session), Err(session_store::StoreError::SessionErased(id)) if id == session)
+                        );
+                    }
+                    if let Some((storage, session, children)) = replacement {
+                        assert!(
+                            aggregate
+                                .join("external/builtin.sub-worker/registry.json")
+                                .is_file()
+                        );
+                        storage.publish_registry(b"replacement still live").unwrap();
+                        for session in std::iter::once(session).chain(children) {
+                            retention.ensure_live(session).unwrap();
+                        }
+                    } else {
+                        assert!(!aggregate.join("external").exists());
+                        assert!(!aggregate.join("session").exists());
+                    }
+                    assert_eq!(
+                        unrelated_storage.read_registry().unwrap().unwrap(),
+                        unrelated_registry
+                    );
+                    for session in std::iter::once(unrelated_parent).chain(unrelated_children) {
+                        retention.ensure_live(session).unwrap();
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn stopped_parent_source_delete_honors_descendant_pin_and_erases_exact_external_tree() {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = Runtime::with_fs_store_and_execution_backend(
+                FsRuntimeStoreOptions::new(root.path()).with_runtime_id("runtime-a"),
+                Arc::new(TestExecutionBackend::default()),
+            )
+            .unwrap();
+            runtime.store_config_bundle(test_bundle()).unwrap();
+            let scope = scope("workspace-a", "server-a");
+            let worker = runtime
+                .create_worker_scoped(
+                    &scope,
+                    scoped_task_request("delete external Sessions", "workspace-a"),
+                )
+                .unwrap();
+            runtime
+                .stop_worker_scoped(&scope, &worker.worker_ref, None)
+                .unwrap();
+            let parent = session_store::new_session_id();
+            let owner = worker.worker_ref.worker_id;
+            let (storage, children) = seed_external(root.path(), owner, parent);
+            let aggregate = root.path().join("workers").join(owner.to_string());
+            let unrelated = root
+                .path()
+                .join("workers")
+                .join(WorkerId::now_v7().to_string())
+                .join("external");
+            std::fs::create_dir_all(&unrelated).unwrap();
+            std::fs::write(unrelated.join("sentinel"), b"unrelated stopped data").unwrap();
+            let retention = crate::retention::runtime_session_retention(root.path());
+            let pin = SessionRetentionPin(uuid::Uuid::now_v7());
+            retention
+                .retain_before_publication(children[1], pin)
+                .unwrap();
+            let source = runtime_api::SessionPublicSource::Retained { worker_id: owner };
+            assert!(
+                runtime
+                    .delete_session_public_source_scoped(
+                        &scope,
+                        &source,
+                        &parent.to_string(),
+                        SessionDeletionIntent::Ordinary
+                    )
+                    .is_err()
+            );
+            assert!(aggregate.join("session").is_dir());
+            assert!(aggregate.join("external").is_dir());
+            assert_eq!(retention.pins(children[1]).unwrap(), [pin]);
+            runtime
+                .delete_session_public_source_scoped(
+                    &scope,
+                    &source,
+                    &parent.to_string(),
+                    SessionDeletionIntent::ErasePermanently,
+                )
+                .unwrap();
+            assert!(!aggregate.join("session").exists());
+            assert!(!aggregate.join("external").exists());
+            assert!(aggregate.join("metadata.json").is_file());
+            let reopened = crate::retention::runtime_session_retention(root.path());
+            for session in std::iter::once(parent).chain(children) {
+                assert!(
+                    matches!(reopened.ensure_live(session), Err(session_store::StoreError::SessionErased(id)) if id == session)
+                );
+                assert!(reopened.pins(session).unwrap().is_empty());
+            }
+            assert!(storage.publish_registry(b"late publication").is_err());
+            assert_eq!(
+                std::fs::read(unrelated.join("sentinel")).unwrap(),
+                b"unrelated stopped data"
+            );
+        }
+
+        #[test]
+        fn archived_parent_erase_does_not_delete_same_worker_different_session_external_tree() {
+            let root = tempfile::tempdir().unwrap();
+            let owner = WorkerId::now_v7();
+            let parent = session_store::new_session_id();
+            let (storage, children) = seed_external(root.path(), owner, parent);
+            let provider = FsWorkerRetentionProvider::new(root.path());
+            let request = WorkerRetentionExecutionRequest {
+                operation_id: "external-freeze".into(),
+                input_fingerprint: "external-freeze-input".into(),
+                archive_id: Some("external-archive".into()),
+                workspace_id: "workspace-a".into(),
+                source_runtime_id: "runtime-a".into(),
+                worker_id: owner,
+                source_created_at: "2026-01-01T00:00:00Z".into(),
+                removed_at: "2026-01-02T00:00:00Z".into(),
+                effective_profile: None,
+                retention_class: None,
+                policy_id: "test".into(),
+                session_disposition: crate::retention::SessionDisposition::Archive,
+                diagnostics_disposition: crate::retention::DiagnosticsDisposition::Purge,
+            };
+            let freeze = runtime_api::WorkerRemovalFreeze {
+                operation_id: request.operation_id.clone(),
+                input_fingerprint: request.input_fingerprint.clone(),
+                workspace_id: request.workspace_id.clone(),
+                source_runtime_id: request.source_runtime_id.clone(),
+                worker_id: owner,
+                members: std::iter::once(parent)
+                    .chain(children.iter().copied())
+                    .map(|session_id| runtime_api::WorkerRemovalSessionMember {
+                        session_id,
+                        active_segment_id: None,
+                        materialized: false,
+                        end: Default::default(),
+                        descriptors: Vec::new(),
+                    })
+                    .collect(),
+            };
+            let manifest = provider.publish_frozen_archive(&request, &freeze).unwrap();
+            drop(storage);
+            let aggregate = root.path().join("workers").join(owner.to_string());
+            std::fs::remove_dir_all(&aggregate).unwrap();
+            let replacement = session_store::new_session_id();
+            let (_replacement_storage, replacement_children) =
+                seed_external(root.path(), owner, replacement);
+            let external = aggregate.join("external/builtin.sub-worker/registry.json");
+            let before = std::fs::read(&external).unwrap();
+            let archived_root = root
+                .path()
+                .join("archives/workers/external-archive/session");
+            let retention = crate::retention::runtime_session_retention(root.path());
+            let pin = SessionRetentionPin(uuid::Uuid::now_v7());
+            retention
+                .retain_before_publication(children[1], pin)
+                .unwrap();
+            assert!(
+                delete_parent_session_source(
+                    root.path(),
+                    &archived_root,
+                    Some(&manifest),
+                    owner,
+                    "workspace-a",
+                    parent,
+                    SessionDeletionIntent::Ordinary
+                )
+                .is_err()
+            );
+            assert!(archived_root.join("external").is_dir());
+            assert_eq!(retention.pins(children[1]).unwrap(), [pin]);
+            delete_parent_session_source(
+                root.path(),
+                &archived_root,
+                Some(&manifest),
+                owner,
+                "workspace-a",
+                parent,
+                SessionDeletionIntent::ErasePermanently,
+            )
+            .unwrap();
+            assert!(!archived_root.exists());
+            assert!(aggregate.join("session").is_dir());
+            assert_eq!(std::fs::read(&external).unwrap(), before);
+            let retention = crate::retention::runtime_session_retention(root.path());
+            for session in std::iter::once(replacement).chain(replacement_children) {
+                retention.ensure_live(session).unwrap();
+            }
+            for session in std::iter::once(parent).chain(children) {
+                assert!(
+                    matches!(retention.ensure_live(session), Err(session_store::StoreError::SessionErased(id)) if id == session)
+                );
+            }
+        }
+    }
 
     mod create_failure_tests {
         use super::*;
@@ -10329,6 +10892,7 @@ mod tests {
             in_flight: protocol::InFlightSnapshot::default(),
             error: None,
             internal_workers,
+            sub_worker_restore_diagnostics: Vec::new(),
         }
     }
 
@@ -10353,6 +10917,7 @@ mod tests {
             state: protocol::WorkerStatus::Idle.into(),
             in_flight: protocol::InFlightSnapshot::default(),
             internal_workers,
+            sub_worker_restore_diagnostics: Vec::new(),
         }
     }
 
@@ -17964,6 +18529,7 @@ mod tests {
                     compaction: None,
                 },
                 internal_workers: Vec::new(),
+                sub_worker_restore_diagnostics: Vec::new(),
             },
         );
 

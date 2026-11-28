@@ -153,7 +153,6 @@ async fn tracking_operations_authorize_exact_ticket_before_dispatch_and_recheck_
             ticket_reference: "T-1".into(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::new(Mutex::new(TicketObservationState::default())),
         };
         let mut native = input.clone();

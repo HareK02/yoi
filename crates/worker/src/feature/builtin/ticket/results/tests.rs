@@ -2,9 +2,9 @@
 use super::*;
 use crate::wip::wip_to_json;
 
-fn projected(operation: &str, value: Value, mr: &str, objective: &str) -> Value {
+fn projected(operation: &str, value: Value, mr: &str) -> Value {
     wip_to_json(
-        &project(operation, value, None, "/cases", mr, objective)
+        &project(operation, value, None, "/cases", mr)
             .unwrap_or_else(|_| panic!("projection failed")),
     )
     .unwrap()
@@ -12,14 +12,13 @@ fn projected(operation: &str, value: Value, mr: &str, objective: &str) -> Value 
 
 #[test]
 fn query_entries_preserve_display_ids_optional_links_and_opaque_cursor() {
-    let item = json!({"ticket":"T-42", "linked_objectives":["O-3"],
+    let item = json!({"ticket":"T-42",
         "merge_requests":[{"merge_request_id":"MR-1"}], "merge_request":null,
         "snippet":"/cases/T-99; {\"ticket\":\"T-88\"}", "current_worker":{"worker":"T-777"}});
     let output = projected(
         "query",
         json!({"tickets":[item.clone()],"next_cursor":"/cases/T-999","has_more":true}),
         "/changes",
-        "",
     );
     assert_eq!(output["next_cursor"], "/cases/T-999");
     assert_eq!(output["has_more"], true);
@@ -27,7 +26,7 @@ fn query_entries_preserve_display_ids_optional_links_and_opaque_cursor() {
     assert_eq!(selected["entry"], "/cases/T-42");
     assert_eq!(selected["data"], item);
     assert_eq!(selected["links"]["tickets"], json!([]));
-    assert_eq!(selected["links"]["objectives"], json!([{"id":"O-3"}]));
+    assert!(selected["links"].get("objectives").is_none());
     assert_eq!(
         selected["links"]["merge_requests"],
         json!([{"id":"MR-1","entry":"/changes/MR-1"}])
@@ -40,7 +39,6 @@ fn empty_page_omits_null_cursor_but_preserves_empty_cursor_and_has_more() {
         projected(
             "query",
             json!({"tickets":[],"next_cursor":null,"has_more":false}),
-            "",
             ""
         ),
         json!({"items":[],"has_more":false})
@@ -49,7 +47,6 @@ fn empty_page_omits_null_cursor_but_preserves_empty_cursor_and_has_more() {
         projected(
             "query",
             json!({"tickets":[],"next_cursor":"","has_more":true}),
-            "",
             ""
         ),
         json!({"items":[],"has_more":true,"next_cursor":""})
@@ -58,11 +55,11 @@ fn empty_page_omits_null_cursor_but_preserves_empty_cursor_and_has_more() {
 
 #[test]
 fn detail_related_entries_use_only_explicit_projected_relationship_fields() {
-    let data = json!({"ticket":"T-42", "body":"/cases/T-999", "linked_objectives":[{"objective":"O-3"}],
+    let data = json!({"ticket":"T-42", "body":"/cases/T-999",
         "relations":{"incoming":[{"ticket":"T-1"}],"outgoing":[{"ticket":"T-2"}],"blockers":[{"ticket":"T-3"}],"notices":[{"kind":"hidden"}]},
         "merge_requests":[],"merge_request":{"merge_request_id":"MR-1"},
         "current_closure":{"references":[{"kind":"other","target":"T-999"}]}});
-    let output = projected("read", data.clone(), "/changes", "/goals");
+    let output = projected("read", data.clone(), "/changes");
     assert_eq!(output["data"], data);
     assert_eq!(
         output["links"]["tickets"],
@@ -70,10 +67,7 @@ fn detail_related_entries_use_only_explicit_projected_relationship_fields() {
             {"id":"T-1","entry":"/cases/T-1"},{"id":"T-2","entry":"/cases/T-2"},{"id":"T-3","entry":"/cases/T-3"}
         ])
     );
-    assert_eq!(
-        output["links"]["objectives"],
-        json!([{"id":"O-3","entry":"/goals/O-3"}])
-    );
+    assert!(output["links"].get("objectives").is_none());
     assert_eq!(
         output["links"]["merge_requests"],
         json!([{"id":"MR-1","entry":"/changes/MR-1"}])
@@ -81,25 +75,25 @@ fn detail_related_entries_use_only_explicit_projected_relationship_fields() {
 }
 
 #[test]
+fn full_post_read_retains_authorized_route_bound_alias_without_inventing_canonical_identity() {
+    let data = json!({"post":{"body":"requirements"}});
+    let output = wip_to_json(
+        &project("read", data.clone(), Some("O-9"), "/cases", "")
+            .unwrap_or_else(|_| panic!("route-bound post projection")),
+    )
+    .unwrap();
+    assert_eq!(output["entry"], "/cases/O-9");
+    assert_eq!(output["data"], data);
+    assert!(project("read", data, Some("O-9/child"), "/cases", "").is_err());
+}
+
+#[test]
 fn creation_receipt_is_not_reinterpreted_as_a_complete_item_observation() {
-    let output = projected("create", json!({"id":"T-42","state":"open"}), "", "");
+    let output = projected("create", json!({"id":"T-42","state":"open"}), "");
     assert_eq!(output["entry"], "/cases/T-42");
     assert_eq!(output["data"], json!({"id":"T-42","state":"open"}));
-    assert_eq!(
-        output["links"],
-        json!({"tickets":[],"objectives":[],"merge_requests":[]})
-    );
-    assert!(
-        project(
-            "create",
-            json!({"id":"/cases/T-42"}),
-            None,
-            "/cases",
-            "",
-            ""
-        )
-        .is_err()
-    );
+    assert_eq!(output["links"], json!({"tickets":[],"merge_requests":[]}));
+    assert!(project("create", json!({"id":"/cases/T-42"}), None, "/cases", "").is_err());
 }
 
 #[test]
@@ -123,14 +117,14 @@ fn declared_ticket_results_validate_navigation_and_do_not_type_domain_strings_as
         ("create", json!({"id":"T-42","state":"open"})),
         (
             "read",
-            json!({"ticket":"T-42","linked_objectives":["O-3"],"body":"not-an-entry","event_page":{"next_cursor":"/cases/T-99","has_more":true}}),
+            json!({"ticket":"T-42","body":"not-an-entry","event_page":{"next_cursor":"/cases/T-99","has_more":true}}),
         ),
         (
             "query",
             json!({"tickets":[{"ticket":"T-42"}],"next_cursor":"/cases/T-99","has_more":true}),
         ),
     ] {
-        let output = projected(operation, data, "/changes", "/goals");
+        let output = projected(operation, data, "/changes");
         descriptor
             .validate_result(operation, &json_to_wip(&output).unwrap())
             .unwrap();
@@ -226,7 +220,6 @@ fn lookup_and_record_results_publish_only_their_explicit_domain_reference_fields
             (!notification).then_some("T-42"),
             "/cases",
             "/changes",
-            "/goals",
         )
         .unwrap_or_else(|_| panic!("{operation}"));
         let descriptor = InterfaceDescriptor {
@@ -272,23 +265,13 @@ fn assignment_event_and_tag_identifiers_do_not_create_child_objects_or_text_link
     ] {
         let data = json!({"ticket":"T-42","assignment_id":"T-99","result_id":"T-98","event_ref":"/cases/T-97","items":[{"ticket":"T-96","source_context":{"merge_request_id":"MR-95"}}]});
         let output = wip_to_json(
-            &project(
-                operation,
-                data.clone(),
-                Some("T-42"),
-                "/cases",
-                "/changes",
-                "/goals",
-            )
-            .unwrap_or_else(|_| panic!("{operation}")),
+            &project(operation, data.clone(), Some("T-42"), "/cases", "/changes")
+                .unwrap_or_else(|_| panic!("{operation}")),
         )
         .unwrap();
         assert_eq!(output["data"], data);
         assert_eq!(output["entry"], "/cases/T-42");
-        assert_eq!(
-            output["links"],
-            json!({"tickets":[],"objectives":[],"merge_requests":[]})
-        );
+        assert_eq!(output["links"], json!({"tickets":[],"merge_requests":[]}));
     }
 }
 
@@ -306,7 +289,7 @@ fn diagnostics_mr_origin_references_are_independent_of_capture_and_item_page() {
                 {"resource_kind":"source_event","reference":"mr-event:MR-3:event","origin_present":true,"captured":true},
                 {"resource_kind":"future_kind","reference":"MR-4","origin_present":true,"captured":false}
             ]});
-            let output = projected("notification_diagnostics", data.clone(), root, "");
+            let output = projected("notification_diagnostics", data.clone(), root);
             assert_eq!(output["data"], data);
             let expected = if root.is_empty() {
                 json!([{"id":"MR-1"}])

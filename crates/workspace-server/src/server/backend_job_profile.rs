@@ -77,7 +77,6 @@ fn validate_backend_job_profile_requirements(
         || f.sub_worker.enabled
         || f.flow.enabled
         || f.workspace_worker_discovery.enabled
-        || f.objective.enabled
         || f.manage_workdir.enabled
         || f.workspace_config.enabled
         || f.ticket.enabled

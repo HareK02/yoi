@@ -60,7 +60,6 @@ async fn mr_only_controller_reserves_ticket_coordinates_without_publishing_ticke
     let mut manifest=manifest::WorkerManifest::from_toml("[worker]\nname = 'mr-only'\n[model]\nscheme = 'anthropic'\nmodel_id = 'test'\n[engine]\n[scope]\n").unwrap();
     manifest.worker.mode = manifest::WorkerMode::Wip;
     manifest.feature.ticket.enabled = false;
-    manifest.feature.objective.enabled = false;
     manifest.feature.drive.enabled = false;
     manifest.feature.workdir_catalog.enabled = false;
     manifest.feature.merge_request = manifest::MergeRequestFeatureConfig {

@@ -18,7 +18,6 @@ pub fn builtin_permission_registry(
         &builtin::manage_workdir::permission_declaration::DECLARATION,
         &builtin::manage_worker::permission_declaration::DECLARATION,
         &builtin::ticket::permission_declaration::DECLARATION,
-        &builtin::objective::permission_declaration::DECLARATION,
         &builtin::merge_request::permission_declaration::DECLARATION,
         &builtin::repository_permissions::DECLARATION,
         &builtin::drive::permission_declaration::DECLARATION,

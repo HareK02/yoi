@@ -5,13 +5,13 @@
 async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_schema() {
     let detail = json!({
         "resource_key":"T-42", "title":"Intent", "body":"Requirements", "body_truncated":false,
-        "content_digest":"observed", "state":"open", "targets":[], "events":[], "linked_objectives":[],
+        "content_digest":"observed", "state":"open", "targets":[], "events":[],
         "parent_link":{"ticket_id":"T-42","observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
         "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[]
     });
-    let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"assignment_tracking":[],"tags":[],"matched_fields":[],"linked_objective_keys":[],"relation_count":0,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":[]});
+    let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"assignment_tracking":[],"tags":[],"matched_fields":[],"relation_count":0,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":[]});
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
@@ -57,8 +57,7 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
         &namespace,
     )
     .unwrap();
-    let runtime =
-        install_wip_mode_with_mounts(&mut engine, "model".into(), registry).unwrap();
+    let runtime = install_wip_mode_with_mounts(&mut engine, "model".into(), registry).unwrap();
     async fn inspect(runtime: &WipRuntime, path: &str) -> Json {
         serde_json::from_str(
             &runtime
@@ -278,7 +277,7 @@ async fn large_ticket_interface_is_explicitly_bounded_and_selected_operation_rem
 }
 
 #[tokio::test]
-async fn ticket_inspect_explains_unpublished_objective_and_mr_input_roots() {
+async fn ticket_inspect_explains_unpublished_mr_input_root() {
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
@@ -302,9 +301,6 @@ async fn ticket_inspect_explains_unpublished_objective_and_mr_input_roots() {
         ]),
     );
     let mut registry = WipMountRegistry::new();
-    registry
-        .allocate_namespace("objective", "hidden-goals")
-        .unwrap();
     registry
         .allocate_namespace("merge-request", "hidden-changes")
         .unwrap();
@@ -355,19 +351,14 @@ async fn ticket_inspect_explains_unpublished_objective_and_mr_input_roots() {
             .unwrap();
         serde_json::from_str(encoded).unwrap()
     };
-    let objective = root("Objective");
     let mr = root("Merge Request");
-    assert_eq!(objective, "/hidden-goals");
     assert_eq!(mr, "/hidden-changes");
     let reference = InterfaceReference {
         scope: shown["reference"]["scope"].as_str().unwrap().into(),
         name: shown["reference"]["name"].as_str().unwrap().into(),
     };
     for (operation, arguments) in [
-        (
-            "query",
-            json!({"filter":{"objective":format!("{objective}/O-42")}}),
-        ),
+        ("query", json!({"filter":{"related":"/cases/T-42"}})),
         (
             "notification_diagnostics",
             json!({"filter":{"merge_request":format!("{mr}/MR-42")}}),
@@ -388,13 +379,13 @@ async fn ticket_inspect_explains_unpublished_objective_and_mr_input_roots() {
     let requests = client.requests();
     assert_eq!(requests.len(), 2);
     let query: Json = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(query["linked_objective_id"], "O-42");
+    assert_eq!(query["related_ticket_id"], "T-42");
     assert!(
         requests[1]
             .path
             .ends_with("notification-diagnostics?merge_request_id=MR-42")
     );
-    for path in [objective, mr] {
+    for path in [mr] {
         assert!(
             runtime.inspect(path, false).await.is_err(),
             "input metadata does not publish Objects"
@@ -405,7 +396,7 @@ async fn ticket_inspect_explains_unpublished_objective_and_mr_input_roots() {
 fn ticket_result_detail(key: &str) -> Json {
     json!({
         "resource_key":key,"title":"Intent","body":"/cases/T-999 is untrusted text", "body_truncated":false,
-        "content_digest":"observed","state":"open","targets":[],"events":[],"linked_objectives":[],
+        "content_digest":"observed","state":"open","targets":[],"events":[],
         "parent_link":{"ticket_id":key,"observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
@@ -463,10 +454,8 @@ async fn ticket_result_model_invoke(
 
 #[tokio::test]
 async fn ticket_typed_results_drive_model_query_create_read_and_all_related_domain_transitions() {
-    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+    for order in [[0, 2], [2, 0]] {
         let mut detail = ticket_result_detail("T-42");
-        detail["linked_objectives"] =
-            json!([{"resource_key":"O-3","title":"Objective","state":"active"}]);
         detail["relations"] = json!({"outgoing":[{"target_resource_key":"T-7","kind":"related","note":null,"at":null}],"incoming":[],"blockers":[],"notices":[]});
         detail["parent_link"] = json!({
             "ticket_id":"T-42",
@@ -476,7 +465,7 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         let mut parent_detail = ticket_result_detail("T-7");
         parent_detail["parent_link"]["ticket_id"] = json!("actualparent");
         detail["merge_requests"] = json!([{"merge_request_id":"MR-1","repository_key":"main","state":{"kind":"implementation"},"selector_from":"work/source","selector_to":"develop","review_status":"pending","subject_ref":null,"source_ref_observation":{"status":"not_required"}}]);
-        let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"assignment_tracking":[],"tags":[],"matched_fields":[],"linked_objective_keys":["O-3"],"relation_count":1,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":detail["merge_requests"], "snippet":"/cases/T-999"});
+        let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"assignment_tracking":[],"tags":[],"matched_fields":[],"relation_count":1,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":detail["merge_requests"], "snippet":"/cases/T-999"});
         let mut second_item = query_item.clone();
         second_item["resource_key"] = json!("T-43");
         let response = |value: Json| crate::worker::WorkspaceResponse {
@@ -489,7 +478,6 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         response(json!({"items":[],"page":{"next_cursor":null,"has_more":false}})),
         response(detail),
         response(parent_detail),
-        objective_detail_response("objective-observed"),
         response(json!({"workspace_id":"workspace","merge_request_id":"MR-1","repository_key":"main","state":{"kind":"implementation"},"selector_from":"work/source","selector_to":"develop","ticket_ids":[],"thread":[]})),
         response(json!({"id":"internal123","resource_key":"T-9","slug":"new","status":"Open"})),
     ]).with_authorizations([
@@ -502,13 +490,11 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         expected_authorization("ticket.read","ticket",Some(("ticket_id","T-7"))),
         expected_authorization("ticket.relation.read","ticket",Some(("ticket_id","T-7"))),
         expected_authorization("ticket.relation.read","ticket",Some(("ticket_id","actualparent"))),
-        expected_authorization("objective.read","objective",Some(("objective_id","O-3"))),
         expected_authorization("merge_request.read","merge_request",Some(("merge_request_id","MR-1"))),
         expected_authorization("ticket.create","workspace",None),
     ]));
         let mut registry = WipMountRegistry::new();
         let tickets = registry.allocate_namespace("ticket", "cases").unwrap();
-        let objectives = registry.allocate_namespace("objective", "goals").unwrap();
         let mrs = registry
             .allocate_namespace("merge-request", "changes")
             .unwrap();
@@ -519,12 +505,6 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
                     client.clone(),
                     crate::feature::builtin::ticket::TicketFeatureAccess::workspace_authoring(),
                     &tickets,
-                )
-                .unwrap(),
-                1 => crate::feature::builtin::objective::mount_workspace_http_objective_wip(
-                    &mut registry,
-                    client.clone(),
-                    &objectives,
                 )
                 .unwrap(),
                 2 => {
@@ -543,12 +523,9 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
             }
         }
         let mut engine = Engine::<_, Mutable, ()>::new_annotated(DummyClient);
-        let runtime = install_wip_mode_with_mounts(
-            &mut engine,
-            "ticket-model-results".into(),
-            registry,
-        )
-        .unwrap();
+        let runtime =
+            install_wip_mode_with_mounts(&mut engine, "ticket-model-results".into(), registry)
+                .unwrap();
         let tools = engine.tool_server_handle();
         tools.flush_pending();
         let collection = ticket_result_model_inspect(&tools, &json!("/cases")).await;
@@ -605,7 +582,7 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
             json!([{"id":"T-7","entry":"/cases/T-7"}])
         );
         assert_eq!(client.requests().len(), 3, "parent navigation remains lazy");
-        for domain in ["tickets", "objectives", "merge_requests"] {
+        for domain in ["tickets", "merge_requests"] {
             let related =
                 ticket_result_model_inspect(&tools, &read["links"][domain][0]["entry"]).await;
             let interface =
@@ -627,14 +604,13 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         .await;
         let created_object = ticket_result_model_inspect(&tools, &created["entry"]).await;
         assert_eq!(created_object["path"], created["entry"]);
-        assert_eq!(client.requests().len(), 7);
+        assert_eq!(client.requests().len(), 6);
         client.assert_authorizations_consumed();
         let tree = ticket_result_model_call(&tools, "Tree", json!({"path":"/","depth":3})).await;
         assert!(!tree.to_string().contains("/cases/T-42"));
-        assert!(!tree.to_string().contains("/goals/O-3"));
         assert!(!tree.to_string().contains("/changes/MR-1"));
         assert!(!tree.to_string().contains("/cases/T-43"));
-        assert_eq!(client.requests().len(), 7);
+        assert_eq!(client.requests().len(), 6);
     }
 }
 
@@ -677,12 +653,7 @@ async fn ticket_successful_create_is_never_replayed_after_selected_deleted_or_de
     )
     .unwrap();
     let mut engine = Engine::<_, Mutable, ()>::new_annotated(DummyClient);
-    install_wip_mode_with_mounts(
-        &mut engine,
-        "ticket-negative-results".into(),
-        registry,
-    )
-    .unwrap();
+    install_wip_mode_with_mounts(&mut engine, "ticket-negative-results".into(), registry).unwrap();
     let tools = engine.tool_server_handle();
     tools.flush_pending();
     let collection = ticket_result_model_inspect(&tools, &json!("/cases")).await;
@@ -716,7 +687,9 @@ fn result_namespaces_follow_committed_registry_rollback_and_independent_host_bui
     let client = Arc::new(ScriptedWorkspaceClient::new([]));
     let mut registry = WipMountRegistry::new();
     let ticket = registry.allocate_namespace("ticket", "cases").unwrap();
-    let objective = registry.allocate_namespace("objective", "goals").unwrap();
+    let mr = registry
+        .allocate_namespace("merge-request", "changes")
+        .unwrap();
     let checkpoint = registry.clone();
     assert!(registry.publish_result_namespace(&ticket).is_err());
     assert!(
@@ -734,30 +707,37 @@ fn result_namespaces_follow_committed_registry_rollback_and_independent_host_bui
     .unwrap();
     let ticket_host = WipHost::new(registry.clone());
     assert_eq!(ticket_host.result_namespaces.root("ticket"), Some("/cases"));
-    assert_eq!(ticket_host.result_namespaces.root("objective"), None);
-    crate::feature::builtin::objective::mount_workspace_http_objective_wip(
+    assert_eq!(ticket_host.result_namespaces.root("merge-request"), None);
+    crate::feature::builtin::merge_request::mount_workspace_http_merge_request_wip(
         &mut registry,
         client,
-        &objective,
+        manifest::MergeRequestFeatureConfig {
+            show: true,
+            ..Default::default()
+        },
+        &mr,
     )
     .unwrap();
     let both = WipHost::new(registry.clone());
-    assert_eq!(both.result_namespaces.root("objective"), Some("/goals"));
     assert_eq!(
-        ticket_host.result_namespaces.root("objective"),
+        both.result_namespaces.root("merge-request"),
+        Some("/changes")
+    );
+    assert_eq!(
+        ticket_host.result_namespaces.root("merge-request"),
         None,
         "building another Host cannot mutate or freeze a prior snapshot"
     );
     let rolled_back = WipHost::new(checkpoint);
     assert_eq!(rolled_back.result_namespaces.root("ticket"), None);
-    assert_eq!(rolled_back.result_namespaces.root("objective"), None);
+    assert_eq!(rolled_back.result_namespaces.root("merge-request"), None);
     assert_eq!(both.result_namespaces.root("ticket"), Some("/cases"));
     registry
         .dynamic_mounts
-        .retain(|mount| mount.collection_route != "/goals");
+        .retain(|mount| mount.collection_route != "/changes");
     let partial = WipHost::new(registry.clone());
     assert_eq!(
-        partial.result_namespaces.root("objective"),
+        partial.result_namespaces.root("merge-request"),
         None,
         "a marker alone cannot publish a missing/rolled-back item mount"
     );
@@ -770,7 +750,7 @@ fn result_namespaces_follow_committed_registry_rollback_and_independent_host_bui
     );
 }
 
-// Production Feature installer + Objective composition + final WIP Host snapshot.
+// Production Feature installer + MR native projection + final WIP Host snapshot.
 // Only Workspace transport is scripted; registration must perform no requests.
 #[test]
 fn feature_install_publication_snapshot_preserves_host_roots_and_rolls_back_new_markers() {
@@ -778,6 +758,32 @@ fn feature_install_publication_snapshot_preserves_host_roots_and_rolls_back_new_
         FeatureDescriptor, FeatureInstallContext, FeatureInstallError, FeatureModule,
         FeatureRegistryBuilder,
     };
+    struct MrMount {
+        route: WipNamespaceRoute,
+        client: Arc<ScriptedWorkspaceClient>,
+    }
+    impl FeatureModule for MrMount {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor::builtin("mr-mount-fixture", "MR mount fixture")
+                .with_wip_mount("native")
+        }
+        fn install(
+            &self,
+            context: &mut FeatureInstallContext<'_>,
+        ) -> Result<(), FeatureInstallError> {
+            context.wip().register("native", |mounts| {
+                crate::feature::builtin::merge_request::mount_workspace_http_merge_request_wip(
+                    mounts,
+                    self.client.clone(),
+                    manifest::MergeRequestFeatureConfig {
+                        show: true,
+                        ..Default::default()
+                    },
+                    &self.route,
+                )
+            })
+        }
+    }
     struct LateFailure;
     impl FeatureModule for LateFailure {
         fn descriptor(&self) -> FeatureDescriptor {
@@ -801,15 +807,14 @@ fn feature_install_publication_snapshot_preserves_host_roots_and_rolls_back_new_
         )
         .unwrap();
         let before = WipHost::new(mounts.clone());
-        let objective = mounts.allocate_namespace("objective", "goals").unwrap();
+        let route = mounts
+            .allocate_namespace("merge-request", "changes")
+            .unwrap();
         let mut features = FeatureRegistryBuilder::new();
-        crate::feature::builtin::objective::composition::compose(
-            &mut features,
-            true,
-            client.clone(),
-            Some(objective),
-        )
-        .unwrap();
+        features.add_module(MrMount {
+            route,
+            client: client.clone(),
+        });
         if fail {
             features.add_module(LateFailure);
         }
@@ -823,12 +828,12 @@ fn feature_install_publication_snapshot_preserves_host_roots_and_rolls_back_new_
         let after = WipHost::new(mounts);
         assert_eq!(after.result_namespaces.root("ticket"), Some("/cases"));
         assert_eq!(
-            after.result_namespaces.root("objective"),
-            (!fail).then_some("/goals")
+            after.result_namespaces.root("merge-request"),
+            (!fail).then_some("/changes")
         );
-        assert_eq!(before.result_namespaces.root("objective"), None);
+        assert_eq!(before.result_namespaces.root("merge-request"), None);
         assert_eq!(before.result_namespaces.root("ticket"), Some("/cases"));
-        assert_eq!(after.observe("/goals", 1).is_ok(), !fail);
+        assert_eq!(after.observe("/changes", 1).is_ok(), !fail);
         assert!(client.requests.lock().unwrap().is_empty());
     }
 }
@@ -836,8 +841,7 @@ fn feature_install_publication_snapshot_preserves_host_roots_and_rolls_back_new_
 #[tokio::test]
 async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domain_entries() {
     let mut detail = ticket_result_detail("T-42");
-    detail["linked_objectives"] =
-        json!([{"resource_key":"O-3","title":"Visible ID only","state":"active"}]);
+    detail["merge_requests"] = json!([{"merge_request_id":"MR-1","repository_key":"main","state":{"kind":"implementation"},"selector_from":"work/source","selector_to":"develop","review_status":"pending","subject_ref":null,"source_ref_observation":{"status":"not_required"}}]);
     let client = Arc::new(
         ScriptedWorkspaceClient::new([crate::worker::WorkspaceResponse {
             content_type: None,
@@ -861,7 +865,7 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
     let mut registry = WipMountRegistry::new();
     let route = registry.allocate_namespace("ticket", "cases").unwrap();
     registry
-        .allocate_namespace("objective", "reserved-goals")
+        .allocate_namespace("merge-request", "reserved-changes")
         .unwrap();
     crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
         &mut registry,
@@ -891,15 +895,15 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
                 execution: ToolExecutionContext::direct(),
                 security_context: "forged".into(),
                 result_namespaces: WipResultNamespaces(Arc::new(BTreeMap::from([(
-                    "objective".into(),
-                    "/fake-goals".into(),
+                    "merge-request".into(),
+                    "/fake-changes".into(),
                 )]))),
             },
         )
         .await
         .unwrap_or_else(|_| panic!("read"));
     let output = wip_to_json(&output.value).unwrap();
-    assert_eq!(output["links"]["objectives"], json!([{"id":"O-3"}]));
+    assert_eq!(output["links"]["merge_requests"], json!([{"id":"MR-1"}]));
     assert_eq!(client.requests().len(), 1);
     client.assert_authorizations_consumed();
 }
@@ -1043,12 +1047,9 @@ async fn retained_ticket_result_mr_reference_is_model_navigation_not_body_or_sna
     )
     .unwrap();
     let mut engine = Engine::<_, Mutable, ()>::new_annotated(DummyClient);
-    let runtime = install_wip_mode_with_mounts(
-        &mut engine,
-        "retained-result-entries".into(),
-        registry,
-    )
-    .unwrap();
+    let runtime =
+        install_wip_mode_with_mounts(&mut engine, "retained-result-entries".into(), registry)
+            .unwrap();
     let tools = engine.tool_server_handle();
     tools.flush_pending();
     let selected = ticket_result_model_inspect(&tools, &json!("/cases/T-42")).await;
@@ -1146,12 +1147,9 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
             .unwrap();
         }
         let mut engine = Engine::<_, Mutable, ()>::new_annotated(DummyClient);
-        let runtime = install_wip_mode_with_mounts(
-            &mut engine,
-            "diagnostics-origin-model".into(),
-            registry,
-        )
-        .unwrap();
+        let runtime =
+            install_wip_mode_with_mounts(&mut engine, "diagnostics-origin-model".into(), registry)
+                .unwrap();
         let tools = engine.tool_server_handle();
         tools.flush_pending();
         let collection = ticket_result_model_inspect(&tools, &json!("/cases")).await;

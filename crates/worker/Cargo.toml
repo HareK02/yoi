@@ -8,7 +8,7 @@ autobins = false
 
 [features]
 default = []
-test-support = []
+test-support = ["session-store/test-support"]
 
 [dependencies]
 error-contract.workspace = true

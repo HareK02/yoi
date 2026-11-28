@@ -6,6 +6,7 @@ use crate::feature::builtin::worker_observation::SpawnedSubWorkerObservationProv
 use crate::feature::contracts::{
     WorkerObservationError, WorkerObservationProvider, WorkerObservationSubjectRef,
 };
+use crate::internal_worker::prepare_internal_worker_session;
 use session_store::{LogEntry, Store, SystemItem};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
@@ -193,7 +194,7 @@ async fn actual_spawn_delivers_to_busy_and_idle_internal_parent_before_model_sup
             let mixed = mixed_list(fixture.registry.clone(), 10).await;
             assert_eq!(mixed["items"].as_array().unwrap().len(), 2);
             assert_eq!(mixed["items"][0]["state"], "idle", "child activity must not change the Runtime parent's input-state projection");
-            assert_eq!(mixed["items"][1]["target"], json!({"kind":"sub_worker", "name":"leaf"}));
+            assert_eq!(mixed["items"][1]["target"], json!({"kind":"sub_worker", "name":"leaf", "session_id": leaf.session.session_id_string()}));
             assert_eq!(mixed["items"][1]["relation"], "direct_child");
             assert_eq!(mixed["items"][1]["state"], "running");
             assert!(mixed["items"][1].get("summary").is_none());
@@ -220,7 +221,7 @@ async fn actual_spawn_delivers_to_busy_and_idle_internal_parent_before_model_sup
             ends.recv().await.unwrap();
             assert_eq!(parent.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
             let observer = SpawnedSubWorkerObservationProvider::new(fixture.registry.clone());
-            let subject = WorkerObservationSubjectRef::SubWorker { name: "leaf".into() };
+            let subject = WorkerObservationSubjectRef::SubWorker { name: "leaf".into(), session_id: leaf.session.session_id_string() };
             observer.capture_worker_session(&subject).await.expect("retained child remains observable after run completion");
             fixture.registry.remove_internal("leaf").await.unwrap().unwrap();
             assert_eq!(observations.recv().await.unwrap(), 3);
@@ -237,7 +238,7 @@ async fn actual_spawn_delivers_to_busy_and_idle_internal_parent_before_model_sup
                 _ => None,
             }).collect::<Vec<_>>();
             assert_eq!(retained_notifications.len(), 3, "removal must not discard parent receipts or duplicate actor stop");
-            assert!(retained_notifications.iter().all(|message| message.contains(&leaf.session.session_id_string()) && message.contains("removal/restart may make it unavailable")));
+            assert!(retained_notifications.iter().all(|message| message.contains(&leaf.session.session_id_string()) && message.contains("a retained lifecycle source is not a current execution grant")));
             parent.stop().await.unwrap();
         }).await.expect("actual nested spawn lifecycle must make progress without polling");
     }

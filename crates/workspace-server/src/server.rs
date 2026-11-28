@@ -44,6 +44,7 @@ mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
 mod worker_lifecycle_notifications;
+mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;
@@ -123,8 +124,7 @@ use server_api::{
     DeviceLoginPollResponse, DeviceLoginPollStatus, DeviceLoginStartRequest,
     DeviceLoginStartResponse, ExecuteRuntimeCleanupRequest, ExternalWorkdirGrantCreateRequest,
     ExternalWorkdirGrantResponse, GenerateRepositorySshCredentialRequest, LogoutResponse,
-    LogoutStatus, ObjectiveCreateRequest, ObjectiveEditRequest, ObjectiveLinkTicketRequest,
-    ObjectiveStateRequest, PasskeyLoginCompleteRequest, PasskeyLoginOptionsRequest,
+    LogoutStatus, PasskeyLoginCompleteRequest, PasskeyLoginOptionsRequest,
     PasskeyLoginOptionsResponse, PasskeyRegistrationCompleteRequest,
     PasskeyRegistrationOptionsRequest, PasskeyRegistrationOptionsResponse, ProfileSettingsResponse,
     PutRepositorySshHostTrustRequest, RemoveRuntimeRequest, RepositoryAccessProjection,
@@ -214,8 +214,7 @@ use crate::auth::{
     token_hash,
 };
 use crate::authority::{
-    ObjectiveAuthority, ObjectiveCreateInput, ObjectiveEditInput, SqliteWorkspaceAuthority,
-    TicketAuthority, TicketSourceCommitResolver, merge_request_summary,
+    SqliteWorkspaceAuthority, TicketAuthority, TicketSourceCommitResolver, merge_request_summary,
 };
 use crate::backend_job::{
     ABSOLUTE_MAX_CONCURRENT_JOBS, BackendJobAttemptRecord, BackendJobAttemptState,
@@ -247,9 +246,8 @@ use crate::observation::{
     RuntimeObservationSourceConfig,
 };
 use crate::records::{
-    MergeRequestListItem, MergeRequestListResponse, MergeRequestRefDiagnostic, ObjectiveDetail,
-    ObjectiveQueryRequest, ObjectiveQueryResponse, ObjectiveShowRequest, ProjectRecordList,
-    TicketDetail, TicketQueryRequest, TicketQueryResponse, TicketShowRequest,
+    MergeRequestListItem, MergeRequestListResponse, MergeRequestRefDiagnostic, TicketDetail,
+    TicketQueryRequest, TicketQueryResponse, TicketShowRequest,
 };
 use crate::repositories::{
     ConfiguredRepository, RepositoryListProjection, RepositoryLogRead, RepositoryLookupError,
@@ -3905,6 +3903,18 @@ fn is_workspace_config_editor_path(path: &str) -> bool {
         || resource.starts_with("settings/profiles/")
 }
 
+fn bound_request_token_hint(request: &Request) -> Option<String> {
+    if !tracing::enabled!(target: "yoi::bound_authorization", tracing::Level::DEBUG) {
+        return None;
+    }
+    request
+        .headers()
+        .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|proof| worker_runtime::auth::decode_runtime_request_source_claims(proof).ok())
+        .map(|claims| crate::worker_source::diagnostic_id_hash(&claims.jti))
+}
+
 fn is_workspace_members_path(path: &str) -> bool {
     path.strip_prefix("/api/w/")
         .and_then(|p| p.split_once('/'))
@@ -3992,6 +4002,16 @@ async fn authorize_scoped_workspace_request(
     request: &mut Request,
 ) -> std::result::Result<(), Response> {
     let request_path = request.uri().path().to_owned();
+    let bound_check = request_path.ends_with("/authorization/bound-check");
+    let auth_started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_received", ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
+    }
     let proof = request
         .headers()
         .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
@@ -4043,6 +4063,13 @@ async fn authorize_scoped_workspace_request(
         .map_err(|error| {
             runtime_request_proof_rejection(&method, &request_path, workspace_id, &error)
         })?;
+        if bound_check {
+            let worker_hash = source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash);
+            tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_proof_verified", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, token_id_hash = ?source.token_id_hash);
+        }
         if is_workspace_members_path(&request_path)
             || is_workspace_config_editor_path(&request_path)
             || plugin::is_catalog_path(&request_path)
@@ -4053,8 +4080,22 @@ async fn authorize_scoped_workspace_request(
                 "Runtime user-management access denied",
             ));
         }
+        let worker_hash = if bound_check {
+            source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash)
+        } else {
+            None
+        };
+        let token_id_hash = source.token_id_hash.clone();
         request.extensions_mut().insert(source);
-        return require_active_scoped_workspace(api, workspace_id, &request_path).await;
+        let result =
+            require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path).await;
+        if bound_check {
+            tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_authorized", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, ?token_id_hash, success = result.is_ok());
+        }
+        return result;
     }
 
     let actor = resolve_server_actor(api, request.headers())
@@ -4095,16 +4136,15 @@ async fn authorize_scoped_workspace_request(
     )
     .await?;
     request.extensions_mut().insert(actor);
-    require_active_scoped_workspace(api, workspace_id, &request_path).await
+    require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path).await
 }
 
 async fn require_active_scoped_workspace(
-    api: &WorkspaceServerApi,
+    store: &dyn ControlPlaneStore,
     workspace_id: &str,
     path: &str,
 ) -> std::result::Result<(), Response> {
-    match api
-        .store
+    match store
         .get_workspace(workspace_id)
         .await
         .map_err(server_error_response)?
@@ -4134,6 +4174,16 @@ async fn authorize_workspace_api_request(
         return next.run(request).await;
     }
     let request_path = request.uri().path().to_owned();
+    let bound_check = request_path.ends_with("/authorization/bound-check");
+    let auth_started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "received", ?worker_hint_hash);
+    }
     let public_server_api = is_server_global_forward(request.uri().path());
     let workspace_id = api.workspace_id().to_owned();
     let proof = request
@@ -4200,6 +4250,13 @@ async fn authorize_workspace_api_request(
                 StatusCode::FORBIDDEN,
                 "Runtime user-management access denied",
             );
+        }
+        if bound_check {
+            let worker_hash = source
+                .worker_id
+                .as_deref()
+                .map(crate::worker_source::diagnostic_id_hash);
+            tracing::debug!(target: "yoi::bound_authorization", stage = "proof_verified", elapsed_ms = auth_started.elapsed().as_millis(), ?worker_hash, token_id_hash = ?source.token_id_hash);
         }
         request.extensions_mut().insert(source);
         if !matches!(
@@ -4288,6 +4345,16 @@ async fn enforce_server_cookie_mutation_origin(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let bound_check = request.uri().path().ends_with("/authorization/bound-check");
+    let started = std::time::Instant::now();
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_received", ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
+    }
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -4299,6 +4366,14 @@ async fn enforce_server_cookie_mutation_origin(
         Ok(actor) => actor,
         Err(error) => return server_error_response(error),
     };
+    if bound_check {
+        let worker_hint_hash = request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_cookie_checked", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, token_id_hint_hash = ?bound_request_token_hint(&request));
+    }
     if actor
         .as_ref()
         .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
@@ -4379,6 +4454,17 @@ async fn dispatch_admitted_workspace_request(
     mut request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
+    let bound_check = path.ends_with("/authorization/bound-check");
+    let started = std::time::Instant::now();
+    let worker_hint_hash = if bound_check {
+        request
+            .headers()
+            .get("x-yoi-worker-id")
+            .and_then(|value| value.to_str().ok())
+            .map(crate::worker_source::diagnostic_id_hash)
+    } else {
+        None
+    };
     let workspace_id = scoped_workspace_id(&path);
     if let Some(workspace_id) = workspace_id
         && (path.starts_with("/api/w/")
@@ -4388,6 +4474,13 @@ async fn dispatch_admitted_workspace_request(
             authorize_scoped_workspace_request(&api, workspace_id, &mut request).await
     {
         return response;
+    }
+    let token_id_hash = request
+        .extensions()
+        .get::<crate::worker_source::VerifiedRuntimeRequestSource>()
+        .and_then(|source| source.token_id_hash.clone());
+    if bound_check {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_queued", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash);
     }
     let router = if let Some(workspace_id) = workspace_id {
         match api.router_for_workspace(workspace_id).await {
@@ -4437,10 +4530,24 @@ async fn dispatch_admitted_workspace_request(
     let Some(router) = router else {
         return repository_api_rejection(&path, StatusCode::NOT_FOUND, "workspace was not found");
     };
-    match router.oneshot(request).await {
+    if bound_check {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_router_selected", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash);
+    }
+    // The executor retains the current span across its owned DB thread. Keep
+    // diagnostic correlation out of the public authority context and raw headers.
+    let span = if bound_check && token_id_hash.is_some() {
+        tracing::debug_span!(target: "yoi::bound_authorization", "verified_bound_request", ?token_id_hash)
+    } else {
+        tracing::Span::none()
+    };
+    let response = match tracing::Instrument::instrument(router.oneshot(request), span).await {
         Ok(response) => response,
         Err(error) => match error {},
+    };
+    if bound_check {
+        tracing::debug!(target: "yoi::bound_authorization", stage = "catalog_response", elapsed_ms = started.elapsed().as_millis(), ?worker_hint_hash, ?token_id_hash, status = response.status().as_u16());
     }
+    response
 }
 
 fn is_server_global_forward(path: &str) -> bool {
@@ -4818,7 +4925,13 @@ impl WorkspaceApi {
                         embedded_request_audience.clone(),
                         EMBEDDED_RUNTIME_ID,
                     )
-                    .with_runtime_request_source(&embedded_identity, embedded_request_audience),
+                    .with_runtime_request_source(&embedded_identity, embedded_request_audience)
+                    .with_embedded_dispatcher(Arc::new(
+                        subjektiv_worker_initialization::EmbeddedConnectionDispatcher::new(
+                            config.clone(),
+                            store.clone(),
+                        ),
+                    )),
                 )
                 .with_runtime_store_dir(config.embedded_runtime_store_root.clone())
                 .with_resource_client(Arc::new(resource_broker.clone())),
@@ -8576,6 +8689,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_relation_remove(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::ticket_migrated_objective_resolve(service.clone()))
         .merge(server_api::server_api_axum::ticket_get(service.clone()))
         .merge(server_api::server_api_axum::ticket_edit(service.clone()))
         .merge(server_api::server_api_axum::ticket_post_get(
@@ -8791,31 +8905,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::runtime_worker_cancel(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_list_alias(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_list(service.clone()))
-        .merge(server_api::server_api_axum::objective_create(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_query(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_get_alias(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_get(service.clone()))
-        .merge(server_api::server_api_axum::objective_edit(service.clone()))
-        .merge(server_api::server_api_axum::objective_show(service.clone()))
-        .merge(server_api::server_api_axum::objective_state_set(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_ticket_link(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::objective_ticket_unlink(
             service.clone(),
         ))
         .layer(middleware::from_fn_with_state(
@@ -10655,9 +10744,18 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
-        api.store
+        let started = std::time::Instant::now();
+        let worker_hash = context
+            .runtime_source
+            .as_ref()
+            .and_then(|source| source.worker_id.as_deref())
+            .map(crate::worker_source::diagnostic_id_hash);
+        tracing::debug!(target: "yoi::bound_authorization", stage = "domain_queued", ?worker_hash);
+        let queued_worker_hash = worker_hash.clone();
+        let result = api.store
             .db_executor()
             .run(move || {
+                tracing::debug!(target: "yoi::bound_authorization", stage = "domain_started", elapsed_ms = started.elapsed().as_millis(), worker_hash = ?queued_worker_hash);
                 use server_api::authorization::{
                     BoundAuthorizationTarget, OperationAuthorizationRequest,
                     OperationAuthorizationResponse, PermissionResource,
@@ -10755,8 +10853,9 @@ impl server_api::ServerApi for ServerApiContractService {
                 };
                 Ok(OperationAuthorizationResponse { scope })
             })
-            .await
-            .map_err(ApiError::into_repository_api_error)
+            .await;
+        tracing::debug!(target: "yoi::bound_authorization", stage = "domain_finished", elapsed_ms = started.elapsed().as_millis(), ?worker_hash, success = result.is_ok());
+        result.map_err(ApiError::into_repository_api_error)
     }
 
     async fn subjektiv_subject_policy_get(
@@ -13945,6 +14044,37 @@ impl server_api::ServerApi for ServerApiContractService {
         Ok(server_api::TicketRelationRecord(response))
     }
 
+    async fn ticket_migrated_objective_resolve(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        reference: String,
+    ) -> std::result::Result<server_api::TicketMigrationTarget, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        let headers = contract_request_headers(&context)?;
+        api.host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                validate_workspace_scope(&api, &workspace_id)?;
+                let ticket_id = browser_ticket_backend(&api)?
+                    .resolve_migrated_objective(&reference)
+                    .map_err(Error::from)?;
+                authorize_ticket_assignment_operation(
+                    &api,
+                    &headers,
+                    &context,
+                    &ticket_id,
+                    "ticket.read",
+                )?;
+                Ok::<_, ApiError>(server_api::TicketMigrationTarget { ticket_id })
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
     async fn ticket_get(
         &self,
         context: server_api::ServerRequestContext,
@@ -14614,186 +14744,6 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(server_api::TicketQueueResponse(response))
-    }
-
-    async fn objective_list_alias(
-        &self,
-        query: server_api::ObjectiveListQuery,
-    ) -> std::result::Result<server_api::ObjectiveListResponse, server_api::RepositoryApiError>
-    {
-        let Json(response) = list_objectives(State(self.workspace_api()?.clone()), Query(query))
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_list(
-        &self,
-        workspace_id: String,
-        query: server_api::ObjectiveListQuery,
-    ) -> std::result::Result<server_api::ObjectiveListResponse, server_api::RepositoryApiError>
-    {
-        let Json(response) = scoped_list_objectives(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Query(query),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_create(
-        &self,
-        workspace_id: String,
-        request: server_api::ObjectiveCreateRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_create_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_query(
-        &self,
-        workspace_id: String,
-        request: server_api::ObjectiveQueryRequest,
-    ) -> std::result::Result<server_api::ObjectiveQueryResponse, server_api::RepositoryApiError>
-    {
-        let Json(response) = scoped_query_objectives(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedWorkspacePath { workspace_id }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_get_alias(
-        &self,
-        id: String,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = get_objective(State(self.workspace_api()?.clone()), AxumPath(id))
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_get(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_get_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_edit(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveEditRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_edit_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_show(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveShowRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_show_objective(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_state_set(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveStateRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_set_objective_state(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_ticket_link(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        request: server_api::ObjectiveLinkTicketRequest,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_link_objective_ticket(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectivePath {
-                workspace_id,
-                objective_id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn objective_ticket_unlink(
-        &self,
-        workspace_id: String,
-        objective_id: String,
-        ticket_id: String,
-    ) -> std::result::Result<server_api::ObjectiveDetail, server_api::RepositoryApiError> {
-        let Json(response) = scoped_unlink_objective_ticket(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedObjectiveTicketPath {
-                workspace_id,
-                objective_id,
-                ticket_id,
-            }),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
     }
 
     async fn repository_ssh_connection_probe(
@@ -16289,19 +16239,6 @@ struct TicketListQuery {
     cursor: Option<String>,
     /// Comma-separated workflow states. Repeated lane requests normally pass one state group.
     states: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScopedObjectivePath {
-    workspace_id: String,
-    objective_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ScopedObjectiveTicketPath {
-    workspace_id: String,
-    objective_id: String,
-    ticket_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27862,146 +27799,6 @@ fn skill_api_error(error: skills::SkillError) -> ApiError {
     }
 }
 
-async fn scoped_list_objectives(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Query(query): Query<server_api::ObjectiveListQuery>,
-) -> ApiResult<Json<server_api::ObjectiveListResponse>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    list_objectives(State(api), Query(query)).await
-}
-
-async fn scoped_get_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    get_objective(State(api), AxumPath(path.objective_id)).await
-}
-
-async fn scoped_query_objectives(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Json(query): Json<ObjectiveQueryRequest>,
-) -> ApiResult<Json<ObjectiveQueryResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.query_objectives(query)?))
-        })
-        .await
-}
-
-async fn scoped_show_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(query): Json<ObjectiveShowRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(
-                api.authority.show_objective(&path.objective_id, query)?,
-            ))
-        })
-        .await
-}
-
-async fn scoped_create_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    Json(request): Json<ObjectiveCreateRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.create_objective(
-                ObjectiveCreateInput {
-                    title: request.title,
-                    body_md: request.body_md,
-                    state: request.state,
-                    linked_tickets: request.linked_tickets,
-                },
-            )?))
-        })
-        .await
-}
-
-async fn scoped_edit_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(request): Json<ObjectiveEditRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.edit_objective(
-                &path.objective_id,
-                ObjectiveEditInput {
-                    title: request.title,
-                    old_string: request.old_string,
-                    new_string: request.new_string,
-                    replace_all: request.replace_all,
-                },
-            )?))
-        })
-        .await
-}
-
-async fn scoped_set_objective_state(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(request): Json<ObjectiveStateRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(
-                api.authority
-                    .set_objective_state(&path.objective_id, &request.state)?,
-            ))
-        })
-        .await
-}
-
-async fn scoped_link_objective_ticket(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectivePath>,
-    Json(request): Json<ObjectiveLinkTicketRequest>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.link_objective_ticket(
-                &path.objective_id,
-                &request.ticket_id,
-            )?))
-        })
-        .await
-}
-
-async fn scoped_unlink_objective_ticket(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedObjectiveTicketPath>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            Ok(Json(api.authority.unlink_objective_ticket(
-                &path.objective_id,
-                &path.ticket_id,
-            )?))
-        })
-        .await
-}
-
 async fn scoped_list_repositories(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
@@ -35285,40 +35082,6 @@ async fn get_ticket(
         .await
 }
 
-async fn list_objectives(
-    State(api): State<WorkspaceApi>,
-    Query(query): Query<server_api::ObjectiveListQuery>,
-) -> ApiResult<Json<server_api::ObjectiveListResponse>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            let limit = query.limit.unwrap_or(api.config.max_records).min(1000);
-            let ProjectRecordList {
-                items,
-                invalid_records,
-                record_authority,
-            } = api.authority.list_objectives(limit)?;
-            Ok(Json(server_api::ObjectiveListResponse {
-                workspace_id: api.config.workspace_id,
-                limit,
-                items,
-                invalid_records,
-                record_authority,
-            }))
-        })
-        .await
-}
-
-async fn get_objective(
-    State(api): State<WorkspaceApi>,
-    AxumPath(id): AxumPath<String>,
-) -> ApiResult<Json<ObjectiveDetail>> {
-    api.store
-        .db_executor()
-        .run(move || Ok(Json(api.authority.objective(&id)?)))
-        .await
-}
-
 async fn list_repositories(
     State(api): State<WorkspaceApi>,
 ) -> ApiResult<Json<RepositoryListResponse>> {
@@ -40766,7 +40529,7 @@ fn unscoped_workspace_ui_redirect(
     query: Option<&str>,
     workspace_id: &str,
 ) -> Option<String> {
-    let scoped_tail = if ["/repositories", "/objectives", "/settings", "/runtimes"]
+    let scoped_tail = if ["/repositories", "/settings", "/runtimes"]
         .iter()
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
     {
@@ -41598,9 +41361,7 @@ fn api_error_status(error: &Error) -> StatusCode {
             StatusCode::CONFLICT
         }
         Error::RuntimeOperationFailed { code, .. }
-            if code == "unknown_profile_source"
-                || code == "unknown_profile_selector"
-                || code == "unknown_objective" =>
+            if code == "unknown_profile_source" || code == "unknown_profile_selector" =>
         {
             StatusCode::NOT_FOUND
         }
@@ -41944,6 +41705,7 @@ mod tests {
     mod drive_api_tests;
     mod drive_tests;
     mod drive_web_roundtrip_tests;
+    mod embedded_connection_tests;
     mod embedded_owned_execution_tests;
     mod external_checkout_tests;
     mod feature_initialization_connected_tests;
@@ -42371,8 +42133,7 @@ mod tests {
         WorkerSpawnIntent,
     };
     use crate::store::{
-        AccountRecord, ApiTokenRecord, BrowserSessionRecord, ObjectiveRecord,
-        ObjectiveResourceRecord, ObjectiveTicketLinkRecord, SqliteWorkspaceStore, UserRecord,
+        AccountRecord, ApiTokenRecord, BrowserSessionRecord, SqliteWorkspaceStore, UserRecord,
         WorkerRegistryObservationRecord, WorkerRegistryProjectionRecord, WorkerRegistryRecord,
         WorkspaceRecord, WorkspaceRuntimeBinding,
     };
@@ -51160,6 +50921,180 @@ mod tests {
         assert_eq!(restored.worker.state, "idle");
     }
 
+    // API integration: real Feature initialization, Host policy, management Service,
+    // SQLite and Controller. The shared Recording backend substitutes execution;
+    // legacy test headers are not signed Runtime/HTTP authentication coverage.
+    #[tokio::test]
+    async fn management_continuity_public_spawn_connects_and_current_policy_denies_replay() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let (api, _) = test_api_with_recording_backend(workspace.path()).await;
+        let subject = open_subjektiv_store(&api)
+            .unwrap()
+            .create_subject(crate::subjektiv::SubjectRole::new("management-api").unwrap())
+            .unwrap();
+        let server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+            assignment: Some(assignment),
+        } = test_worker_operation_authorization(&[(
+            "worker",
+            &["worker.list", "worker.create", "worker.observe"],
+        )])
+        else {
+            unreachable!()
+        };
+        replace_test_subject_policy_as_owner(
+            &api,
+            &subject.id,
+            assignment.clone(),
+            assignment.clone(),
+        )
+        .await;
+        let parent_request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Management body".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: subjektiv_worker_initialization::subject_connection(
+                subject.id.clone(),
+            )
+            .unwrap(),
+            control_operation_id: Some("management-parent".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        };
+        let first = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let parent = RuntimeWorkerRef::new(&first.runtime_id, &first.worker_id);
+        let child_request = CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "Managed child".into(),
+            singleton_key: None,
+            profile: Some("builtin:companion".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: Default::default(),
+            control_operation_id: Some("management-child".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: Some(Default::default()),
+            },
+        };
+        let child = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let child_ref = RuntimeWorkerRef::new(&child.runtime_id, &child.worker_id);
+        let original = api
+            .store
+            .get_active_worker_control_grant(api.workspace_id(), &parent, &child_ref)
+            .unwrap()
+            .unwrap();
+        let saved=api.config_store.with_conn(|connection| Ok(connection.query_row(
+            "SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+            rusqlite::params![api.workspace_id(),original.grant_id],|r|r.get::<_,String>(0))?)).unwrap();
+        let binding: worker::feature::contracts::WorkerManagementConnection =
+            serde_json::from_str(&saved).unwrap();
+        assert_eq!(binding.controller, parent);
+        assert_eq!(binding.owner_key, format!("subjektiv:{}", subject.id));
+        let replay = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(replay.worker_id, child.worker_id);
+        let same = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(same.worker_id, first.worker_id);
+        assert_eq!(
+            api.store
+                .get_active_worker_control_grant(api.workspace_id(), &parent, &child_ref)
+                .unwrap()
+                .unwrap()
+                .grant_id,
+            original.grant_id
+        );
+        let listed = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(
+            listed
+                .items
+                .iter()
+                .any(|item| item.subject.worker_id == child.worker_id)
+        );
+        replace_test_subject_policy_as_owner(
+            &api,
+            &subject.id,
+            Default::default(),
+            Default::default(),
+        )
+        .await;
+        let denied = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        assert!(
+            create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(parent_request)
+            )
+            .await
+            .is_err()
+        );
+        let after = api
+            .store
+            .get_worker_control_grant(api.workspace_id(), &original.grant_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, original);
+        api.config_store.with_conn(|connection| {
+            assert_eq!(connection.query_row("SELECT continuation_connection_json FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+                rusqlite::params![api.workspace_id(),original.grant_id],|r|r.get::<_,String>(0))?,saved);
+            Ok(())
+        }).unwrap();
+    }
+
     #[tokio::test]
     async fn public_subject_create_operation_rejects_changed_connection() {
         let workspace = tempfile::tempdir().unwrap();
@@ -53984,6 +53919,7 @@ mod tests {
                     compaction: None,
                 },
                 internal_workers: Vec::new(),
+                sub_worker_restore_diagnostics: Vec::new(),
             }
         }
     }
@@ -71966,47 +71902,6 @@ mod tests {
             })
             .await
             .unwrap();
-        sqlite_store
-            .upsert_objective(&ObjectiveRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                objective_id: "00000000001J3".to_string(),
-                title: "API Objective".to_string(),
-                state: "active".to_string(),
-                body_md: "Objective body.\n".to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        sqlite_store
-            .replace_objective_ticket_links(
-                TEST_WORKSPACE_ID,
-                "00000000001J3",
-                &[ObjectiveTicketLinkRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    objective_id: "00000000001J3".to_string(),
-                    ticket_id: ticket_id.clone(),
-                    kind: "linked".to_string(),
-                    created_at: "2026-01-01T00:00:00Z".to_string(),
-                }],
-            )
-            .unwrap();
-        sqlite_store
-            .upsert_objective_resource(&ObjectiveResourceRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                objective_id: "00000000001J3".to_string(),
-                resource_path: "memory-architecture-overview.md".to_string(),
-                body: "# Memory architecture\n\nResource body.\n".to_string(),
-                media_type: Some("text/markdown".to_string()),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-02T00:00:00Z".to_string(),
-            })
-            .unwrap();
-        write_objective(
-            dir.path(),
-            "00000000001J5",
-            "Filesystem Only Objective",
-            "active",
-        );
         config.static_assets_dir = Some(static_dir);
         let api = WorkspaceApi::new_with_execution_backend(
             config,
@@ -72072,59 +71967,10 @@ mod tests {
                 .contains(dir.path().to_string_lossy().as_ref())
         );
 
-        let unscoped_objectives = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/objectives?focus=active")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unscoped_objectives.status(), StatusCode::TEMPORARY_REDIRECT);
-        let expected_location = format!("/w/{TEST_WORKSPACE_ID}/objectives?focus=active");
-        assert_eq!(
-            unscoped_objectives
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok()),
-            Some(expected_location.as_str())
-        );
-
         let tickets = get_json(app.clone(), "/api/tickets").await;
         assert_eq!(tickets["items"][0]["title"], "API Ticket");
         assert_eq!(tickets["items"][0]["state"], "open");
 
-        let objectives = get_json(app.clone(), "/api/objectives").await;
-        assert_eq!(objectives["items"].as_array().unwrap().len(), 1);
-        assert_eq!(objectives["items"][0]["id"], "00000000001J3");
-        assert_eq!(objectives["items"][0]["summary"], "Objective body.");
-        assert_eq!(objectives["record_authority"], "workspace-sqlite");
-        let scoped_objectives = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives"),
-        )
-        .await;
-        assert_eq!(scoped_objectives["items"][0]["id"], "00000000001J3");
-        let limited_objectives = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives?limit=0"),
-        )
-        .await;
-        assert_eq!(limited_objectives["items"].as_array().unwrap().len(), 0);
-        let scoped_objective = get_json(
-            app.clone(),
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives/00000000001J3"),
-        )
-        .await;
-        assert_eq!(scoped_objective["id"], "00000000001J3");
-        assert_eq!(scoped_objective["record_source"], "workspace-sqlite");
-        assert_eq!(scoped_objective["body"], "Objective body.\n");
-        assert_eq!(
-            scoped_objective["resources"][0]["path"],
-            "memory-architecture-overview.md"
-        );
         let queried_tickets = request_json(
             app.clone(),
             "POST",
@@ -72151,30 +71997,8 @@ mod tests {
         .await;
         assert!(shown_ticket["evidence"]["missing"].is_array());
         assert!(shown_ticket["content_digest"].as_str().is_some());
-        let queried_objectives = request_json(
-            app.clone(),
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives/query"),
-            Some(json!({
-                "query": "Objective body",
-                "linked_ticket_id": ticket_id,
-                "limit": 1
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(queried_objectives["items"][0]["id"], "00000000001J3");
-        assert_eq!(queried_objectives["page"]["limit"], 1);
-        let shown_objective = request_json(
-            app.clone(),
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/objectives/00000000001J3/show"),
-            Some(json!({"event_limit": 10})),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(shown_objective["linked_tickets"][0], ticket_id);
-        assert!(shown_objective["event_page"]["returned"].is_number());
+        assert_eq!(shown_ticket["id"], ticket_id);
+        assert!(shown_ticket.get("linked_objectives").is_none());
 
         let repositories = get_json(app.clone(), "/api/repositories").await;
         let typed_repositories: server_api::RepositoryListResponse =
@@ -74416,133 +74240,227 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn objective_mutation_endpoints_round_trip_through_workspace_authority() {
+    async fn removed_objective_routes_are_not_live_and_ticket_routes_remain_available() {
         let dir = tempfile::tempdir().unwrap();
-        let config = test_server_config(dir.path());
-        let store = Arc::new(SqliteWorkspaceStore::open_for_test(&config.database_path).unwrap());
-        let owner_account_id = format!("account-{TEST_WORKSPACE_ID}");
-        store
-            .upsert_account(&crate::store::AccountRecord {
-                account_id: owner_account_id.clone(),
-                kind: "user".to_string(),
-                handle: format!("owner-{TEST_WORKSPACE_ID}"),
-                display_name: "Workspace Owner".to_string(),
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
+        let api = test_api(dir.path()).await;
+        let ticket = browser_ticket_backend(&api)
+            .unwrap()
+            .create(ticket::NewTicket::new("Ordinary Ticket remains available"))
             .unwrap();
-        store
-            .upsert_workspace(&WorkspaceRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                owner_account_id,
-                display_name: "Test Workspace".to_string(),
-                state: "active".to_string(),
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
+        let mut input = ticket::NewTicket::new("No migration metadata");
+        input.slug = Some("objective:alpha".into());
+        let plain = browser_ticket_backend(&api).unwrap().create(input).unwrap();
+        let mut input = ticket::NewTicket::new("Existing O-key slug");
+        input.slug = Some("O-779".into());
+        let key_collision = browser_ticket_backend(&api).unwrap().create(input).unwrap();
+        rusqlite::Connection::open(&api.config.database_path).unwrap().execute(
+            "INSERT INTO ticket_objective_origins(workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at) VALUES (?1,?2,?3,?4,'active',?5,?5)",
+            rusqlite::params![TEST_WORKSPACE_ID, "alpha", &ticket.id, "O-779", TEST_CREATED_AT],
+        ).unwrap();
+        let app = build_inner_router(api.clone());
+        for prefix in [
+            "/api".to_string(),
+            format!("/api/w/{TEST_WORKSPACE_ID}"),
+            "/api/w/foreign-workspace".to_string(),
+        ] {
+            for (method, suffix) in [
+                ("GET", ""),
+                ("POST", ""),
+                ("POST", "/query"),
+                ("GET", "/O-1"),
+                ("PATCH", "/O-1"),
+                ("POST", "/O-1/show"),
+                ("POST", "/O-1/state"),
+                ("POST", "/O-1/ticket-links"),
+                ("DELETE", "/O-1/ticket-links/T-1"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("{prefix}/objectives{suffix}"))
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                r#"{"title":"must not create","state":"active"}"#,
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                // The generic GET-only fallback returns 405 for unsupported
+                // methods on removed paths; neither response is a live API.
+                assert!(
+                    response.status() == StatusCode::NOT_FOUND
+                        || (method != "GET" && response.status() == StatusCode::METHOD_NOT_ALLOWED),
+                    "{method} {prefix}/objectives{suffix}: {}",
+                    response.status()
+                );
+            }
+        }
+        let detail = get_json(
+            app.clone(),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id),
+        )
+        .await;
+        assert_eq!(detail["title"], "Ordinary Ticket remains available");
+        let origin = json!({
+            "objective_id":"alpha", "resource_key":"O-779", "state":"active",
+            "created_at":TEST_CREATED_AT, "updated_at":TEST_CREATED_AT
+        });
+        assert_eq!(detail["migration_origin"], origin);
+        let typed: TicketDetail = serde_json::from_value(detail.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(typed.migration_origin).unwrap(),
+            origin
+        );
+        let plain_detail = get_json(
+            app.clone(),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", plain.id),
+        )
+        .await;
+        assert!(plain_detail.get("migration_origin").is_none());
+        assert!(
+            serde_json::from_value::<TicketDetail>(plain_detail)
+                .unwrap()
+                .migration_origin
+                .is_none()
+        );
+        let alias_detail = get_json(
+            app.clone(),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id),
+        )
+        .await;
+        assert_eq!(alias_detail["migration_origin"], origin);
+        let shown = request_json(
+            app.clone(),
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}/show", ticket.id),
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(shown["migration_origin"], origin);
+        assert_eq!(
+            serde_json::from_value::<TicketDetail>(shown).unwrap().id,
+            ticket.id
+        );
+        let queried = request_json(
+            app.clone(),
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query"),
+            Some(json!({"query":"Ordinary Ticket remains available"})),
+            StatusCode::OK,
+        )
+        .await;
+        let queried: TicketQueryResponse = serde_json::from_value(queried).unwrap();
+        assert_eq!(queried.items.len(), 1);
+        assert_eq!(queried.items[0].id, ticket.id);
+        assert_eq!(alias_detail["id"], ticket.id);
+        assert_eq!(
+            alias_detail["initial_post"]["body"],
+            detail["initial_post"]["body"]
+        );
+        assert!(detail.get("linked_objectives").is_none());
+        let retired_filter = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"linked_objective_id":"O-1"}"#))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        rusqlite::Connection::open(&config.database_path)
-            .unwrap()
-            .execute_batch(
-                r#"
-INSERT INTO typed_tickets (
-    workspace_id, ticket_id, slug, title, status, kind, priority,
-    workflow_state, workflow_state_explicit
-) VALUES
-    ('0192f0e8-4d84-7d6e-a000-000000000001', '00000000001J2', 'ticket-j2', 'Ticket J2', 'open', 'task', 'normal', 'open', 1),
-    ('0192f0e8-4d84-7d6e-a000-000000000001', '00000000001J3', 'ticket-j3', 'Ticket J3', 'open', 'task', 'normal', 'open', 1);
-INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body)
-SELECT workspace_id,ticket_id,-1,ticket_id || ':-1','comment','' FROM typed_tickets WHERE workspace_id='0192f0e8-4d84-7d6e-a000-000000000001';
-INSERT INTO workspace_resource_keys (
-    workspace_id, resource_kind, resource_id, sequence, resource_key, allocated_at
-) VALUES
-    ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', '00000000001J2', 1, 'T-1', '2026-01-01T00:00:00Z'),
-    ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', '00000000001J3', 2, 'T-2', '2026-01-01T00:00:00Z');
-INSERT INTO workspace_resource_key_counters (workspace_id, resource_kind, next_sequence)
-VALUES ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', 3);
-"#,
-            )
-            .unwrap();
-        let api = WorkspaceApi::new_with_execution_backend(
-            config,
-            store,
-            Arc::new(DeterministicExecutionBackend::default()),
-        )
-        .await
-        .unwrap();
-        let app = build_inner_router(api);
-        let objectives_path = format!("/api/w/{TEST_WORKSPACE_ID}/objectives");
-
-        let created = request_json(
-            app.clone(),
-            "POST",
-            &objectives_path,
-            Some(json!({
-                "title": "Objective CRUD",
-                "body_md": "First body",
-                "state": "active",
-                "linked_tickets": ["00000000001J2"]
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        let id = created["id"].as_str().unwrap().to_string();
-        assert_eq!(created["title"], "Objective CRUD");
-        assert_eq!(created["linked_tickets"], json!(["00000000001J2"]));
-
-        let edited = request_json(
-            app.clone(),
-            "PATCH",
-            &format!("{objectives_path}/{id}"),
-            Some(json!({
-                "title": "Objective CRUD updated",
-                "old_string": "First",
-                "new_string": "Updated"
-            })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(edited["title"], "Objective CRUD updated");
-        assert_eq!(edited["body"], "Updated body");
-
-        let state = request_json(
-            app.clone(),
-            "POST",
-            &format!("{objectives_path}/{id}/state"),
-            Some(json!({ "state": "paused" })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(state["state"], "paused");
-
-        let linked = request_json(
-            app.clone(),
-            "POST",
-            &format!("{objectives_path}/{id}/ticket-links"),
-            Some(json!({ "ticket_id": "00000000001J3" })),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(
-            linked["linked_tickets"],
-            json!(["00000000001J2", "00000000001J3"])
-        );
-
-        let unlinked = request_json(
-            app.clone(),
-            "DELETE",
-            &format!("{objectives_path}/{id}/ticket-links/00000000001J2"),
-            None,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(unlinked["linked_tickets"], json!(["00000000001J3"]));
-
-        let shown = get_json(app, &format!("{objectives_path}/{id}")).await;
-        assert_eq!(shown["title"], "Objective CRUD updated");
-        assert_eq!(shown["state"], "paused");
-        assert_eq!(shown["linked_tickets"], json!(["00000000001J3"]));
+        assert_eq!(retired_filter.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        for reference in [ticket.id.as_str(), "O-779", "legacy-objective-http"] {
+            let foreign = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/w/foreign-workspace/tickets/{reference}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+        }
+        // The browser entry uses the real catalog authentication/membership
+        // boundary before the URI-decoded reference reaches the shared resolver.
+        let owner = seed_test_workspace_owner_token(api.store.as_ref(), "legacy-url-owner").await;
+        let catalog = WorkspaceServerApi::new(api.config.clone(), api.store.clone());
+        catalog
+            .apis
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), api.clone());
+        catalog
+            .routers
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), build_inner_router(api));
+        let secured = workspace_server_router(catalog);
+        for (reference, expected) in [
+            (plain.id.clone(), plain.id.clone()),
+            ("objective%3Aalpha".into(), plain.id.clone()),
+            ("O-779".into(), key_collision.id.clone()),
+        ] {
+            let uri = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}");
+            let result = get_json_authenticated(secured.clone(), &uri, &owner).await;
+            assert_eq!(result["id"], expected);
+            let denied = secured
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(
+                denied.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ));
+            let body = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("Ordinary Ticket remains available"));
+        }
+        for reference in ["%61lpha", "O-779"] {
+            let uri = format!(
+                "/api/w/{TEST_WORKSPACE_ID}/tickets/migration-origins/objective/{reference}"
+            );
+            let result = get_json_authenticated(secured.clone(), &uri, &owner).await;
+            assert_eq!(result, json!({"ticket_id":ticket.id}));
+            let denied = secured
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(
+                denied.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ));
+            let body = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(&ticket.id));
+        }
+        for uri in [
+            format!("/api/w/{TEST_WORKSPACE_ID}/tickets/migration-origins/objective/missing"),
+            "/api/w/foreign-workspace/tickets/migration-origins/objective/alpha".into(),
+        ] {
+            let result = secured
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {owner}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                result.status(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+            ));
+        }
     }
 
     #[tokio::test]
@@ -74994,32 +74912,6 @@ VALUES ('0192f0e8-4d84-7d6e-a000-000000000001', 'ticket', 3);
         let mut input = ticket::NewTicket::new(title);
         input.workflow_state = Some(state);
         backend.create(input).unwrap().id
-    }
-
-    fn write_objective(root: &Path, id: &str, title: &str, state: &str) {
-        let objective_dir = root.join(".yoi/objectives").join(id);
-        std::fs::create_dir_all(&objective_dir).unwrap();
-        std::fs::write(
-            objective_dir.join("item.md"),
-            format!(
-                r#"---
-title: "{title}"
-state: "{state}"
-created_at: "2026-01-01T00:00:00Z"
-updated_at: "2026-01-02T00:00:00Z"
-linked_tickets: ["00000000001J2"]
----
-
-Objective body.
-"#,
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            objective_dir.join("memory-architecture-overview.md"),
-            "# Memory architecture\n\nResource body.\n",
-        )
-        .unwrap();
     }
 }
 

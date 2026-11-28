@@ -255,9 +255,10 @@ impl TicketSurface {
     // Assert the signed route's native envelope before sharing the persistence assertions.
     fn native_data(mut output: serde_json::Value, expected_entry: &str) -> serde_json::Value {
         assert_eq!(output["entry"], expected_entry);
-        for domain in ["tickets", "objectives", "merge_requests"] {
+        for domain in ["tickets", "merge_requests"] {
             assert!(output["links"][domain].is_array());
         }
+        assert!(output["links"].get("objectives").is_none());
         assert!(output.get("data").is_some());
         output["data"].take()
     }

@@ -85,7 +85,11 @@ pub enum PermissionResource {
         workspace_id: String,
         ticket_id: String,
     },
-    Objective {
+    /// Storage-only compatibility for frozen grants and receipts. Never authorizes work.
+    #[serde(rename = "objective")]
+    #[schemars(skip)]
+    #[cfg_attr(feature = "typescript", ts(skip))]
+    LegacyObjective {
         workspace_id: String,
         objective_id: String,
     },
@@ -160,7 +164,8 @@ impl<'de> Deserialize<'de> for PermissionResource {
                 workspace_id: String,
                 ticket_id: String,
             },
-            Objective {
+            #[serde(rename = "objective")]
+            LegacyObjective {
                 workspace_id: String,
                 objective_id: String,
             },
@@ -235,10 +240,10 @@ impl<'de> Deserialize<'de> for PermissionResource {
                 workspace_id,
                 ticket_id,
             },
-            Wire::Objective {
+            Wire::LegacyObjective {
                 workspace_id,
                 objective_id,
-            } => Self::Objective {
+            } => Self::LegacyObjective {
                 workspace_id,
                 objective_id,
             },
@@ -324,7 +329,7 @@ impl PermissionResource {
             Self::PluginInstallation { workspace_id, .. }
             | Self::Job { workspace_id, .. }
             | Self::Ticket { workspace_id, .. }
-            | Self::Objective { workspace_id, .. }
+            | Self::LegacyObjective { workspace_id, .. }
             | Self::MergeRequest { workspace_id, .. }
             | Self::Subject { workspace_id, .. }
             | Self::DriveEntry { workspace_id, .. }
@@ -361,7 +366,7 @@ impl PermissionResource {
                 validate_authorization_identifier(workspace_id)?;
                 validate_authorization_identifier(ticket_id)
             }
-            Self::Objective {
+            Self::LegacyObjective {
                 workspace_id,
                 objective_id,
             } => {
@@ -491,16 +496,8 @@ impl PermissionResource {
                     ticket_id: bi,
                 },
             ) => a == b && ai == bi,
-            (
-                Self::Objective {
-                    workspace_id: a,
-                    objective_id: ai,
-                },
-                Self::Objective {
-                    workspace_id: b,
-                    objective_id: bi,
-                },
-            ) => a == b && ai == bi,
+            // Saved Objective selectors are decodable, but never cover live work.
+            (Self::LegacyObjective { .. }, _) | (_, Self::LegacyObjective { .. }) => false,
             (
                 Self::MergeRequest {
                     workspace_id: a,
@@ -732,6 +729,11 @@ pub struct OperationAuthorizationRequest {
 
 impl OperationAuthorizationRequest {
     pub fn validate(&self) -> Result<(), String> {
+        if self.operation.starts_with("objective.")
+            || matches!(self.resource, PermissionResource::LegacyObjective { .. })
+        {
+            return Err("Objective authorization is storage-only compatibility".into());
+        }
         if let Some(operation) = canonical_worker_operation(&self.operation) {
             if operation != self.operation {
                 return Err(
@@ -867,6 +869,117 @@ pub fn validate_relative_permission_path(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_authorization_schemas_exclude_storage_only_objective_selectors() {
+        for schema in [
+            schemars::schema_for!(OperationAuthorizationRequest),
+            schemars::schema_for!(PermissionResource),
+            schemars::schema_for!(PermissionResourceKind),
+        ] {
+            let wire = serde_json::to_string(&schema).unwrap();
+            assert!(wire.contains("\"ticket\""));
+            for retired in ["\"objective\"", "objective_id", "legacy_objective"] {
+                assert!(!wire.contains(retired), "{retired}: {wire}");
+            }
+        }
+    }
+
+    #[cfg(feature = "typescript")]
+    #[test]
+    fn live_authorization_typescript_excludes_storage_only_objective_selectors() {
+        let config = ts_rs::Config::default();
+        for declaration in [
+            <PermissionResource as ts_rs::TS>::decl(&config),
+            <PermissionResourceKind as ts_rs::TS>::decl(&config),
+        ] {
+            assert!(declaration.contains("\"ticket\""));
+            assert!(!declaration.contains("objective"), "{declaration}");
+            assert!(!declaration.contains("LegacyObjective"), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn saved_objective_resources_round_trip_without_authorizing_operations() {
+        let kind: PermissionResourceKind =
+            serde_json::from_value(serde_json::json!("objective")).unwrap();
+        assert_eq!(kind, PermissionResourceKind::LegacyObjective);
+        assert_eq!(serde_json::to_value(kind).unwrap(), "objective");
+        let wire = serde_json::json!({
+            "kind": "objective", "workspace_id": "ws", "objective_id": "O-17"
+        });
+        let resource: PermissionResource = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&resource).unwrap(), wire);
+        assert_eq!(resource.workspace_id(), Some("ws"));
+        assert!(resource.validate().is_ok());
+        assert!(!resource.covers(&resource));
+        for other in [
+            PermissionResource::Ticket {
+                workspace_id: "ws".into(),
+                ticket_id: "O-17".into(),
+            },
+            PermissionResource::Workspace {
+                workspace_id: "ws".into(),
+            },
+        ] {
+            assert!(!resource.covers(&other));
+            assert!(!other.covers(&resource));
+        }
+        for operation in ["objective.read", "ticket.read"] {
+            let saved = ScopedPermission {
+                operation: operation.into(),
+                resource: resource.clone(),
+            };
+            assert!(saved.validate().is_ok());
+            assert!(!saved.covers(&saved));
+            assert!(
+                OperationAuthorizationRequest {
+                    operation: operation.into(),
+                    resource: resource.clone(),
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(
+            OperationAuthorizationRequest {
+                operation: "objective.query".into(),
+                resource: PermissionResource::Workspace {
+                    workspace_id: "ws".into(),
+                },
+            }
+            .validate()
+            .is_err()
+        );
+        let receipt_wire = serde_json::json!({"scope": wire});
+        let receipt: OperationAuthorizationResponse =
+            serde_json::from_value(receipt_wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(receipt).unwrap(), receipt_wire);
+        for invalid in [
+            serde_json::json!({"kind":"legacy_objective","workspace_id":"ws","objective_id":"O-17"}),
+            serde_json::json!({"kind":"objective","workspace_id":"ws"}),
+            serde_json::json!({"kind":"objective","workspace_id":"ws","objective_id":"O-17","ticket_id":"T-17"}),
+        ] {
+            assert!(serde_json::from_value::<PermissionResource>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn frozen_grants_preserve_objective_wire_without_ticket_conversion() {
+        let wire = serde_json::json!({
+            "subject_id":"s", "origin_runtime_id":"r", "origin_worker_id":"origin",
+            "source_change_id":"change", "runtime_id":"r", "worker_id":"child",
+            "profile":"coder", "profile_digest":"digest",
+            "permissions":[{"operation":"objective.read","resource":{
+                "kind":"objective","workspace_id":"ws","objective_id":"O-17"
+            }}],
+            "redelegation":[]
+        });
+        let grant: WorkerExecutionGrant = serde_json::from_value(wire.clone()).unwrap();
+        validate_scoped_permissions(&grant.permissions).unwrap();
+        assert_eq!(serde_json::to_value(&grant).unwrap(), wire);
+        assert!(!grant.permissions[0].covers(&grant.permissions[0]));
+    }
 
     #[test]
     fn internal_children_are_not_server_authorization_resources_or_targets() {

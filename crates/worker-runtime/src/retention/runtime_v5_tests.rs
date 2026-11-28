@@ -281,6 +281,7 @@ fn runtime_v11_and_current_route_v4_stopped_orphan_archive_through_staging() {
                     checksum_sha256,
                     bytes,
                     file_count,
+                    external_sessions: None,
                 },
             );
         }
@@ -507,13 +508,47 @@ fn unmigratable_archive_preserves_evidence_across_startup_and_reopen() {
                     &search,
                 )
                 .unwrap();
-            assert!(matches!(
-                availability,
-                runtime_api::SessionPublicSearchAvailability::Unavailable {
-                    reason: runtime_api::SessionPublicUnavailableReason::ArchiveIncomplete,
-                    ..
-                }
-            ));
+            assert!(
+                matches!(
+                    availability,
+                    runtime_api::SessionPublicSearchAvailability::Unavailable {
+                        reason: runtime_api::SessionPublicUnavailableReason::ArchiveIncomplete,
+                        ..
+                    }
+                ),
+                "field={field}, availability={availability:?}"
+            );
+            let read = runtime_api::SessionPublicReadRequest {
+                workspace_id: "workspace-a".into(),
+                source: search.source.clone(),
+                expected_session_id: manifest.source_session_id.clone(),
+                expected_generation: None,
+                segment_id: segment.to_string(),
+                // Frozen fixture identity; storage admission precedes entry visibility.
+                entry_ref: "journal-id".into(),
+                mode: runtime_api::SessionPublicReadMode::Compact,
+                byte_offset: 0,
+                max_content_bytes: 1024,
+                max_scan_bytes: 1024 * 1024,
+                max_segments: 10,
+                max_entries: 100,
+            };
+            let read = runtime
+                .session_public_read_scoped(
+                    &crate::runtime::RuntimeWorkspaceScope::new("workspace-a", "owner-a"),
+                    &read,
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    read,
+                    runtime_api::SessionPublicReadAvailability::Unavailable {
+                        reason: runtime_api::SessionPublicUnavailableReason::ArchiveIncomplete,
+                        ..
+                    }
+                ),
+                "field={field}, read={read:?}"
+            );
             drop(runtime);
             assert_eq!(tree_bytes(&archive), before);
             validate_existing_archive(&archive, &manifest, false).unwrap();

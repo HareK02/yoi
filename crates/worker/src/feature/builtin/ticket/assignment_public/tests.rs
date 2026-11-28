@@ -799,7 +799,6 @@ async fn implementation_result_wip_and_native_dispatch_preserve_trusted_call_con
         ticket_reference: "T-743".into(),
         collection_route: "/tickets".into(),
         merge_request_route: "/merge-requests".into(),
-        objective_route: "/objectives".into(),
         observations: Arc::new(Mutex::new(TicketObservationState::default())),
     };
     let args = native_args(kind, &input);
@@ -889,7 +888,6 @@ async fn assignment_wip_binds_ticket_preserves_cas_and_respects_feature_access()
             ticket_reference: "T-743".into(),
             collection_route: "/tickets".into(),
             merge_request_route: "/merge-requests".into(),
-            objective_route: "/objectives".into(),
             observations: Arc::new(Mutex::new(TicketObservationState::default())),
         };
         input.as_object_mut().unwrap().remove("ticket");
@@ -939,7 +937,6 @@ async fn assignment_wip_binds_ticket_preserves_cas_and_respects_feature_access()
         ticket_reference: "T-743".into(),
         collection_route: "/tickets".into(),
         merge_request_route: "/merge-requests".into(),
-        objective_route: "/objectives".into(),
         observations: Arc::new(Mutex::new(TicketObservationState::default())),
     };
     let args = native_args(PublicAssignmentKind::Answer, &input);

@@ -71,6 +71,18 @@ pub(super) trait BackendFeatureInitializationAdapter: Send + Sync {
     ) -> ApiResult<()> {
         Ok(())
     }
+    /// A direct spawn relation committed after its controller's initialization.
+    /// Owners may reconcile late completions through their ordinary Services.
+    fn spawned(
+        &self,
+        _api: &WorkspaceApi,
+        _controller: &RuntimeWorkerRef,
+        _spawn_grant_id: &str,
+        _initialization: &FeatureInitialization,
+    ) -> ApiResult<()> {
+        Ok(())
+    }
+
     fn accepted(
         &self,
         _api: &WorkspaceApi,
@@ -256,6 +268,23 @@ impl BackendInitializationRegistry {
         let records = &context.reservation.feature_initialization;
         for (adapter, record) in self.selected(records)? {
             adapter.reserved(context, record)?;
+        }
+        Ok(())
+    }
+
+    pub fn spawned(
+        &self,
+        api: &WorkspaceApi,
+        controller: &RuntimeWorkerRef,
+        spawn_grant_id: &str,
+    ) -> ApiResult<()> {
+        if let Some(records) = api
+            .config_store
+            .worker_feature_initializations(api.workspace_id(), controller)?
+        {
+            for (adapter, record) in self.selected(&records)? {
+                adapter.spawned(api, controller, spawn_grant_id, record)?;
+            }
         }
         Ok(())
     }

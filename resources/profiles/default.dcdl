@@ -14,7 +14,6 @@ import "./base.dcdl" // {
         sub_worker = { enabled = true; };
         flow = { enabled = false; };
         worker = { enabled = false; direct_spawn = true; };
-        objective = { enabled = false; };
         manage_workdir = { enabled = false; };
         ticket = {
             enabled = false;

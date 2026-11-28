@@ -605,6 +605,7 @@ impl RetainedSnapshotSocket {
                 },
                 state: protocol::WorkerStateSnapshot::initial(),
                 in_flight: protocol::InFlightSnapshot::default(),
+                sub_worker_restore_diagnostics: Vec::new(),
                 internal_workers: Vec::new(),
             })?),
         })
@@ -757,6 +758,7 @@ async fn run_e2e_rewind_fixture(
         },
         state: WorkerStatus::Idle.into(),
         in_flight: protocol::InFlightSnapshot::default(),
+        sub_worker_restore_diagnostics: Vec::new(),
         internal_workers: Vec::new(),
         greeting: Greeting {
             worker_name: worker_name.clone(),
@@ -3366,6 +3368,7 @@ mod tests {
             },
             state: WorkerStatus::Idle.into(),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
         app.handle_worker_event(Event::RewindApplied {
@@ -3399,6 +3402,7 @@ mod tests {
             },
             state: WorkerStatus::Idle.into(),
             in_flight: Default::default(),
+            sub_worker_restore_diagnostics: Vec::new(),
             internal_workers: Vec::new(),
         });
         type_keys(&mut app, "draft");

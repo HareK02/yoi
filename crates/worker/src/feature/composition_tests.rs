@@ -1,8 +1,7 @@
 // Production Feature composition and installer; only the Workspace transport is
-// replaced. Registration must not use it. Spawn execution/Host policy and saved
-// bootstrap are covered by their owning suites, not simulated by this fixture.
+// replaced. Registration must not access protected resources.
 use super::*;
-use crate::feature::builtin::{manage_worker, objective, sub_worker};
+use crate::feature::builtin::{manage_worker, sub_worker, ticket};
 use crate::spawn::{registry::SpawnedWorkerRegistry, tool::ParentNotificationTarget};
 use crate::wip::WipMountRegistry;
 use crate::worker::{
@@ -12,19 +11,16 @@ use crate::worker::{
 use manifest::{Scope, SharedScope, WorkerManifest};
 
 #[derive(Debug)]
-struct RegistrationClient {
-    available: bool,
-    identity: bool,
-}
+struct RegistrationClient;
 impl WorkspaceClient for RegistrationClient {
     fn workspace_id(&self) -> Option<&str> {
-        self.identity.then_some("workspace")
+        Some("workspace")
     }
     fn kind(&self) -> &str {
         "composition-fixture"
     }
     fn is_available(&self) -> bool {
-        self.available
+        true
     }
     fn execute(&self, _: WorkspaceRequest) -> Result<WorkspaceResponse, WorkspaceClientError> {
         panic!("registration must not access protected resources or ask for Feature activation")
@@ -34,7 +30,6 @@ impl WorkspaceClient for RegistrationClient {
 fn manifest() -> WorkerManifest {
     WorkerManifest::from_toml("[worker]\nname='composition-parent'\n[model]\nscheme='anthropic'\nmodel_id='fixture'\n[engine]\n[scope]\nallow=[]").unwrap()
 }
-
 fn compose_sub_worker(registry: &mut FeatureRegistryBuilder, enabled: bool, control: bool) {
     let mut manifest = manifest();
     manifest.feature.sub_worker.enabled = enabled;
@@ -44,10 +39,7 @@ fn compose_sub_worker(registry: &mut FeatureRegistryBuilder, enabled: bool, cont
     );
     if control {
         registry.add_module(manage_worker::sub_worker_control_feature(
-            Arc::new(RegistrationClient {
-                available: false,
-                identity: false,
-            }),
+            Arc::new(RegistrationClient),
             children.clone(),
         ));
     }
@@ -63,10 +55,11 @@ fn compose_sub_worker(registry: &mut FeatureRegistryBuilder, enabled: bool, cont
         Arc::new(arc_swap::ArcSwap::from(
             crate::prompt::catalog::PromptCatalog::builtins_only().unwrap(),
         )),
-    );
+        None,
+    )
+    .unwrap();
     assert_eq!(provider.is_some(), enabled);
 }
-
 fn install(
     registry: FeatureRegistryBuilder,
     pending: &mut Vec<ToolDefinition>,
@@ -80,56 +73,50 @@ fn install(
     )
 }
 
-#[test]
-fn objective_enablement_requires_live_workspace_binding_not_operation_grants() {
-    for enabled in [false, true] {
-        for available in [false, true] {
-            for identity in [false, true] {
-                for native in [false, true] {
-                    let mut registry = FeatureRegistryBuilder::new();
-                    let mut mounts = WipMountRegistry::new();
-                    let route = mounts
-                        .allocate_namespace("objective", "objectives")
-                        .unwrap();
-                    let result = objective::composition::compose(
-                        &mut registry,
-                        enabled,
-                        Arc::new(RegistrationClient {
-                            available,
-                            identity,
-                        }),
-                        native.then_some(route),
-                    );
-                    assert_eq!(result.is_ok(), !enabled || (available && identity));
-                    if result.is_err() {
-                        assert!(registry.is_empty());
-                        continue;
-                    }
-                    let mut pending = Vec::new();
-                    let report = install(registry, &mut pending, &mut mounts);
-                    assert!(!report.has_errors(), "{}", report.error_message());
-                    assert_eq!(pending.len(), if enabled { 7 } else { 0 });
-                    assert_eq!(
-                        mounts.routes().any(|route| route == "/objectives"),
-                        enabled && native
-                    );
-                    if enabled {
-                        let objective = report
-                            .reports
-                            .iter()
-                            .find(|r| r.feature_id == FeatureId::builtin("objective"))
-                            .unwrap();
-                        assert_eq!(
-                            objective.resolved_service_requirements[0].id,
-                            ServiceId::builtin("objective.workspace-api")
-                        );
-                        assert_eq!(objective.installed_wip_mounts.len(), usize::from(native));
-                        assert!(objective.installed_instructions.is_empty());
-                    }
-                }
-            }
+// The Ticket projection exercises generic installation/rollback guarantees without
+// keeping a retired product Feature alive as test infrastructure.
+struct TicketMount {
+    route: crate::wip::WipNamespaceRoute,
+    declare: bool,
+    fail_after_mount: bool,
+}
+impl FeatureModule for TicketMount {
+    fn descriptor(&self) -> FeatureDescriptor {
+        let descriptor = FeatureDescriptor::builtin("ticket-mount-fixture", "Ticket mount fixture");
+        if self.declare {
+            descriptor.with_wip_mount("native")
+        } else {
+            descriptor
         }
     }
+    fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
+        context.wip().register("native", |mounts| {
+            let mount = |mounts: &mut WipMountRegistry| {
+                ticket::mount_workspace_http_ticket_wip(
+                    mounts,
+                    Arc::new(RegistrationClient),
+                    ticket::TicketFeatureAccess::read_only(),
+                    &self.route,
+                )
+            };
+            mount(mounts)?;
+            if self.fail_after_mount {
+                mount(mounts)?;
+            }
+            Ok(())
+        })
+    }
+}
+fn compose_ticket(registry: &mut FeatureRegistryBuilder, route: crate::wip::WipNamespaceRoute) {
+    registry.add_module(ticket::TicketFeature::new(
+        Arc::new(RegistrationClient),
+        ticket::TicketFeatureAccess::read_only(),
+    ));
+    registry.add_module(TicketMount {
+        route,
+        declare: true,
+        fail_after_mount: false,
+    });
 }
 
 #[test]
@@ -169,22 +156,11 @@ fn sub_worker_enablement_publishes_spawn_and_instruction_without_delegation_or_w
 }
 
 #[test]
-fn missing_control_dependency_prevents_objective_and_spawn_publication() {
+fn missing_control_dependency_prevents_ticket_and_spawn_publication() {
     let mut registry = FeatureRegistryBuilder::new();
     let mut mounts = WipMountRegistry::new();
-    let route = mounts
-        .allocate_namespace("objective", "objectives")
-        .unwrap();
-    objective::composition::compose(
-        &mut registry,
-        true,
-        Arc::new(RegistrationClient {
-            available: true,
-            identity: true,
-        }),
-        Some(route),
-    )
-    .unwrap();
+    let route = mounts.allocate_namespace("ticket", "tickets").unwrap();
+    compose_ticket(&mut registry, route);
     compose_sub_worker(&mut registry, true, false);
     let mut pending = vec![dummy_tool("Existing")];
     let report = install(registry, &mut pending, &mut mounts);
@@ -200,27 +176,27 @@ fn missing_control_dependency_prevents_objective_and_spawn_publication() {
 
 #[test]
 fn late_install_failure_rolls_back_migrated_tools_instructions_services_and_wip_only() {
-    let client = Arc::new(RegistrationClient {
-        available: true,
-        identity: true,
-    });
     let mut mounts = WipMountRegistry::new();
     let existing = mounts
-        .allocate_namespace("objective", "existing-objectives")
+        .allocate_namespace("ticket", "existing-tickets")
         .unwrap();
-    objective::mount_workspace_http_objective_wip(&mut mounts, client.clone(), &existing).unwrap();
+    ticket::mount_workspace_http_ticket_wip(
+        &mut mounts,
+        Arc::new(RegistrationClient),
+        ticket::TicketFeatureAccess::read_only(),
+        &existing,
+    )
+    .unwrap();
     let before = mounts.routes().map(str::to_owned).collect::<Vec<_>>();
     let mut registry = FeatureRegistryBuilder::new();
-    let route = mounts
-        .allocate_namespace("objective", "objectives")
-        .unwrap();
-    objective::composition::compose(&mut registry, true, client, Some(route)).unwrap();
+    let route = mounts.allocate_namespace("ticket", "tickets").unwrap();
+    compose_ticket(&mut registry, route);
     compose_sub_worker(&mut registry, true, true);
     registry.add_module(ToolFeature {
         descriptor: FeatureDescriptor::builtin("duplicate", "Duplicate")
-            .with_tool(ToolDeclaration::new("QueryObjective", "late duplicate")),
-        contribution_name: "QueryObjective",
-        model_visible_name: "QueryObjective",
+            .with_tool(ToolDeclaration::new("QueryTicket", "late duplicate")),
+        contribution_name: "QueryTicket",
+        model_visible_name: "QueryTicket",
     });
     let mut pending = vec![dummy_tool("Existing")];
     let report = install(registry, &mut pending, &mut mounts);
@@ -232,11 +208,9 @@ fn late_install_failure_rolls_back_migrated_tools_instructions_services_and_wip_
         before
     );
     assert!(report.installed_instruction_contributions().is_empty());
-    assert!(
-        !report
-            .services
-            .provides(&ServiceId::builtin("objective.workspace-api"))
-    );
+    assert!(!report.services.provides(&ServiceId::builtin(
+        crate::feature::contracts::TICKET_SERVICE_ID
+    )));
     assert!(
         !report
             .services
@@ -249,50 +223,25 @@ fn late_install_failure_rolls_back_migrated_tools_instructions_services_and_wip_
     }
 }
 
-struct PartialWipFailure {
-    route: crate::wip::WipNamespaceRoute,
-    declare: bool,
-}
-impl FeatureModule for PartialWipFailure {
-    fn descriptor(&self) -> FeatureDescriptor {
-        let descriptor = FeatureDescriptor::builtin("partial-wip", "Partial WIP");
-        if self.declare {
-            descriptor.with_wip_mount("partial")
-        } else {
-            descriptor
-        }
-    }
-    fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
-        context.wip().register("partial", |mounts| {
-            let client = Arc::new(RegistrationClient {
-                available: true,
-                identity: true,
-            });
-            objective::mount_workspace_http_objective_wip(mounts, client.clone(), &self.route)?;
-            // Deterministic failure after the first mount changed publication metadata.
-            objective::mount_workspace_http_objective_wip(mounts, client, &self.route)
-        })
-    }
-}
-
 #[test]
 fn partial_or_undeclared_wip_failure_restores_host_mounts_and_discards_successful_siblings() {
     for declare in [false, true] {
         let mut mounts = WipMountRegistry::new();
         let route = mounts
-            .allocate_namespace("objective", "partial-objectives")
+            .allocate_namespace("ticket", "partial-tickets")
             .unwrap();
         let mut registry = FeatureRegistryBuilder::new();
         compose_sub_worker(&mut registry, true, true);
-        registry.add_module(PartialWipFailure { route, declare });
+        registry.add_module(TicketMount {
+            route,
+            declare,
+            fail_after_mount: true,
+        });
         let mut pending = vec![dummy_tool("Existing")];
         let report = install(registry, &mut pending, &mut mounts);
         assert!(report.has_errors());
         assert!(mounts.routes().next().is_none());
-        assert_eq!(
-            mounts.namespace_root("objective"),
-            Some("/partial-objectives")
-        );
+        assert_eq!(mounts.namespace_root("ticket"), Some("/partial-tickets"));
         assert_eq!(pending.len(), 1);
         assert!(report.installed_instruction_contributions().is_empty());
         assert!(
@@ -304,7 +253,7 @@ fn partial_or_undeclared_wip_failure_restores_host_mounts_and_discards_successfu
         let failure = report
             .reports
             .iter()
-            .find(|report| report.feature_id == FeatureId::builtin("partial-wip"))
+            .find(|report| report.feature_id == FeatureId::builtin("ticket-mount-fixture"))
             .unwrap();
         if !declare {
             assert!(

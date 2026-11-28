@@ -85,6 +85,53 @@ fn unsupported_legacy_entries_are_exact_lane_preserved_not_converted_or_extended
 }
 
 #[test]
+fn retired_objective_permissions_are_preserved_only_in_their_original_lane() {
+    let legacy: SubjectPermissions = serde_json::from_value(json!({
+        "change_id":"observed",
+        "execution":[
+            {"operation":"objective.read","resource":{"kind":"objective","workspace_id":"w","objective_id":"O-17"}},
+            {"operation":"objective.query","resource":{"kind":"workspace","workspace_id":"w"}}
+        ],
+        "delegation":[]
+    })).unwrap();
+    assert!(
+        validate_managed_subject_permissions(
+            Some(&legacy),
+            &update(legacy.execution.clone(), vec![]),
+        )
+        .is_ok()
+    );
+    for entry in &legacy.execution {
+        assert!(
+            validate_managed_subject_permissions(None, &update(vec![entry.clone()], vec![]),)
+                .is_err()
+        );
+        assert!(
+            validate_managed_subject_permissions(
+                Some(&legacy),
+                &update(legacy.execution.clone(), vec![entry.clone()]),
+            )
+            .is_err()
+        );
+    }
+    let mut changed = legacy.execution.clone();
+    changed[0].resource = serde_json::from_value(json!({
+        "kind":"objective","workspace_id":"w","objective_id":"O-18"
+    }))
+    .unwrap();
+    assert!(
+        validate_managed_subject_permissions(Some(&legacy), &update(changed, vec![]),).is_err()
+    );
+    assert!(validate_managed_subject_permissions(Some(&legacy), &update(vec![], vec![])).is_ok());
+    assert!(subject_permission_operations().iter().all(|descriptor| {
+        !descriptor.operation.starts_with("objective.")
+            && !descriptor
+                .resource_kinds
+                .contains(&PermissionResourceKind::LegacyObjective)
+    }));
+}
+
+#[test]
 fn catalog_wire_has_no_worker_target_editors_and_no_implicit_feature_grants() {
     let wire = serde_json::to_value(subject_permission_operations()).unwrap();
     let entries = wire.as_array().unwrap();

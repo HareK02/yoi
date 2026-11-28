@@ -21,7 +21,6 @@ pub(super) const ACTIVATION: &str =
 const ROOTS: ReferenceRoots<'static> = ReferenceRoots {
     ticket: "",
     merge_request: "",
-    objective: "",
 };
 
 fn field(name: &'static str, required: bool, ty: Shape) -> Input {

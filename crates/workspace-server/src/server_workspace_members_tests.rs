@@ -183,7 +183,6 @@ mod workspace_membership_api {
         for path in [
             f.path("workspace"),
             f.path("tickets"),
-            f.path("objectives"),
             f.path("members"),
             "/api/workspace".into(),
             "/api/tickets".into(),
@@ -218,7 +217,6 @@ mod workspace_membership_api {
         for path in [
             f.path("workspace"),
             f.path("tickets"),
-            f.path("objectives"),
             "/api/workspace".into(),
         ] {
             assert_eq!(

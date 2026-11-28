@@ -6,7 +6,6 @@
   import './sidebar.css';
   import { workspaceRoute } from '#lib/workspace/api/http.ts';
   import { ownsRoutePath } from './route-ownership';
-  import ObjectivesNavSection from './ObjectivesNavSection.svelte';
   import SubjectsNavSection from './SubjectsNavSection.svelte';
   import MergeRequestsNavSection from './MergeRequestsNavSection.svelte';
   import TicketsNavSection from './TicketsNavSection.svelte';
@@ -82,7 +81,6 @@
   {:else if workspace && !ownsRoutePath(workspaceSettingsHref, currentPath)}
     <nav class="sidebar-sections" aria-label="Workspace sections">
       <TicketsNavSection {currentPath} {workspaceId} />
-      <ObjectivesNavSection {currentPath} {workspaceId} />
       <MergeRequestsNavSection {currentPath} {workspaceId} />
       <DriveNavSection {currentPath} {workspaceId} />
       <SubjectsNavSection {currentPath} {workspaceId} />

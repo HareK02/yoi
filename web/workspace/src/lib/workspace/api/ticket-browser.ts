@@ -13,12 +13,6 @@ import type {
   MergeRequestReviewSubject,
   MergeRequestThreadEvent,
   MergeRequestWorkerIdentity,
-  ObjectiveDetail,
-  ObjectiveEventDetail,
-  ObjectiveLinkedTicketSummary,
-  ObjectiveListResponse,
-  ObjectiveResourceSummary,
-  ObjectiveSummary,
   QueryPage,
   ReviewFinding,
   TicketActionEligibility,
@@ -1215,17 +1209,6 @@ function parseRelationView(
   };
 }
 
-function parseObjectiveLink(value: unknown, label: string) {
-  const item = object(value, label);
-  exact(item, ["id", "resource_key", "state", "title"], label);
-  return {
-    id: string(item.id, `${label}.id`),
-    resource_key: string(item.resource_key, `${label}.resource_key`),
-    state: string(item.state, `${label}.state`),
-    title: string(item.title, `${label}.title`),
-  };
-}
-
 function parseTicketTarget(value: unknown, label: string): TicketTarget {
   const item = object(value, label);
   exact(item, ["access", "ref_selector", "repository_key"], label);
@@ -1240,6 +1223,18 @@ function parseTicketTarget(value: unknown, label: string): TicketTarget {
       `${label}.ref_selector`,
     ),
     repository_key: string(item.repository_key, `${label}.repository_key`),
+  };
+}
+
+function parseMigrationOrigin(value: unknown): NonNullable<TicketDetail["migration_origin"]> {
+  const item = object(value, "Ticket migration origin");
+  exact(item, ["objective_id", "resource_key", "state", "created_at", "updated_at"], "Ticket migration origin");
+  return {
+    objective_id: string(item.objective_id, "origin.objective_id"),
+    resource_key: string(item.resource_key, "origin.resource_key"),
+    state: string(item.state, "origin.state"),
+    created_at: string(item.created_at, "origin.created_at"),
+    updated_at: string(item.updated_at, "origin.updated_at"),
   };
 }
 
@@ -1269,8 +1264,8 @@ export function parseTicketDetail(value: unknown): TicketDetail {
     "legacy_handoff",
     "id",
     "implementation_reports",
+    "migration_origin",
     "content_digest",
-    "linked_objectives",
     "parent_link",
     "merge_request",
     "merge_requests",
@@ -1300,6 +1295,8 @@ export function parseTicketDetail(value: unknown): TicketDetail {
   }
   return {
     ...caseProjection(item, label),
+    migration_origin: item.migration_origin === undefined ? undefined
+      : item.migration_origin === null ? null : parseMigrationOrigin(item.migration_origin),
     closure_history: array(
       item.closure_history,
       `${label}.closure_history`,
@@ -1350,11 +1347,7 @@ export function parseTicketDetail(value: unknown): TicketDetail {
     ),
     content_digest: string(item.content_digest, `${label}.content_digest`),
     parent_link: parentLink,
-    linked_objectives: array(
-      item.linked_objectives,
-      `${label}.linked_objectives`,
-      parseObjectiveLink,
-    ),
+
     merge_requests: array(
       item.merge_requests,
       `${label}.merge_requests`,
@@ -1433,144 +1426,6 @@ export function parseTicketRoleAssignmentMutationResponse(
       : parseTicketRoleAssignmentRecord(item.assignment, `${label}.assignment`),
     ticket_id: string(item.ticket_id, `${label}.ticket_id`),
     workspace_id: string(item.workspace_id, `${label}.workspace_id`),
-  };
-}
-
-function parseObjectiveSummary(
-  value: unknown,
-  label: string,
-): ObjectiveSummary {
-  const item = object(value, label);
-  exact(item, [
-    "created_at",
-    "id",
-    "linked_tickets",
-    "record_source",
-    "resource_key",
-    "state",
-    "summary",
-    "title",
-    "updated_at",
-  ], label);
-  return {
-    created_at: optionalNullableString(item.created_at, `${label}.created_at`),
-    id: string(item.id, `${label}.id`),
-    linked_tickets: strings(item.linked_tickets, `${label}.linked_tickets`),
-    record_source: string(item.record_source, `${label}.record_source`),
-    resource_key: string(item.resource_key, `${label}.resource_key`),
-    state: string(item.state, `${label}.state`),
-    summary: string(item.summary, `${label}.summary`),
-    title: string(item.title, `${label}.title`),
-    updated_at: optionalNullableString(item.updated_at, `${label}.updated_at`),
-  };
-}
-
-export function parseObjectiveListResponse(
-  value: unknown,
-): ObjectiveListResponse {
-  const label = "Objective list response";
-  const item = object(value, label);
-  exact(item, [
-    "invalid_records",
-    "items",
-    "limit",
-    "record_authority",
-    "workspace_id",
-  ], label);
-  const limit = integer(item.limit, `${label}.limit`, 0, 1000);
-  return {
-    invalid_records: array(
-      item.invalid_records,
-      `${label}.invalid_records`,
-      parseInvalidProjectRecord,
-    ),
-    items: array(item.items, `${label}.items`, parseObjectiveSummary),
-    limit: limit as ObjectiveListResponse["limit"],
-    record_authority: string(
-      item.record_authority,
-      `${label}.record_authority`,
-    ),
-    workspace_id: string(item.workspace_id, `${label}.workspace_id`),
-  };
-}
-
-function parseObjectiveEvent(
-  value: unknown,
-  label: string,
-): ObjectiveEventDetail {
-  const item = object(value, label);
-  exact(item, ["body", "created_at", "event_ref", "kind"], label);
-  return {
-    body: optionalNullableString(item.body, `${label}.body`),
-    created_at: string(item.created_at, `${label}.created_at`),
-    event_ref: string(item.event_ref, `${label}.event_ref`),
-    kind: string(item.kind, `${label}.kind`),
-  };
-}
-
-function parseObjectiveLinkedTicket(
-  value: unknown,
-  label: string,
-): ObjectiveLinkedTicketSummary {
-  return parseObjectiveLink(value, label);
-}
-
-function parseObjectiveResource(
-  value: unknown,
-  label: string,
-): ObjectiveResourceSummary {
-  const item = object(value, label);
-  exact(item, ["bytes", "media_type", "path", "updated_at"], label);
-  return {
-    bytes: integer(item.bytes, `${label}.bytes`),
-    media_type: optionalNullableString(item.media_type, `${label}.media_type`),
-    path: string(item.path, `${label}.path`),
-    updated_at: string(item.updated_at, `${label}.updated_at`),
-  };
-}
-
-export function parseObjectiveDetail(value: unknown): ObjectiveDetail {
-  const label = "Objective detail";
-  const item = object(value, label);
-  exact(item, [
-    "body",
-    "body_truncated",
-    "created_at",
-    "event_page",
-    "events",
-    "id",
-    "linked_ticket_summaries",
-    "linked_tickets",
-    "record_source",
-    "resource_key",
-    "resources",
-    "state",
-    "title",
-    "updated_at",
-  ], label);
-  return {
-    body: string(item.body, `${label}.body`),
-    body_truncated: boolean(item.body_truncated, `${label}.body_truncated`),
-    created_at: optionalNullableString(item.created_at, `${label}.created_at`),
-    event_page: parseQueryPage(item.event_page, `${label}.event_page`),
-    events: array(item.events, `${label}.events`, parseObjectiveEvent),
-    id: string(item.id, `${label}.id`),
-    linked_ticket_summaries: array(
-      item.linked_ticket_summaries,
-      `${label}.linked_ticket_summaries`,
-      parseObjectiveLinkedTicket,
-    ),
-    linked_tickets: strings(item.linked_tickets, `${label}.linked_tickets`),
-    record_source: string(item.record_source, `${label}.record_source`),
-    resource_key: string(item.resource_key, `${label}.resource_key`),
-    resources: array(
-      item.resources,
-      `${label}.resources`,
-      parseObjectiveResource,
-    ),
-    state: string(item.state, `${label}.state`),
-    title: string(item.title, `${label}.title`),
-    updated_at: optionalNullableString(item.updated_at, `${label}.updated_at`),
   };
 }
 
@@ -2110,8 +1965,6 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
           "evidence",
           "id",
           "legacy_handoff",
-          "linked_objective_ids",
-          "linked_objective_keys",
           "matched_fields",
           "matching_event",
           "merge_request",
@@ -2189,14 +2042,6 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
               item.legacy_handoff,
               `${label}.legacy_handoff`,
             ),
-          linked_objective_ids: strings(
-            item.linked_objective_ids,
-            `${label}.linked_objective_ids`,
-          ),
-          linked_objective_keys: strings(
-            item.linked_objective_keys,
-            `${label}.linked_objective_keys`,
-          ),
           matched_fields: strings(
             item.matched_fields,
             `${label}.matched_fields`,

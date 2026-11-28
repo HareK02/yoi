@@ -20,6 +20,31 @@ impl LlmClient for NoLlm {
     }
 }
 
+#[test]
+fn retained_transport_trace_observes_live_engine_without_retaining_its_owner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let owner = Arc::new(());
+    let weak = Arc::downgrade(&owner);
+    let observations = Arc::new(AtomicUsize::new(0));
+    let observed = observations.clone();
+    let mut engine = Engine::new(NoLlm);
+    engine.on_lifecycle_trace(move |_, _, _, _| {
+        let _owner = &owner;
+        observed.fetch_add(1, Ordering::SeqCst);
+    });
+    let request = engine.attach_transport_trace(Request::new(), 0, 0);
+    let trace = request.transport_trace.as_ref().unwrap();
+    trace.emit("while-live", serde_json::json!({}));
+    assert_eq!(observations.load(Ordering::SeqCst), 1);
+    drop(engine);
+    assert!(
+        weak.upgrade().is_none(),
+        "a retained transport request cannot keep the writer owner alive"
+    );
+    trace.emit("after-shutdown", serde_json::json!({}));
+    assert_eq!(observations.load(Ordering::SeqCst), 1);
+}
+
 struct HostIdentity {
     early: bool,
 }

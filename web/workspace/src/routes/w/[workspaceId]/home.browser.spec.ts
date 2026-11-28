@@ -57,7 +57,7 @@ test("Home shows actual reviews, active assignments/blockers, and recent records
   expect(await screen.findByText("Changes requested")).toBeTruthy();
   expect(await screen.findByText("Blocked by T-99")).toBeTruthy();
   expect(screen.getByText("W-7")).toBeTruthy();
-  expect(await screen.findByText("Improve daily Workspace operation"))
+  expect(await screen.findByText("closed ticket T-105"))
     .toBeTruthy();
   expect(screen.getByText("Review pending")).toBeTruthy();
   expect(screen.getByText("Approved")).toBeTruthy();
@@ -69,7 +69,7 @@ test("Home shows actual reviews, active assignments/blockers, and recent records
   );
   for (const link of screen.getAllByRole("link")) {
     expect(link.getAttribute("href")).toMatch(
-      /^\/w\/home-owner\/(tickets|objectives|merge-requests)\/[^/]+$/,
+      /^\/w\/home-owner\/(tickets|merge-requests)\/[^/]+$/,
     );
   }
 });
@@ -87,7 +87,7 @@ test("loader only uses bounded read-only supported endpoints and advertises expl
   );
   await Promise.all(Object.values(result!.dashboard));
   expect(depends).toHaveBeenCalledWith("workspace:home");
-  expect(fetch).toHaveBeenCalledTimes(6);
+  expect(fetch).toHaveBeenCalledTimes(5);
   for (const [path, init] of fetch.mock.calls) {
     const url = new URL(String(path), "https://example.test");
     expect(init?.method ?? "GET").toBe("GET");
@@ -109,7 +109,6 @@ test("recent updates merge independently limited sources in actual update order,
   expect(feed.errors).toEqual([]);
   expect(feed.rows.map((row) => row.reference)).toEqual([
     "T-105",
-    "O-12",
     "T-103",
     "T-104",
   ]);
@@ -141,20 +140,16 @@ test("partial failure is not an empty/all-clear state and leaves sibling section
   );
   expect(screen.queryByText("No open Merge Requests.")).toBeNull();
   expect(await screen.findByText("Blocked by T-99")).toBeTruthy();
-  expect(await screen.findByText("Improve daily Workspace operation"))
+  expect(await screen.findByText("closed ticket T-105"))
     .toBeTruthy();
 });
 
-test("one recent source failure preserves the other records and does not assert an empty feed", async () => {
-  const value = data("home-owner", fixtureFetch("/objectives"));
+test("recent Ticket failure is not presented as an empty feed", async () => {
+  const value = data("home-owner", fixtureFetch("/tickets"));
   mount(value);
-  expect((await value.dashboard.recent).rows.map((row) => row.reference))
-    .toEqual(["T-105", "T-103", "T-104"]);
-  expect((await screen.findByRole("alert")).textContent).toContain(
-    "Objectives",
-  );
-  expect(screen.queryByText("No closed tickets or Objectives yet."))
-    .toBeNull();
+  expect((await value.dashboard.recent).rows).toEqual([]);
+  expect((await value.dashboard.recent).errors.join(" ")).toContain("Closed tickets");
+  expect(screen.queryByText("No closed tickets yet.")).toBeNull();
 });
 
 test("a failed Ticket detail preserves the summary without inventing no-assignee or unblocked state", async () => {
@@ -182,7 +177,7 @@ test("empty resources have scoped empty states and no fabricated totals", async 
   expect(await screen.findByText("No open Merge Requests.")).toBeTruthy();
   expect(await screen.findByText("No open tickets."))
     .toBeTruthy();
-  expect(await screen.findByText("No closed tickets or Objectives yet."))
+  expect(await screen.findByText("No closed tickets yet."))
     .toBeTruthy();
   expect(screen.queryAllByRole("link")).toHaveLength(0);
 });
@@ -197,7 +192,7 @@ test("slow review loading does not hide the other completed sections", async () 
     ).textContent,
   ).toContain("Loading needs attention");
   expect(await screen.findByText("Blocked by T-99")).toBeTruthy();
-  expect(await screen.findByText("Improve daily Workspace operation"))
+  expect(await screen.findByText("closed ticket T-105"))
     .toBeTruthy();
 });
 

@@ -94,8 +94,6 @@ pub struct FeatureConfigPartial {
     #[serde(default)]
     pub workspace_worker_discovery: Option<FeatureFlagConfigPartial>,
     #[serde(default)]
-    pub objective: Option<FeatureFlagConfigPartial>,
-    #[serde(default)]
     pub manage_workdir: Option<FeatureFlagConfigPartial>,
     #[serde(default)]
     pub workdir_catalog: Option<FeatureFlagConfigPartial>,
@@ -143,11 +141,6 @@ impl FeatureConfigPartial {
             workspace_worker_discovery: merge_option(
                 self.workspace_worker_discovery,
                 other.workspace_worker_discovery,
-                FeatureFlagConfigPartial::merge,
-            ),
-            objective: merge_option(
-                self.objective,
-                other.objective,
                 FeatureFlagConfigPartial::merge,
             ),
             manage_workdir: merge_option(
@@ -409,10 +402,7 @@ impl From<FeatureConfigPartial> for FeatureConfig {
                 .workspace_worker_discovery
                 .map(FeatureFlagConfig::from)
                 .unwrap_or_default(),
-            objective: value
-                .objective
-                .map(FeatureFlagConfig::from)
-                .unwrap_or_default(),
+            legacy_objective: None,
             manage_workdir: value
                 .manage_workdir
                 .map(FeatureFlagConfig::from)
@@ -576,7 +566,6 @@ impl From<FeatureConfig> for FeatureConfigPartial {
             flow: Some(value.flow.into()),
             worker: Some(value.worker.into()),
             workspace_worker_discovery: Some(value.workspace_worker_discovery.into()),
-            objective: Some(value.objective.into()),
             manage_workdir: Some(value.manage_workdir.into()),
             workdir_catalog: Some(value.workdir_catalog.into()),
             workspace_config: Some(value.workspace_config.into()),
@@ -725,6 +714,15 @@ pub(crate) fn reject_removed_manifest_fields(s: &str) -> Result<(), toml::de::Er
     {
         return Err(toml::de::Error::custom(
             "unknown field in manifest: feature.memory (Workspace Memory has been removed)",
+        ));
+    }
+    if value
+        .get("feature")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|table| table.contains_key("objective"))
+    {
+        return Err(toml::de::Error::custom(
+            "unknown field in manifest: feature.objective (Objectives have been retired)",
         ));
     }
     if value
@@ -2222,7 +2220,6 @@ worker_max_turns = 7
         assert!(!manifest.feature.task.enabled);
         assert!(!manifest.feature.web.enabled);
         assert!(!manifest.feature.sub_worker.enabled);
-        assert!(!manifest.feature.objective.enabled);
         assert!(!manifest.feature.manage_workdir.enabled);
         assert!(manifest.feature.workdir_catalog.enabled);
         assert!(!manifest.feature.workspace_config.enabled);
@@ -2586,7 +2583,6 @@ enabled = false
             }
         );
         assert!(!manifest.feature.orchestration.enabled);
-        assert!(!manifest.feature.objective.enabled);
     }
 
     #[test]
@@ -2633,9 +2629,6 @@ enabled = true
 consolidation_tools = true
 
 [feature.manage_workdir]
-enabled = true
-
-[feature.objective]
 enabled = true
 
 [feature.web]
@@ -2687,7 +2680,6 @@ enabled = true
             }
         );
         assert!(manifest.feature.orchestration.enabled);
-        assert!(manifest.feature.objective.enabled);
         assert!(manifest.feature.web.enabled);
         assert!(!manifest.feature.sub_worker.enabled);
     }

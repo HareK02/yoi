@@ -70,6 +70,7 @@ impl PublishedProtocol {
                 error: initial.error,
                 in_flight: initial.in_flight,
                 internal_workers: initial.internal_workers,
+                sub_worker_restore_diagnostics: initial.sub_worker_restore_diagnostics,
             })),
             events: Mutex::new(Some(events)),
         }
@@ -173,11 +174,13 @@ fn apply_event(
             state,
             in_flight,
             internal_workers,
+            sub_worker_restore_diagnostics,
         } => {
             merge_children(&mut snapshot.internal_workers, internal_workers, history);
             if state.state_sequence >= history.sequence {
                 history.sequence = state.state_sequence;
                 snapshot.session = session.clone();
+                snapshot.sub_worker_restore_diagnostics = sub_worker_restore_diagnostics.clone();
                 snapshot.greeting = Some(greeting.clone());
                 snapshot.status = state.catalog_status();
                 snapshot.state = Some(state.clone());
@@ -420,6 +423,7 @@ fn apply_event(
                 state,
                 in_flight,
                 internal_workers,
+                sub_worker_restore_diagnostics,
             } = event.as_ref()
             {
                 let child = InternalWorkerSnapshot {
@@ -431,6 +435,7 @@ fn apply_event(
                     error: None,
                     in_flight: in_flight.clone(),
                     internal_workers: internal_workers.clone(),
+                    sub_worker_restore_diagnostics: sub_worker_restore_diagnostics.clone(),
                 };
                 history
                     .children

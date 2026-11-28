@@ -1,12 +1,11 @@
 use server_api::{
     BrowserCreateWorkerResponse, BrowserWorkspaceOrchestratorResponse,
-    CreateWorkspaceWorkerRequest, ListResponse, ObjectiveCreateRequest, ObjectiveDetail,
-    ObjectiveEditRequest, ObjectiveLinkTicketRequest, ObjectiveStateRequest, ObjectiveSummary,
-    RevokeRuntimeTrustKeyRequest, RuntimeTrustKeyRevealResponse, SubjektivMemoryChangesQuery,
-    SubjektivMemoryDetailQuery, SubjektivMemoryListChangesResponse, SubjektivMemoryListQuery,
-    SubjektivMemoryQueryResponse, SubjektivMemoryReadResponse, SubjektivResidentSurfaceResponse,
-    SubjektivSubjectListQuery, SubjektivSubjectListResponse, SubjektivSubjectResponse,
-    WorkerLaunchOptionsResponse, WorkspaceRuntimeDetail, WorkspaceRuntimeResource,
+    CreateWorkspaceWorkerRequest, ListResponse, RevokeRuntimeTrustKeyRequest,
+    RuntimeTrustKeyRevealResponse, SubjektivMemoryChangesQuery, SubjektivMemoryDetailQuery,
+    SubjektivMemoryListChangesResponse, SubjektivMemoryListQuery, SubjektivMemoryQueryResponse,
+    SubjektivMemoryReadResponse, SubjektivResidentSurfaceResponse, SubjektivSubjectListQuery,
+    SubjektivSubjectListResponse, SubjektivSubjectResponse, WorkerLaunchOptionsResponse,
+    WorkspaceRuntimeDetail, WorkspaceRuntimeResource,
 };
 use ticket::{
     MarkdownText, NewTicket, NewTicketEvent, NewTicketRelation, Ticket, TicketBackend,
@@ -20,7 +19,7 @@ use crate::{BackendApiClient, BackendWorkspaceClientError};
 const DEFAULT_PRODUCT_LIST_LIMIT: usize = 1_000;
 const UNSUPPORTED_TICKET_STATE_CHANGE: &str = "unsupported legacy Ticket state/close operation; use TicketBackend::update_case with caller-supplied content digest, case state, closure operation key, and replay key (CAS); case updates do not start or stop work";
 
-/// Workspace-scoped Backend client for Ticket and Objective product state.
+/// Workspace-scoped Backend client for Ticket product state.
 ///
 /// Construction requires both the selected Backend URL and Workspace identity.
 /// Callers should derive these once from `Target::resolve()` and must not retry
@@ -300,107 +299,6 @@ impl BackendWorkspaceProductClient {
                 .ticket_doctor(workspace_id)
                 .await
                 .map(|response| response.0)
-        })
-    }
-
-    pub fn list_objectives(
-        &self,
-        limit: usize,
-    ) -> Result<ListResponse<ObjectiveSummary>, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let response = self.generated(move |client| async move {
-            client
-                .objective_list(
-                    workspace_id,
-                    server_api::ObjectiveListQuery { limit: Some(limit) },
-                )
-                .await
-        })?;
-        Ok(ListResponse {
-            workspace_id: response.workspace_id,
-            limit: response.limit,
-            items: response.items,
-            source: response.record_authority,
-            diagnostics: response
-                .invalid_records
-                .into_iter()
-                .map(|invalid| server_api::Diagnostic {
-                    code: "invalid_objective_record".to_string(),
-                    severity: server_api::DiagnosticSeverity::Warning,
-                    message: format!("{}: {}", invalid.label, invalid.reason),
-                })
-                .collect(),
-        })
-    }
-
-    pub fn show_objective(&self, id: &str) -> Result<ObjectiveDetail, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let id = id.to_string();
-        self.generated(move |client| async move { client.objective_get(workspace_id, id).await })
-    }
-
-    pub fn create_objective(
-        &self,
-        input: &ObjectiveCreateRequest,
-    ) -> Result<ObjectiveDetail, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let input = input.clone();
-        self.generated(
-            move |client| async move { client.objective_create(workspace_id, input).await },
-        )
-    }
-
-    pub fn edit_objective(
-        &self,
-        id: &str,
-        input: &ObjectiveEditRequest,
-    ) -> Result<ObjectiveDetail, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let id = id.to_string();
-        let input = input.clone();
-        self.generated(
-            move |client| async move { client.objective_edit(workspace_id, id, input).await },
-        )
-    }
-
-    pub fn set_objective_state(
-        &self,
-        id: &str,
-        input: &ObjectiveStateRequest,
-    ) -> Result<ObjectiveDetail, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let id = id.to_string();
-        let input = input.clone();
-        self.generated(move |client| async move {
-            client.objective_state_set(workspace_id, id, input).await
-        })
-    }
-
-    pub fn link_objective_ticket(
-        &self,
-        id: &str,
-        input: &ObjectiveLinkTicketRequest,
-    ) -> Result<ObjectiveDetail, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let id = id.to_string();
-        let input = input.clone();
-        self.generated(move |client| async move {
-            client.objective_ticket_link(workspace_id, id, input).await
-        })
-    }
-
-    pub fn unlink_objective_ticket(
-        &self,
-        id: &str,
-        ticket_id: &str,
-    ) -> Result<ObjectiveDetail, BackendWorkspaceClientError> {
-        let workspace_id = self.workspace_id.clone();
-        let id = id.to_string();
-        let ticket_id = ticket_id.to_string();
-        self.generated(move |client| async move {
-            client
-                .objective_ticket_unlink(workspace_id, id, ticket_id)
-                .await
         })
     }
 
@@ -1466,34 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn objective_list_uses_workspace_scoped_backend_route() {
-        let body = r#"{"workspace_id":"workspace-a","limit":1000,"items":[],"invalid_records":[{"label":"broken.md","reason":"invalid frontmatter"}],"record_authority":"sqlite"}"#;
-        let (base_url, request, handle) = one_response_server("200 OK", body);
-        let client = BackendWorkspaceProductClient::new_with_access_token(
-            base_url,
-            "workspace-a",
-            "test-backend-token",
-        )
-        .unwrap();
-
-        let response = client.list_objectives(1_000).unwrap();
-
-        assert!(response.items.is_empty());
-        assert_eq!(response.source, "sqlite");
-        assert_eq!(response.diagnostics.len(), 1);
-        assert_eq!(response.diagnostics[0].code, "invalid_objective_record");
-        assert_eq!(
-            response.diagnostics[0].message,
-            "broken.md: invalid frontmatter"
-        );
-        let request = request.recv().unwrap();
-        assert!(request.starts_with("GET /api/w/workspace-a/objectives?limit=1000 "));
-        assert!(request.contains("authorization: Bearer test-backend-token\r\n"));
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn backend_mutation_failure_is_returned_without_local_fallback() {
+    fn backend_failure_is_returned_without_local_fallback() {
         let (base_url, request, handle) =
             one_response_server("403 Forbidden", "test-backend-token");
         let client = BackendWorkspaceProductClient::new_with_access_token(
@@ -1503,14 +1374,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = client
-            .create_objective(&ObjectiveCreateRequest {
-                title: "Objective".to_string(),
-                body_md: "body".to_string(),
-                state: "active".to_string(),
-                linked_tickets: Vec::new(),
-            })
-            .unwrap_err();
+        let error = client.read_ticket_link_summary("T-1").unwrap_err();
 
         assert!(error.to_string().contains("403"));
         assert!(!error.to_string().contains("test-backend-token"));
@@ -1518,7 +1382,7 @@ mod tests {
             request
                 .recv()
                 .unwrap()
-                .starts_with("POST /api/w/workspace-a/objectives ")
+                .starts_with("GET /api/w/workspace-a/tickets/T-1/link-summary ")
         );
         handle.join().unwrap();
     }
@@ -1644,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn ticket_and_objective_references_are_path_encoded() {
+    fn ticket_references_are_path_encoded() {
         assert_eq!(encode_path_segment("T-1/a"), "T-1%2Fa");
     }
 }

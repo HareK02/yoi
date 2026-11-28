@@ -1,20 +1,15 @@
 pub use server_api::{
     InvalidProjectRecord, MergeRequestListItem, MergeRequestListResponse,
-    MergeRequestRefDiagnostic, ObjectiveDetail, ObjectiveEventDetail, ObjectiveLinkSummary,
-    ObjectiveLinkedTicketSummary, ObjectiveQueryItem, ObjectiveQueryRequest,
-    ObjectiveQueryResponse, ObjectiveResourceSummary, ObjectiveShowRequest, ObjectiveSummary,
-    QueryPage, TicketActionEligibility,
+    MergeRequestRefDiagnostic, QueryPage, TicketActionEligibility,
     TicketAssignmentPrincipal as TicketAssignmentPrincipalSummary, TicketAssignmentSummary,
     TicketDetail, TicketDetailDerivedRelation as DerivedTicketRelation,
     TicketDetailRelation as TicketRelation, TicketDetailRelationBlocker as TicketRelationBlocker,
     TicketDetailRelationNotice as TicketRelationNotice,
     TicketDetailRelationView as TicketRelationView, TicketEventDetail, TicketEvidenceEvent,
     TicketEvidenceSummary, TicketListItemSummary as TicketSummary, TicketListResponse,
-    TicketMergeRequestSummary, TicketQueryItem, TicketQueryRequest, TicketQueryResponse,
-    TicketRoleAssignmentSummary, TicketShowRequest,
+    TicketMergeRequestSummary, TicketMigrationOrigin, TicketQueryItem, TicketQueryRequest,
+    TicketQueryResponse, TicketRoleAssignmentSummary, TicketShowRequest,
 };
-
-const SUMMARY_BODY_LIMIT: usize = 240;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRecordList<T> {
@@ -89,20 +84,6 @@ pub(crate) fn ticket_relation_view_from_domain(
                 message: notice.message,
             })
             .collect(),
-    }
-}
-
-pub(crate) fn summarize_body(body: &str) -> String {
-    let summary = body
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap_or_default();
-    let (summary, truncated) = truncate_body(summary, SUMMARY_BODY_LIMIT);
-    if truncated {
-        format!("{summary}…")
-    } else {
-        summary
     }
 }
 

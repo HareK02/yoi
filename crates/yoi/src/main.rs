@@ -6,7 +6,6 @@
 mod cli_connection;
 mod local_cli;
 mod mcp_cli;
-mod objective_cli;
 mod plugin_cli;
 mod session_cli;
 mod subject_cli;
@@ -47,10 +46,6 @@ enum Mode {
     PluginCatalog {
         command: plugin_cli::PluginCatalogCommand,
         args: plugin_cli::PluginCliArgs,
-        target: client::ResolvedTarget,
-    },
-    Objective {
-        cli: objective_cli::ObjectiveCli,
         target: client::ResolvedTarget,
     },
     Session(session_cli::SessionCli),
@@ -241,23 +236,6 @@ async fn run(mode: Mode) -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
-            }
-        }
-        Mode::Objective { cli, target } => {
-            match tokio::task::spawn_blocking(move || objective_cli::run(cli, target)).await {
-                Ok(Ok(output)) => {
-                    print!("{}", output.stdout);
-                    let objective_cli::ObjectiveCliStatus::Success = output.status;
-                    ExitCode::SUCCESS
-                }
-                Ok(Err(e)) => {
-                    eprintln!("yoi objective: {e}");
-                    ExitCode::FAILURE
-                }
-                Err(e) => {
-                    eprintln!("yoi objective: execution task failed: {e}");
-                    ExitCode::FAILURE
-                }
             }
         }
         Mode::Subject { cli, target } => {
@@ -626,26 +604,6 @@ fn parse_args_slice_with_connection_resolver<R: CliConnectionResolver + ?Sized>(
                 backend,
                 workspace: workspace.to_owned(),
             });
-        }
-        "objective" => {
-            let cli = objective_cli::parse_objective_args(&args[1..])
-                .map_err(|e| ParseError(e.to_string()))?;
-            if cli == objective_cli::ObjectiveCli::Help {
-                return Ok(Mode::Objective {
-                    cli,
-                    target: client::ResolvedTarget::Standalone,
-                });
-            }
-            let workspace_root = current_dir()?;
-            let target = resolve_tui_target(
-                connection_resolver,
-                CliCommand::Objective,
-                &target_selection,
-                &workspace_root,
-            )?
-            .resolve()
-            .map_err(|error| ParseError(error.to_string()))?;
-            return Ok(Mode::Objective { cli, target });
         }
         "subject" => {
             if target_selection.backend_url.is_some() || target_selection.workspace_id.is_some() {
@@ -2209,7 +2167,7 @@ Target selection:
   Explicit --workspace-id selects Backend even when the default connection is local.
   Without --workspace-id, Backend selection matches the current Git repository.
   `default_connection = "local"` selects Standalone; it does not enable a filesystem
-  Ticket, Objective, Worker catalog, PID, socket, or subprocess authority.
+  Ticket, Worker catalog, PID, socket, or subprocess authority.
 
 Connection-aware commands:
   yoi                         Standalone: new Console. Backend: create and attach to a new Worker.
@@ -2235,7 +2193,6 @@ Host commands:
   worker delete/prune          Safely clean up legacy Worker metadata only
   ticket <COMMAND>             Manage Tickets through a Backend target
   config <COMMAND>             Pull/edit/validate/preview/push Workspace source (config --help)
-  objective <COMMAND>          Manage Objectives through a Backend target
   plugin <COMMAND>             Author packages or manage Backend Plugin catalog
   mcp <COMMAND>                Inspect configured MCP servers
   session <COMMAND>            Inspect/prune Standalone session logs
@@ -3963,29 +3920,6 @@ backend = "shared"
     }
 
     #[test]
-    fn parse_backend_objective_keeps_resolved_workspace_target() {
-        let resolver = FixedCliConnectionResolver {
-            backend_url: "http://fake-backend.example",
-        };
-        let args = vec![
-            "--backend".to_string(),
-            "http://ignored-by-fixed-resolver.example".to_string(),
-            "--workspace-id".to_string(),
-            "workspace-a".to_string(),
-            "objective".to_string(),
-            "doctor".to_string(),
-        ];
-
-        match parse_args_slice_with_connection_resolver(&args, &resolver).unwrap() {
-            Mode::Objective {
-                cli: objective_cli::ObjectiveCli::Command(objective_cli::ObjectiveCommand::Doctor),
-                target: client::ResolvedTarget::Backend { workspace_id, .. },
-            } => assert_eq!(workspace_id, "workspace-a"),
-            other => panic!("expected Backend Objective mode, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn parse_session_analyze_uses_session_mode() {
         match parse_args_from(["session", "analyze", "/tmp/session.jsonl", "--json"]).unwrap() {
             Mode::Session(session_cli::SessionCli::Analyze(options)) => {
@@ -4011,24 +3945,6 @@ backend = "shared"
                 target: client::ResolvedTarget::Standalone,
             } => {}
             other => panic!("expected target-independent Ticket help, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parser_resolves_objective_help_before_backend_target_authority() {
-        match parse_args_from([
-            "--backend",
-            "http://unconfigured-backend.example",
-            "objective",
-            "--help",
-        ])
-        .unwrap()
-        {
-            Mode::Objective {
-                cli: objective_cli::ObjectiveCli::Help,
-                target: client::ResolvedTarget::Standalone,
-            } => {}
-            other => panic!("expected target-independent Objective help, got {other:?}"),
         }
     }
 

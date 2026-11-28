@@ -88,6 +88,26 @@ impl CurrentSubjectPolicy {
             Option<&feature_permissions::PermissionAssignment>,
         ) -> ApiResult<bool>,
     ) -> ApiResult<bool> {
+        self.allows_using(
+            needed,
+            delegation,
+            subject_id,
+            key_allowed,
+            |granted, requested| authority.resources_cover(granted, requested),
+        )
+    }
+
+    fn allows_using(
+        &self,
+        needed: &ScopedPermission,
+        delegation: bool,
+        subject_id: &str,
+        key_allowed: impl Fn(
+            &str,
+            Option<&feature_permissions::PermissionAssignment>,
+        ) -> ApiResult<bool>,
+        resources_cover: impl Fn(&PermissionResource, &PermissionResource) -> ApiResult<bool>,
+    ) -> ApiResult<bool> {
         let constraints = match self {
             Self::Legacy(policy) => {
                 if !key_allowed(&needed.operation, None)? {
@@ -126,7 +146,7 @@ impl CurrentSubjectPolicy {
             if granted.validate().is_ok()
                 && canonical_worker_operation(&granted.operation).unwrap_or(&granted.operation)
                     == canonical_worker_operation(&needed.operation).unwrap_or(&needed.operation)
-                && authority.resources_cover(&granted.resource, &needed.resource)?
+                && resources_cover(&granted.resource, &needed.resource)?
             {
                 return Ok(true);
             }
@@ -239,12 +259,28 @@ fn key_allowed_in_registry(
     if !operation.contains('.') {
         return Ok(assignment.is_none());
     }
-    let key = feature_permissions::PermissionKey::parse(operation).map_err(Error::InvalidInput)?;
     let host = authority
         .config_store
         .configured_permission_host(&authority.workspace_id, registry.host())?;
+    key_allowed_with_host(
+        &authority.workspace_id,
+        registry,
+        &host,
+        operation,
+        assignment,
+    )
+}
+
+fn key_allowed_with_host(
+    workspace: &str,
+    registry: &worker::feature::permissions::FeaturePermissionRegistry,
+    host: &feature_permissions::PermissionHost,
+    operation: &str,
+    assignment: Option<&feature_permissions::PermissionAssignment>,
+) -> ApiResult<bool> {
+    let key = feature_permissions::PermissionKey::parse(operation).map_err(Error::InvalidInput)?;
     let catalog = host.catalog();
-    if catalog.workspace.as_str() != authority.workspace_id {
+    if catalog.workspace.as_str() != workspace {
         return Err(denied(
             "Feature permission registry belongs to another Workspace",
         ));
@@ -978,20 +1014,10 @@ fn resources_cover_store(
                 ticket_id: bi,
             },
         ) if a == b => (a, ai, bi, WorkspaceResourceKind::Ticket),
-        (
-            PermissionResource::Objective {
-                workspace_id: a,
-                objective_id: ai,
-            },
-            PermissionResource::Objective {
-                workspace_id: b,
-                objective_id: bi,
-            },
-        ) if a == b => (a, ai, bi, WorkspaceResourceKind::Objective),
         _ => return Ok(false),
     };
-    // Resolve public aliases using identity metadata only. Never fetch Ticket,
-    // Objective or MR bodies to answer an authorization query. Missing aliases
+    // Resolve public aliases using identity metadata only. Never fetch Ticket
+    // or MR bodies to answer an authorization query. Missing aliases
     // and unrelated resources have the same refusal.
     let granted_id = store.resolve_resource_reference(workspace_id, kind, granted_id)?;
     let requested_id = store.resolve_resource_reference(workspace_id, kind, requested_id)?;
@@ -2211,4 +2237,125 @@ pub(super) fn memory_effect_store_after_reservation(
         before_registry: None,
         after_reservation: Some(observe),
     }))
+}
+
+/// The caller holds Subject lifecycle ownership. All Server-owned facts and
+/// current policy/shared-set resolution use the binding transaction, never a
+/// recursive Store read or a cached authorization decision.
+pub(super) fn authorize_management_owner(
+    api: &WorkspaceApi,
+    subject: &str,
+    connection: &rusqlite::Connection,
+    owner_key: &str,
+    controller: &RuntimeWorkerRef,
+) -> ApiResult<()> {
+    let authority = WorkerAuthorityView::from(api);
+    let native = authority.subject_store()?;
+    if !native
+        .subject(subject)
+        .map_err(subjektiv_store_error)?
+        .is_some_and(|value| value.state == crate::subjektiv::SubjectState::Active)
+    {
+        return Err(denied("Management owner Subject is not active"));
+    }
+    let expected = format!("{}{}", subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX, subject);
+    if owner_key != expected {
+        return Err(denied("Management owner differs from admitted Subject"));
+    }
+    let deleting: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subject_deletion_workers WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3)",
+        rusqlite::params![api.workspace_id(),controller.runtime_id,controller.worker_id], |r|r.get(0)).map_err(Error::from)?;
+    if deleting {
+        return Err(denied("Management owner is being deleted"));
+    }
+    Ok(())
+}
+
+pub(super) fn authorize_management_connection(
+    api: &WorkspaceApi,
+    subject: &str,
+    connection: &rusqlite::Connection,
+    request: &worker::feature::contracts::WorkerManagementConnection,
+    registry: &worker::feature::permissions::FeaturePermissionRegistry,
+    operation: Option<&str>,
+) -> Result<()> {
+    use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
+    let check = || -> ApiResult<()> {
+        authorize_management_owner(
+            api,
+            subject,
+            connection,
+            &request.owner_key,
+            &request.controller,
+        )?;
+        if let Some(operation) = operation {
+            let policy = crate::subject_policy::current(connection, api.workspace_id(), subject)?
+                .ok_or_else(|| denied("Management owner has no current policy"))?;
+            let host = crate::subject_policy::configured_host(
+                connection,
+                api.workspace_id(),
+                registry.host(),
+            )?;
+            let needed = ScopedPermission {
+                operation: operation.into(),
+                resource: PermissionResource::Workspace {
+                    workspace_id: api.workspace_id().into(),
+                },
+            };
+            if !CurrentSubjectPolicy::Canonical(policy).allows_using(
+                &needed,
+                false,
+                subject,
+                |operation, assignment| {
+                    key_allowed_with_host(
+                        api.workspace_id(),
+                        registry,
+                        &host,
+                        operation,
+                        assignment,
+                    )
+                },
+                // Both actual collection operations are Workspace-scoped; no alias lookup.
+                |granted, requested| Ok(granted.covers(requested)),
+            )? {
+                return Err(denied(
+                    "Current Subject policy denies management connection",
+                ));
+            }
+        }
+        let child: (String,String) = connection.query_row(
+            "SELECT subject_runtime_id,subject_worker_id FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2",
+            rusqlite::params![api.workspace_id(),request.spawn_grant_id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(Error::from)?;
+        let execution =
+            crate::launch_policy::core_grant(connection, api.workspace_id(), &child.0, &child.1)?
+                .ok_or_else(|| denied("Management spawn provenance is unavailable"))?;
+        match execution.source {
+            CoreWorkerGrantSource::Delegation {
+                parent: CoreWorkerGrantParent::SubjectBody { subject_id, .. },
+            }
+            | CoreWorkerGrantSource::LaunchPolicy {
+                parent: CoreWorkerGrantParent::SubjectBody { subject_id, .. },
+                ..
+            } if subject_id == subject => Ok(()),
+            _ => Err(denied(
+                "Management requires proven direct Subject-body spawn provenance",
+            )),
+        }
+    };
+    check().map_err(|error| error.error)
+}
+
+pub(super) fn management_permission_registry(
+    api: &WorkspaceApi,
+) -> ApiResult<worker::feature::permissions::FeaturePermissionRegistry> {
+    let authority = WorkerAuthorityView::from(api);
+    authority.refresh_permission_registry()?;
+    let result = authority
+        .permission_registry
+        .read()
+        .map(|value| value.clone())
+        .map_err(|_| {
+            Error::Config("current Feature permission registry is unavailable".into()).into()
+        });
+    result
 }

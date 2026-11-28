@@ -3267,28 +3267,6 @@ mod tests {
         json!({"operation": operation, "resource": resource})
     }
 
-    fn objective_detail_response(content_digest: &str) -> crate::worker::WorkspaceResponse {
-        crate::worker::WorkspaceResponse {
-            content_type: None,
-            status: 200,
-            body: json!({
-                "id": "00001OBJECTIVE",
-                "resource_key": "O-3",
-                "title": "Objective",
-                "body": "Body",
-                "body_truncated": false,
-                "state": "active",
-                "content_digest": content_digest,
-                "created_at": null,
-                "updated_at": null,
-                "linked_ticket_summaries": [],
-                "events": [],
-                "event_page": {"next_cursor": null, "has_more": false}
-            })
-            .to_string(),
-        }
-    }
-
     fn meta(name: &str) -> ToolMeta {
         ToolMeta::new(name)
             .description("test tool")
@@ -4300,11 +4278,11 @@ mod tests {
         }
 
         fn resolve(&self, item_reference: &str) -> Option<WipDynamicItem> {
-            if !matches!(item_reference, "O-1" | "O-2") {
+            if !matches!(item_reference, "R-1" | "R-2") {
                 return None;
             }
             let mut handler = self.owner.as_ref().clone();
-            if item_reference == "O-2" {
+            if item_reference == "R-2" {
                 handler.capable = Arc::new(AtomicBool::new(false));
             }
             Some(WipDynamicItem {
@@ -4312,7 +4290,7 @@ mod tests {
                     name: item_reference.into(),
                     description: None,
                     interfaces: vec![root_reference("test.dynamic/v1")],
-                    r#ref: Some(format!("objective:{item_reference}")),
+                    r#ref: Some(format!("record:{item_reference}")),
                     validator: Some(self.content.lock().unwrap().as_bytes().to_vec()),
                 },
                 handler: Arc::new(handler),
@@ -4344,17 +4322,17 @@ mod tests {
             contextual_family: !contextual_collection,
         });
         if contextual_collection {
-            let collection = registry.mounts.get_mut("/objectives").unwrap();
+            let collection = registry.mounts.get_mut("/records").unwrap();
             collection.projection.handler = Arc::new(ContextualHandler::new(true, true));
             collection.operation_handlers =
-                operation_handlers(&collection.projection, "objective:collection");
+                operation_handlers(&collection.projection, "record:collection");
         }
         let mut descriptor = mounted.descriptor.clone();
         descriptor.operations = vec![contributed_operation("manage")];
         registry.mount_dynamic(mounted).unwrap();
         registry
             .contribute_dynamic_operations(WipDynamicOperationContribution {
-                collection_route: "/objectives".into(),
+                collection_route: "/records".into(),
                 contributor: "management".into(),
                 interface: root_reference("test.dynamic/v1"),
                 descriptor,
@@ -4377,8 +4355,8 @@ mod tests {
                 Arc::clone(&content),
                 contextual_collection,
             ));
-            let initial = host.projection("/objectives/O-1").unwrap();
-            let other = host.projection("/objectives/O-2").unwrap();
+            let initial = host.projection("/records/R-1").unwrap();
+            let other = host.projection("/records/R-2").unwrap();
             assert_ne!(initial.interface, other.interface);
             assert_eq!(
                 operation_names(&host.fetch_interface(&initial.interface).unwrap().descriptor),
@@ -4393,15 +4371,12 @@ mod tests {
                     .is_err()
             );
             assert!(
-                host.fetch_interface(&contextual_reference("wrong.base/v1", "/objectives/O-1"))
+                host.fetch_interface(&contextual_reference("wrong.base/v1", "/records/R-1"))
                     .is_err()
             );
             assert!(
-                host.fetch_interface(&contextual_reference(
-                    "test.dynamic/v1",
-                    "/objectives/missing"
-                ))
-                .is_err()
+                host.fetch_interface(&contextual_reference("test.dynamic/v1", "/records/missing"))
+                    .is_err()
             );
             assert!(
                 host.fetch_interface(&root_reference("test.dynamic/v1/@/ff"))
@@ -4433,7 +4408,7 @@ mod tests {
                     ..
                 }))
             ));
-            let current = host.projection("/objectives/O-1").unwrap();
+            let current = host.projection("/records/R-1").unwrap();
             assert!(matches!(
                 host.call(asset_request(&current, "manage"), direct_wip_context())
                     .await,
@@ -4451,12 +4426,12 @@ mod tests {
                     ..
                 }))
             ));
-            let current = host.projection("/objectives/O-1").unwrap();
+            let current = host.projection("/records/R-1").unwrap();
             host.call(asset_request(&current, "read"), direct_wip_context())
                 .await
                 .unwrap_or_else(|_| panic!("fresh available dynamic operation must run"));
             owner.visible.store(false, Ordering::SeqCst);
-            assert!(host.observe("/objectives/O-1", 0).is_err());
+            assert!(host.observe("/records/R-1", 0).is_err());
             assert!(host.fetch_interface(&initial.interface).is_err());
             assert!(host.fetch_interface(&other.interface).is_err());
             assert!(matches!(
@@ -4667,21 +4642,21 @@ mod tests {
         );
         let denied_collection = Arc::new(ContextualHandler::new(false, true));
         denied_collection.visible.store(false, Ordering::SeqCst);
-        let collection = registry.mounts.get_mut("/objectives").unwrap();
+        let collection = registry.mounts.get_mut("/records").unwrap();
         collection.projection.handler = denied_collection;
         collection.operation_handlers =
-            operation_handlers(&collection.projection, "objective:collection");
+            operation_handlers(&collection.projection, "record:collection");
         let runtime =
             WipRuntime::new(WipHost::new(registry), SecurityContext::new("worker-a"), 0).unwrap();
-        assert!(runtime.host.projection("/objectives").is_none());
-        let interface = observed_contextual_interface(&runtime, "/objectives/O-1").await;
-        transport_call_json(&runtime, "/objectives/O-1", &interface, "read", json!({})).await;
+        assert!(runtime.host.projection("/records").is_none());
+        let interface = observed_contextual_interface(&runtime, "/records/R-1").await;
+        transport_call_json(&runtime, "/records/R-1", &interface, "read", json!({})).await;
         owner.visible.store(false, Ordering::SeqCst);
         assert!(runtime.host.fetch_interface(&interface).is_err());
         assert!(
             runtime
                 .call(
-                    "/objectives/O-1".into(),
+                    "/records/R-1".into(),
                     interface,
                     "read".into(),
                     json!({}),
@@ -6267,7 +6242,7 @@ mod tests {
 
     impl WipDynamicItemResolver for DynamicResolver {
         fn resolve(&self, item_reference: &str) -> Option<WipDynamicItem> {
-            let sequence = item_reference.strip_prefix("O-")?;
+            let sequence = item_reference.strip_prefix("R-")?;
             if sequence.is_empty() || !sequence.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
@@ -6276,7 +6251,7 @@ mod tests {
                     name: item_reference.into(),
                     description: None,
                     interfaces: vec![root_reference("test.dynamic/v1")],
-                    r#ref: Some(format!("objective:{item_reference}")),
+                    r#ref: Some(format!("record:{item_reference}")),
                     validator: Some(self.content.lock().unwrap().as_bytes().to_vec()),
                 },
                 handler: Arc::new(DynamicHandler {
@@ -6302,9 +6277,7 @@ mod tests {
 
     fn dynamic_registry(content: Arc<Mutex<String>>, calls: Arc<AtomicUsize>) -> WipMountRegistry {
         let mut registry = WipMountRegistry::new();
-        let namespace = registry
-            .allocate_namespace("objective", "objectives")
-            .unwrap();
+        let namespace = registry.allocate_namespace("record", "records").unwrap();
         let collection_route = namespace.root().to_string();
         let mut collection = compatibility_projection(
             meta("Dynamic"),
@@ -6314,9 +6287,9 @@ mod tests {
         )
         .unwrap();
         collection.route = collection_route.clone();
-        collection.capability = "objective:collection".into();
+        collection.capability = "record:collection".into();
         collection.kind = WipProjectionKind::Native;
-        collection.object.name = "objectives".into();
+        collection.object.name = "records".into();
         collection.object.interfaces =
             vec![crate::wip::root_reference("test.dynamic.collection/v1")];
         collection.interface = crate::wip::root_reference("test.dynamic.collection/v1");
@@ -6329,7 +6302,7 @@ mod tests {
         registry
             .mount_dynamic(WipDynamicMount {
                 collection_route,
-                capability: "objective:item".into(),
+                capability: "record:item".into(),
                 interface: root_reference("test.dynamic/v1"),
                 descriptor,
                 interface_validator,
@@ -6344,17 +6317,17 @@ mod tests {
         let content = Arc::new(Mutex::new("initial fixture body".to_string()));
         let calls = Arc::new(AtomicUsize::new(0));
         let host = WipHost::new(dynamic_registry(Arc::clone(&content), Arc::clone(&calls)));
-        let initial = host.projection("/objectives/O-3").unwrap();
-        assert!(host.projection("/objectives/O-3/other").is_none());
-        assert!(host.projection("/objectives/T-3").is_none());
-        assert!(host.projection("/hidden/objectives/O-3").is_none());
+        let initial = host.projection("/records/R-3").unwrap();
+        assert!(host.projection("/records/R-3/other").is_none());
+        assert!(host.projection("/records/T-3").is_none());
+        assert!(host.projection("/hidden/records/R-3").is_none());
 
         *content.lock().unwrap() = "changed fixture body".to_string();
         let result = host
             .call(
                 CallOperationRequest {
                     target: wip_protocol::Target {
-                        path: "/objectives/O-3".into(),
+                        path: "/records/R-3".into(),
                         validator: initial.object.validator,
                     },
                     interface: wip_protocol::InterfaceTarget {
@@ -6410,7 +6383,7 @@ mod tests {
         registry.mount_dynamic(mounted).unwrap();
         let original = registry.dynamic_mounts[0].descriptor.clone();
         let contribution = |descriptor| WipDynamicOperationContribution {
-            collection_route: "/objectives".into(),
+            collection_route: "/records".into(),
             contributor: "management".into(),
             interface: root_reference("test.dynamic/v1"),
             descriptor,
@@ -6442,7 +6415,7 @@ mod tests {
             Err(WipMountError::OperationCollision { .. })
         ));
         assert_eq!(
-            registry.dynamic_operation_contributions["/objectives"].len(),
+            registry.dynamic_operation_contributions["/records"].len(),
             1
         );
     }
@@ -6462,8 +6435,8 @@ mod tests {
         descriptor.operations = vec![contributed_operation("manage")];
         registry
             .contribute_dynamic_operations(WipDynamicOperationContribution {
-                collection_route: "/objectives".into(),
-                contributor: "objective-management".into(),
+                collection_route: "/records".into(),
+                contributor: "record-management".into(),
                 interface: root_reference("test.dynamic/v1"),
                 descriptor,
                 resolver: Arc::new(DynamicContributionResolver {
@@ -6473,7 +6446,7 @@ mod tests {
             })
             .unwrap();
         let host = WipHost::new(registry);
-        let projection = host.projection("/objectives/O-7").unwrap();
+        let projection = host.projection("/records/R-7").unwrap();
         assert_eq!(
             projection
                 .descriptor
@@ -6486,7 +6459,7 @@ mod tests {
         host.call(
             CallOperationRequest {
                 target: wip_protocol::Target {
-                    path: "/objectives/O-7".into(),
+                    path: "/records/R-7".into(),
                     validator: projection.object.validator,
                 },
                 interface: wip_protocol::InterfaceTarget {
@@ -6518,13 +6491,13 @@ mod tests {
         let content = Arc::new(Mutex::new("initial fixture body".to_string()));
         let mut registry = dynamic_registry(content, calls);
         registry
-            .replace_compatibility_tools("/objectives", ["Echo"])
+            .replace_compatibility_tools("/records", ["Echo"])
             .unwrap();
         let runtime =
             install_wip_mode_with_mounts(&mut engine, "worker-a".into(), registry).unwrap();
         assert!(runtime.host.projection("/tools/Echo").is_none());
         assert!(runtime.host.projection("/tools/Other").is_some());
-        assert!(runtime.host.projection("/objectives").is_some());
+        assert!(runtime.host.projection("/records").is_some());
     }
 
     #[tokio::test]
@@ -7075,168 +7048,6 @@ status: 200,
             orchestrator_requests[0].path,
             "/api/w/workspace/merge-requests/MR-1?view=summary"
         );
-    }
-
-    #[tokio::test]
-    async fn objective_native_runtime_covers_discovery_and_all_backend_operations() {
-        let query_response = crate::worker::WorkspaceResponse {
-            content_type: None,
-            status: 200,
-            body: json!({
-                "items": [{
-                    "id": "00001OBJECTIVE",
-                    "resource_key": "O-3",
-                    "title": "Objective",
-                    "state": "active",
-                    "created_at": null,
-                    "updated_at": null,
-                    "matched_fields": [],
-                    "snippet": null,
-                    "linked_ticket_count": 0,
-                    "linked_tickets": [],
-                    "linked_ticket_keys": []
-                }],
-                "page": {"next_cursor": null, "has_more": false},
-                "record_authority": "workspace_sqlite"
-            })
-            .to_string(),
-        };
-        let ticket_response = || crate::worker::WorkspaceResponse {
-            content_type: None,
-            status: 200,
-            body: json!({"resource_key": "T-7"}).to_string(),
-        };
-        let client = Arc::new(
-            ScriptedWorkspaceClient::new([
-                query_response,
-                objective_detail_response("rev-1"),
-                objective_detail_response("rev-1"),
-                objective_detail_response("rev-2"),
-                objective_detail_response("rev-3"),
-                ticket_response(),
-                objective_detail_response("rev-4"),
-                ticket_response(),
-                objective_detail_response("rev-5"),
-            ])
-            .with_authorizations([
-                expected_authorization("objective.query", "workspace", None),
-                expected_authorization("objective.create", "workspace", None),
-                expected_authorization(
-                    "objective.read",
-                    "objective",
-                    Some(("objective_id", "O-3")),
-                ),
-                expected_authorization(
-                    "objective.edit",
-                    "objective",
-                    Some(("objective_id", "O-3")),
-                ),
-                expected_authorization(
-                    "objective.set_state",
-                    "objective",
-                    Some(("objective_id", "O-3")),
-                ),
-                expected_authorization("ticket.read", "ticket", Some(("ticket_id", "T-7"))),
-                expected_authorization(
-                    "objective.link_ticket",
-                    "objective",
-                    Some(("objective_id", "O-3")),
-                ),
-                expected_authorization("ticket.read", "ticket", Some(("ticket_id", "T-7"))),
-                expected_authorization(
-                    "objective.unlink_ticket",
-                    "objective",
-                    Some(("objective_id", "O-3")),
-                ),
-            ]),
-        );
-        let mut engine = Engine::<_, Mutable, ()>::new_annotated(DummyClient);
-        for definition in
-            crate::feature::builtin::objective::workspace_http_objective_tools(client.clone())
-        {
-            engine.register_tool(definition);
-        }
-        let mut registry = WipMountRegistry::new();
-        let namespace_route = registry
-            .allocate_namespace("objective", "objectives")
-            .unwrap();
-        crate::feature::builtin::objective::mount_workspace_http_objective_wip(
-            &mut registry,
-            client.clone(),
-            &namespace_route,
-        )
-        .unwrap();
-        let runtime =
-            install_wip_mode_with_mounts(&mut engine, "worker-a".into(), registry).unwrap();
-
-        let discovered = runtime.tree("/".into(), 3, false).await.unwrap();
-        let discovered = discovered.content.unwrap();
-        assert!(discovered.contains("/objectives"));
-        assert!(!discovered.contains("/tools/QueryObjective"));
-        runtime
-            .prepare_call_observations("/objectives".into(), false)
-            .await
-            .unwrap();
-        let collection_path = "/objectives";
-        runtime
-            .call(
-                collection_path.into(),
-                crate::wip::root_reference("yoi.objective/collection/v1"),
-                "query".into(),
-                json!({}),
-                ToolExecutionContext::direct(),
-            )
-            .await
-            .unwrap();
-        let created = runtime
-            .call(
-                collection_path.into(),
-                crate::wip::root_reference("yoi.objective/collection/v1"),
-                "create".into(),
-                json!({"title": "Objective"}),
-                ToolExecutionContext::direct(),
-            )
-            .await
-            .unwrap();
-        assert!(created.content.unwrap().contains("/objectives/O-3"));
-
-        let item_path = "/objectives/O-3";
-        runtime.tree(item_path.into(), 0, false).await.unwrap();
-        runtime
-            .prepare_call_observations(item_path.into(), false)
-            .await
-            .unwrap();
-        for (operation, arguments) in [
-            ("read", json!({})),
-            ("edit", json!({"title": "Changed"})),
-            ("set_state", json!({"state": "paused"})),
-            ("link_ticket", json!({"ticket_id": "T-7"})),
-            ("unlink_ticket", json!({"ticket_id": "T-7"})),
-        ] {
-            runtime.tree(item_path.into(), 0, true).await.unwrap();
-            runtime
-                .call(
-                    item_path.into(),
-                    crate::wip::root_reference("yoi.objective/item/v1"),
-                    operation.into(),
-                    arguments,
-                    ToolExecutionContext::direct(),
-                )
-                .await
-                .unwrap();
-        }
-
-        let requests = client.requests();
-        client.assert_authorizations_consumed();
-        assert_eq!(requests.len(), 9);
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.contains("ticket-links"))
-                .count(),
-            2
-        );
-        assert!(requests.iter().all(|request| !request.path.contains("//")));
     }
 
     struct FailingTool {

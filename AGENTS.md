@@ -14,7 +14,7 @@
 - 変更を検証する・作業を完了する → [検証規則](docs/development/validation.md)
 - 保存schemaやmigrationを変更する → [保存schema変更の規則](docs/development/workspace-schema-migrations.md)
 - Webの画面・操作を設計する → [UX設計](docs/principle/ux-design.md)・[Design Language](docs/principle/design-language.md)。描画を変更したら[目視確認規則](docs/development/ui-ux/visual-review.md)にも従う。
-- Ticket・Objective・作業記録を扱う → [作業記録と判断の規則](docs/development/work-items.md)
+- Ticket・作業記録を扱う → [作業記録と判断の規則](docs/development/work-items.md)
 - 稼働環境に関わる作業や、開発中の障壁を報告する → [ドッグフーディングの安全規則](docs/development/dogfooding.md)
 
 ## MRの検証記録

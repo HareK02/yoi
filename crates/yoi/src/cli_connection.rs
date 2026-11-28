@@ -28,7 +28,6 @@ pub(crate) enum CliCommand {
     Serve,
     WorkerCleanup,
     Ticket,
-    Objective,
     Config,
     Plugin,
     PluginCatalog,
@@ -50,7 +49,6 @@ impl CliCommand {
             CliCommand::Serve => "yoi --local serve",
             CliCommand::WorkerCleanup => "yoi worker management",
             CliCommand::Ticket => "yoi ticket",
-            CliCommand::Objective => "yoi objective",
             CliCommand::Config => "yoi config",
             CliCommand::Plugin => "yoi plugin authoring",
             CliCommand::PluginCatalog => "yoi plugin catalog",
@@ -67,8 +65,7 @@ impl CliCommand {
             | CliCommand::Workers
             | CliCommand::Resume
             | CliCommand::Panel
-            | CliCommand::Ticket
-            | CliCommand::Objective => CliConnectionRequirement::ConnectionAware,
+            | CliCommand::Ticket => CliConnectionRequirement::ConnectionAware,
             CliCommand::Login | CliCommand::PluginCatalog | CliCommand::Config => {
                 CliConnectionRequirement::BackendOnly
             }
@@ -314,7 +311,6 @@ mod tests {
             CliCommand::Resume,
             CliCommand::Panel,
             CliCommand::Ticket,
-            CliCommand::Objective,
         ] {
             assert_eq!(
                 command.connection_requirement(),
