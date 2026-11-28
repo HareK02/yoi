@@ -126,8 +126,7 @@ fn retire_snapshot(id: WorkerId, snapshot: &mut Value) -> Result<bool, Standalon
         .as_object_mut()
         .ok_or_else(|| unavailable(id, UNAVAILABLE))?;
     let manifest = match root.get("schema_version") {
-        None => root,
-        Some(version) if matches!(version.as_u64(), Some(2..=5)) && root.len() == 2 => root
+        Some(version) if matches!(version.as_u64(), Some(3..=5)) && root.len() == 2 => root
             .get_mut("manifest")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| unavailable(id, UNAVAILABLE))?,

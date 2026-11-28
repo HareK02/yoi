@@ -1,5 +1,5 @@
 //! Real SQLite schema upgrades, without live Host processes or domain output deletion.
-use super::super::legacy_migrations as old;
+use super::super::schema_eight_fixture as old;
 use super::*;
 use serde_json::json;
 
@@ -38,106 +38,14 @@ fn request(id: &str) -> JobRequest {
     request
 }
 
-fn seed_pre_six(path: &Path, version: i64) {
-    let mut conn = Connection::open(path).unwrap();
-    feature_storage::configure_connection(&conn).unwrap();
-    let tx = conn.transaction().unwrap();
-    tx.execute_batch(&old::SCHEMA.replace("input_digest", "input_revision"))
-        .unwrap();
-    if version >= 2 {
-        tx.execute_batch(GRANT_SCHEMA).unwrap();
-    }
-    for (id, state, attempt_state) in [
-        ("pending", "pending", "reserved"),
-        ("running", "pending", "dispatched"),
-        ("uncertain", "unknown", "unknown"),
-        ("failed", "failed", "failed"),
-        ("done", "completed", "completed"),
-        ("cancelled", "cancelled", "cancelled"),
-    ] {
-        let mut body = serde_json::to_value(request(id)).unwrap();
-        body["input_revision"] = json!("old-binding");
-        tx.execute("INSERT INTO job_intents(job_id,request_json,fingerprint,max_concurrent,state,current_attempt,acknowledged) VALUES(?1,?2,'original fingerprint',8,?3,1,?4)",
-            params![id, serde_json::to_string_pretty(&body).unwrap(), state, id == "done"]).unwrap();
-        tx.execute("INSERT INTO job_attempts(job_id,number,attempt_id,input_revision,state,result_json,result_digest,failure) VALUES(?1,1,?2,'old-binding',?3,?4,?5,'original failure')",
-            params![id, job::attempt_id(id, 1), attempt_state, (id == "done").then_some("{\"saved\":true}"), (id == "done").then_some("original-result-digest")]).unwrap();
-        if version >= 2 {
-            tx.execute(
-                "INSERT INTO job_domain_grants VALUES(?1,'{\"original\":true}')",
-                [id],
-            )
-            .unwrap();
-        }
-    }
-    if version >= 3 {
-        old::migrate_legacy_jobs(&tx).unwrap();
-    }
-    if version >= 4 {
-        tx.execute_batch(RECONCILIATION_SCHEMA).unwrap();
-        tx.execute_batch("INSERT INTO job_domain_reconciliations VALUES('done','done:attempt:1','original domain receipt')").unwrap();
-    }
-    if version == 5 {
-        tx.execute_batch(old::INPUT_RETENTION_SCHEMA).unwrap();
-    }
-    tx.pragma_update(None, "user_version", version).unwrap();
-    tx.commit().unwrap();
-}
-
-#[test]
-fn every_pre_six_schema_removes_all_old_jobs_and_matches_fresh_schema() {
-    for version in 1..=5 {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("jobs.sqlite3");
-        seed_pre_six(&path, version);
-        let mut migrated = JobStore::open(&path).unwrap();
-        let fresh = JobStore::open(&dir.path().join("fresh.sqlite3")).unwrap();
-        assert_eq!(
-            schema(&migrated.conn),
-            schema(&fresh.conn),
-            "schema {version}"
-        );
-        for table in [
-            "job_intents",
-            "job_attempts",
-            "job_domain_grants",
-            "job_domain_reconciliations",
-            "job_execution_ownership",
-            "job_start_rejections",
-        ] {
-            assert!(
-                rows(&migrated.conn, table, "1").is_empty(),
-                "{version}: {table}"
-            );
-        }
-        for id in [
-            "pending",
-            "running",
-            "uncertain",
-            "failed",
-            "done",
-            "cancelled",
-        ] {
-            assert!(matches!(migrated.get(id), Err(JobStoreError::NotFound(_))));
-            assert!(migrated.retry(id).is_err());
-        }
-        let current = migrated.reserve(request("new-current")).unwrap();
-        drop(migrated);
-        let reopened = JobStore::open(&path).unwrap();
-        assert_eq!(reopened.get("new-current").unwrap(), current);
-        assert_eq!(reopened.pending().unwrap(), vec![current]);
-    }
-}
-
 fn seed_nine(path: &Path) -> JobStore {
     let conn = Connection::open(path).unwrap();
     feature_storage::configure_connection(&conn).unwrap();
-    conn.execute_batch(old::SCHEMA_SIX).unwrap();
+    conn.execute_batch(old::SCHEMA).unwrap();
     conn.execute_batch(GRANT_SCHEMA).unwrap();
     conn.execute_batch(RECONCILIATION_SCHEMA).unwrap();
     conn.execute_batch(old::RECOVERY_SCHEMA).unwrap();
     conn.execute_batch(old::START_REJECTION_SCHEMA).unwrap();
-    conn.execute_batch(old::GRANTED_START_REJECTION_SCHEMA)
-        .unwrap();
     conn.execute_batch(super::super::failure::SCHEMA).unwrap();
     conn.pragma_update(None, "user_version", 9).unwrap();
     JobStore {
@@ -164,8 +72,8 @@ fn failed_execution(store: &mut JobStore, id: &str, grant: Option<Value>) -> Job
 }
 
 #[test]
-fn schemas_six_to_nine_remove_only_obsolete_graph_and_preserve_current_rows_and_guards() {
-    for version in 6..=9 {
+fn schemas_eight_and_nine_remove_only_obsolete_graph_and_preserve_current_rows_and_guards() {
+    for version in 8..=9 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("jobs.sqlite3");
         let mut store = seed_nine(&path);
@@ -279,23 +187,12 @@ fn schemas_six_to_nine_remove_only_obsolete_graph_and_preserve_current_rows_and_
                 )
                 .unwrap();
         }
-        if version <= 7 {
-            store
-                .conn
-                .execute_batch("DROP TABLE job_start_rejections;")
-                .unwrap();
-            if version == 7 {
-                store
-                    .conn
-                    .execute_batch(old::START_REJECTION_SCHEMA)
-                    .unwrap();
-            }
-        }
         store
             .conn
             .pragma_update(None, "user_version", version)
             .unwrap();
         let tables = [
+            "job_start_rejections",
             "job_intents",
             "job_attempts",
             "job_domain_grants",
@@ -337,10 +234,6 @@ fn schemas_six_to_nine_remove_only_obsolete_graph_and_preserve_current_rows_and_
             assert!(rows(&migrated.conn, table, "job_id LIKE 'obsolete-%'").is_empty());
         }
         for saved in &kept {
-            // v6 predates rejection evidence; no receipt is invented by migration.
-            if version <= 7 && saved.request.job_id == "keep-rejected" {
-                continue;
-            }
             assert_eq!(&migrated.get(&saved.request.job_id).unwrap(), saved);
         }
         for id in [
@@ -398,30 +291,61 @@ fn schemas_six_to_nine_remove_only_obsolete_graph_and_preserve_current_rows_and_
             schema(&fresh.conn),
             "schema {version}"
         );
+        let new_request = request("new-after-migration");
+        let new_job = migrated.reserve(new_request.clone()).unwrap();
+        assert_eq!(migrated.reserve(new_request).unwrap(), new_job);
+        let granted = migrated
+            .reserve_granted(request("new-granted"), Some(json!({"scope":"new"})))
+            .unwrap();
+        migrated
+            .fail_reserved_granted(&granted, "configuration refusal")
+            .unwrap();
+        let rejected = migrated.get("new-granted").unwrap();
+        assert!(rejected.start_rejected_by.is_some());
+        assert!(rejected.executions_released());
+        assert!(
+            migrated
+                .conn
+                .execute_batch("DELETE FROM job_start_rejections")
+                .is_err()
+        );
         let before_reopen = rows(&migrated.conn, "job_intents", "1");
         drop(migrated);
         let reopened = JobStore::open(&path).unwrap();
         assert_eq!(rows(&reopened.conn, "job_intents", "1"), before_reopen);
+        assert_eq!(reopened.get("new-after-migration").unwrap(), new_job);
+        assert_eq!(reopened.get("new-granted").unwrap(), rejected);
     }
 }
 
 #[test]
 fn foreign_references_abort_removal_and_restore_all_rows_schema_and_connection_settings() {
-    for version in [1, 5, 9] {
+    for version in [8, 9] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("jobs.sqlite3");
-        let id = if version == 9 {
-            let mut store = seed_nine(&path);
-            store.reserve(request("obsolete")).unwrap();
+        let mut store = seed_nine(&path);
+        store.reserve(request("obsolete")).unwrap();
+        store
+            .conn
+            .execute_batch("INSERT INTO job_version_stops VALUES('obsolete')")
+            .unwrap();
+        if version == 8 {
             store
                 .conn
-                .execute_batch("INSERT INTO job_version_stops VALUES('obsolete')")
+                .execute_batch(
+                    "ALTER TABLE job_attempts DROP COLUMN primary_failure_json;
+                ALTER TABLE job_attempts DROP COLUMN post_result_failure_json;
+                ALTER TABLE job_attempts DROP COLUMN result_receipt_failure_json;
+                ALTER TABLE job_attempts DROP COLUMN cleanup_failure_json;",
+                )
                 .unwrap();
-            "obsolete"
-        } else {
-            seed_pre_six(&path, version);
-            "running"
-        };
+        }
+        store
+            .conn
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        drop(store);
+        let id = "obsolete";
         let mut conn = Connection::open(&path).unwrap();
         feature_storage::configure_connection(&conn).unwrap();
         conn.execute_batch("CREATE TABLE extension_ref(id TEXT REFERENCES job_intents(job_id));")
@@ -515,7 +439,9 @@ fn unknown_columns_and_conflicting_triggers_roll_back_without_discarding_extensi
     for extension in ["column", "trigger"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("jobs.sqlite3");
-        seed_pre_six(&path, 4);
+        let mut store = seed_nine(&path);
+        store.reserve(request("kept")).unwrap();
+        drop(store);
         let mut conn = Connection::open(&path).unwrap();
         feature_storage::configure_connection(&conn).unwrap();
         if extension == "column" {
@@ -524,7 +450,7 @@ fn unknown_columns_and_conflicting_triggers_roll_back_without_discarding_extensi
             )
             .unwrap();
         } else {
-            conn.execute_batch("CREATE TRIGGER job_input_retirement BEFORE UPDATE ON job_attempts BEGIN SELECT RAISE(ABORT,'extension guard'); END;").unwrap();
+            conn.execute_batch("DROP TRIGGER job_input_retirement; CREATE TRIGGER job_input_retirement BEFORE UPDATE ON job_attempts BEGIN SELECT RAISE(ABORT,'extension guard'); END;").unwrap();
         }
         let before = schema(&conn);
         let intents = rows(&conn, "job_intents", "1");
@@ -539,7 +465,7 @@ fn unknown_columns_and_conflicting_triggers_roll_back_without_discarding_extensi
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            9
         );
     }
 }
@@ -571,4 +497,76 @@ fn legacy_request_binding_is_removed_but_same_spelling_in_opaque_input_is_preser
         Err(JobStoreError::NotFound(_))
     ));
     assert_eq!(reopened.get("current-input").unwrap(), kept);
+}
+
+#[test]
+fn malformed_retained_request_rolls_back_without_publishing_a_partial_upgrade() {
+    for version in [8, 9] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.sqlite3");
+        let mut store = seed_nine(&path);
+        store.reserve(request("corrupt")).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER job_input_retirement;
+            UPDATE job_intents SET request_json='not-json';",
+            )
+            .unwrap();
+        if version == 8 {
+            store
+                .conn
+                .execute_batch(
+                    "ALTER TABLE job_attempts DROP COLUMN primary_failure_json;
+                ALTER TABLE job_attempts DROP COLUMN post_result_failure_json;
+                ALTER TABLE job_attempts DROP COLUMN result_receipt_failure_json;
+                ALTER TABLE job_attempts DROP COLUMN cleanup_failure_json;",
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        let before = schema(&store.conn);
+        let intents = rows(&store.conn, "job_intents", "1");
+        let attempts = rows(&store.conn, "job_attempts", "1");
+        drop(store);
+        assert!(JobStore::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(schema(&conn), before);
+        assert_eq!(rows(&conn, "job_intents", "1"), intents);
+        assert_eq!(rows(&conn, "job_attempts", "1"), attempts);
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+    }
+}
+
+#[test]
+fn unversioned_nonempty_database_is_not_treated_as_fresh_or_modified() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jobs.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE unknown_storage(body BLOB); INSERT INTO unknown_storage VALUES(x'00ff');",
+    )
+    .unwrap();
+    let before = schema(&conn);
+    let data = rows(&conn, "unknown_storage", "1");
+    drop(conn);
+    assert!(matches!(
+        JobStore::open(&path),
+        Err(JobStoreError::Corrupt(_))
+    ));
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(schema(&conn), before);
+    assert_eq!(rows(&conn, "unknown_storage", "1"), data);
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

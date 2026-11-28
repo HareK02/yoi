@@ -984,7 +984,8 @@ permission = "write"
             updated_at_unix_ms: 2,
             shutdown_reason: None,
         };
-        let serialized = serde_json::to_vec(&record).unwrap();
+        let mut serialized = Vec::new();
+        write_worker_record(&mut serialized, &record).unwrap();
         let decoded = decode_worker_record(worker_id, &serialized).unwrap();
 
         let mut persisted = Vec::new();

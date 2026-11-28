@@ -189,7 +189,7 @@ fn owner_migrates_both_snapshots_once_without_changing_other_data() {
 fn disabled_shapes_are_storage_only_and_snapshot_versions_are_bounded() {
     let f = Fixture::new();
     let raw: Value = serde_json::from_str(&regular_file(&f.record_path).unwrap()).unwrap();
-    for version in [None, Some(2), Some(3), Some(4), Some(5)] {
+    for version in [3, 4, 5] {
         for memory in [
             json!({"enabled":false}),
             json!({"profile":{"enabled":false}}),
@@ -203,19 +203,56 @@ fn disabled_shapes_are_storage_only_and_snapshot_versions_are_bounded() {
         ] {
             let mut manifest = raw["manifest"]["manifest"].clone();
             manifest["feature"]["memory"] = memory;
-            let mut snapshot = match version {
-                None => manifest,
-                Some(version) => json!({"schema_version":version, "manifest":manifest}),
-            };
+            let mut snapshot = json!({"schema_version":version, "manifest":manifest});
             assert!(manifest::read_persisted_worker_manifest_snapshot(snapshot.clone()).is_err());
             assert!(retire_snapshot(f.id(), &mut snapshot).unwrap());
             assert!(manifest::read_persisted_worker_manifest_snapshot(snapshot).is_ok());
         }
     }
-    for version in [0, 1, 6, 999] {
+    for version in [0, 1, 2, 6, 999] {
         let mut snapshot = raw["manifest"].clone();
         snapshot["schema_version"] = json!(version);
+        let before = snapshot.clone();
         assert!(retire_snapshot(f.id(), &mut snapshot).is_err());
+        assert_eq!(snapshot, before);
+    }
+    let mut unversioned = raw["manifest"]["manifest"].clone();
+    let before = unversioned.clone();
+    assert!(retire_snapshot(f.id(), &mut unversioned).is_err());
+    assert_eq!(unversioned, before);
+}
+
+#[test]
+fn retained_worker_generations_migrate_with_each_supported_nested_manifest() {
+    for worker_version in [1, 2] {
+        for manifest_version in [3, 4, 5] {
+            let f = Fixture::new();
+            let mut record = parse_document(&regular_file(&f.record_path).unwrap()).unwrap();
+            record["schema_version"] = json!(worker_version);
+            record["manifest"]["schema_version"] = json!(manifest_version);
+            let immutable_request = record["immutable_request"].clone();
+            fs::write(&f.record_path, encode(&record).unwrap()).unwrap();
+            let mut metadata = parse_document(&regular_file(&f.metadata_path).unwrap()).unwrap();
+            metadata["resolved_manifest_snapshot"]["schema_version"] = json!(manifest_version);
+            fs::write(&f.metadata_path, encode(&metadata).unwrap()).unwrap();
+            f.migrate().unwrap();
+            let migrated = f.store.load(f.id()).unwrap();
+            assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+            assert_eq!(migrated.storage_key, "migration-test");
+            assert_eq!(
+                migrated.subject.as_ref().unwrap().subject_id,
+                "local-subject"
+            );
+            let record_after = regular_file(&f.record_path).unwrap();
+            let metadata_after = regular_file(&f.metadata_path).unwrap();
+            assert_eq!(
+                parse_document(&record_after).unwrap()["immutable_request"],
+                immutable_request
+            );
+            f.migrate().unwrap();
+            assert_eq!(regular_file(&f.record_path).unwrap(), record_after);
+            assert_eq!(regular_file(&f.metadata_path).unwrap(), metadata_after);
+        }
     }
 }
 
@@ -374,4 +411,29 @@ fn current_schema_cannot_be_used_to_revive_removed_memory() {
         f.migrate(),
         Err(StandaloneStoreError::WorkspaceMemoryRetirement { .. })
     ));
+}
+
+#[test]
+fn retired_nested_manifest_formats_leave_retained_worker_files_unchanged() {
+    for worker_version in [1, 2] {
+        for manifest_version in [None, Some(2)] {
+            let f = Fixture::new();
+            let mut record = parse_document(&regular_file(&f.record_path).unwrap()).unwrap();
+            record["schema_version"] = json!(worker_version);
+            match manifest_version {
+                Some(version) => record["manifest"]["schema_version"] = json!(version),
+                None => record["manifest"] = record["manifest"]["manifest"].clone(),
+            }
+            fs::write(&f.record_path, encode(&record).unwrap()).unwrap();
+            let before_record = regular_file(&f.record_path).unwrap();
+            let before_metadata = regular_file(&f.metadata_path).unwrap();
+            assert!(matches!(
+                f.migrate(),
+                Err(StandaloneStoreError::WorkspaceMemoryRetirement { .. })
+            ));
+            assert_eq!(regular_file(&f.record_path).unwrap(), before_record);
+            assert_eq!(regular_file(&f.metadata_path).unwrap(), before_metadata);
+            assert!(!f.record_path.parent().unwrap().join(COMMIT_MARKER).exists());
+        }
+    }
 }

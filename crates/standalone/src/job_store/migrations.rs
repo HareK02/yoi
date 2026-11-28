@@ -23,8 +23,20 @@ pub(super) fn initialize(conn: &mut Connection) -> Result<(), JobStoreError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match version {
-            0 => create_current(&tx)?,
-            1..=9 => migrate(&tx, version)?,
+            0 => {
+                if tx
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?
+                    .exists([])?
+                {
+                    return Err(JobStoreError::Corrupt(
+                        "unversioned nonempty Job database".into(),
+                    ));
+                }
+                create_current(&tx)?;
+            }
+            version if (MIN_SUPPORTED_SCHEMA_VERSION..SCHEMA_VERSION).contains(&version) => {
+                migrate(&tx)?;
+            }
             SCHEMA_VERSION => {}
             other => return Err(JobStoreError::UnsupportedSchema(other)),
         }
@@ -76,28 +88,22 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, JobStoreError>
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-fn migrate(conn: &Connection, version: i64) -> Result<(), JobStoreError> {
+fn migrate(conn: &Connection) -> Result<(), JobStoreError> {
     conn.execute_batch("CREATE TEMP TABLE obsolete_jobs(job_id TEXT PRIMARY KEY NOT NULL);")?;
-    if version <= 5 {
-        // Every pre-v6 Job belongs to the retired protocol. No decoding or
-        // rewriting of historical payloads is necessary to remove its graph.
-        conn.execute_batch("INSERT INTO obsolete_jobs SELECT job_id FROM job_intents;")?;
-    } else {
+    conn.execute_batch(
+        "INSERT INTO obsolete_jobs SELECT job_id FROM job_intents WHERE input_disposition='invalidated';",
+    )?;
+    if table_exists(conn, "job_version_stops")? {
         conn.execute_batch(
-            "INSERT INTO obsolete_jobs SELECT job_id FROM job_intents WHERE input_disposition='invalidated';",
+            "INSERT OR IGNORE INTO obsolete_jobs SELECT job_id FROM job_version_stops;",
         )?;
-        if table_exists(conn, "job_version_stops")? {
-            conn.execute_batch(
-                "INSERT OR IGNORE INTO obsolete_jobs SELECT job_id FROM job_version_stops;",
-            )?;
-        }
-        if table_exists(conn, "legacy_job_archive")? {
-            conn.execute_batch(
-                "INSERT OR IGNORE INTO obsolete_jobs SELECT job_id FROM legacy_job_archive;",
-            )?;
-        }
-        classify_stored_jobs(conn)?;
     }
+    if table_exists(conn, "legacy_job_archive")? {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO obsolete_jobs SELECT job_id FROM legacy_job_archive;",
+        )?;
+    }
+    classify_stored_jobs(conn)?;
 
     // Capture the exact removal set before deleting grants or rebuilding the graph.
     // The Host drains this durable cross-database work only after migration commits.
@@ -147,31 +153,18 @@ fn migrate(conn: &Connection, version: i64) -> Result<(), JobStoreError> {
         }
     }
 
-    rebuild_core(conn, version)?;
-    if version == 1 {
-        conn.execute_batch(GRANT_SCHEMA)?;
-    }
-    if version <= 3 {
-        conn.execute_batch(RECONCILIATION_SCHEMA)?;
-    }
-    if version <= 5 {
-        conn.execute_batch(recovery::SCHEMA)?;
-    }
-    if version <= 6 {
-        conn.execute_batch(recovery::START_REJECTION_CURRENT_SCHEMA)?;
-    } else {
-        // Existing rejection receipts are immutable. Replace only their insertion
-        // guard, not the rows, and remove the retired version-stop dependency.
-        let schema = recovery::START_REJECTION_CURRENT_SCHEMA;
-        let start = schema
-            .find("CREATE TRIGGER job_start_rejection_guard")
-            .unwrap();
-        let end = schema
-            .find("CREATE TRIGGER job_start_rejection_immutable")
-            .unwrap();
-        conn.execute_batch("DROP TRIGGER job_start_rejection_guard;")?;
-        conn.execute_batch(&schema[start..end])?;
-    }
+    rebuild_core(conn)?;
+    // Existing rejection receipts are immutable. Replace only their insertion
+    // guard, not the rows, and remove the retired version-stop dependency.
+    let schema = recovery::START_REJECTION_CURRENT_SCHEMA;
+    let start = schema
+        .find("CREATE TRIGGER job_start_rejection_guard")
+        .unwrap();
+    let end = schema
+        .find("CREATE TRIGGER job_start_rejection_immutable")
+        .unwrap();
+    conn.execute_batch("DROP TRIGGER job_start_rejection_guard;")?;
+    conn.execute_batch(&schema[start..end])?;
     for table in [
         "job_version_stops",
         "job_version_history",
@@ -234,7 +227,7 @@ fn classify_stored_jobs(conn: &Connection) -> Result<(), JobStoreError> {
     Ok(())
 }
 
-fn rebuild_core(conn: &Connection, version: i64) -> Result<(), JobStoreError> {
+fn rebuild_core(conn: &Connection) -> Result<(), JobStoreError> {
     let objects = conn
         .prepare(
             "SELECT name,sql,tbl_name FROM sqlite_schema
@@ -271,24 +264,22 @@ fn rebuild_core(conn: &Connection, version: i64) -> Result<(), JobStoreError> {
         ("job_attempts", "migration_attempts", attempts),
     ] {
         let current_columns = columns(conn, table)?;
-        if old_columns.iter().any(|column| {
-            !current_columns.contains(column)
-                && !(version <= 2 && table == "job_attempts" && column == "input_revision")
-        }) {
+        if old_columns
+            .iter()
+            .any(|column| !current_columns.contains(column))
+        {
             return Err(JobStoreError::Corrupt(format!(
                 "cannot discard unknown columns on {table} during Job migration",
             )));
         }
-        if version >= 6 {
-            let names = old_columns
-                .iter()
-                .map(|s| quoted(s))
-                .collect::<Vec<_>>()
-                .join(",");
-            conn.execute_batch(&format!(
-                "INSERT INTO {table}(rowid,{names}) SELECT migration_rowid,{names} FROM {saved};",
-            ))?;
-        }
+        let names = old_columns
+            .iter()
+            .map(|s| quoted(s))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute_batch(&format!(
+            "INSERT INTO {table}(rowid,{names}) SELECT migration_rowid,{names} FROM {saved};",
+        ))?;
     }
     for (name, sql, table) in objects {
         let current_table: Option<String> = conn

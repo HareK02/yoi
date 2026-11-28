@@ -1,11 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-use super::legacy_migrations::START_REJECTION_SCHEMA;
-#[cfg(test)]
-#[path = "admission_tests.rs"]
-mod admission_tests;
-
 impl JobStore {
     pub(crate) fn probe_reserved_result_write(
         &mut self,

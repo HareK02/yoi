@@ -24,8 +24,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 #[cfg(test)]
-#[path = "job_store/legacy_migrations.rs"]
-mod legacy_migrations;
+#[path = "job_store/schema_eight_fixture.rs"]
+mod schema_eight_fixture;
 
 #[path = "job_store/recovery.rs"]
 mod recovery;
@@ -49,6 +49,7 @@ mod migrations;
 mod reference_retirement;
 
 const SCHEMA_VERSION: i64 = 10;
+const MIN_SUPPORTED_SCHEMA_VERSION: i64 = SCHEMA_VERSION - 2;
 
 /// Availability of the immutable input body, independent of execution outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1664,44 +1665,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn schema_three_jobs_are_removed_before_current_processing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("jobs.sqlite3");
-        let mut conn = Connection::open(&path).unwrap();
-        feature_storage::configure_connection(&conn).unwrap();
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(legacy_migrations::SCHEMA).unwrap();
-        tx.execute_batch(GRANT_SCHEMA).unwrap();
-        let mut first = request("first");
-        first.serialization_key = Some("journal".into());
-        tx.execute("INSERT INTO job_intents(job_id,request_json,fingerprint,serialization_key,max_concurrent,state,current_attempt) VALUES('first',?1,?2,'journal',8,'unknown',1)", params![serde_json::to_string(&first).unwrap(),first.fingerprint().unwrap()]).unwrap();
-        tx.execute("INSERT INTO job_attempts(job_id,number,attempt_id,input_digest,state,failure) VALUES('first',1,?1,?2,'unknown','unconfirmed')", params![job::attempt_id("first",1),first.input_digest().unwrap()]).unwrap();
-        tx.execute(
-            "INSERT INTO job_domain_grants VALUES('first',?1)",
-            [serde_json::to_string(&json!({"domain":"journal"})).unwrap()],
-        )
-        .unwrap();
-        tx.pragma_update(None, "user_version", 3).unwrap();
-        tx.commit().unwrap();
-        drop(conn);
-        let mut reopened = JobStore::open(&path).unwrap();
-        assert!(matches!(
-            reopened.get("first"),
-            Err(JobStoreError::NotFound(_))
-        ));
-        let mut next = request("next");
-        next.serialization_key = Some("journal".into());
-        let fresh = reopened.reserve(next).unwrap();
-        drop(reopened);
-        let reopened = JobStore::open(&path).unwrap();
-        assert_eq!(reopened.get("next").unwrap(), fresh);
-        assert!(matches!(
-            reopened.get("first"),
-            Err(JobStoreError::NotFound(_))
-        ));
-    }
-
     fn fixture() -> (TempDir, JobStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = JobStore::open(&dir.path().join("jobs.sqlite3")).unwrap();
@@ -2036,26 +1999,42 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_rejected_without_recovery_or_upgrade() {
-        let (dir, mut store) = fixture();
-        dispatched(&mut store, request("running"));
-        store.conn.pragma_update(None, "user_version", 42).unwrap();
-        drop(store);
-        let path = dir.path().join("jobs.sqlite3");
-        assert!(matches!(
-            JobStore::open(&path),
-            Err(JobStoreError::UnsupportedSchema(42))
-        ));
-        let conn = Connection::open(path).unwrap();
-        let state: String = conn
-            .query_row("SELECT state FROM job_attempts", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(state, "dispatched");
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            42
-        );
+    fn unsupported_schema_versions_are_rejected_without_recovery_or_upgrade() {
+        for version in (-1..MIN_SUPPORTED_SCHEMA_VERSION)
+            .filter(|v| *v != 0)
+            .chain([SCHEMA_VERSION + 1, 42])
+        {
+            let (dir, mut store) = fixture();
+            dispatched(&mut store, request("running"));
+            store
+                .conn
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            let before_schema = migrations::tests::schema(&store.conn);
+            let before_intents = migrations::tests::rows(&store.conn, "job_intents", "1");
+            let before_attempts = migrations::tests::rows(&store.conn, "job_attempts", "1");
+            drop(store);
+            let path = dir.path().join("jobs.sqlite3");
+            assert!(matches!(
+                JobStore::open(&path),
+                Err(JobStoreError::UnsupportedSchema(found)) if found == version
+            ));
+            let conn = Connection::open(path).unwrap();
+            assert_eq!(migrations::tests::schema(&conn), before_schema);
+            assert_eq!(
+                migrations::tests::rows(&conn, "job_intents", "1"),
+                before_intents
+            );
+            assert_eq!(
+                migrations::tests::rows(&conn, "job_attempts", "1"),
+                before_attempts
+            );
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                version
+            );
+        }
     }
 
     #[test]
