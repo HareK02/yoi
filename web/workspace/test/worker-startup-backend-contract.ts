@@ -1,5 +1,6 @@
 // 実認可・Runtime・保存を通したRust connected試験の公開HTTP捕捉だけを受ける。
 // Web送信/受信/表示modelへの接続であり、このprocess自体は認可や保存を代替証明しない。
+import type { CreateWorkspaceWorkerRequest } from "../src/lib/generated/worker-launch-api.ts";
 import { parseCreateWorkspaceWorkerRequest } from "../src/lib/workspace/api/workers.ts";
 import {
   submitWorkerLaunch,
@@ -14,7 +15,7 @@ export async function verifyStartupHttpCaptures(log: string) {
   if (new TextEncoder().encode(log).length > maxLogBytes) {
     throw new Error("Startup capture log exceeds the test input limit");
   }
-  const request = parseCreateWorkspaceWorkerRequest({
+  const input = {
     runtime_id: "embedded",
     display_name: "HTTP contract check",
     profile: null,
@@ -22,7 +23,12 @@ export async function verifyStartupHttpCaptures(log: string) {
     workdir_attachments: [],
     feature_connections: [],
     control_operation_id: null,
-  });
+  };
+  const request: CreateWorkspaceWorkerRequest = {
+    ...input,
+    feature_connections:
+      parseCreateWorkspaceWorkerRequest(input).feature_connections,
+  };
   const cases = new Set<string>();
   const captures: { status: number; contentType: string; body: string }[] = [];
   let records = 0;
