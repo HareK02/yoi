@@ -1094,6 +1094,7 @@ fn migrate_worker_aggregate_document(
         .get_mut("resolved_manifest_snapshot")
         .filter(|snapshot| !snapshot.is_null())
     {
+        let original_snapshot = snapshot.clone();
         match memory_retirement::retire_disabled_memory(snapshot) {
             memory_retirement::Retirement::Disabled => migrated = true,
             memory_retirement::Retirement::Unavailable(_) => {
@@ -1139,6 +1140,7 @@ fn migrate_worker_aggregate_document(
                     format!("encode migrated Worker aggregate resolved manifest: {error}"),
                 )
             })?;
+        migrated |= *snapshot != original_snapshot;
     }
     metadata.insert(
         "worker_name".to_string(),
@@ -1509,6 +1511,22 @@ fn migrate_runtime_store(
     runtime_id: &str,
 ) -> Result<FsRuntimeStoreMigrationPlan, RuntimeError> {
     let (plan, _) = plan_runtime_store_migration(root, runtime_id)?;
+    publish_runtime_store_migration(
+        root,
+        plan,
+        |staging| migrate_runtime_store_in_place(staging, runtime_id),
+        validate_completed_migration_staging,
+    )
+}
+
+// Keep schema conversion/admission separate from the existing tree publication
+// transaction, so an appended step uses the same rollback and durability path.
+fn publish_runtime_store_migration(
+    root: &Path,
+    plan: FsRuntimeStoreMigrationPlan,
+    migrate_staging: impl FnOnce(&Path) -> Result<FsRuntimeStoreMigrationPlan, RuntimeError>,
+    validate_staging: impl FnOnce(&Path) -> Result<(), RuntimeError>,
+) -> Result<FsRuntimeStoreMigrationPlan, RuntimeError> {
     if !plan.migration_required {
         return Ok(plan);
     }
@@ -1528,14 +1546,14 @@ fn migrate_runtime_store(
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    let staged_plan = match migrate_runtime_store_in_place(&staging, runtime_id) {
+    let staged_plan = match migrate_staging(&staging) {
         Ok(plan) => plan,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(error);
         }
     };
-    if let Err(error) = validate_completed_migration_staging(&staging) {
+    if let Err(error) = validate_staging(&staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -2515,6 +2533,10 @@ fn sync_directory(path: &Path, operation: &'static str) -> Result<(), RuntimeErr
             source,
         })
 }
+
+#[cfg(test)]
+#[path = "fs_store_future_tests.rs"]
+mod future_tests;
 
 #[cfg(test)]
 mod tests {

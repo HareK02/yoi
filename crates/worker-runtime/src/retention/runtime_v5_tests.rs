@@ -251,7 +251,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
         // Also cover an archive which already has a local storage attestation
         // from an earlier schema migration. Keep ingestion bytes immutable;
         // harmless marker whitespace makes current storage differ from them.
-        if runtime_schema == 12 {
+        if runtime_schema == 20 {
             let marker = archive.join("session/session.json");
             let mut bytes = fs::read(&marker).unwrap();
             bytes.push(b'\n');
