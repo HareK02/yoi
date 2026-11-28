@@ -443,6 +443,8 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
                     "terminal": {
                         "status": "failed",
                         "exit_code": null,
+                        "signal": null,
+                        "resource_outcome": {"kind": "unconfined"},
                         "process_failure": {"stage": "spawn", "reason": "not_found", "os_code": libc::ENOENT},
                         "output_collection": {"state": "not_started"},
                         "stdout_bytes": 0,
@@ -500,6 +502,8 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
             serde_json::json!({
                 "status": "failed",
                 "exit_code": null,
+                "signal": null,
+                "resource_outcome": {"kind": "unconfined"},
                 "process_failure": {"stage": "spawn", "reason": "not_found", "os_code": libc::ENOENT},
                 "output_collection": {"state": "not_started"},
                 "transport_complete": false
