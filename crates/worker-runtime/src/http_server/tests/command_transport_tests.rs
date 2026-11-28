@@ -45,13 +45,12 @@ async fn observed_command_operation(
                     .block_on(async move {
                         let started = tokio::time::Instant::now();
                         let result = tokio::time::timeout(
-                            Duration::from_secs(21),
+                            workdir::COMMAND_READ_WAIT + Duration::from_secs(1),
                             run_workdir_session_operation(state, path, auth, body),
                         )
                         .await
-                        .expect("production long poll must expire within its virtual deadline")?;
-                        assert!(started.elapsed() >= Duration::from_secs(20));
-                        assert!(started.elapsed() < Duration::from_secs(21));
+                        .expect("production bounded observation must expire within its virtual deadline")?;
+                        assert_eq!(started.elapsed(), workdir::COMMAND_READ_WAIT);
                         let WorkdirSessionOperationResult::CommandOutput(output) = &result.0 else {
                             panic!("expected command output");
                         };
@@ -245,7 +244,7 @@ impl Harness {
 }
 
 #[tokio::test]
-async fn real_http_waiting_command_survives_long_poll_expiry() {
+async fn real_http_bounded_observation_returns_empty_without_expiring_or_restarting_command() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (observed, mut polls) = tokio::sync::mpsc::unbounded_channel();
         let probe = Arc::new(LongPollProbe {
@@ -256,7 +255,7 @@ async fn real_http_waiting_command_survives_long_poll_expiry() {
         let harness = Harness::with_long_poll_probe(
             tempfile::tempdir().unwrap(),
             BTreeMap::new(),
-            Some(probe),
+            Some(probe.clone()),
         ).await;
         let handle = harness
             .remote
@@ -281,25 +280,26 @@ async fn real_http_waiting_command_survives_long_poll_expiry() {
         assert!(ready.terminal.is_none());
         request.cursor = ready.next_cursor;
 
-        // Observe the initial silent read and its continuation after the real
-        // handler's virtual 20-second expiry. Reaching the second request proves
-        // the client consumed the empty page without returning it to the caller.
-        let waiting = harness.remote.command_output(request.clone());
-        tokio::pin!(waiting);
-        for _ in 0..2 {
-            tokio::select! {
-                biased;
-                result = &mut waiting => panic!("waiting read ended before release: {result:?}"),
-                observed = polls.recv() => assert_eq!(observed.unwrap(), request),
-            }
-        }
+        // The healthy empty observation is returned to the caller. No hidden
+        // client loop spends the command lifetime waiting for output; the caller
+        // retains the exact handle and cursor for continuation or cancellation.
+        let empty = harness.remote.command_output(request.clone()).await.unwrap();
+        assert_eq!(polls.recv().await.unwrap(), request);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert!(empty.chunks.is_empty());
+        assert!(empty.terminal.is_none());
+        assert_eq!(empty.next_cursor, request.cursor);
+        assert_eq!(harness.remote.command_status(request.handle.clone()).await.unwrap(), workdir::CommandStatus::Running);
         std::fs::write(harness._root.path().join("release"), b"").unwrap();
-        let mut page = waiting.await.unwrap();
+        let mut page = harness.remote.command_output(request.clone()).await.unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let terminal = loop {
-            // The retry cursor still replays the exact nonempty/terminal page.
-            assert_eq!(harness.remote.command_output(request.clone()).await.unwrap(), page);
+            // Only byte/terminal pages are retained; empty observations must not
+            // stick to the cursor and suppress later output.
+            if !page.chunks.is_empty() || page.terminal.is_some() {
+                assert_eq!(harness.remote.command_output(request.clone()).await.unwrap(), page);
+            }
             for chunk in &page.chunks {
                 assert_eq!(chunk.sequence, request.cursor);
                 request.cursor += chunk.bytes.len() as u64;
