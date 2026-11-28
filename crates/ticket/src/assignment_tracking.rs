@@ -508,88 +508,11 @@ pub(crate) fn install_assignment_core(conn: &Connection) -> Result<()> {
     conn.execute_batch(&sql).map_err(sqlite_err)
 }
 
-pub(crate) fn migrate_assignment_tracking(conn: &Connection) -> Result<()> {
-    install_assignment_core(conn)?;
-    conn.execute_batch(include_str!("assignment_tracking_schema.sql"))
-        .map_err(sqlite_err)?;
-    reconcile_legacy_tracking(conn)
-}
-
-fn reconcile_legacy_tracking(conn: &Connection) -> Result<()> {
-    let rows=conn.prepare("SELECT a.workspace_id,a.ticket_id,a.assignment_id,s.snapshot_json,
-        EXISTS(SELECT 1 FROM ticket_current_worker_assignments c WHERE c.workspace_id=a.workspace_id AND c.assignment_id=a.assignment_id)
-        FROM ticket_worker_assignments a LEFT JOIN typed_ticket_legacy_workflow_snapshot s ON s.workspace_id=a.workspace_id AND s.ticket_id=a.ticket_id WHERE a.role='orchestrator'").map_err(sqlite_err)?
-        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?))).map_err(sqlite_err)?
-        .collect::<std::result::Result<Vec<_>,_>>().map_err(sqlite_err)?;
-    for (workspace, ticket, assignment, snapshot, current) in rows {
-        let original = snapshot
-            .as_deref()
-            .map(serde_json::from_str::<TicketLegacyWorkflowSnapshot>)
-            .transpose()
-            .map_err(sqlite_err)?;
-        // Read the latest routing intention, not just the latest matching
-        // fence: a newer mismatched Queue must not revive an older delegation.
-        let queue=conn.query_row("SELECT e.event_index,e.at,(e.state_field='routing' AND e.reason='queued'),f.value FROM typed_ticket_events e LEFT JOIN typed_ticket_event_attributes f ON f.workspace_id=e.workspace_id AND f.ticket_id=e.ticket_id AND f.event_index=e.event_index AND f.key='orchestrator_assignment_id'
-          WHERE e.workspace_id=?1 AND e.ticket_id=?2 AND (e.to_state='queued' OR (e.state_field='routing' AND e.reason='queued')) ORDER BY e.event_index DESC LIMIT 1",params![workspace,ticket],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<bool>>(2)?.unwrap_or(false),r.get::<_,Option<String>>(3)?))).optional().map_err(sqlite_err)?;
-        let original_active = original
-            .as_ref()
-            .is_some_and(|s| matches!(s.workflow_state.as_str(), "queued" | "inprogress"));
-        if let Some((index, at, typed_queue, _)) = queue.filter(|(_, _, typed_queue, fence)| {
-            current
-                && (original_active || *typed_queue)
-                && fence.as_deref() == Some(assignment.as_str())
-        }) {
-            // A case judgment is earlier only when its immutable operation key
-            // identifies a case event before Queue. Missing correspondence is
-            // ambiguous; neither timestamp order nor Worker state repairs it.
-            let later_case:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM typed_ticket_case_history h WHERE h.workspace_id=?1 AND h.ticket_id=?2 AND h.request_fingerprint!='migration-v10'
-              AND NOT EXISTS(SELECT 1 FROM typed_ticket_event_attributes operation JOIN typed_ticket_events e ON e.workspace_id=operation.workspace_id AND e.ticket_id=operation.ticket_id AND e.event_index=operation.event_index
-                WHERE operation.workspace_id=h.workspace_id AND operation.ticket_id=h.ticket_id AND operation.key='operation_key' AND operation.value=h.operation_key AND e.state_field='case' AND e.event_index<?3))",params![workspace,ticket,index],|r|r.get(0)).map_err(sqlite_err)?;
-            let superseded:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM typed_ticket_events WHERE workspace_id=?1 AND ticket_id=?2 AND event_index>?3 AND (state_field='case' OR to_state IN ('planning','ready','done','closed') OR (to_state='open' AND COALESCE(state_field,'')!='routing')))",params![workspace,ticket,index],|r|r.get(0)).map_err(sqlite_err)?;
-            if !later_case && !superseded {
-                let status = if !typed_queue
-                    && original
-                        .as_ref()
-                        .is_some_and(|s| s.workflow_state == "inprogress")
-                {
-                    TicketAssignmentTrackingStatus::Inprogress
-                } else {
-                    TicketAssignmentTrackingStatus::Waiting
-                };
-                let tracking = TicketAssignmentTracking {
-                    status,
-                    waiting_reason: Some(
-                        "Migrated fenced legacy delegation; Orchestrator confirmation pending"
-                            .into(),
-                    ),
-                    progress: None,
-                    next_action: None,
-                    result: None,
-                };
-                let event_id = format!("migration-tracking:{assignment}");
-                let at = at.unwrap_or_else(|| Utc::now().to_rfc3339());
-                let json = serde_json::to_string(&tracking).map_err(sqlite_err)?;
-                conn.execute("UPDATE ticket_worker_assignments SET tracking_json=?3,last_tracking_event_id=?4,tracking_updated_at=?5,tracking_migration_diagnostic=?6 WHERE workspace_id=?1 AND assignment_id=?2",params![workspace,assignment,json,event_id,at,format!("Retained original workflow snapshot and latest Queue event {index} (typed routing={typed_queue}) fenced to this current assignment")]).map_err(sqlite_err)?;
-                conn.execute("INSERT INTO typed_ticket_assignment_tracking_history VALUES (?1,?2,?3,?4,?4,?5,'{\"kind\":\"migration\"}',?6)",params![workspace,ticket,assignment,event_id,json,at]).map_err(sqlite_err)?;
-                continue;
-            }
-        }
-        conn.execute("UPDATE ticket_worker_assignments SET tracking_migration_diagnostic='Historical assignment retained without tracking: absent/ambiguous or superseded original workflow and exact Queue fence; no delegation or done inferred' WHERE workspace_id=?1 AND assignment_id=?2",params![workspace,assignment]).map_err(sqlite_err)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn verify_assignment_tracking_schema(
-    conn: &Connection,
-    subject_contract: bool,
-) -> Result<()> {
+pub(crate) fn verify_assignment_tracking_schema(conn: &Connection) -> Result<()> {
     // Object names alone would accept same-named no-op triggers after drift.
     let canonical = Connection::open_in_memory().map_err(sqlite_err)?;
     canonical
         .execute_batch(TICKET_ASSIGNMENT_SCHEMA_SQL)
-        .map_err(sqlite_err)?;
-    canonical
-        .execute_batch(include_str!("assignment_tracking_schema.sql"))
         .map_err(sqlite_err)?;
     let normalize = |sql: String| {
         // SQL keyword/format differences are harmless; literal case and spaces
@@ -613,13 +536,7 @@ pub(crate) fn verify_assignment_tracking_schema(
         }
         result.replace("ifnotexists", "")
     };
-    // Generation is selected by the owning migration ledger, never by a trigger name.
-    if subject_contract {
-        canonical
-            .execute_batch(crate::subject_assignment::SUBJECT_GUARDS)
-            .map_err(sqlite_err)?;
-        crate::subject_assignment::verify(conn)?;
-    }
+    crate::subject_assignment::verify(conn)?;
     for name in [
         "typed_ticket_assignment_tracking_history",
         "typed_ticket_assignment_tracking_operations",
@@ -828,14 +745,6 @@ pub(crate) fn verify_assignment_tracking_schema(
                 |r| r.get(0),
             )
             .map_err(sqlite_err)?;
-        let expected_sql = if subject_contract {
-            expected_sql.replace(
-                "CHECK(principal_kind IN ('user', 'worker', 'workspace_agent'))",
-                "CHECK(principal_kind IN ('user', 'worker', 'workspace_agent', 'subject'))",
-            )
-        } else {
-            expected_sql
-        };
         let expected_sql = normalize(expected_sql);
         let actual_sql = normalize(actual_sql);
         let mut remainder = expected_sql.as_str();

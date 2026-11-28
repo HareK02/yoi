@@ -358,14 +358,9 @@ fn parent_wire_contract_requires_explicit_nullable_observation_and_desired_paren
 
 fn outbox_schema_preimage() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn.execute_batch(include_str!("../tests/fixtures/schema15.sql"))
         .unwrap();
-    migrate_historical_sqlite_ticket_schema_in_transaction(
-        &conn,
-        HistoricalTicketSchemaTarget::Outbox15,
-    )
-    .unwrap();
-    conn.execute_batch("COMMIT").unwrap();
     conn
 }
 

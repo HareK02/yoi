@@ -1,17 +1,11 @@
-use super::*;
 use crate::*;
 use rusqlite::types::Value;
 use std::collections::BTreeMap;
 
 fn old_database(conn: &Connection, count: usize) {
-    conn.execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn.execute_batch(include_str!("../tests/fixtures/schema16.sql"))
         .unwrap();
-    migrate_historical_sqlite_ticket_schema_in_transaction(
-        conn,
-        HistoricalTicketSchemaTarget::ParentLinks16,
-    )
-    .unwrap();
-    conn.execute_batch("COMMIT").unwrap();
     for workspace in ["w", "other"] {
         for ticket in ["t", "dependency"] {
             conn.execute("INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit,created_by) VALUES (?1,?2,?2,'Original title','open','task','P2','open',1,'original-author')",params![workspace,ticket]).unwrap();

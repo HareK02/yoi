@@ -49,8 +49,7 @@ pub mod tool;
 pub use sqlite_schema::{
     HistoricalTicketSchemaTarget, migrate_historical_sqlite_ticket_schema_in_transaction,
     migrate_sqlite_ticket_schema, migrate_sqlite_ticket_schema_in_transaction,
-    verify_historical_sqlite_ticket_schema, verify_legacy_sqlite_ticket_schema,
-    verify_pre_classification_ticket_schema, verify_sqlite_ticket_schema,
+    verify_historical_sqlite_ticket_schema, verify_sqlite_ticket_schema,
 };
 
 const MAX_INTAKE_SUMMARY_BODY_BYTES: usize = 16 * 1024;

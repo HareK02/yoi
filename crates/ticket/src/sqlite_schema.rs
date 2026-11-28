@@ -1,15 +1,7 @@
 //! Ticket schema authority is the verified persisted shape, not a version marker alone.
-//! Startup migrations compose case, tag, and assignment schemas without replacing applied
-//! migrations; request paths verify only and never acquire DDL authority.
-//!
-//! Legacy planning/ready/queued/inprogress become open; done/closed become closed with
-//! an explicit migration actor and unknown reason, never inferred success. Immutable
-//! snapshots retain the old phase, flags, routing, and resolution for downstream handoff,
-//! not a second current case authority. Existing tags, tombstones, memberships, receipts,
-//! judgments, and audit snapshots survive composition and are not regenerated on rerun.
-//! Assignment migration preserves identities and reconciled evidence; ambiguous or
-//! historical relationships remain diagnostic unknown handling, not fresh execution input.
-//! Migration never starts Workers or restores execution grants.
+//! Fresh stores install current definitions directly. Retained upgrades append receipts
+//! within a component savepoint; request paths verify without acquiring DDL authority.
+//! Immutable historical evidence remains data, never restored execution authority.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -21,6 +13,7 @@ use crate::{Result, TicketError, sqlite_err};
 const MIGRATION_TABLE: &str = "ticket_schema_migrations";
 const MAX_SCHEMA_DIAGNOSTICS: usize = 32;
 const LATEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 17;
+const OLDEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 15;
 const BASELINE_MIGRATION_NAME: &str = "ticket schema baseline";
 
 #[derive(Clone, Copy)]
@@ -328,16 +321,6 @@ pub fn migrate_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
 /// composer and request paths must use read-only verification instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoricalTicketSchemaTarget {
-    /// Two-state cases plus tags; no owning assignment tracking yet.
-    Cases10,
-    /// Owning assignment tracking, before canonical posts.
-    Tracking11,
-    /// Canonical posts, before content-change facts.
-    Posts12,
-    /// Content-change facts, before Subject responsibility constraints.
-    Content13,
-    /// Subject responsibility, before Service outbox facts.
-    Subjects14,
     /// Service outbox, before work-decomposition parent links.
     Outbox15,
     /// Work decomposition, before retiring historical orchestration records.
@@ -346,11 +329,6 @@ pub enum HistoricalTicketSchemaTarget {
 impl HistoricalTicketSchemaTarget {
     fn shape(self) -> TicketSchemaShape {
         match self {
-            Self::Cases10 => TicketSchemaShape::Composed10,
-            Self::Tracking11 => TicketSchemaShape::Tracking11,
-            Self::Posts12 => TicketSchemaShape::Posts12,
-            Self::Content13 => TicketSchemaShape::ContentChanges13,
-            Self::Subjects14 => TicketSchemaShape::Subjects14,
             Self::Outbox15 => TicketSchemaShape::Outbox15,
             Self::ParentLinks16 => TicketSchemaShape::ParentLinks16,
         }
@@ -404,12 +382,7 @@ fn migrate_ticket_schema_to_in_transaction(
         verify_table(connection, MIGRATION_TABLE, MIGRATION_COLUMNS, &[], false)?;
         let applied = load_applied_migrations(connection)?;
         if applied.is_empty() {
-            connection
-                .execute_batch(include_str!("frozen_schema_v10.sql"))
-                .map_err(sqlite_err)?;
-            for version in 11..=target.version() {
-                apply_component_migration(connection, version)?;
-            }
+            install_schema(connection, target)?;
             connection
                 .execute(
                     "INSERT INTO ticket_schema_migrations VALUES (?1, ?2, ?3)",
@@ -421,38 +394,10 @@ fn migrate_ticket_schema_to_in_transaction(
                 )
                 .map_err(sqlite_err)?;
         } else {
-            let mut version = recognized_schema_version(&applied)?;
-            if version == 6 {
-                // Retained v6 conversion establishes the verified v7 preimage.
-                // Preserve its original baseline receipt instead of renumbering it.
-                migrate_v6_to_v7(connection)?;
-                append_component_receipt(connection, 7)?;
-                version = 7;
-            }
-            let shape = TicketSchemaShape::from_version(version);
-            verify_ticket_schema_shape(connection, shape)?;
+            let version = recognized_schema_version(&applied)?;
+            verify_ticket_schema_shape(connection, TicketSchemaShape::from_version(version))?;
             if version >= target.version() {
                 return Ok(());
-            }
-            match shape {
-                TicketSchemaShape::Legacy7 => {
-                    add_tag_schema(connection)?;
-                    migrate_legacy_cases(connection)?;
-                }
-                TicketSchemaShape::Tags8 => migrate_legacy_cases(connection)?,
-                TicketSchemaShape::Cases9 => add_tag_schema(connection)?,
-                TicketSchemaShape::Composed10
-                | TicketSchemaShape::Tracking11
-                | TicketSchemaShape::Posts12
-                | TicketSchemaShape::ContentChanges13
-                | TicketSchemaShape::Subjects14
-                | TicketSchemaShape::Outbox15
-                | TicketSchemaShape::ParentLinks16
-                | TicketSchemaShape::PlanRetired17 => {}
-            }
-            if version < 10 {
-                append_component_receipt(connection, 10)?;
-                version = 10;
             }
             for next in version + 1..=target.version() {
                 apply_component_migration(connection, next)?;
@@ -476,14 +421,6 @@ fn migrate_ticket_schema_to_in_transaction(
 
 #[derive(Clone, Copy)]
 enum TicketSchemaShape {
-    Legacy7,
-    Tags8,
-    Cases9,
-    Composed10,
-    Tracking11,
-    Posts12,
-    ContentChanges13,
-    Subjects14,
     Outbox15,
     ParentLinks16,
     PlanRetired17,
@@ -491,14 +428,6 @@ enum TicketSchemaShape {
 impl TicketSchemaShape {
     fn from_version(version: i64) -> Self {
         match version {
-            7 => Self::Legacy7,
-            8 => Self::Tags8,
-            9 => Self::Cases9,
-            10 => Self::Composed10,
-            11 => Self::Tracking11,
-            12 => Self::Posts12,
-            13 => Self::ContentChanges13,
-            14 => Self::Subjects14,
             15 => Self::Outbox15,
             16 => Self::ParentLinks16,
             17 => Self::PlanRetired17,
@@ -507,46 +436,10 @@ impl TicketSchemaShape {
     }
     fn version(self) -> i64 {
         match self {
-            Self::Legacy7 => 7,
-            Self::Tags8 => 8,
-            Self::Cases9 => 9,
-            Self::Composed10 => 10,
-            Self::Tracking11 => 11,
-            Self::Posts12 => 12,
-            Self::ContentChanges13 => 13,
-            Self::Subjects14 => 14,
             Self::Outbox15 => 15,
             Self::ParentLinks16 => 16,
             Self::PlanRetired17 => 17,
         }
-    }
-    fn tags(self) -> bool {
-        matches!(
-            self,
-            Self::Tags8
-                | Self::Composed10
-                | Self::Tracking11
-                | Self::Posts12
-                | Self::ContentChanges13
-                | Self::Subjects14
-                | Self::Outbox15
-                | Self::ParentLinks16
-                | Self::PlanRetired17
-        )
-    }
-    fn cases(self) -> bool {
-        matches!(
-            self,
-            Self::Cases9
-                | Self::Composed10
-                | Self::Tracking11
-                | Self::Posts12
-                | Self::ContentChanges13
-                | Self::Subjects14
-                | Self::Outbox15
-                | Self::ParentLinks16
-                | Self::PlanRetired17
-        )
     }
 }
 
@@ -569,26 +462,6 @@ pub fn verify_historical_sqlite_ticket_schema(
 /// Verifies the current Ticket-owned SQLite schema without executing DDL.
 pub fn verify_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
     verify_ticket_schema_shape(connection, TicketSchemaShape::PlanRetired17)
-}
-
-/// Retained Workspace schema-66 migration produces the pre-classification v7
-/// Ticket shape. Validate that intermediate contract before the normal startup
-/// path upgrades it; never require future tag tables inside that old transaction.
-pub fn verify_pre_classification_ticket_schema(connection: &Connection) -> Result<()> {
-    verify_ticket_schema_shape(connection, TicketSchemaShape::Legacy7)
-}
-
-/// Verifies retained six-state component 7 or tags-only component 8, without
-/// treating historical workflow values as the current two-state case authority.
-pub fn verify_legacy_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
-    let applied = load_applied_migrations(connection)?;
-    let version = recognized_schema_version(&applied)?;
-    if !matches!(version, 7 | 8) {
-        return Err(TicketError::Sqlite(
-            "legacy Ticket schema requires component 7 or 8".into(),
-        ));
-    }
-    verify_ticket_schema_shape(connection, TicketSchemaShape::from_version(version))
 }
 
 fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape) -> Result<()> {
@@ -685,24 +558,8 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
             }
             continue;
         }
-        if !shape.tags()
-            && matches!(
-                table,
-                "workspace_tags" | "typed_ticket_tags" | "workspace_tag_operations"
-            )
-        {
-            continue;
-        }
         let mut columns = columns.to_vec();
-        if matches!(
-            shape,
-            TicketSchemaShape::Posts12
-                | TicketSchemaShape::ContentChanges13
-                | TicketSchemaShape::Subjects14
-                | TicketSchemaShape::Outbox15
-                | TicketSchemaShape::ParentLinks16
-                | TicketSchemaShape::PlanRetired17
-        ) {
+        {
             if table == "typed_tickets" {
                 columns.retain(|c| c.name != "body");
                 columns.push(column("created_by", "TEXT", false, 0));
@@ -719,7 +576,7 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
         collect_table_diagnostics(connection, table, &columns, foreign_keys, &mut diagnostics);
     }
 
-    if shape.tags() {
+    {
         collect_index_diagnostics(
             connection,
             "workspace_tags",
@@ -800,7 +657,7 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
         collect_absent_table_diagnostic(connection, legacy_table, &mut diagnostics);
     }
 
-    if shape.cases() {
+    {
         for (table, columns) in [
             (
                 "typed_ticket_case_metadata",
@@ -886,30 +743,14 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
                 Some(_) => {}
             }
         }
-    } else {
-        for table in [
-            "typed_ticket_case_metadata",
-            "typed_ticket_case_history",
-            "typed_ticket_legacy_workflow_snapshot",
-        ] {
-            collect_absent_table_diagnostic(connection, table, &mut diagnostics);
-        }
     }
-    if !shape.tags() {
-        for table in [
-            "workspace_tags",
-            "typed_ticket_tags",
-            "workspace_tag_operations",
-        ] {
-            collect_absent_table_diagnostic(connection, table, &mut diagnostics);
-        }
-    }
-    let invalid_states: i64 = connection.query_row(
-        if shape.cases() {
-            "SELECT COUNT(*) FROM typed_tickets WHERE workflow_state NOT IN ('open','closed')"
-        } else {
-            "SELECT COUNT(*) FROM typed_tickets WHERE workflow_state NOT IN ('planning','ready','queued','inprogress','done','closed')"
-        }, [], |row| row.get(0)).map_err(sqlite_err)?;
+    let invalid_states: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM typed_tickets WHERE workflow_state NOT IN ('open','closed')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err)?;
     if invalid_states != 0 {
         push_diagnostic(
             &mut diagnostics,
@@ -936,59 +777,13 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
         ) {
             continue;
         }
-        if !shape.tags()
-            && matches!(
-                *table,
-                "workspace_tags" | "typed_ticket_tags" | "workspace_tag_operations"
-            )
-        {
-            continue;
-        }
-        if !shape.cases()
-            && matches!(
-                *table,
-                "typed_ticket_case_metadata"
-                    | "typed_ticket_case_history"
-                    | "typed_ticket_legacy_workflow_snapshot"
-            )
-        {
-            continue;
-        }
         collect_foreign_key_check_diagnostics(connection, table, &mut diagnostics);
     }
 
-    if matches!(
-        shape,
-        TicketSchemaShape::Tracking11
-            | TicketSchemaShape::Posts12
-            | TicketSchemaShape::ContentChanges13
-            | TicketSchemaShape::Subjects14
-            | TicketSchemaShape::Outbox15
-            | TicketSchemaShape::ParentLinks16
-            | TicketSchemaShape::PlanRetired17
-    ) {
-        if let Err(error) = crate::assignment_tracking::verify_assignment_tracking_schema(
-            connection,
-            matches!(
-                shape,
-                TicketSchemaShape::Subjects14
-                    | TicketSchemaShape::Outbox15
-                    | TicketSchemaShape::ParentLinks16
-                    | TicketSchemaShape::PlanRetired17
-            ),
-        ) {
-            push_diagnostic(&mut diagnostics, error.to_string());
-        }
+    if let Err(error) = crate::assignment_tracking::verify_assignment_tracking_schema(connection) {
+        push_diagnostic(&mut diagnostics, error.to_string());
     }
-    if matches!(
-        shape,
-        TicketSchemaShape::Posts12
-            | TicketSchemaShape::ContentChanges13
-            | TicketSchemaShape::Subjects14
-            | TicketSchemaShape::Outbox15
-            | TicketSchemaShape::ParentLinks16
-            | TicketSchemaShape::PlanRetired17
-    ) {
+    {
         collect_index_diagnostics(
             connection,
             "typed_ticket_events",
@@ -998,24 +793,8 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
             &mut diagnostics,
         );
     }
-    if matches!(
-        shape,
-        TicketSchemaShape::ContentChanges13
-            | TicketSchemaShape::Subjects14
-            | TicketSchemaShape::Outbox15
-            | TicketSchemaShape::ParentLinks16
-            | TicketSchemaShape::PlanRetired17
-    ) {
-        collect_content_change_diagnostics(connection, &mut diagnostics)?;
-    }
-    if matches!(
-        shape,
-        TicketSchemaShape::Outbox15
-            | TicketSchemaShape::ParentLinks16
-            | TicketSchemaShape::PlanRetired17
-    ) {
-        collect_service_outbox_diagnostics(connection, &mut diagnostics)?;
-    }
+    collect_content_change_diagnostics(connection, &mut diagnostics)?;
+    collect_service_outbox_diagnostics(connection, &mut diagnostics)?;
     if matches!(
         shape,
         TicketSchemaShape::ParentLinks16 | TicketSchemaShape::PlanRetired17
@@ -1038,16 +817,36 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
     }
 }
 
-// Both fresh and retained composition use this single ordered step dispatcher.
+// Fresh creation executes no historical data conversions or intermediate receipts.
+fn install_schema(connection: &Connection, shape: TicketSchemaShape) -> Result<()> {
+    connection
+        .execute_batch(include_str!("current_schema.sql"))
+        .map_err(sqlite_err)?;
+    connection
+        .execute_batch(include_str!("case_schema.sql"))
+        .map_err(sqlite_err)?;
+    crate::assignment_tracking::install_assignment_core(connection)?;
+    connection
+        .execute_batch(include_str!("content_changes.sql"))
+        .map_err(sqlite_err)?;
+    connection
+        .execute_batch(crate::service_outbox::OUTBOX_SCHEMA_SQL)
+        .map_err(sqlite_err)?;
+    if shape.version() >= 16 {
+        connection
+            .execute_batch(crate::parent_links::SCHEMA_SQL)
+            .map_err(sqlite_err)?;
+    }
+    if shape.version() < 17 {
+        connection
+            .execute_batch(include_str!("retained_orchestration_schema.sql"))
+            .map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
 fn apply_component_migration(connection: &Connection, version: i64) -> Result<()> {
     match version {
-        11 => crate::assignment_tracking::migrate_assignment_tracking(connection),
-        12 => migrate_posts(connection),
-        13 => migrate_content_changes(connection),
-        14 => crate::subject_assignment::migrate(connection),
-        15 => connection
-            .execute_batch(crate::service_outbox::OUTBOX_SCHEMA_SQL)
-            .map_err(sqlite_err),
         16 => connection
             .execute_batch(crate::parent_links::SCHEMA_SQL)
             .map_err(sqlite_err),
@@ -1056,6 +855,7 @@ fn apply_component_migration(connection: &Connection, version: i64) -> Result<()
     }
 }
 
+// Historical receipt spellings remain immutable even when their conversion is retired.
 fn component_migration_name(version: i64) -> &'static str {
     match version {
         7 => "Ordered Ticket targets",
@@ -1083,12 +883,6 @@ fn append_component_receipt(connection: &Connection, version: i64) -> Result<()>
         )
         .map_err(sqlite_err)?;
     Ok(())
-}
-
-fn migrate_content_changes(connection: &Connection) -> Result<()> {
-    connection
-        .execute_batch(include_str!("content_changes.sql"))
-        .map_err(sqlite_err)
 }
 
 fn collect_content_change_diagnostics(
@@ -1233,235 +1027,6 @@ fn collect_service_outbox_diagnostics(
     Ok(())
 }
 
-fn migrate_posts(connection: &Connection) -> Result<()> {
-    connection
-        .execute_batch(include_str!("post_migration.sql"))
-        .map_err(sqlite_err)
-}
-
-/// Retained 7/8 case migration: leave tags and historical receipts untouched.
-fn migrate_legacy_cases(connection: &Connection) -> Result<()> {
-    let snapshots = {
-        let mut stmt = connection.prepare("SELECT workspace_id, ticket_id, workflow_state, workflow_state_explicit, status, queued_by, queued_at, resolution FROM typed_tickets").map_err(sqlite_err)?;
-        stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                crate::TicketLegacyWorkflowSnapshot {
-                    workflow_state: row.get(2)?,
-                    workflow_state_explicit: row.get::<_, i64>(3)? != 0,
-                    status: row.get(4)?,
-                    queued_by: row.get(5)?,
-                    queued_at: row.get(6)?,
-                    resolution: row.get(7)?,
-                },
-            ))
-        })
-        .map_err(sqlite_err)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sqlite_err)?
-    };
-    // Validate old authority before any writes; unknown states are not silently repaired.
-    for (_, _, snapshot) in &snapshots {
-        if !matches!(
-            snapshot.workflow_state.as_str(),
-            "planning" | "ready" | "queued" | "inprogress" | "done" | "closed"
-        ) {
-            return Err(TicketError::Sqlite(format!(
-                "unsupported legacy Ticket workflow state {:?}",
-                snapshot.workflow_state
-            )));
-        }
-    }
-    // State guards are installed only after all six-state rows have been converted.
-    for (workspace_id, ticket_id, snapshot) in &snapshots {
-        let state = if matches!(snapshot.workflow_state.as_str(), "done" | "closed") {
-            "closed"
-        } else {
-            "open"
-        };
-        connection.execute("UPDATE typed_tickets SET workflow_state = ?3, status = ?3 WHERE workspace_id = ?1 AND ticket_id = ?2", params![workspace_id, ticket_id, state]).map_err(sqlite_err)?;
-    }
-    connection
-        .execute_batch(include_str!("case_schema.sql"))
-        .map_err(sqlite_err)?;
-    for (workspace_id, ticket_id, snapshot) in snapshots {
-        connection.execute("INSERT INTO typed_ticket_legacy_workflow_snapshot (workspace_id, ticket_id, snapshot_json) VALUES (?1, ?2, ?3)", params![workspace_id, ticket_id, serde_json::to_string(&snapshot).map_err(sqlite_err)?]).map_err(sqlite_err)?;
-        if matches!(snapshot.workflow_state.as_str(), "done" | "closed") {
-            let key = format!("migration-v10:{ticket_id}");
-            let judgment = crate::TicketCaseHistoryEntry {
-                operation_key: key.clone(),
-                previous_closure_operation_key: None,
-                // No typed evidence in schema7 establishes Completed. `done` is not success.
-                action: crate::TicketCaseAction::Close {
-                    reason: crate::TicketClosureReason::Unknown,
-                },
-                explanation: snapshot
-                    .resolution
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "Migrated legacy {} state; closure reason is unknown.",
-                            snapshot.workflow_state
-                        )
-                    }),
-                references: Vec::new(),
-                author: "ticket-schema-migration-v10".into(),
-                at: chrono::Utc::now().to_rfc3339(),
-            };
-            connection.execute("INSERT INTO typed_ticket_case_history (workspace_id, ticket_id, ordinal, operation_key, request_fingerprint, judgment_json) VALUES (?1, ?2, 0, ?3, 'migration-v10', ?4)", params![workspace_id, ticket_id, key, serde_json::to_string(&judgment).map_err(sqlite_err)?]).map_err(sqlite_err)?;
-            connection.execute("INSERT INTO typed_ticket_case_metadata (workspace_id, ticket_id, closure_operation_key) VALUES (?1, ?2, ?3)", params![workspace_id, ticket_id, key]).map_err(sqlite_err)?;
-        }
-    }
-    Ok(())
-}
-fn add_tag_schema(connection: &Connection) -> Result<()> {
-    // Use the exact canonical DDL rather than duplicating migration definitions.
-    let (_, tag_schema) = include_str!("frozen_schema_v10.sql")
-        .split_once("-- Workspace tag foundation (v8): shared by fresh schema and v7 upgrade.")
-        .expect("canonical tag schema marker");
-    connection.execute_batch(tag_schema).map_err(sqlite_err)
-}
-
-fn migrate_v6_to_v7(connection: &Connection) -> Result<()> {
-    connection
-        .execute_batch(
-            "CREATE TABLE typed_ticket_targets (
-                workspace_id TEXT NOT NULL,
-                ticket_id TEXT NOT NULL,
-                ordinal INTEGER NOT NULL,
-                repository_key TEXT NOT NULL,
-                ref_selector TEXT,
-                access TEXT NOT NULL CHECK (access IN ('read_only', 'read_write')),
-                PRIMARY KEY (workspace_id, ticket_id, ordinal),
-                UNIQUE (workspace_id, ticket_id, repository_key),
-                FOREIGN KEY (workspace_id, ticket_id)
-                    REFERENCES typed_tickets(workspace_id, ticket_id) ON DELETE CASCADE
-            );",
-        )
-        .map_err(sqlite_err)?;
-
-    let legacy_targets = {
-        let mut statement = connection
-            .prepare(
-                "SELECT workspace_id, ticket_id, repository_id, ref_selector
-                 FROM typed_tickets
-                 WHERE repository_id IS NOT NULL OR ref_selector IS NOT NULL
-                 ORDER BY workspace_id, ticket_id",
-            )
-            .map_err(sqlite_err)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_err)?
-    };
-    for (workspace_id, ticket_id, repository_key, ref_selector) in legacy_targets {
-        let repository_key = repository_key.ok_or_else(|| {
-            TicketError::Sqlite(format!(
-                "legacy Ticket {ticket_id:?} in Workspace {workspace_id:?} has ref_selector without repository_id"
-            ))
-        })?;
-        connection
-            .execute(
-                "INSERT INTO typed_ticket_targets
-                 (workspace_id, ticket_id, ordinal, repository_key, ref_selector, access)
-                 VALUES (?1, ?2, 0, ?3, ?4, 'read_write')",
-                params![workspace_id, ticket_id, repository_key, ref_selector],
-            )
-            .map_err(sqlite_err)?;
-    }
-
-    let legacy_event_targets = {
-        let mut statement = connection
-            .prepare(
-                "SELECT repository.workspace_id, repository.ticket_id, repository.event_index,
-                        repository.value, selector.value
-                 FROM typed_ticket_event_attributes AS repository
-                 JOIN typed_ticket_event_attributes AS selector
-                   ON selector.workspace_id = repository.workspace_id
-                  AND selector.ticket_id = repository.ticket_id
-                  AND selector.event_index = repository.event_index
-                  AND selector.key = 'ref_selector'
-                 WHERE repository.key = 'repository_id'
-                 ORDER BY repository.workspace_id, repository.ticket_id, repository.event_index",
-            )
-            .map_err(sqlite_err)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_err)?
-    };
-    for (workspace_id, ticket_id, event_index, repository_key, ref_selector) in legacy_event_targets
-    {
-        let targets = serde_json::to_string(&[serde_json::json!({
-            "repository_key": repository_key,
-            "ref_selector": ref_selector,
-            "access": "read_write",
-        })])
-        .map_err(sqlite_err)?;
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO typed_ticket_event_attributes
-                 (workspace_id, ticket_id, event_index, key, value)
-                 VALUES (?1, ?2, ?3, 'targets', ?4)",
-                params![workspace_id, ticket_id, event_index, targets],
-            )
-            .map_err(sqlite_err)?;
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO typed_ticket_event_attributes
-                 (workspace_id, ticket_id, event_index, key, value)
-                 SELECT ?1, ?2, ?3, 'fingerprint_version', '1'
-                 WHERE EXISTS (
-                    SELECT 1 FROM typed_ticket_event_attributes
-                    WHERE workspace_id = ?1 AND ticket_id = ?2 AND event_index = ?3
-                      AND key = 'request_fingerprint'
-                 )",
-                params![workspace_id, ticket_id, event_index],
-            )
-            .map_err(sqlite_err)?;
-    }
-    connection
-        .execute(
-            "DELETE FROM typed_ticket_event_attributes AS legacy
-             WHERE legacy.key IN ('repository_id', 'ref_selector')
-               AND EXISTS (
-                    SELECT 1 FROM typed_ticket_event_attributes AS canonical
-                    WHERE canonical.workspace_id = legacy.workspace_id
-                      AND canonical.ticket_id = legacy.ticket_id
-                      AND canonical.event_index = legacy.event_index
-                      AND canonical.key = 'targets'
-               )",
-            [],
-        )
-        .map_err(sqlite_err)?;
-
-    connection
-        .execute_batch(
-            "ALTER TABLE typed_tickets DROP COLUMN repository_id;
-             ALTER TABLE typed_tickets DROP COLUMN ref_selector;",
-        )
-        .map_err(sqlite_err)
-}
-
 fn load_applied_migrations(connection: &Connection) -> Result<BTreeMap<i64, String>> {
     let mut statement = connection
         .prepare("SELECT version, name FROM ticket_schema_migrations ORDER BY version")
@@ -1490,17 +1055,20 @@ fn recognized_schema_version(applied: &BTreeMap<i64, String>) -> Result<i64> {
         {
             let mut expected = BTreeMap::from([(baseline, name.clone())]);
             if applied == &expected {
-                return Ok(baseline);
+                return supported_schema_version(baseline);
             }
             // Versions 8 and 9 were independent baseline generations, not
             // ordered upgrades. Both compose at10; v6 additionally needs v7.
-            for version in [7, 10, 11, 12, 13, 14, 15, 16, 17] {
+            for version in [7, 10, 11, 12, 13, 14, 15]
+                .into_iter()
+                .chain(16..=LATEST_SQLITE_TICKET_SCHEMA_VERSION)
+            {
                 if version <= baseline || (version == 7 && baseline != 6) {
                     continue;
                 }
                 expected.insert(version, component_migration_name(version).to_owned());
                 if applied == &expected {
-                    return Ok(version);
+                    return supported_schema_version(version);
                 }
             }
         }
@@ -1508,6 +1076,18 @@ fn recognized_schema_version(applied: &BTreeMap<i64, String>) -> Result<i64> {
     Err(TicketError::Sqlite(format!(
         "Ticket schema migration history must contain a canonical baseline and ordered migrations through {LATEST_SQLITE_TICKET_SCHEMA_VERSION}"
     )))
+}
+
+fn supported_schema_version(version: i64) -> Result<i64> {
+    if (OLDEST_SQLITE_TICKET_SCHEMA_VERSION..=LATEST_SQLITE_TICKET_SCHEMA_VERSION)
+        .contains(&version)
+    {
+        Ok(version)
+    } else {
+        Err(TicketError::Sqlite(format!(
+            "unsupported Ticket schema {version}; supported versions are {OLDEST_SQLITE_TICKET_SCHEMA_VERSION}..={LATEST_SQLITE_TICKET_SCHEMA_VERSION}"
+        )))
+    }
 }
 
 #[derive(Debug)]
@@ -1884,184 +1464,6 @@ mod tests {
 
         migrate_sqlite_ticket_schema(&connection).unwrap();
         assert_eq!(load_applied_migrations(&connection).unwrap(), versions);
-    }
-
-    #[test]
-    fn migrates_single_target_rows_to_ordered_read_write_targets() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(include_str!("../tests/fixtures/schema7.sql"))
-            .unwrap();
-        connection
-            .execute_batch(
-                "DROP TABLE typed_ticket_targets;
-                 ALTER TABLE typed_tickets ADD COLUMN repository_id TEXT;
-                 ALTER TABLE typed_tickets ADD COLUMN ref_selector TEXT;
-                 CREATE TABLE ticket_schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                 );
-                 INSERT INTO ticket_schema_migrations (version, name, applied_at)
-                 VALUES (6, 'ticket schema baseline', '2026-09-23T00:00:00Z');
-                 INSERT INTO typed_tickets (
-                    workspace_id, ticket_id, slug, title, status, kind, priority, body,
-                    workflow_state, workflow_state_explicit, repository_id, ref_selector
-                 ) VALUES (
-                    'workspace-1', 'ticket-1', 'ticket-1', 'Migrated', 'open', 'task', 'P2',
-                    'body', 'ready', 1, 'main', 'develop'
-                 );
-                 INSERT INTO typed_ticket_events (
-                    workspace_id, ticket_id, event_index, kind, body
-                 ) VALUES (
-                    'workspace-1', 'ticket-1', 0, 'state_changed', 'ready'
-                 );
-                 INSERT INTO typed_ticket_event_attributes (
-                    workspace_id, ticket_id, event_index, key, value
-                 ) VALUES
-                    ('workspace-1', 'ticket-1', 0, 'repository_id', 'main'),
-                    ('workspace-1', 'ticket-1', 0, 'ref_selector', 'develop'),
-                    ('workspace-1', 'ticket-1', 0, 'request_fingerprint', 'legacy');",
-            )
-            .unwrap();
-
-        migrate_sqlite_ticket_schema(&connection).unwrap();
-        verify_sqlite_ticket_schema(&connection).unwrap();
-
-        let target = connection
-            .query_row(
-                "SELECT ordinal, repository_key, ref_selector, access
-                 FROM typed_ticket_targets
-                 WHERE workspace_id = 'workspace-1' AND ticket_id = 'ticket-1'",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            target,
-            (
-                0,
-                "main".to_owned(),
-                Some("develop".to_owned()),
-                "read_write".to_owned()
-            )
-        );
-        let columns = load_columns(&connection, "typed_tickets").unwrap();
-        assert!(
-            columns
-                .iter()
-                .all(|column| { column.name != "repository_id" && column.name != "ref_selector" })
-        );
-        let encoded_targets: String = connection
-            .query_row(
-                "SELECT value FROM typed_ticket_event_attributes
-                 WHERE workspace_id = 'workspace-1' AND ticket_id = 'ticket-1'
-                   AND event_index = 0 AND key = 'targets'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&encoded_targets).unwrap(),
-            serde_json::json!([{
-                "repository_key": "main",
-                "ref_selector": "develop",
-                "access": "read_write"
-            }])
-        );
-        let migrated_attributes = {
-            let mut statement = connection
-                .prepare(
-                    "SELECT key, value FROM typed_ticket_event_attributes
-                     WHERE workspace_id = 'workspace-1' AND ticket_id = 'ticket-1'
-                       AND event_index = 0 ORDER BY key",
-                )
-                .unwrap();
-            statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .unwrap()
-                .collect::<std::result::Result<BTreeMap<_, _>, _>>()
-                .unwrap()
-        };
-        assert_eq!(
-            migrated_attributes
-                .get("fingerprint_version")
-                .map(String::as_str),
-            Some("1")
-        );
-        assert!(!migrated_attributes.contains_key("repository_id"));
-        assert!(!migrated_attributes.contains_key("ref_selector"));
-        assert_eq!(
-            load_applied_migrations(&connection).unwrap(),
-            BTreeMap::from([
-                (6, BASELINE_MIGRATION_NAME.to_owned()),
-                (7, "Ordered Ticket targets".to_owned()),
-                (10, "Ticket case and tag composition".to_owned()),
-                (11, "Ticket-owned assignment tracking".to_owned()),
-                (12, "Canonical Ticket posts".to_owned()),
-                (13, "Ticket content change facts".to_owned()),
-                (14, "Subject Ticket responsibility".to_owned()),
-                (15, "Ticket Service transactional outbox".to_owned()),
-                (16, "Ticket work-decomposition parent links".to_owned()),
-                (17, component_migration_name(17).to_owned())
-            ])
-        );
-    }
-
-    #[test]
-    fn migrates_v7_to_identical_fresh_schema_without_touching_legacy_labels() {
-        let upgraded = Connection::open_in_memory().unwrap();
-        let legacy_sql = include_str!("../tests/fixtures/schema7.sql");
-        upgraded.execute_batch(legacy_sql).unwrap();
-        upgraded.execute_batch(
-            "CREATE TABLE ticket_schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
-             INSERT INTO ticket_schema_migrations VALUES (7, 'ticket schema baseline', 'old');
-             INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,body,workflow_state,workflow_state_explicit)
-                VALUES ('ws','ticket','ticket','Title','open','task','P2','body','ready',1);
-             INSERT INTO typed_ticket_labels VALUES ('ws','ticket',0,' Legacy Label ');"
-        ).unwrap();
-        migrate_sqlite_ticket_schema(&upgraded).unwrap();
-        verify_sqlite_ticket_schema(&upgraded).unwrap();
-        let fresh = Connection::open_in_memory().unwrap();
-        migrate_sqlite_ticket_schema(&fresh).unwrap();
-        let schema = |conn: &Connection| {
-            let mut statement = conn.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").unwrap();
-            statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?
-                            .map(|sql| sql.split_whitespace().collect::<String>()),
-                    ))
-                })
-                .unwrap()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap()
-        };
-        assert_eq!(schema(&upgraded), schema(&fresh));
-        let label: String = upgraded
-            .query_row("SELECT label FROM typed_ticket_labels", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(label, " Legacy Label ");
-        let tags: i64 = upgraded
-            .query_row("SELECT COUNT(*) FROM workspace_tags", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(tags, 0); // Legacy labels are never promoted to catalog tags.
-        migrate_sqlite_ticket_schema(&upgraded).unwrap();
-        assert_eq!(schema(&upgraded), schema(&fresh));
     }
 
     #[test]
