@@ -162,55 +162,6 @@ impl MergeRequestStore {
     }
 }
 
-/// Historical Ticket assignments cannot establish MR ownership. This migration
-/// preserves every event and grant without manufacturing a Worker assignment.
-pub(super) fn migrate_v14_worker_ownership(c: &Connection) -> Result<(), MergeRequestError> {
-    let transaction = c.unchecked_transaction()?;
-    verify(&transaction)?;
-    verify_lifecycle_schema(&transaction)?;
-    // The Workspace notification owner installs triggers on this table. Retain
-    // those definitions across the rebuild without replaying historical events.
-    let event_triggers = {
-        let mut statement = transaction.prepare(
-            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('merge_request_thread_events','merge_request_review_grants') ORDER BY name",
-        )?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    // Preserve the referencing grants before DROP can cascade away evidence.
-    // Lifecycle triggers reference the event table and are restored after rebuilding.
-    transaction.execute_batch(
-        "
-        DROP TRIGGER merge_request_lifecycle_transition;
-        DROP TRIGGER merge_request_lifecycle_evidence_insert;
-        DROP TRIGGER merge_request_lifecycle_evidence_update;
-        CREATE TEMP TABLE merge_request_saved_events AS SELECT * FROM merge_request_thread_events;
-        CREATE TEMP TABLE merge_request_saved_grants AS SELECT * FROM merge_request_review_grants;
-        DROP TABLE merge_request_review_grants;
-        DROP TABLE merge_request_thread_events;
-    ",
-    )?;
-    worker_event_tables(&transaction)?;
-    transaction.execute_batch(
-        "
-        INSERT INTO merge_request_thread_events SELECT * FROM merge_request_saved_events;
-        INSERT INTO merge_request_review_grants SELECT * FROM merge_request_saved_grants;
-        DROP TABLE merge_request_saved_events;
-        DROP TABLE merge_request_saved_grants;
-        UPDATE merge_request_schema SET version=15 WHERE singleton=1;
-    ",
-    )?;
-    lifecycle::lifecycle_triggers(&transaction)?;
-    for trigger in event_triggers {
-        transaction.execute_batch(&trigger)?;
-    }
-    verify(&transaction)?;
-    verify_lifecycle_schema(&transaction)?;
-    transaction.commit()?;
-    Ok(())
-}
-
 pub(super) fn worker_event_tables(c: &Connection) -> Result<(), MergeRequestError> {
     c.execute_batch("
         CREATE TABLE merge_request_thread_events(

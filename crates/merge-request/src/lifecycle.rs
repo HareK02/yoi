@@ -120,24 +120,6 @@ pub(super) fn add_lifecycle_column(c: &Connection, name: &str) -> Result<(), Mer
     Ok(())
 }
 
-pub(super) fn migrate_lifecycle_column(c: &Connection) -> Result<(), MergeRequestError> {
-    add_lifecycle_column(c, "lifecycle")?;
-    c.execute_batch(r#"
-        UPDATE merge_requests SET lifecycle=CASE state
-            WHEN 'open' THEN json_object('kind','implementation')
-            WHEN 'merged' THEN json_object('kind','completed','completion',json_object(
-                'kind','legacy','merge_event_id',(
-                    SELECT event_id FROM merge_request_thread_events e
-                    WHERE e.workspace_id=merge_requests.workspace_id AND e.merge_request_id=merge_requests.merge_request_id
-                    AND e.kind='merge' ORDER BY e.sequence DESC LIMIT 1)))
-            WHEN 'closed' THEN json_object('kind','canceled','from',json_object('kind','legacy'))
-            ELSE NULL END;
-        ALTER TABLE merge_requests DROP COLUMN state;
-        ALTER TABLE merge_requests RENAME COLUMN lifecycle TO state;
-    "#)?;
-    Ok(())
-}
-
 pub(super) fn lifecycle_triggers(c: &Connection) -> Result<(), MergeRequestError> {
     c.execute_batch(r#"
         CREATE TRIGGER merge_request_lifecycle_transition BEFORE UPDATE OF state ON merge_requests
@@ -224,24 +206,5 @@ pub(super) fn verify_lifecycle_schema(c: &Connection) -> Result<(), MergeRequest
             }
         }
     }
-    Ok(())
-}
-
-/// Old review submission did not fence requirement changes and saved no entry
-/// evidence. Even a matching current digest cannot prove validity at submission
-/// (requirements may have changed and returned). Keep old open MRs in implementation
-/// until a fresh valid review; preserve every review and published result unchanged.
-/// Terminal rows retain explicit legacy provenance, including absent merge results.
-pub(super) fn migrate_v13_lifecycle(c: &Connection) -> Result<(), MergeRequestError> {
-    let transaction = c.unchecked_transaction()?;
-    verify(&transaction)?;
-    lifecycle::migrate_lifecycle_column(&transaction)?;
-    lifecycle_triggers(&transaction)?;
-    transaction.execute(
-        "UPDATE merge_request_schema SET version=14 WHERE singleton=1",
-        [],
-    )?;
-    verify_lifecycle_schema(&transaction)?;
-    transaction.commit()?;
     Ok(())
 }

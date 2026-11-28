@@ -343,6 +343,8 @@ pub(super) fn tables(c: &Connection) -> Result<(), MergeRequestError> {
 
 pub(super) fn migrate(c: &Connection) -> Result<(), MergeRequestError> {
     let t = c.unchecked_transaction()?;
+    super::verify(&t)?;
+    verify_lifecycle_schema(&t)?;
     tables(&t)?;
     t.execute(
         "UPDATE merge_request_schema SET version=16 WHERE singleton=1",
@@ -369,6 +371,9 @@ pub(super) fn install_history_only(c: &Connection) -> Result<(), MergeRequestErr
 
 pub(super) fn migrate_history_only(c: &Connection) -> Result<(), MergeRequestError> {
     let t = c.unchecked_transaction()?;
+    super::verify(&t)?;
+    verify_lifecycle_schema(&t)?;
+    verify(&t)?;
     install_history_only(&t)?;
     t.execute(
         "UPDATE merge_request_schema SET version=17 WHERE singleton=1",

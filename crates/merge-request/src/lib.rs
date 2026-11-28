@@ -1927,97 +1927,10 @@ pub fn migrate(c: &Connection) -> Result<(), MergeRequestError> {
             publication::migrate(c)?;
             publication::migrate_history_only(c)
         }
-        SchemaState::Current(14) => {
-            ownership::migrate_v14_worker_ownership(c)?;
-            publication::migrate(c)?;
-            publication::migrate_history_only(c)
-        }
-        SchemaState::Current(13) => {
-            migrate_v13_lifecycle(c)?;
-            ownership::migrate_v14_worker_ownership(c)?;
-            publication::migrate(c)?;
-            publication::migrate_history_only(c)
-        }
-        SchemaState::Current(12) => {
-            migrate_v12_content_attestations(c)?;
-            migrate_v13_lifecycle(c)?;
-            ownership::migrate_v14_worker_ownership(c)?;
-            publication::migrate(c)?;
-            publication::migrate_history_only(c)
-        }
         SchemaState::Current(v) => Err(MergeRequestError::Operation(format!(
             "unsupported schema {v}"
         ))),
     }
-}
-
-/// Frozen v12 migration: historical counters cannot prove the reviewed content.
-/// Preserve request/review identities and integration evidence, but do not
-/// manufacture content attestations from today's Ticket. Fresh review is needed.
-fn migrate_v12_content_attestations(c: &Connection) -> Result<(), MergeRequestError> {
-    let transaction = c.unchecked_transaction()?;
-    verify(&transaction)?;
-    // Keep the exact historical audit bytes independently of the current DTO
-    // projection. An unknown content attestation must not erase its old evidence.
-    transaction.execute_batch(
-        "CREATE TABLE merge_request_legacy_review_archive (
-            workspace_id TEXT NOT NULL,
-            merge_request_id TEXT NOT NULL,
-            event_id TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            PRIMARY KEY(workspace_id, merge_request_id, event_id)
-        );
-        INSERT INTO merge_request_legacy_review_archive
-            SELECT workspace_id,merge_request_id,event_id,payload_json
-            FROM merge_request_thread_events WHERE kind IN ('review_requested','review');
-        CREATE TRIGGER merge_request_legacy_review_archive_no_update
-            BEFORE UPDATE ON merge_request_legacy_review_archive
-            BEGIN SELECT RAISE(ABORT, 'historical review evidence is immutable'); END;
-        CREATE TRIGGER merge_request_legacy_review_archive_no_delete
-            BEFORE DELETE ON merge_request_legacy_review_archive
-            BEGIN SELECT RAISE(ABORT, 'historical review evidence is retained'); END;",
-    )?;
-    let rows = {
-        let mut statement = transaction.prepare(
-            "SELECT workspace_id,merge_request_id,event_id,payload_json FROM merge_request_thread_events WHERE kind IN ('review_requested','review')",
-        )?;
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    for (workspace_id, merge_request_id, event_id, payload) in rows {
-        let mut value: serde_json::Value = json(&payload)?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| MergeRequestError::Corrupt("review payload is not an object".into()))?;
-        object.remove("ticket_item_revision");
-        object.insert(
-            "ticket_content_digest".into(),
-            serde_json::Value::String(String::new()),
-        );
-        transaction.execute(
-            "UPDATE merge_request_thread_events SET payload_json=?4 WHERE workspace_id=?1 AND merge_request_id=?2 AND event_id=?3",
-            params![workspace_id, merge_request_id, event_id, value.to_string()],
-        )?;
-    }
-    transaction.execute(
-        "UPDATE merge_request_review_grants SET status='revoked',revoked_at=COALESCE(revoked_at,issued_at) WHERE status='issued'",
-        [],
-    )?;
-    transaction.execute(
-        "UPDATE merge_request_schema SET version=?1 WHERE singleton=1",
-        params![13],
-    )?;
-    verify(&transaction)?;
-    transaction.commit()?;
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
