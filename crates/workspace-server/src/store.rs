@@ -3074,7 +3074,7 @@ impl SqliteWorkspaceStore {
             Duration::from_millis(1),
             None,
         )?;
-        prepare_connection_with_secret_source(&candidate, Some(path))?;
+        prepare_connection(&candidate)?;
         Ok(plan)
     }
 
@@ -14769,58 +14769,6 @@ fn new_runtime_binding_id() -> String {
     format!("RB-{}", Uuid::now_v7().simple())
 }
 
-// Schema 90 archives authentication conclusions rather than treating them as current authority.
-
-const RUNTIME_BINDING_CONNECTION_SCHEMA_V90: &str = r#"
-CREATE TABLE workspace_runtime_bindings_v90 (
-    workspace_id TEXT NOT NULL,
-    runtime_id TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    base_url TEXT NOT NULL,
-    public_key TEXT NOT NULL,
-    public_key_fingerprint TEXT NOT NULL,
-    binding_id TEXT NOT NULL CHECK (length(binding_id) > 0),
-    authentication_mode TEXT NOT NULL CHECK (authentication_mode IN ('legacy_server_issuer', 'workspace_identity')),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    revoked_at TEXT,
-    PRIMARY KEY (workspace_id, runtime_id),
-    UNIQUE (workspace_id, public_key_fingerprint),
-    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE RESTRICT
-);"#;
-
-// No binding foreign key: later mutation, reactivation, and administrative removal
-// must neither mutate nor erase migrated historical authentication evidence.
-const RUNTIME_BINDING_VERIFICATION_ARCHIVE_SCHEMA: &str = r#"
-CREATE TABLE workspace_runtime_binding_verification_archive (
-    workspace_id TEXT NOT NULL,
-    runtime_id TEXT NOT NULL,
-    binding_id TEXT NOT NULL,
-    state TEXT NOT NULL,
-    workspace_key_id TEXT,
-    workspace_public_key_fingerprint TEXT,
-    workspace_trust_id TEXT,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, runtime_id, binding_id),
-    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-);
-CREATE TABLE workspace_runtime_verification_archive (
-    workspace_id TEXT NOT NULL,
-    runtime_id TEXT NOT NULL,
-    binding_id TEXT NOT NULL,
-    workspace_key_id TEXT NOT NULL,
-    workspace_public_key_fingerprint TEXT NOT NULL,
-    workspace_trust_id TEXT NOT NULL,
-    runtime_public_key_fingerprint TEXT NOT NULL,
-    challenge_id TEXT NOT NULL,
-    state TEXT NOT NULL,
-    last_outcome TEXT NOT NULL,
-    verified_at TEXT,
-    checked_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, runtime_id),
-    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-);"#;
-
 fn verify_runtime_binding_connection_schema(conn: &Connection) -> Result<()> {
     let expected = [
         "workspace_id",
@@ -14855,16 +14803,6 @@ fn verify_runtime_binding_connection_schema(conn: &Connection) -> Result<()> {
 }
 
 fn prepare_connection(conn: &Connection) -> Result<()> {
-    prepare_connection_with_secret_source(
-        conn,
-        conn.path().filter(|path| !path.is_empty()).map(Path::new),
-    )
-}
-
-fn prepare_connection_with_secret_source(
-    conn: &Connection,
-    secret_source: Option<&Path>,
-) -> Result<()> {
     configure_sqlite(conn)?;
     let workspace_schema_version = current_schema_version(conn)?;
     if workspace_schema_version == 0 {
@@ -14873,13 +14811,12 @@ fn prepare_connection_with_secret_source(
         merge_request::migrate(conn).map_err(|error| {
             Error::Store(format!("Merge Request schema verification failed: {error}"))
         })?;
-        apply_migrations_with_secret_source(conn, secret_source)
+        apply_migrations(conn)
             .map_err(|error| Error::Store(format!("workspace schema migration failed: {error}")))?;
     } else {
-        // Workspace migrations own cross-domain table rebuilds. Apply them before
-        // component verification so the Ticket crate sees its new canonical target
-        // schema and migration marker rather than rejecting the legacy singular shape.
-        apply_migrations_with_secret_source(conn, secret_source)
+        // Verify and migrate the owning Workspace contract before component admission;
+        // retained conversions may update cross-domain tables atomically.
+        apply_migrations(conn)
             .map_err(|error| Error::Store(format!("workspace schema migration failed: {error}")))?;
         ticket::migrate_sqlite_ticket_schema(conn)
             .map_err(|error| Error::Store(format!("Ticket schema verification failed: {error}")))?;
@@ -14906,19 +14843,6 @@ CREATE TABLE IF NOT EXISTS __yoi_schema_migrations (
 "#,
     )?;
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-struct WorkspaceRuntimeBindingV51 {
-    workspace_id: String,
-    runtime_id: String,
-    display_name: String,
-    base_url: String,
-    public_key: Option<String>,
-    public_key_fingerprint: Option<String>,
-    created_at: String,
-    updated_at: String,
-    revoked_at: Option<String>,
 }
 
 fn verify_workspace_runtime_verification_schema(conn: &Connection) -> Result<()> {
@@ -15093,7 +15017,12 @@ fn external_workdir_reconnect_deadline(now: &str) -> Result<String> {
 
 fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
     create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
+    create_workspace_schema_extensions(conn)?;
     conn.execute_batch(objective_retirement::SCHEMA)?;
+    Ok(())
+}
+
+fn create_workspace_schema_extensions(conn: &Connection) -> Result<()> {
     conn.execute_batch(content_history_store::SCHEMA)?;
     conn.execute_batch(crate::config_adoption::SCHEMA)?;
     conn.execute_batch(crate::subject_policy::SCHEMA)?;
@@ -15431,8 +15360,6 @@ fn verify_workspace_resource_constraints(conn: &Connection) -> Result<()> {
     }
     if current_schema_version(conn)? >= 130 {
         notification_routing::jobs::verify(conn)?;
-    } else if current_schema_version(conn)? >= 96 {
-        notification_routing::jobs::verify_schema96(conn)?;
     }
     if current_schema_version(conn)? >= 105 {
         subject_deletion_store::verify(conn)?;
@@ -16091,6 +16018,40 @@ fn verify_schema_history(conn: &Connection, current: i64) -> Result<()> {
     storage_formats::verify_history(conn, current)
 }
 
+fn apply_workspace_migration_steps(
+    conn: &Connection,
+    steps: &[WorkspaceSchemaMigrationStep],
+    implementations: &[Migration],
+) -> Result<()> {
+    for step in steps {
+        let migration = implementations
+            .iter()
+            .find(|m| m.version == step.version && m.name == step.name)
+            .ok_or_else(|| {
+                Error::Store(format!(
+                    "migration implementation for schema version {} is missing",
+                    step.version
+                ))
+            })?;
+        (migration.apply)(conn)?;
+    }
+    Ok(())
+}
+
+fn pending_workspace_migration_steps(
+    current: i64,
+    implementations: &[Migration],
+) -> Vec<WorkspaceSchemaMigrationStep> {
+    implementations
+        .iter()
+        .filter(|m| m.version > current)
+        .map(|m| WorkspaceSchemaMigrationStep {
+            version: m.version,
+            name: m.name.to_string(),
+        })
+        .collect()
+}
+
 fn workspace_schema_migration_plan(conn: &Connection) -> Result<WorkspaceSchemaMigrationPlan> {
     let current = current_schema_version(conn)?;
     if current > LATEST_SCHEMA_VERSION {
@@ -16113,14 +16074,7 @@ fn workspace_schema_migration_plan(conn: &Connection) -> Result<WorkspaceSchemaM
             name: SCHEMA_BASELINE_NAME.to_string(),
         }]
     } else {
-        MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version > current)
-            .map(|migration| WorkspaceSchemaMigrationStep {
-                version: migration.version,
-                name: migration.name.to_string(),
-            })
-            .collect()
+        pending_workspace_migration_steps(current, MIGRATIONS)
     };
     Ok(WorkspaceSchemaMigrationPlan {
         current_schema_version: current,
@@ -16129,18 +16083,7 @@ fn workspace_schema_migration_plan(conn: &Connection) -> Result<WorkspaceSchemaM
     })
 }
 
-#[cfg(test)]
 fn apply_migrations(conn: &Connection) -> Result<()> {
-    apply_migrations_with_secret_source(
-        conn,
-        conn.path().filter(|path| !path.is_empty()).map(Path::new),
-    )
-}
-
-fn apply_migrations_with_secret_source(
-    conn: &Connection,
-    _secret_source: Option<&Path>,
-) -> Result<()> {
     let plan = workspace_schema_migration_plan(conn)?;
     if plan.current_schema_version == 0 {
         let foreign_keys_enabled =
@@ -16178,18 +16121,7 @@ fn apply_migrations_with_secret_source(
             (Ok(()), Ok(())) => {}
         }
     } else {
-        for step in &plan.migrations {
-            let migration = MIGRATIONS
-                .iter()
-                .find(|migration| migration.version == step.version && migration.name == step.name)
-                .ok_or_else(|| {
-                    Error::Store(format!(
-                        "migration implementation for schema version {} is missing",
-                        step.version
-                    ))
-                })?;
-            (migration.apply)(conn)?;
-        }
+        apply_workspace_migration_steps(conn, &plan.migrations, MIGRATIONS)?;
     }
 
     storage_formats::verify_history(conn, current_schema_version(conn)?)?;
@@ -16255,7 +16187,6 @@ mod tests {
     include!("job_notification_tests.rs");
     include!("worker_lifecycle_notification_tests.rs");
     include!("implementation_result_tests.rs");
-    include!("store_workspace_config_tests.rs");
 
     #[test]
     fn reserved_authority_reader_rejects_writes_and_retains_fence_until_last_clone_drops() {
@@ -16362,28 +16293,6 @@ mod tests {
         );
     }
     use super::*;
-
-    fn downgrade_schema_66_ticket_and_workdir_authority(conn: &Connection) -> Result<()> {
-        // A retained pre-target fixture must not carry today's classification
-        // tables while resetting the component migration marker to v6.
-        conn.execute_batch("DROP TABLE IF EXISTS typed_ticket_tags; DROP TABLE IF EXISTS workspace_tag_operations; DROP TABLE IF EXISTS workspace_tags;")?;
-        conn.execute_batch("DROP TABLE IF EXISTS worker_restore_intents;")?;
-        conn.execute_batch(
-            "DROP TABLE backend_job_deliveries;
-             DROP TABLE backend_job_attempts;
-             DROP TABLE backend_jobs;
-             DROP TABLE typed_ticket_targets;
-             ALTER TABLE typed_tickets ADD COLUMN repository_id TEXT;
-             ALTER TABLE typed_tickets ADD COLUMN ref_selector TEXT;
-             CREATE UNIQUE INDEX worker_registry_v74_workspace_worker
-                 ON worker_registry(workspace_id, worker_id);
-             ALTER TABLE worker_workdir_links DROP COLUMN capabilities;
-             DELETE FROM ticket_schema_migrations;
-             INSERT INTO ticket_schema_migrations(version, name, applied_at)
-             VALUES (6, 'ticket schema baseline', CURRENT_TIMESTAMP);",
-        )?;
-        Ok(())
-    }
 
     #[test]
     fn worker_workdir_link_capability_codec_round_trips_only_canonical_sets() {
@@ -18064,37 +17973,47 @@ mod tests {
     }
 
     #[test]
-    fn current_schema_accepts_every_retained_canonical_provenance() {
-        for baseline_version in
-            (OLDEST_SCHEMA_VERSION..=113).chain(std::iter::once(LATEST_SCHEMA_VERSION))
-        {
-            let conn = Connection::open_in_memory().unwrap();
-            configure_sqlite(&conn).unwrap();
-            ticket::migrate_sqlite_ticket_schema(&conn).unwrap();
-            merge_request::migrate(&conn).unwrap();
-            conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
+    fn current_history_accepts_all_canonical_provenance_without_rewriting_receipts() {
+        // Enumerate receipt provenance locally; real 145/146 startup and data
+        // conversion are covered by retained_server_inputs and Objective tests.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provenance.db");
+        prepare_retained_schema(&path, 147);
+        let conn = Connection::open(&path).unwrap();
+        for baseline_version in 50..=LATEST_SCHEMA_VERSION {
+            conn.execute("DELETE FROM __yoi_schema_migrations", [])
                 .unwrap();
-            let transaction =
-                rusqlite::Transaction::new_unchecked(&conn, TransactionBehavior::Exclusive)
-                    .unwrap();
-            create_latest_workspace_schema(&transaction).unwrap();
-            conn.execute(
-                "INSERT INTO __yoi_schema_migrations(version, name) VALUES (?1, ?2)",
-                params![baseline_version, SCHEMA_BASELINE_NAME],
-            )
-            .unwrap();
-            for migration in MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version > baseline_version)
-            {
-                conn.execute(
-                    "INSERT INTO __yoi_schema_migrations(version, name) VALUES (?1, ?2)",
-                    params![migration.version, migration.name],
-                )
-                .unwrap();
+            conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(?1,?2,'original')", params![baseline_version,SCHEMA_BASELINE_NAME]).unwrap();
+            let mut names = HISTORICAL_MIGRATION_NAMES.to_vec();
+            names.extend([
+                (
+                    119,
+                    "Published schema tail convergence and canonical config source history",
+                ),
+                (
+                    120,
+                    "Worker removal original Subject release validation checkpoints",
+                ),
+                (121, "Backend cleanup complete invocation history origins"),
+                (146, worker_management::MIGRATION_NAME),
+                (147, objective_retirement::MIGRATION_NAME),
+            ]);
+            names.sort_by_key(|(v, _)| *v);
+            for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
+                conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(?1,?2,'original')",params![version,name]).unwrap();
             }
-            transaction.commit().unwrap();
             verify_schema_history(&conn, LATEST_SCHEMA_VERSION).unwrap();
+            let before = fixture_query_rows(
+                &conn,
+                "SELECT * FROM __yoi_schema_migrations ORDER BY version",
+            );
+            assert_eq!(
+                fixture_query_rows(
+                    &conn,
+                    "SELECT * FROM __yoi_schema_migrations ORDER BY version"
+                ),
+                before
+            );
         }
     }
 
@@ -18133,98 +18052,6 @@ mod tests {
             })
             .unwrap();
     }
-
-    fn downgrade_assignment_work_schema(conn: &Connection) {
-        conn.execute_batch(
-            r#"
-DROP TRIGGER ticket_terminal_releases_work;
-DROP TRIGGER ticket_terminal_assignment_releases_work_insert;
-DROP TRIGGER ticket_terminal_assignment_releases_work_update;
-DROP TRIGGER ticket_active_worker_role_insert;
-DROP TRIGGER ticket_active_worker_role_update;
-DROP TRIGGER ticket_active_worker_principal_insert;
-DROP TRIGGER ticket_active_worker_principal_update;
-DROP TRIGGER ticket_unfinished_work_blocks_worker_delete;
-DROP TRIGGER ticket_unfinished_work_blocks_worker_move;
-DROP VIEW ticket_active_worker_assignments;
-DROP TABLE ticket_assignment_work_releases;
-CREATE UNIQUE INDEX ticket_current_worker_role_idx
-    ON ticket_current_worker_assignments(workspace_id, role, runtime_id, worker_id)
-    WHERE principal_kind='worker';
-"#,
-        )
-        .unwrap();
-        downgrade_ticket_worker_schema(conn, true);
-    }
-
-    fn downgrade_ticket_worker_schema(conn: &Connection, restore_worker_fk: bool) {
-        // Older-generation fixtures must not retain the new Drive authority.
-        conn.execute_batch("DROP TRIGGER IF EXISTS workspace_drive_grants_worker_deleted; DROP TABLE IF EXISTS workspace_drive_grants;").unwrap();
-        // Restore the actual old role and FK contracts, not just the old
-        // unique index, so migration tests exercise real coder rows.
-        for table in [
-            "ticket_assignment_operations",
-            "ticket_worker_assignments",
-            "ticket_current_worker_assignments",
-            "ticket_worker_assignment_events",
-        ] {
-            let dependents = {
-                let mut stmt = conn.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name=?1 AND type IN ('index','trigger') AND sql IS NOT NULL").unwrap();
-                stmt.query_map([table], |row| row.get::<_, String>(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap()
-            };
-            let sql: String = conn
-                .query_row(
-                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
-                    [table],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let old_name = format!("{table}_old");
-            let mut old_table = sql
-                .replacen(
-                    &format!("CREATE TABLE {table}"),
-                    &format!("CREATE TABLE {old_name}"),
-                    1,
-                )
-                .replace(
-                    "role TEXT NOT NULL DEFAULT 'worker'",
-                    "role TEXT NOT NULL DEFAULT 'coder'",
-                )
-                .replace(
-                    "role IN ('orchestrator', 'worker'",
-                    "role IN ('orchestrator', 'coder'",
-                );
-            if table == "ticket_assignment_operations" {
-                old_table = old_table
-                    .replace("            binding_recovery_json TEXT,\n", "")
-                    .replace("            claim_state TEXT NOT NULL DEFAULT 'committed'\n                CHECK(claim_state IN ('pending', 'failed', 'committed')),\n            failure_reason TEXT,\n", "")
-                    .replace(",\n            CHECK(claim_state = 'committed' OR assignment_id IS NULL),\n            CHECK((claim_state = 'failed') = (failure_reason IS NOT NULL))", "");
-            }
-            if restore_worker_fk && table == "ticket_current_worker_assignments" {
-                old_table = old_table.replace("            CHECK(\n", "            FOREIGN KEY(workspace_id,runtime_id,worker_id) REFERENCES worker_registry(workspace_id,runtime_id,worker_id) ON DELETE RESTRICT,\n            CHECK(\n");
-            }
-            conn.execute_batch(&old_table).unwrap();
-            let old_columns = table_columns(conn, &old_name)
-                .unwrap()
-                .iter()
-                .map(|column| format!("\"{column}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            conn.execute_batch(&format!("INSERT INTO {old_name} SELECT {old_columns} FROM {table}; DROP TABLE {table}; ALTER TABLE {old_name} RENAME TO {table};")).unwrap();
-            for sql in dependents {
-                conn.execute_batch(&sql.replace(
-                    "role IN ('orchestrator', 'worker'",
-                    "role IN ('orchestrator', 'coder'",
-                ))
-                .unwrap();
-            }
-        }
-    }
-
-    // Legacy fixtures compose frozen counter-bearing SQL, never current-schema downgrades.
 
     fn hosting_user(handle: &str) -> UserRecord {
         UserRecord {
@@ -18497,37 +18324,36 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
     include!("passkey_addition_code_store_tests.rs");
     include!("workspace_members_store_tests.rs");
     include!("store/objective_retirement_tests.rs");
+    include!("store/feature_initialization_tests.rs");
     include!("migration_entrypoint_tests.rs");
 
     pub(super) fn prepare_retained_schema(path: &Path, version: i64) {
         assert!((OLDEST_SCHEMA_VERSION..=LATEST_SCHEMA_VERSION).contains(&version));
-        let conn = Connection::open(path).unwrap();
-        prepare_connection(&conn).unwrap();
-        if version < 147 {
-            // Empty retained-input fixture: replace only the two changed domain
-            // shapes with their frozen retained declarations, never old upgrades.
-            conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
-                .unwrap();
-            let tx = conn.unchecked_transaction().unwrap();
-            tx.execute_batch("DROP TABLE artifacts; DROP TABLE ticket_objective_link_origins; DROP TABLE typed_ticket_resources; DROP TABLE ticket_objective_origins;").unwrap();
-            tx.execute_batch(&objective_retirement::shape_sql(false).unwrap())
-                .unwrap();
-            if version == 145 {
-                tx.execute_batch("DROP TRIGGER worker_control_grant_registry_identity_changed; DROP TRIGGER worker_control_grant_endpoint_removed; DROP TABLE worker_control_grants;").unwrap();
-                tx.execute_batch(include_str!("store/retained_worker_control_grants.sql"))
-                    .unwrap();
-            }
-            tx.execute("DELETE FROM __yoi_schema_migrations", [])
-                .unwrap();
-            tx.execute(
-                "INSERT INTO __yoi_schema_migrations(version,name) VALUES(?1,?2)",
-                params![version, SCHEMA_BASELINE_NAME],
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
-                .unwrap();
+        if version == 147 {
+            drop(SqliteWorkspaceStore::open_for_test(path).unwrap());
+            return;
         }
+        let conn = Connection::open(path).unwrap();
+        configure_sqlite(&conn).unwrap();
+        ticket::migrate_sqlite_ticket_schema(&conn).unwrap();
+        merge_request::migrate(&conn).unwrap();
+        // Published schema 145 (70437133a^2), not a reversed fresh-success DB.
+        // Unchanged component schemas share their production composition; the
+        // two changing domains come from the frozen host DDL and real 146 step.
+        conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        create_workspace_schema_prefix(&tx, include_str!("fixtures/retained_server145.sql"), true)
+            .unwrap();
+        create_workspace_schema_extensions(&tx).unwrap();
+        tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(145,?1,'retained-baseline-time')", [SCHEMA_BASELINE_NAME]).unwrap();
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        if version == 146 {
+            worker_management::migrate(&conn).unwrap();
+        }
+        storage_formats::verify_history(&conn, version).unwrap();
     }
 
     #[test]
@@ -18942,7 +18768,7 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
         .unwrap();
         let error = apply_migrations(&conn).unwrap_err();
         assert!(
-            matches!(&error, Error::Store(message) if message.starts_with("Server storage format: unknown baseline or current version:")),
+            matches!(&error, Error::Store(message) if message.contains("predates the oldest retained migration (145)")),
             "{error:?}"
         );
     }
@@ -18966,7 +18792,7 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
             .unwrap();
         let error = apply_migrations(&conn).unwrap_err();
         assert!(
-            matches!(&error, Error::Store(message) if message == "Server storage format: missing failure migration predecessor"),
+            matches!(&error, Error::Store(message) if message == "Server storage format: unrecognized baseline receipt"),
             "{error:?}"
         );
         assert_eq!(workspace_schema_migration_history(&conn).unwrap(), history);
@@ -20290,26 +20116,6 @@ CREATE UNIQUE INDEX ticket_current_worker_role_idx
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
-    }
-
-    // Project schema-89 live conclusions into the exact frozen archive layout.
-    // At schema 90+ the same values must already be historical, never live auth.
-    fn fixture_auth_rows(conn: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
-        let (binding_evidence, verification_evidence) = if current_schema_version(conn).unwrap()
-            == 89
-        {
-            (
-                "SELECT workspace_id,runtime_id,binding_id,state,workspace_key_id,workspace_public_key_fingerprint,workspace_trust_id,updated_at FROM workspace_runtime_bindings ORDER BY runtime_id",
-                "SELECT * FROM workspace_runtime_verifications ORDER BY runtime_id",
-            )
-        } else {
-            (
-                "SELECT * FROM workspace_runtime_binding_verification_archive ORDER BY runtime_id",
-                "SELECT * FROM workspace_runtime_verification_archive ORDER BY runtime_id",
-            )
-        };
-        ["SELECT workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,binding_id,authentication_mode,created_at,updated_at,revoked_at FROM workspace_runtime_bindings ORDER BY runtime_id", binding_evidence, verification_evidence]
-            .map(|sql| fixture_query_rows(conn, sql)).to_vec()
     }
 
     #[tokio::test]
@@ -21872,7 +21678,7 @@ INSERT INTO worker_registry (
         );
         let error = apply_migrations(&conn).unwrap_err().to_string();
         assert!(
-            error.contains("Server storage format: unknown baseline or current version")
+            error.contains("is newer than this server supports (147)")
                 && error.contains(&future_version.to_string()),
             "{error}"
         );

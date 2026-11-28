@@ -906,29 +906,6 @@ async fn job_notification_current_result_replay_and_delivery_need_no_legacy_tabl
     }).unwrap();
 }
 
-fn job_notice_legacy_seed(
-    conn: &Connection,
-    name: &str,
-    state: Option<&str>,
-    category: Option<&str>,
-    target: bool,
-) -> String {
-    let mut request = resource_job_request(name, name, name);
-    request.purpose = "legacy_notice".into();
-    request.grants = Default::default();
-    request.notification_target =
-        target.then(|| RuntimeWorkerRef::new("old-runtime", "old-worker"));
-    let attempt = attempt_id(name, 1);
-    let id = crate::backend_job::delivery_id(name, &attempt);
-    conn.execute("INSERT INTO backend_jobs(workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at) VALUES('w',?1,'legacy_notice',?2,'test://input',?3,'fingerprint','completed',1,'{}','digest',?4,?4,?4)",params![name,request.input_digest().unwrap(),serde_json::to_string(&request).unwrap(),RESOURCE_JOB_NOW]).unwrap();
-    conn.execute("INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,result_json,result_digest,created_at,updated_at,completed_at) VALUES('w',?1,?2,1,?3,'completed',?4,'{}','digest',?4,?4,?4)",params![name,attempt,request.input_digest().unwrap(),RESOURCE_JOB_NOW]).unwrap();
-    if let Some(state) = state {
-        conn.execute("INSERT INTO backend_job_deliveries(workspace_id,delivery_id,job_id,attempt_id,target_runtime_id,target_worker_id,state,failure_category,created_at,updated_at,delivered_at) VALUES('w',?1,?2,?3,'old-runtime','old-worker',?4,?5,?6,?6,CASE WHEN ?4='completed' THEN ?6 ELSE NULL END)",params![id,name,attempt,state,category,RESOURCE_JOB_NOW]).unwrap();
-    }
-    id
-}
-
-
 #[tokio::test]
 async fn job_notification_source_is_atomic_with_finalization_and_schema_guards_are_verified() {
     let (directory, store) = tracking_store_fixture().await;

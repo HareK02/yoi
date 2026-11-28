@@ -76,57 +76,6 @@ pub(super) fn settle(
         .ok_or_else(|| Error::Store("Completed Job disappeared".into()))
 }
 
-#[cfg(test)]
-mod tests {
-    //! Real SQLite migration and rollback; synthetic execution rows do not claim
-    //! Runtime termination. Server integration covers the actual cleanup owner.
-    use super::*;
-
-    fn seed(conn: &Connection) {
-        conn.execute_batch("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('owner','user','owner','Owner','1','1'); INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at) VALUES('w','owner','Workspace','active','1','1');").unwrap();
-        for (id, state, cleanup) in [
-            ("success", "completed", "completed"),
-            ("failure", "failed", "completed"),
-            ("release-success", "completed", "pending"),
-            ("release-failure", "failed", "executing"),
-        ] {
-            let result = (state == "completed").then_some("{\"accepted\":true}");
-            let request = serde_json::json!({"job_id":id,"purpose":"fixture","input_ref":"saved","input":{"retained":true},"instruction":"Use saved input","profile":"builtin:backend-job"});
-            conn.execute("INSERT INTO backend_jobs(workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at) VALUES('w',?1,'fixture','digest','saved',?2,'intent',?3,1,?4,?5,'created','accepted','accepted')", params![id,request.to_string(),state,result,result.map(|_|"result-digest")]).unwrap();
-            conn.execute("INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,result_json,result_digest,worker_cleanup_state,created_at,updated_at,completed_at) VALUES('w',?1,?1,1,'digest',?2,'deadline',?3,?4,?5,'created','accepted','accepted')", params![id,state,result,result.map(|_|"result-digest"),cleanup]).unwrap();
-        }
-    }
-
-    fn finish_fixture_cleanup(
-        store: &SqliteWorkspaceStore,
-        attempt: &BackendJobAttemptRecord,
-        owned: bool,
-    ) -> Result<BackendJobAttemptRecord> {
-        if owned {
-            let history = store.list_backend_job_attempts("w", &attempt.job_id)?;
-            store.finish_backend_job_worker_cleanup_owned(
-                "w",
-                &history,
-                attempt,
-                BackendJobWorkerCleanupState::Completed,
-                None,
-                None,
-                "released",
-            )
-        } else {
-            store.finish_backend_job_worker_cleanup(
-                "w",
-                &attempt.job_id,
-                &attempt.attempt_id,
-                BackendJobWorkerCleanupState::Completed,
-                None,
-                None,
-                "released",
-            )
-        }
-    }
-}
-
 /// Store fixtures substitute external receipts, not the finalization transaction.
 #[cfg(test)]
 pub(super) fn record_fixture_fence(

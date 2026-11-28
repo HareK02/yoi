@@ -353,12 +353,6 @@ fn worker_create_failure_rejects_unknown_corrupt_and_oversized_writes_but_reads_
     );
 }
 
-fn result_column_signature(conn: &Connection) -> Vec<(String, String, bool, Option<String>)> {
-    conn.prepare("SELECT name,type,\"notnull\",dflt_value FROM pragma_table_info('worker_create_reservations') ORDER BY name").unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>().unwrap()
-}
-
 fn assert_result_constraints(conn: &Connection, worker: WorkerId) {
     for accepted in [
         "x".repeat(WORKER_CREATE_FAILURE_MAX_BYTES),
@@ -395,4 +389,21 @@ fn assert_result_constraints(conn: &Connection, worker: WorkerId) {
     )
     .unwrap();
     storage_formats::verify_history(conn, current_schema_version(conn).unwrap()).unwrap();
+}
+
+#[test]
+fn fresh_and_retained_startup_failure_column_enforces_type_and_utf8_byte_limit() {
+    for version in 145..=147 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failure-constraints.db");
+        super::tests::prepare_retained_schema(&path, version);
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        let reservation = reserve(&store);
+        store
+            .with_conn(|conn| {
+                assert_result_constraints(conn, reservation.worker_id);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

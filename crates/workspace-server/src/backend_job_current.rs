@@ -10,7 +10,6 @@
 //! owners. An external running resource must be quiesced by that owner before the
 //! destructive boundary; a terminal Job/cleanup flag is not proof of quiescence.
 use super::{Connection, Error, Result};
-use rusqlite::TransactionBehavior;
 
 pub(super) const MIGRATION_NAME: &str =
     "Discard obsolete Backend Jobs and retain only the current contract";
@@ -39,52 +38,9 @@ pub(super) const OBSOLETE_LIVE_TRIGGERS: &[&str] = &[
     "backend_job_reconciliation_no_legacy",
 ];
 
-const NOTIFICATION_DELETE_GUARDS: &[&str] = &[
-    "notification_sources_no_delete",
-    "notification_decisions_no_delete",
-    "notification_requests_no_delete",
-    "notification_acknowledgements_no_delete",
-    "notification_failures_no_delete",
-    "notification_job_targets_no_delete",
-    "notification_job_legacy_no_delete",
-    "notification_source_preparation_failures_no_delete",
-];
-
 const OLD_DISPOSITION: &str =
     "CHECK (input_disposition IN ('available','reclaimed','erased','invalidated'))";
 const CURRENT_DISPOSITION: &str = "CHECK (input_disposition IN ('available','reclaimed','erased'))";
-
-/// Ordered owner entrypoint, never an ordinary open/recovery repair. The receipt,
-/// row removal, DDL and temporarily removed immutable guards commit atomically.
-
-fn rebuild_job_input_contract(conn: &Connection) -> Result<()> {
-    let ddl: String = conn.query_row(
-        "SELECT sql FROM sqlite_schema WHERE name='backend_jobs' AND type='table'",
-        [],
-        |row| row.get(0),
-    )?;
-    if ddl.matches(OLD_DISPOSITION).count() != 1 {
-        return Err(Error::Store(
-            "unrecognized retained Job input disposition CHECK".into(),
-        ));
-    }
-    let programs = conn.prepare("SELECT name,sql FROM sqlite_schema WHERE tbl_name='backend_jobs' AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name")?
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    // Same name, all physical columns and bytes, no ALTER RENAME FK rewriting.
-    // Copy before restoring INSERT guards: retained Subject erasure fences must
-    // not reject their own already-stored rows during a physical rebuild.
-    conn.execute_batch("CREATE TEMP TABLE __yoi_current_jobs AS SELECT * FROM backend_jobs; DROP TABLE backend_jobs;")?;
-    conn.execute_batch(&ddl.replacen(OLD_DISPOSITION, CURRENT_DISPOSITION, 1))?;
-    conn.execute_batch("INSERT INTO backend_jobs SELECT * FROM temp.__yoi_current_jobs; DROP TABLE temp.__yoi_current_jobs;")?;
-    for (name, sql) in programs {
-        if name != "backend_job_identity_immutable" && name != "backend_job_input_retirement" {
-            conn.execute_batch(&sql)?;
-        }
-    }
-    conn.execute_batch(crate::backend_job::INPUT_RETENTION_TRIGGERS)?;
-    Ok(())
-}
 
 /// Current-schema postcondition; no old-row allow/deny marker or repair sweep.
 pub(super) fn verify(conn: &Connection) -> Result<()> {
@@ -125,7 +81,3 @@ fn require_foreign_keys_clean(conn: &Connection) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "backend_job_current_tests.rs"]
-mod tests;

@@ -385,30 +385,6 @@ impl FailureTail {
         tail.push((144, super::memory_retirement::MIGRATION_NAME));
         tail
     }
-    fn startup(self, current: i64) -> bool {
-        current
-            >= match self {
-                Self::Canonical => 124,
-                Self::Retained => 126,
-                Self::Journal => 127,
-            }
-    }
-    fn jobs(self, current: i64) -> bool {
-        current
-            >= match self {
-                Self::Canonical => 125,
-                Self::Retained => 124,
-                Self::Journal => 127,
-            }
-    }
-    fn service(self, current: i64) -> bool {
-        current
-            >= match self {
-                Self::Canonical => 126,
-                Self::Retained => 125,
-                Self::Journal => 127,
-            }
-    }
 }
 
 type Shape = BTreeMap<String, (String, String, Vec<String>)>;

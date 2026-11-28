@@ -3,11 +3,6 @@
 use super::*;
 use crate::backend_job::{BackendJobAttemptState, BackendJobState};
 
-#[path = "job_notification_legacy.rs"]
-mod legacy;
-// Schema-boundary entry points only; no runtime path calls the historical importer.
-pub(in crate::store) use legacy::{install, verify_schema96};
-
 // Fresh schema construction: no old receipt tables or historical row import.
 pub(in crate::store) fn install_current(conn: &Connection) -> Result<()> {
     // Generalize the existing source parent without changing any sequence, request,

@@ -29,25 +29,6 @@ fn implementation_result_business_state(
     .collect()
 }
 
-fn implementation_result_notification_evidence(
-    conn: &Connection,
-) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
-    [
-        "notification_sources",
-        "notification_decisions",
-        "notification_requests",
-        "notification_failures",
-        "notification_acknowledgements",
-        "notification_assignment_targets",
-        "ticket_assignment_deliveries",
-        "ticket_assignment_delivery_requests",
-        "ticket_assignment_delivery_acknowledgements",
-    ]
-    .map(|table| stored_fixture_rows(conn, table))
-    .into_iter()
-    .collect()
-}
-
 #[tokio::test]
 async fn implementation_result_without_any_assignment_is_authenticated_and_never_retargeted() {
     let (dir, store) = tracking_store_fixture().await;
@@ -508,51 +489,6 @@ async fn implementation_result_rejects_forged_evidence_and_rolls_back_without_no
 // composition. Wrapping the actual connection is test-only SQL access, not a
 // current-schema open or any claim of authenticated legacy execution authority.
 
-// Seed accepted PRE-upgrade notification evidence as historical SQL data. The
-// current router must never authorize workspace-orchestrator to recreate it.
-fn implementation_seed_legacy_result_delivery(conn: &Connection, index: usize) -> Result<()> {
-    let event = format!("implementation-result:legacy-result-{index}");
-    let delivery_id = format!("legacy-result-delivery-{index}");
-    let input = crate::store::TicketAssignmentDelivery {
-        ticket_id: "tracking".into(),
-        assignment_id: "delegation".into(),
-        input_event_id: event.clone(),
-        delivery_id: delivery_id.clone(),
-        request_id: delivery_id.clone(),
-        waiting_reason: None,
-        next_action: None,
-    };
-    let source = serde_json::json!({"actor":"backend:assignment-delivery", "runtime_id":"r", "worker_id":"worker", "agent_key":"workspace-orchestrator", "authentication_binding_id":"tracking-binding"}).to_string();
-    conn.execute("INSERT INTO notification_decisions(source_sequence,workspace_id,delivery_id,disposition,reason,purpose) SELECT sequence,'w',?1,'deliver','result','result' FROM notification_sources WHERE input_event_id=?2 AND role='orchestrator'", params![delivery_id,event])?;
-    conn.execute(
-        "INSERT INTO ticket_assignment_deliveries VALUES('w','delegation',?1,?2,?3,?4)",
-        params![
-            event,
-            delivery_id,
-            serde_json::to_string(&input).unwrap(),
-            source
-        ],
-    )?;
-    conn.execute("INSERT INTO ticket_assignment_delivery_requests VALUES('w',?1,'Retained legacy report notification')", [&delivery_id])?;
-    conn.execute(
-        "INSERT INTO ticket_assignment_delivery_acknowledgements VALUES('w',?1,?2)",
-        params![delivery_id, source],
-    )?;
-    conn.execute("INSERT INTO notification_assignment_targets VALUES('w',?1,'r','worker','workspace-orchestrator','tracking-binding')", [&delivery_id])?;
-    conn.execute(
-        "INSERT INTO notification_requests VALUES('w',?1,'Retained legacy report notification',?2)",
-        params![delivery_id, source],
-    )?;
-    conn.execute(
-        "INSERT INTO notification_acknowledgements VALUES('w',?1,?2)",
-        params![delivery_id, source],
-    )?;
-    conn.execute("INSERT INTO notification_failures(workspace_id,delivery_id,code,recorded_at) VALUES('w',?1,'runtime_rejected','4')", [&delivery_id])?;
-    Ok(())
-}
-
-
-
 #[tokio::test]
 async fn implementation_result_notification_failure_rolls_back_and_concurrent_retries_share_receipt()
  {
@@ -647,7 +583,6 @@ async fn implementation_result_notification_failure_rolls_back_and_concurrent_re
         })
         .unwrap();
 }
-
 
 #[tokio::test]
 async fn implementation_result_accepts_only_observations_with_matching_mr_ticket_workspace() {

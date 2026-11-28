@@ -3,10 +3,6 @@
 use super::*;
 
 pub(super) const MIGRATION_NAME: &str = "Worker create resolved Feature initialization binding";
-pub(super) const COLUMN_SCHEMA: &str = "ALTER TABLE worker_create_reservations ADD COLUMN feature_initialization_json TEXT
-         CHECK (feature_initialization_json IS NULL OR
-            (typeof(feature_initialization_json) = 'text' AND length(CAST(feature_initialization_json AS BLOB)) <= 131072
-             AND json_valid(feature_initialization_json) AND json_type(feature_initialization_json) = 'array'));";
 
 impl SqliteWorkspaceStore {
     pub(crate) fn worker_feature_initializations(

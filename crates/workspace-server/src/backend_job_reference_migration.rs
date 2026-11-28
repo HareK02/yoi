@@ -20,20 +20,6 @@ CREATE TABLE backend_job_reference_migration_jobs (
 );
 "#;
 
-/// Must run inside schema130's destructive catalog transaction, before removal.
-pub(super) fn capture(conn: &Connection) -> Result<()> {
-    conn.execute_batch(SCHEMA)?;
-    conn.execute_batch(
-        "INSERT INTO backend_job_reference_migration_targets(workspace_id)
-         SELECT DISTINCT j.workspace_id FROM backend_jobs j
-         JOIN temp.__yoi_obsolete_jobs old USING(workspace_id,job_id);
-         INSERT INTO backend_job_reference_migration_jobs(workspace_id,job_id)
-         SELECT j.workspace_id,j.job_id FROM backend_jobs j
-         JOIN temp.__yoi_obsolete_jobs old USING(workspace_id,job_id);",
-    )?;
-    Ok(())
-}
-
 /// The caller has admitted the managed catalog but has not exposed a usable store.
 /// Batches bound memory/Feature transaction size; open drains all pending work.
 pub(super) fn drain(

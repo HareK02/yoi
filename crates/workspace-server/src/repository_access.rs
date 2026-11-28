@@ -2217,58 +2217,6 @@ fn load_or_create_master_key(path: &Path) -> Result<[u8; MASTER_KEY_BYTES]> {
     }
 }
 
-/// Frozen bridge for the parent's one-time legacy schema migration. Ciphertext
-/// cannot be copied: its authenticated context included the old numeric identity.
-/// Migration requires the existing master key and never creates a replacement.
-#[allow(dead_code)]
-pub(crate) fn migrate_legacy_repository_secret_envelope(
-    database_path: &Path,
-    workspace_id: &str,
-    credential_id: &str,
-    legacy_counter: u64,
-    operation_id: &str,
-    purpose: &str,
-    nonce: &[u8],
-    ciphertext: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let master_bytes =
-        zeroize::Zeroizing::new(std::fs::read(master_key_path(database_path)?).map_err(|_| {
-            Error::Store("Repository secret migration master key is unavailable".to_string())
-        })?);
-    let master_key = zeroize::Zeroizing::new(master_key_from_bytes(&master_bytes)?);
-    let unbound = UnboundKey::new(&AES_256_GCM, master_key.as_slice())
-        .map_err(|_| Error::Store("Repository secret migration key is invalid".to_string()))?;
-    let key = LessSafeKey::new(unbound);
-    let old_nonce: [u8; NONCE_BYTES] = nonce.try_into().map_err(|_| {
-        Error::RegistryInconsistency("Repository secret migration nonce is invalid".to_string())
-    })?;
-    let old_aad = format!(
-        "yoi/repository-secret/v1/{workspace_id}/{credential_id}/{legacy_counter}/{purpose}"
-    );
-    let mut plaintext = zeroize::Zeroizing::new(ciphertext.to_vec());
-    let plaintext_len = key
-        .open_in_place(
-            Nonce::assume_unique_for_key(old_nonce),
-            Aad::from(old_aad.as_bytes()),
-            plaintext.as_mut_slice(),
-        )
-        .map_err(|_| Error::Store("Repository secret migration decryption failed".to_string()))?
-        .len();
-    plaintext.truncate(plaintext_len);
-    let mut new_nonce = [0; NONCE_BYTES];
-    SystemRandom::new().fill(&mut new_nonce).map_err(|_| {
-        Error::Store("Repository secret migration nonce generation failed".to_string())
-    })?;
-    let new_aad = secret_aad(workspace_id, credential_id, operation_id, purpose);
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(new_nonce),
-        Aad::from(new_aad.as_bytes()),
-        &mut *plaintext,
-    )
-    .map_err(|_| Error::Store("Repository secret migration encryption failed".to_string()))?;
-    Ok((new_nonce.to_vec(), plaintext.to_vec()))
-}
-
 fn master_key_from_bytes(bytes: &[u8]) -> Result<[u8; MASTER_KEY_BYTES]> {
     bytes
         .try_into()
@@ -3325,48 +3273,6 @@ mod tests {
         assert_ne!(
             simple_operation_fingerprint("delete", "ab", "c"),
             simple_operation_fingerprint("delete", "a", "bc")
-        );
-    }
-
-    #[test]
-    fn frozen_legacy_envelope_migration_rebinds_authenticated_context() {
-        let (dir, _store, service) = test_service();
-        let master = service.master_key.as_ref().unwrap();
-        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, master.as_slice()).unwrap());
-        let nonce = [42; NONCE_BYTES];
-        let mut ciphertext = b"legacy-secret".to_vec();
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(b"yoi/repository-secret/v1/workspace-a/deploy/7/private_key"),
-            &mut ciphertext,
-        )
-        .unwrap();
-        let (new_nonce, ciphertext) = migrate_legacy_repository_secret_envelope(
-            &dir.path().join("server.db"),
-            "workspace-a",
-            "deploy",
-            7,
-            "migrated-operation",
-            "private_key",
-            &nonce,
-            &ciphertext,
-        )
-        .unwrap();
-        let secret = SealedSecret {
-            nonce: new_nonce.try_into().unwrap(),
-            ciphertext,
-        };
-        assert_eq!(
-            service
-                .unseal(
-                    "workspace-a",
-                    "deploy",
-                    "migrated-operation",
-                    "private_key",
-                    secret
-                )
-                .unwrap(),
-            b"legacy-secret"
         );
     }
 

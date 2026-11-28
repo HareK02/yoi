@@ -1907,17 +1907,3 @@ mod tests {
         }
     }
 }
-
-pub(crate) const INPUT_RETENTION_TRIGGERS: &str = r#"
-CREATE TRIGGER backend_job_identity_immutable BEFORE UPDATE OF
-    workspace_id, job_id, purpose, input_digest, input_ref, resource_key, intent_fingerprint ON backend_jobs
-BEGIN SELECT RAISE(ABORT, 'immutable Backend Job identity'); END;
-CREATE TRIGGER backend_job_input_retirement BEFORE UPDATE OF request_json, input_disposition ON backend_jobs
-WHEN (
-    ((OLD.input_disposition = 'available' AND NEW.input_disposition IN ('reclaimed','erased'))
-      OR (OLD.input_disposition = 'reclaimed' AND NEW.input_disposition = 'erased'))
-    AND json_remove(NEW.request_json,'$.input') = json_remove(OLD.request_json,'$.input')
-    AND json_type(NEW.request_json,'$.input') = 'null'
-) IS NOT TRUE
-BEGIN SELECT RAISE(ABORT, 'immutable Backend Job input retirement'); END;
-"#;
