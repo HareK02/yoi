@@ -813,8 +813,8 @@ fn fork_clips_parent_suffix_and_maps_inherited_copy_to_original_segment() {
 }
 
 #[test]
-fn schema_v3_compaction_migrates_persistently_and_strict_reader_keeps_original_ids() {
-    for standalone in [false, true] {
+fn retained_session_migration_preserves_compaction_provenance_and_original_run_ids() {
+    for (version, standalone) in [(4, false), (4, true), (5, false), (5, true)] {
         let temp = tempfile::tempdir().unwrap();
         let session = crate::new_session_id();
         let root = crate::new_segment_id();
@@ -824,7 +824,7 @@ fn schema_v3_compaction_migrates_persistently_and_strict_reader_keeps_original_i
             LoggedRole::System,
             "[Compacted context summary]\n\nold summary",
         );
-        summary.metadata.origin = LoggedSessionHistoryOrigin::DerivedSummary;
+        summary.metadata.origin = LoggedSessionHistoryOrigin::CompactionSummary;
         summary.metadata.derivation = Some(crate::LoggedHistoryDerivation {
             sources: vec![LoggedSessionHistoryEntryId("u".into())],
         });
@@ -878,11 +878,17 @@ fn schema_v3_compaction_migrates_persistently_and_strict_reader_keeps_original_i
                 .collect();
             std::fs::write(paths.join(format!("{id}.jsonl")), bytes).unwrap();
         }
-        if !standalone {
+        if standalone {
+            std::fs::write(
+                session_root.join("session-schema.json"),
+                version.to_string(),
+            )
+            .unwrap();
+        } else {
             std::fs::write(
                 session_root.join("session.json"),
                 serde_json::to_vec(
-                    &serde_json::json!({"schema_version": 3, "session_id": session}),
+                    &serde_json::json!({"schema_version": version, "session_id": session}),
                 )
                 .unwrap(),
             )

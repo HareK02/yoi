@@ -2202,7 +2202,7 @@ mod tests {
         let root = temp.path().join("session");
         std::fs::create_dir_all(root.join("segments")).unwrap();
         let session_id = crate::new_session_id();
-        let manifest = format!("{{\"schema_version\":2,\"session_id\":\"{session_id}\"}}");
+        let manifest = format!("{{\"schema_version\":4,\"session_id\":\"{session_id}\"}}");
         std::fs::write(root.join("session.json"), &manifest).unwrap();
 
         assert_eq!(

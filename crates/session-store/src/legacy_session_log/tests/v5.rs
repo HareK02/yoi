@@ -5,13 +5,11 @@ use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 const V4: &str = include_str!("fixtures/v4-system-inputs.jsonl");
-const V1: &str = include_str!("fixtures/v1-system-inputs.jsonl");
 
-fn decode_fixture(version: u32, source: &str, segment: SegmentId) -> Vec<LogEntry> {
+fn decode_fixture(version: u32, source: &str) -> Vec<LogEntry> {
     source
         .lines()
-        .enumerate()
-        .map(|(index, line)| decode_entry(version, line, SessionId::nil(), segment, index).unwrap())
+        .map(|line| decode_entry(version, line).unwrap())
         .collect()
 }
 
@@ -59,7 +57,7 @@ fn assert_marker(root: &Path, version: u32) {
 
 #[test]
 fn v4_fixed_wire_preserves_identity_body_payload_public_and_independent_policy() {
-    let mut entries = decode_fixture(4, V4, SegmentId::nil());
+    let mut entries = decode_fixture(4, V4);
     let before = entries.clone();
     migrate(&mut entries);
     let schemas = [
@@ -196,9 +194,8 @@ fn v4_fixed_wire_preserves_identity_body_payload_public_and_independent_policy()
 }
 
 #[test]
-fn v1_through_v4_worker_migration_reopen_and_mixed_file_retry() {
-    for version in 1..=4 {
-        let source = if version <= 2 { V1 } else { V4 };
+fn retained_worker_migration_reopen_and_mixed_file_retry() {
+    for (version, source) in [(4, V4), (5, V5)] {
         let root = tempfile::tempdir().unwrap();
         let (session, segment) = write_worker(root.path(), version, source.as_bytes());
         let path = root
@@ -207,7 +204,7 @@ fn v1_through_v4_worker_migration_reopen_and_mixed_file_retry() {
             .join(format!("{segment}.jsonl"));
         // Simulate an interrupted publication: v5 records precede legacy records
         // in one file, and a fully new file coexists with an untouched old file.
-        let mut converted = decode_fixture(version, source, segment);
+        let mut converted = decode_fixture(version, source);
         migrate(&mut converted);
         let mut mixed = encode(&converted[..1]);
         mixed.extend_from_slice(source.split_once('\n').unwrap().1.as_bytes());
@@ -349,7 +346,7 @@ fn all_segments_preflight_keeps_old_bytes_on_decode_or_conversion_failure() {
 
 #[test]
 fn unsupported_schema_preserves_all_old_bytes() {
-    for version in [0, 7, 99] {
+    for version in [0, 1, 2, 3, 7, 99] {
         let root = tempfile::tempdir().unwrap();
         let (_, segment) = write_worker(root.path(), version, V4.as_bytes());
         let path = root
@@ -357,6 +354,7 @@ fn unsupported_schema_preserves_all_old_bytes() {
             .join("segments")
             .join(format!("{segment}.jsonl"));
         let marker = fs::read(root.path().join("session.json")).unwrap();
+        assert!(WorkerSessionStore::validate_migration(root.path()).is_err());
         assert!(WorkerSessionStore::new(root.path()).is_err());
         assert_eq!(fs::read(&path).unwrap(), V4.as_bytes());
         assert_eq!(fs::read(root.path().join("session.json")).unwrap(), marker);
@@ -364,24 +362,16 @@ fn unsupported_schema_preserves_all_old_bytes() {
 }
 
 #[test]
-fn standalone_store_uses_same_v1_through_v4_migration_and_reopens() {
-    // None represents the existing unmarked annotated standalone layout (v3).
-    for version in [None, Some(1), Some(2), Some(3), Some(4)] {
+fn standalone_store_uses_same_retained_migration_and_reopens() {
+    for (version, source) in [(4, V4), (5, V5)] {
         let root = tempfile::tempdir().unwrap();
         let session = SessionId::now_v7();
         let segment = SegmentId::from_u128(1);
         let dir = root.path().join(session.to_string());
         fs::create_dir_all(&dir).unwrap();
-        let source = if version.is_some_and(|v| v <= 2) {
-            V1
-        } else {
-            V4
-        };
         let path = dir.join(format!("{segment}.jsonl"));
         fs::write(&path, source).unwrap();
-        if let Some(version) = version {
-            fs::write(dir.join("session-schema.json"), version.to_string()).unwrap();
-        }
+        fs::write(dir.join("session-schema.json"), version.to_string()).unwrap();
         let store = FsStore::new(root.path()).unwrap();
         let entries = store.read_all(session, segment).unwrap();
         for entry in entries {
@@ -401,17 +391,22 @@ fn standalone_store_uses_same_v1_through_v4_migration_and_reopens() {
 }
 
 #[test]
-fn compaction_origin_upgrade_is_retained_only_for_pre_v4_sources() {
-    for version in [3, 4] {
+fn retained_migration_preserves_explicit_compaction_and_derived_origins() {
+    for (version, origin) in [
+        (4, LoggedSessionHistoryOrigin::DerivedSummary),
+        (4, LoggedSessionHistoryOrigin::CompactionSummary),
+        (5, LoggedSessionHistoryOrigin::DerivedSummary),
+        (5, LoggedSessionHistoryOrigin::CompactionSummary),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let creation = seed(
-            LoggedSessionHistoryOrigin::DerivedSummary,
+            origin.clone(),
             true,
             crate::LoggedRole::System,
             "[Compacted context summary]\n\nold summary",
         );
         let inherited = seed(
-            LoggedSessionHistoryOrigin::DerivedSummary,
+            origin.clone(),
             false,
             crate::LoggedRole::System,
             "[Compacted context summary]\n\nold summary",
@@ -426,17 +421,10 @@ fn compaction_origin_upgrade_is_retained_only_for_pre_v4_sources() {
             let metadata = &history[0].metadata;
             assert_eq!(metadata.entry_id.0, "summary");
             assert_eq!(metadata.derivation.as_ref().unwrap().sources[0].0, "source");
-            assert_eq!(
-                metadata.origin,
-                if version == 3 {
-                    LoggedSessionHistoryOrigin::CompactionSummary
-                } else {
-                    LoggedSessionHistoryOrigin::DerivedSummary
-                }
-            );
+            assert_eq!(metadata.origin, origin);
             assert_eq!(
                 metadata.input_metadata.as_ref().unwrap().usage().compaction,
-                if version == 3 {
+                if origin == LoggedSessionHistoryOrigin::CompactionSummary {
                     InputCompactionUse::OpeningSummary
                 } else {
                     InputCompactionUse::Retain
@@ -448,7 +436,20 @@ fn compaction_origin_upgrade_is_retained_only_for_pre_v4_sources() {
 
 #[test]
 fn standalone_preflight_and_unsupported_marker_leave_sources_unchanged() {
-    for version in [4, 99] {
+    for version in [
+        None,
+        Some("0"),
+        Some("1"),
+        Some("2"),
+        Some("3"),
+        Some("4"),
+        Some("5"),
+        Some("6"),
+        Some("7"),
+        Some("99"),
+        Some("{bad"),
+        Some("null"),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let session = SessionId::now_v7();
         let dir = root.path().join(session.to_string());
@@ -457,20 +458,23 @@ fn standalone_preflight_and_unsupported_marker_leave_sources_unchanged() {
         let later = dir.join(format!("{}.jsonl", SegmentId::from_u128(2)));
         fs::write(&first, V4).unwrap();
         fs::write(&later, "{broken-json}\n").unwrap();
-        let marker = version.to_string();
-        fs::write(dir.join("session-schema.json"), &marker).unwrap();
+        if let Some(marker) = version {
+            fs::write(dir.join("session-schema.json"), marker).unwrap();
+        }
         assert!(FsStore::new(root.path()).is_err());
         assert_eq!(fs::read(&first).unwrap(), V4.as_bytes());
         assert_eq!(fs::read_to_string(&later).unwrap(), "{broken-json}\n");
         assert_eq!(
-            fs::read_to_string(dir.join("session-schema.json")).unwrap(),
-            marker
+            fs::read_to_string(dir.join("session-schema.json"))
+                .ok()
+                .as_deref(),
+            version
         );
     }
 }
 
 #[test]
-fn current_v5_rejects_all_legacy_feature_kinds_without_rewriting_sources() {
+fn current_schema_rejects_all_legacy_feature_kinds_without_rewriting_sources() {
     for line in V4.lines().take(5) {
         // Current serde, writable open and read-only restore share the same
         // current wire contract. None may dispatch to the old Feature decoder.
@@ -494,63 +498,13 @@ fn current_v5_rejects_all_legacy_feature_kinds_without_rewriting_sources() {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{segment}.jsonl"));
         fs::write(&path, &bytes).unwrap();
-        fs::write(dir.join("session-schema.json"), "5").unwrap();
+        fs::write(dir.join("session-schema.json"), "6").unwrap();
         assert!(FsStore::new(standalone.path()).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
         assert_eq!(
             fs::read_to_string(dir.join("session-schema.json")).unwrap(),
-            "5"
+            "6"
         );
-    }
-}
-
-#[test]
-fn v1_v2_feature_wire_uses_the_same_typed_payloads_and_stable_legacy_identity() {
-    let segment = SegmentId::from_u128(42);
-    for version in [1, 2] {
-        for (index, line) in V4.lines().take(5).enumerate() {
-            let annotated: Value = serde_json::from_str(line).unwrap();
-            let wire = json!({
-                "kind": "system_item", "ts": annotated["ts"],
-                "item": annotated["entry"]["item"],
-                "extensions": [{"domain":"old-owner", "payload":{"kept":true}}],
-            })
-            .to_string();
-            let entry = decode_entry(version, &wire, SessionId::nil(), segment, index).unwrap();
-            let retry = decode_entry(version, &wire, SessionId::nil(), segment, index).unwrap();
-            assert_eq!(encode(&[entry.clone()]), encode(&[retry]));
-            let LogEntry::AnnotatedSystemItem {
-                ts,
-                entry,
-                extensions,
-            } = entry
-            else {
-                panic!()
-            };
-            assert_eq!(ts, annotated["ts"].as_u64().unwrap());
-            assert!(matches!(entry.item, SystemItem::Input { .. }));
-            assert_eq!(
-                entry.item.history_text(),
-                annotated["entry"]["item"]["body"].as_str().unwrap()
-            );
-            assert_eq!(
-                entry.metadata.entry_id,
-                legacy_metadata(segment, index, 0).entry_id
-            );
-            assert_eq!(
-                entry.metadata.origin,
-                LoggedSessionHistoryOrigin::LegacyUnknown
-            );
-            assert!(entry.metadata.derivation.is_none());
-            assert_eq!(extensions[0].domain, "old-owner");
-            assert_eq!(extensions[0].payload, json!({"kept":true}));
-            let LogEntry::AnnotatedSystemItem { entry: v4, .. } =
-                decode_entry(4, line, SessionId::nil(), segment, index).unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(entry.metadata.input_metadata, v4.metadata.input_metadata);
-        }
     }
 }
 
@@ -566,64 +520,50 @@ fn migration_rejects_malformed_typed_feature_fields_instead_of_retaining_uncheck
     items[2]["behavior_md"] = json!(["not a string"]);
     items[3]["name"] = json!({"not":"a name"});
     items[4]["result"]["status"] = json!("unsupported_status");
-    for version in 1..=4 {
-        for item in &items {
-            let wire = if version <= 2 {
-                json!({"kind":"system_item", "ts":1, "item":item})
-            } else {
-                json!({"kind":"annotated_system_item", "ts":1, "entry":{
-                    "item":item, "metadata":{
-                        "entry_id":"malformed-id", "origin":{"kind":"legacy_unknown"},
-                    },
-                }})
-            }
-            .to_string();
-            assert!(decode_entry(version, &wire, SessionId::nil(), SegmentId::nil(), 0).is_err());
-        }
+    for item in &items {
+        let wire = json!({"kind":"annotated_system_item", "ts":1, "entry":{
+            "item":item, "metadata":{
+                "entry_id":"malformed-id", "origin":{"kind":"legacy_unknown"},
+            },
+        }})
+        .to_string();
+        assert!(decode_entry(4, &wire).is_err());
     }
 }
 
 #[test]
 fn frozen_behavior_counter_is_accepted_only_at_the_old_schema_boundary() {
-    for version in 1..=4 {
-        let item = json!({
-            "kind":"subject_behavior_refresh", "body":"exact archived body",
-            "behavior_revision":7,
-        });
-        let wire = if version <= 2 {
-            json!({"kind":"system_item", "ts":1, "item":item})
-        } else {
-            json!({"kind":"annotated_system_item", "ts":1, "entry":{
-                "item":item, "metadata":{
-                    "entry_id":"behavior-id", "origin":{"kind":"legacy_unknown"},
-                },
-            }})
-        }
-        .to_string();
-        assert!(serde_json::from_str::<LogEntry>(&wire).is_err());
-        let LogEntry::AnnotatedSystemItem { entry, .. } =
-            decode_entry(version, &wire, SessionId::nil(), SegmentId::nil(), 0).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(entry.item.history_text(), "exact archived body");
-        let payload = entry
-            .metadata
-            .input_metadata
-            .as_ref()
-            .unwrap()
-            .feature_payload()
-            .unwrap();
-        let typed: SubjectBehaviorPayload = payload.decode("subject:behavior", 1).unwrap();
-        assert_eq!(typed.behavior_md, "");
-        assert!(typed.prompt_provenance.is_none());
-        assert_eq!(
-            serde_json::to_value(typed).unwrap(),
-            json!({
-                "behavior_md":"", "prompt_provenance":null,
-            })
-        );
-    }
+    let item = json!({
+        "kind":"subject_behavior_refresh", "body":"exact archived body",
+        "behavior_revision":7,
+    });
+    let wire = json!({"kind":"annotated_system_item", "ts":1, "entry":{
+        "item":item, "metadata":{
+            "entry_id":"behavior-id", "origin":{"kind":"legacy_unknown"},
+        },
+    }})
+    .to_string();
+    assert!(serde_json::from_str::<LogEntry>(&wire).is_err());
+    let LogEntry::AnnotatedSystemItem { entry, .. } = decode_entry(4, &wire).unwrap() else {
+        panic!()
+    };
+    assert_eq!(entry.item.history_text(), "exact archived body");
+    let payload = entry
+        .metadata
+        .input_metadata
+        .as_ref()
+        .unwrap()
+        .feature_payload()
+        .unwrap();
+    let typed: SubjectBehaviorPayload = payload.decode("subject:behavior", 1).unwrap();
+    assert_eq!(typed.behavior_md, "");
+    assert!(typed.prompt_provenance.is_none());
+    assert_eq!(
+        serde_json::to_value(typed).unwrap(),
+        json!({
+            "behavior_md":"", "prompt_provenance":null,
+        })
+    );
 }
 
 #[test]

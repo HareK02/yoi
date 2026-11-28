@@ -39,9 +39,6 @@ use std::time::SystemTime;
 const SESSION_SCHEMA_VERSION: u32 = 6;
 const SYSTEM_INPUT_SESSION_SCHEMA_VERSION: u32 = 5;
 const COMPACTION_SESSION_SCHEMA_VERSION: u32 = 4;
-const ANNOTATED_SESSION_SCHEMA_VERSION: u32 = 3;
-const PREVIOUS_SESSION_SCHEMA_VERSION: u32 = 2;
-const LEGACY_SESSION_SCHEMA_VERSION: u32 = 1;
 const SESSION_FILE: &str = "session.json";
 const SEGMENTS_DIR: &str = "segments";
 const PASTE_ARTIFACTS_DIR: &str = "artifacts/paste";
@@ -257,7 +254,6 @@ impl WorkerSessionStore {
         root: PathBuf,
         write_segment: impl FnMut(&Path, &[u8]) -> Result<(), StoreError>,
     ) -> Result<Self, StoreError> {
-        fs::create_dir_all(root.join(SEGMENTS_DIR))?;
         let session_id = match fs::read(root.join(SESSION_FILE)) {
             Ok(bytes) => {
                 let mut manifest: SessionManifest = serde_json::from_slice(&bytes)?;
@@ -265,11 +261,7 @@ impl WorkerSessionStore {
                     SESSION_SCHEMA_VERSION => {
                         validate_canonical_segment_logs(&root)?;
                     }
-                    LEGACY_SESSION_SCHEMA_VERSION
-                    | PREVIOUS_SESSION_SCHEMA_VERSION
-                    | ANNOTATED_SESSION_SCHEMA_VERSION
-                    | COMPACTION_SESSION_SCHEMA_VERSION
-                    | SYSTEM_INPUT_SESSION_SCHEMA_VERSION => {
+                    COMPACTION_SESSION_SCHEMA_VERSION | SYSTEM_INPUT_SESSION_SCHEMA_VERSION => {
                         migrate_segment_logs_to_current(
                             segment_log_paths(&root)?,
                             manifest.session_id,
@@ -290,9 +282,18 @@ impl WorkerSessionStore {
                 }
                 Some(manifest.session_id)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !segment_log_paths(&root)?.is_empty() {
+                    return Err(StoreError::Corrupt {
+                        line: 0,
+                        message: "Worker Session logs have no manifest".into(),
+                    });
+                }
+                None
+            }
             Err(error) => return Err(error.into()),
         };
+        fs::create_dir_all(root.join(SEGMENTS_DIR))?;
         Ok(Self {
             root,
             session_id: Arc::new(Mutex::new(session_id)),
@@ -310,16 +311,14 @@ impl WorkerSessionStore {
             serde_json::from_slice(&fs::read(root.join(SESSION_FILE))?)?;
         match manifest.schema_version {
             SESSION_SCHEMA_VERSION => validate_canonical_segment_logs(root),
-            LEGACY_SESSION_SCHEMA_VERSION
-            | PREVIOUS_SESSION_SCHEMA_VERSION
-            | ANNOTATED_SESSION_SCHEMA_VERSION
-            | COMPACTION_SESSION_SCHEMA_VERSION
-            | SYSTEM_INPUT_SESSION_SCHEMA_VERSION => migrate_segment_logs_to_current(
-                segment_log_paths(root)?,
-                manifest.session_id,
-                manifest.schema_version,
-                |_, _| Ok(()),
-            ),
+            COMPACTION_SESSION_SCHEMA_VERSION | SYSTEM_INPUT_SESSION_SCHEMA_VERSION => {
+                migrate_segment_logs_to_current(
+                    segment_log_paths(root)?,
+                    manifest.session_id,
+                    manifest.schema_version,
+                    |_, _| Ok(()),
+                )
+            }
             version => Err(StoreError::Corrupt {
                 line: 0,
                 message: format!(
@@ -1262,6 +1261,25 @@ fn migrate_segment_logs_to_current(
     paths: Vec<(SegmentId, PathBuf)>,
     session_id: SessionId,
     source_schema_version: u32,
+    write_segment: impl FnMut(&Path, &[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    migrate_segment_logs(
+        paths,
+        |segment_id, source| {
+            let mut entries =
+                parse_legacy_jsonl(source_schema_version, session_id, segment_id, source)?;
+            for entry in &mut entries {
+                crate::legacy_session_log::migrate_system_inputs(entry)?;
+            }
+            Ok(entries)
+        },
+        write_segment,
+    )
+}
+
+fn migrate_segment_logs(
+    paths: Vec<(SegmentId, PathBuf)>,
+    mut convert: impl FnMut(SegmentId, &[u8]) -> Result<Vec<LogEntry>, StoreError>,
     mut write_segment: impl FnMut(&Path, &[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     struct MigrationPlan {
@@ -1276,14 +1294,13 @@ fn migrate_segment_logs_to_current(
     let mut plans = Vec::new();
     for (segment_id, path) in paths {
         let source = fs::read(&path)?;
-        let canonical = parse_legacy_jsonl(source_schema_version, session_id, segment_id, &source)
-            .map_err(|error| StoreError::Corrupt {
-                line: 0,
-                message: format!(
-                    "cannot migrate Worker Session log {}: {error}",
-                    path.display()
-                ),
-            })?;
+        let canonical = convert(segment_id, &source).map_err(|error| StoreError::Corrupt {
+            line: 0,
+            message: format!(
+                "cannot migrate Worker Session log {}: {error}",
+                path.display()
+            ),
+        })?;
         plans.push(MigrationPlan {
             path,
             source,
@@ -1291,20 +1308,8 @@ fn migrate_segment_logs_to_current(
             output: Vec::new(),
         });
     }
-    // Resolve trusted creation boundaries first, then update inherited copies by
-    // logical identity too (fork/rewind seeds retain the same entry id).
-    let summaries = if source_schema_version < COMPACTION_SESSION_SCHEMA_VERSION {
-        crate::legacy_session_log::compaction_summary_ids(
-            plans.iter().flat_map(|plan| plan.entries.iter()),
-        )
-    } else {
-        // v4 already made the explicit origin migration. Preserve its origins.
-        Default::default()
-    };
     for plan in &mut plans {
-        crate::legacy_session_log::migrate_compaction_origins(&mut plan.entries, &summaries);
-        for mut entry in std::mem::take(&mut plan.entries) {
-            crate::legacy_session_log::migrate_system_inputs(&mut entry)?;
+        for entry in std::mem::take(&mut plan.entries) {
             entry.validate_input_metadata()?;
             serde_json::to_writer(&mut plan.output, &entry)?;
             plan.output.push(b'\n');
@@ -1339,7 +1344,15 @@ pub(crate) fn migrate_fs_session(root: &Path, session_id: SessionId) -> Result<(
     let version: u32 = match fs::read(&marker) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ANNOTATED_SESSION_SCHEMA_VERSION
+            // New standalone Sessions start at the current wire format. An
+            // unmarked log must not be silently relabelled as current.
+            if !segment_log_paths_in_directory(root)?.is_empty() {
+                return Err(StoreError::Corrupt {
+                    line: 0,
+                    message: "standalone Session logs have no schema marker".into(),
+                });
+            }
+            return atomic_write_json(&marker, &SESSION_SCHEMA_VERSION);
         }
         Err(error) => return Err(error.into()),
     };
@@ -1347,11 +1360,7 @@ pub(crate) fn migrate_fs_session(root: &Path, session_id: SessionId) -> Result<(
         SESSION_SCHEMA_VERSION => {
             validate_canonical_segment_paths(segment_log_paths_in_directory(root)?)
         }
-        LEGACY_SESSION_SCHEMA_VERSION
-        | PREVIOUS_SESSION_SCHEMA_VERSION
-        | ANNOTATED_SESSION_SCHEMA_VERSION
-        | COMPACTION_SESSION_SCHEMA_VERSION
-        | SYSTEM_INPUT_SESSION_SCHEMA_VERSION => {
+        COMPACTION_SESSION_SCHEMA_VERSION | SYSTEM_INPUT_SESSION_SCHEMA_VERSION => {
             migrate_segment_logs_to_current(
                 segment_log_paths_in_directory(root)?,
                 session_id,
@@ -1392,20 +1401,13 @@ fn parse_legacy_jsonl(
     })?;
     let mut offset = 0_u64;
     text.split_inclusive('\n')
-        .enumerate()
-        .filter_map(|(line_index, line)| {
+        .filter_map(|line| {
             let start = offset;
             offset += line.len() as u64;
-            (!line.trim().is_empty()).then_some((line_index, line, start))
+            (!line.trim().is_empty()).then_some((line, start))
         })
-        .map(|(line_index, line, start)| {
-            let mut entry = crate::legacy_session_log::decode_entry(
-                schema_version,
-                line,
-                session_id,
-                segment_id,
-                line_index,
-            )?;
+        .map(|(line, start)| {
+            let mut entry = crate::legacy_session_log::decode_entry(schema_version, line)?;
             // Byte offsets change during migration. Persist identities previously
             // synthesized from the OLD offsets before rewriting any record.
             entry.ensure_legacy_session_entry_id(session_id, segment_id, start);
@@ -1967,191 +1969,176 @@ mod tests {
     }
 
     #[test]
-    fn schema_v1_logs_are_rewritten_and_promoted_to_v3() {
+    fn new_sessions_write_current_schema_directly_and_reopen_without_migration() {
         let root = tempfile::tempdir().unwrap();
-        let session_id = new_session_id();
-        let segment_id = new_segment_id();
-        WorkerSessionStore::new(root.path())
-            .unwrap()
-            .create_segment(session_id, segment_id, &[])
-            .unwrap();
-        let manifest_path = root.path().join(SESSION_FILE);
-        let mut manifest: SessionManifest =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        manifest.schema_version = LEGACY_SESSION_SCHEMA_VERSION;
-        atomic_write_json(&manifest_path, &manifest).unwrap();
-
-        let reopened = WorkerSessionStore::new(root.path()).unwrap();
-        assert_eq!(reopened.session_id().unwrap(), Some(session_id));
-        let migrated: SessionManifest =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(migrated.schema_version, SESSION_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn schema_v1_migration_rejects_corrupt_log_before_v3_manifest_update() {
-        let root = tempfile::tempdir().unwrap();
-        let session_id = new_session_id();
-        let manifest = SessionManifest {
-            schema_version: LEGACY_SESSION_SCHEMA_VERSION,
-            session_id,
-        };
-        atomic_write_json(&root.path().join(SESSION_FILE), &manifest).unwrap();
-        fs::create_dir_all(root.path().join(SEGMENTS_DIR)).unwrap();
-        fs::write(
-            root.path().join(SEGMENTS_DIR).join("broken.jsonl"),
-            "{not-json}\n",
-        )
+        let session = new_session_id();
+        let segment = new_segment_id();
+        let worker_root = root.path().join("worker");
+        let store = WorkerSessionStore::new_with_migration_writer(worker_root.clone(), |_, _| {
+            panic!("new Session must not invoke a migration writer")
+        })
         .unwrap();
-
-        let error = match WorkerSessionStore::new(root.path()) {
-            Ok(_) => panic!("corrupt legacy Session log must reject migration"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, StoreError::Corrupt { .. }));
-        let persisted: SessionManifest =
-            serde_json::from_slice(&fs::read(root.path().join(SESSION_FILE)).unwrap()).unwrap();
-        assert_eq!(persisted.schema_version, LEGACY_SESSION_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn schema_v2_migration_rewrites_legacy_records_with_stable_unknown_provenance() {
-        let root = tempfile::tempdir().unwrap();
-        let session_id = new_session_id();
-        let segment_id = new_segment_id();
-        fs::create_dir_all(root.path().join(SEGMENTS_DIR)).unwrap();
-        atomic_write_json(
-            &root.path().join(SESSION_FILE),
-            &SessionManifest {
-                schema_version: PREVIOUS_SESSION_SCHEMA_VERSION,
-                session_id,
-            },
-        )
-        .unwrap();
-        let source = vec![
-            serde_json::json!({
-                "kind": "segment_start",
-                "ts": 1,
-                "session_id": session_id,
-                "system_prompt": null,
-                "config": agen::llm_client::RequestConfig::default(),
-                "history": [LoggedItem::from(agen::Item::assistant_message("prior"))],
-                "forked_from": null,
-                "compacted_from": null
-            }),
-            serde_json::json!({
-                "kind": "user_input",
-                "ts": 2,
-                "segments": [{ "kind": "text", "content": "hello" }],
-                "extensions": []
-            }),
-            serde_json::json!({
-                "kind": "assistant_item",
-                "ts": 3,
-                "item": LoggedItem::from(agen::Item::assistant_message("reply"))
-            }),
-        ];
-        let path = root
-            .path()
-            .join(SEGMENTS_DIR)
-            .join(format!("{segment_id}.jsonl"));
-        let mut bytes = Vec::new();
-        for entry in source {
-            serde_json::to_writer(&mut bytes, &entry).unwrap();
-            bytes.push(b'\n');
-        }
-        fs::write(&path, bytes).unwrap();
-
-        let store = WorkerSessionStore::new(root.path()).unwrap();
-        let first = store.read_all(session_id, segment_id).unwrap();
-        assert!(matches!(first[0], LogEntry::AnnotatedSegmentStart { .. }));
-        assert!(matches!(first[1], LogEntry::AnnotatedUserInput { .. }));
-        assert!(matches!(first[2], LogEntry::AnnotatedAssistantItem { .. }));
-        let first_bytes = fs::read(&path).unwrap();
+        assert!(!worker_root.join(SESSION_FILE).exists());
+        let entries = vec![LogEntry::AnnotatedAssistantItem {
+            ts: 1,
+            entry: annotated(agen::Item::assistant_message("direct current body")),
+        }];
+        store.create_segment(session, segment, &entries).unwrap();
+        let marker = fs::read(worker_root.join(SESSION_FILE)).unwrap();
+        let manifest: SessionManifest = serde_json::from_slice(&marker).unwrap();
+        assert_eq!(manifest.schema_version, SESSION_SCHEMA_VERSION);
+        let bytes = fs::read(store.log_path(segment)).unwrap();
         drop(store);
-
-        let reopened = WorkerSessionStore::new(root.path()).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), first_bytes);
-        let snapshot = crate::public_snapshot::project_current_session_snapshot(
-            &reopened.read_all(session_id, segment_id).unwrap(),
-        );
-        assert_eq!(snapshot.entries.len(), 3);
+        let reopened =
+            WorkerSessionStore::new_with_migration_writer(worker_root.clone(), |_, _| {
+                panic!("current Session must not invoke a migration writer")
+            })
+            .unwrap();
+        assert_eq!(fs::read(worker_root.join(SESSION_FILE)).unwrap(), marker);
+        assert_eq!(fs::read(reopened.log_path(segment)).unwrap(), bytes);
+        let standalone_root = root.path().join("standalone");
+        let standalone = crate::FsStore::new(&standalone_root).unwrap();
+        standalone
+            .create_segment(session, segment, &entries)
+            .unwrap();
+        let dir = standalone_root.join(session.to_string());
         assert_eq!(
-            snapshot
-                .entries
-                .iter()
-                .map(|entry| entry.timestamp)
-                .collect::<Vec<_>>(),
-            vec![1, 2, 3]
+            fs::read_to_string(dir.join("session-schema.json"))
+                .unwrap()
+                .trim(),
+            "6"
         );
-        assert!(snapshot.entries.iter().all(|entry| {
-            entry.provenance == protocol::SessionEntryProvenance::LegacyUnknown
-                && entry.entry_id.len() <= 64
-        }));
+        assert_eq!(
+            fs::read(dir.join(format!("{segment}.jsonl"))).unwrap(),
+            bytes
+        );
+        drop(standalone);
+        let reopened_fs = crate::FsStore::new(&standalone_root).unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened_fs.read_all(session, segment).unwrap()).unwrap(),
+            serde_json::to_value(reopened.read_all(session, segment).unwrap()).unwrap()
+        );
     }
 
     #[test]
-    fn schema_v2_preflight_keeps_earlier_segments_unchanged_when_later_is_corrupt() {
+    fn missing_or_corrupt_manifest_cannot_relabel_existing_worker_logs() {
+        for marker in [None, Some(b"{broken".as_slice()), Some(b"null".as_slice())] {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(root.path().join(SEGMENTS_DIR)).unwrap();
+            let path = root
+                .path()
+                .join(SEGMENTS_DIR)
+                .join(format!("{}.jsonl", new_segment_id()));
+            fs::write(&path, b"{untrusted-existing-log}\n").unwrap();
+            if let Some(bytes) = marker {
+                fs::write(root.path().join(SESSION_FILE), bytes).unwrap();
+            }
+            assert!(WorkerSessionStore::new(root.path()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"{untrusted-existing-log}\n");
+            assert_eq!(
+                fs::read(root.path().join(SESSION_FILE)).ok().as_deref(),
+                marker
+            );
+        }
+    }
+
+    #[test]
+    fn future_step_reuses_preflight_publication_and_retry_without_product_migration() {
         let root = tempfile::tempdir().unwrap();
-        let session_id = new_session_id();
-        let valid_segment = uuid::Uuid::from_u128(1);
-        let corrupt_segment = uuid::Uuid::from_u128(2);
-        fs::create_dir_all(root.path().join(SEGMENTS_DIR)).unwrap();
+        let session = new_session_id();
+        let first = SegmentId::from_u128(1);
+        let second = SegmentId::from_u128(2);
+        let store = WorkerSessionStore::new(root.path()).unwrap();
+        let entries = [LogEntry::AnnotatedUserInput {
+            ts: 7,
+            segments: vec![protocol::Segment::Text {
+                content: "future preserved body".into(),
+            }],
+            history: vec![annotated(agen::Item::user_message("future preserved body"))],
+            extensions: vec![],
+        }];
+        for segment in [first, second] {
+            store.create_segment(session, segment, &entries).unwrap();
+        }
+        let marker = root.path().join(SESSION_FILE);
+        let old_marker = fs::read(&marker).unwrap();
+        let original = fs::read(store.log_path(second)).unwrap();
+        // Test-only next step: add one opaque extension through the same storage
+        // protocol as real conversions, without adding a product schema 7.
+        let convert = |_: SegmentId, source: &[u8]| -> Result<Vec<LogEntry>, StoreError> {
+            let mut entries: Vec<LogEntry> = parse_jsonl(source)?;
+            for entry in &mut entries {
+                let LogEntry::AnnotatedUserInput { extensions, .. } = entry else {
+                    panic!()
+                };
+                if extensions.is_empty() {
+                    extensions.push(crate::SessionExtension {
+                        domain: "test-next-schema".into(),
+                        payload: serde_json::json!({"added": true}),
+                    });
+                }
+            }
+            Ok(entries)
+        };
+        let mut writes = 0;
+        let result = migrate_segment_logs(
+            segment_log_paths(root.path()).unwrap(),
+            convert,
+            |path, bytes| {
+                writes += 1;
+                if writes == 2 {
+                    return Err(std::io::Error::other("test next-step publication failure").into());
+                }
+                atomic_write_bytes(path, bytes)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(writes, 2);
+        assert_eq!(fs::read(&marker).unwrap(), old_marker);
+        assert_eq!(fs::read(store.log_path(second)).unwrap(), original);
+        let first_published = fs::read(store.log_path(first)).unwrap();
+        migrate_segment_logs(
+            segment_log_paths(root.path()).unwrap(),
+            convert,
+            atomic_write_bytes,
+        )
+        .unwrap();
+        assert_eq!(fs::read(store.log_path(first)).unwrap(), first_published);
+        assert_eq!(fs::read(store.log_path(second)).unwrap(), first_published);
+        for segment in [first, second] {
+            let mut upgraded = store.read_all(session, segment).unwrap();
+            let LogEntry::AnnotatedUserInput { extensions, .. } = &mut upgraded[0] else {
+                panic!()
+            };
+            assert_eq!(extensions.len(), 1);
+            extensions.clear();
+            assert_eq!(
+                serde_json::to_value(upgraded).unwrap(),
+                serde_json::to_value(&entries).unwrap()
+            );
+        }
         atomic_write_json(
-            &root.path().join(SESSION_FILE),
+            &marker,
             &SessionManifest {
-                schema_version: PREVIOUS_SESSION_SCHEMA_VERSION,
-                session_id,
+                schema_version: 7,
+                session_id: session,
             },
         )
         .unwrap();
-        let manifest_before = fs::read(root.path().join(SESSION_FILE)).unwrap();
-
-        let valid_path = root
-            .path()
-            .join(SEGMENTS_DIR)
-            .join(format!("{valid_segment}.jsonl"));
-        let valid_entry = serde_json::json!({
-            "kind": "segment_start",
-            "ts": 1,
-            "session_id": session_id,
-            "system_prompt": null,
-            "config": agen::llm_client::RequestConfig::default(),
-            "history": [LoggedItem::from(agen::Item::assistant_message("prior"))],
-            "forked_from": null,
-            "compacted_from": null
-        });
-        let mut valid_bytes = serde_json::to_vec(&valid_entry).unwrap();
-        valid_bytes.push(b'\n');
-        fs::write(&valid_path, &valid_bytes).unwrap();
-        let corrupt_path = root
-            .path()
-            .join(SEGMENTS_DIR)
-            .join(format!("{corrupt_segment}.jsonl"));
-        fs::write(&corrupt_path, b"{not-json}\n").unwrap();
-        let corrupt_before = fs::read(&corrupt_path).unwrap();
-
-        let error = match WorkerSessionStore::new(root.path()) {
-            Ok(_) => panic!("later corrupt segment must fail migration preflight"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, StoreError::Corrupt { .. }));
-        assert_eq!(fs::read(&valid_path).unwrap(), valid_bytes);
-        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_before);
-        assert_eq!(
-            fs::read(root.path().join(SESSION_FILE)).unwrap(),
-            manifest_before
-        );
+        assert!(WorkerSessionStore::new(root.path()).is_err());
+        assert_eq!(fs::read(store.log_path(first)).unwrap(), first_published);
     }
 
     #[test]
-    fn v5_migration_retries_after_second_file_publication_fails() {
+    fn retained_migration_retries_after_second_file_publication_fails() {
         fn identity_and_body(entries: &[LogEntry]) -> Vec<serde_json::Value> {
             entries
                 .iter()
                 .flat_map(|record| match record {
                     LogEntry::AnnotatedSystemItem { entry, .. } => vec![entry.to_history_entry()],
                     LogEntry::AnnotatedUserInput { history, .. } => history.clone(),
+                    LogEntry::AnnotatedAssistantItem { entry, .. }
+                    | LogEntry::AnnotatedToolResult { entry, .. } => vec![entry.clone()],
                     _ => panic!("unexpected record in fixed migration fixture"),
                 })
                 .map(|entry| {
@@ -2165,123 +2152,137 @@ mod tests {
                 .collect()
         }
 
-        const SOURCE: &str =
-            include_str!("legacy_session_log/tests/fixtures/v4-system-inputs.jsonl");
-        let root = tempfile::tempdir().unwrap();
-        let session_id = new_session_id();
-        let first_id = SegmentId::from_u128(1);
-        let second_id = SegmentId::from_u128(2);
-        fs::create_dir_all(root.path().join(SEGMENTS_DIR)).unwrap();
-        let marker_path = root.path().join(SESSION_FILE);
-        atomic_write_json(
-            &marker_path,
-            &SessionManifest {
-                schema_version: COMPACTION_SESSION_SCHEMA_VERSION,
-                session_id,
-            },
-        )
-        .unwrap();
-        let old_marker = fs::read(&marker_path).unwrap();
-        let first_path = root
-            .path()
-            .join(SEGMENTS_DIR)
-            .join(format!("{first_id}.jsonl"));
-        let second_path = root
-            .path()
-            .join(SEGMENTS_DIR)
-            .join(format!("{second_id}.jsonl"));
-        let second_source = SOURCE.replace("-id", "-second-id");
-        fs::write(&first_path, SOURCE).unwrap();
-        fs::write(&second_path, &second_source).unwrap();
-        let old_first = fs::read(&first_path).unwrap();
-        let old_second = fs::read(&second_path).unwrap();
-        let first_identity =
-            identity_and_body(&parse_legacy_jsonl(4, session_id, first_id, &old_first).unwrap());
-        let second_identity =
-            identity_and_body(&parse_legacy_jsonl(4, session_id, second_id, &old_second).unwrap());
-
-        let mut writes = 0;
-        let mut first_published = None;
-        let failure = WorkerSessionStore::new_with_migration_writer(
-            root.path().to_path_buf(),
-            |path, bytes| {
-                writes += 1;
-                match writes {
-                    1 => {
-                        assert_eq!(path, first_path.as_path());
-                        // Both files are still old when the first publication starts.
-                        assert_eq!(fs::read(&first_path).unwrap(), old_first);
-                        assert_eq!(fs::read(&second_path).unwrap(), old_second);
-                        atomic_write_bytes(path, bytes)?;
-                        first_published = Some(bytes.to_vec());
-                        Ok(())
-                    }
-                    2 => {
-                        assert_eq!(path, second_path.as_path());
-                        assert_eq!(
-                            fs::read(&first_path).unwrap(),
-                            *first_published.as_ref().unwrap()
-                        );
-                        assert_eq!(fs::read(&second_path).unwrap(), old_second);
-                        // Fail only this atomic-write boundary, after complete
-                        // preflight and a real successful first-file publication.
-                        Err(std::io::Error::other("injected second migration write failure").into())
-                    }
-                    _ => panic!("publication continued after its write failure"),
-                }
-            },
-        );
-        let error = match failure {
-            Ok(_) => panic!("the injected publication failure must reject store open"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("injected second migration write failure")
-        );
-        assert_eq!(writes, 2);
-        let first_published = first_published.unwrap();
-        assert_ne!(first_published, old_first);
-        assert_eq!(fs::read(&first_path).unwrap(), first_published);
-        assert_eq!(fs::read(&second_path).unwrap(), old_second);
-        assert_eq!(fs::read(&marker_path).unwrap(), old_marker);
-        let updated_first: Vec<LogEntry> = parse_jsonl(&first_published).unwrap();
-        for entry in &updated_first {
-            entry.validate_input_metadata().unwrap();
-        }
-        assert!(matches!(
-            &updated_first[0],
-            LogEntry::AnnotatedSystemItem {
-                entry: crate::LoggedSystemHistoryEntry {
-                    item: crate::SystemItem::Input { .. },
-                    ..
+        for (version, source) in [
+            (
+                4,
+                include_str!("legacy_session_log/tests/fixtures/v4-system-inputs.jsonl"),
+            ),
+            (
+                5,
+                include_str!("legacy_session_log/tests/fixtures/v5-role-metadata.jsonl"),
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let session_id = new_session_id();
+            let first_id = SegmentId::from_u128(1);
+            let second_id = SegmentId::from_u128(2);
+            fs::create_dir_all(root.path().join(SEGMENTS_DIR)).unwrap();
+            let marker_path = root.path().join(SESSION_FILE);
+            atomic_write_json(
+                &marker_path,
+                &SessionManifest {
+                    schema_version: version,
+                    session_id,
                 },
-                ..
-            }
-        ));
-        assert_eq!(identity_and_body(&updated_first), first_identity);
+            )
+            .unwrap();
+            let old_marker = fs::read(&marker_path).unwrap();
+            let first_path = root
+                .path()
+                .join(SEGMENTS_DIR)
+                .join(format!("{first_id}.jsonl"));
+            let second_path = root
+                .path()
+                .join(SEGMENTS_DIR)
+                .join(format!("{second_id}.jsonl"));
+            let second_source = source.replace("-id", "-second-id");
+            fs::write(&first_path, source).unwrap();
+            fs::write(&second_path, &second_source).unwrap();
+            let old_first = fs::read(&first_path).unwrap();
+            let old_second = fs::read(&second_path).unwrap();
+            let first_identity = identity_and_body(
+                &parse_legacy_jsonl(version, session_id, first_id, &old_first).unwrap(),
+            );
+            let second_identity = identity_and_body(
+                &parse_legacy_jsonl(version, session_id, second_id, &old_second).unwrap(),
+            );
 
-        // Retry via the public production constructor, without any injection or
-        // hand-built mixed fixture. The old marker drives the same migration.
-        let store = WorkerSessionStore::new(root.path()).unwrap();
-        let first = store.read_all(session_id, first_id).unwrap();
-        let second = store.read_all(session_id, second_id).unwrap();
-        assert_eq!(identity_and_body(&first), first_identity);
-        assert_eq!(identity_and_body(&second), second_identity);
-        for entry in first.iter().chain(second.iter()) {
-            entry.validate_input_metadata().unwrap();
+            let mut writes = 0;
+            let mut first_published = None;
+            let failure = WorkerSessionStore::new_with_migration_writer(
+                root.path().to_path_buf(),
+                |path, bytes| {
+                    writes += 1;
+                    match writes {
+                        1 => {
+                            assert_eq!(path, first_path.as_path());
+                            // Both files are still old when the first publication starts.
+                            assert_eq!(fs::read(&first_path).unwrap(), old_first);
+                            assert_eq!(fs::read(&second_path).unwrap(), old_second);
+                            atomic_write_bytes(path, bytes)?;
+                            first_published = Some(bytes.to_vec());
+                            Ok(())
+                        }
+                        2 => {
+                            assert_eq!(path, second_path.as_path());
+                            assert_eq!(
+                                fs::read(&first_path).unwrap(),
+                                *first_published.as_ref().unwrap()
+                            );
+                            assert_eq!(fs::read(&second_path).unwrap(), old_second);
+                            // Fail only this atomic-write boundary, after complete
+                            // preflight and a real successful first-file publication.
+                            Err(
+                                std::io::Error::other("injected second migration write failure")
+                                    .into(),
+                            )
+                        }
+                        _ => panic!("publication continued after its write failure"),
+                    }
+                },
+            );
+            let error = match failure {
+                Ok(_) => panic!("the injected publication failure must reject store open"),
+                Err(error) => error,
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected second migration write failure")
+            );
+            assert_eq!(writes, 2);
+            let first_published = first_published.unwrap();
+            assert_ne!(first_published, old_first);
+            assert_eq!(fs::read(&first_path).unwrap(), first_published);
+            assert_eq!(fs::read(&second_path).unwrap(), old_second);
+            assert_eq!(fs::read(&marker_path).unwrap(), old_marker);
+            let updated_first: Vec<LogEntry> = parse_jsonl(&first_published).unwrap();
+            for entry in &updated_first {
+                entry.validate_input_metadata().unwrap();
+            }
+            assert!(matches!(
+                &updated_first[0],
+                LogEntry::AnnotatedSystemItem {
+                    entry: crate::LoggedSystemHistoryEntry {
+                        item: crate::SystemItem::Input { .. },
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert_eq!(identity_and_body(&updated_first), first_identity);
+
+            // Retry via the public production constructor, without any injection or
+            // hand-built mixed fixture. The old marker drives the same migration.
+            let store = WorkerSessionStore::new(root.path()).unwrap();
+            let first = store.read_all(session_id, first_id).unwrap();
+            let second = store.read_all(session_id, second_id).unwrap();
+            assert_eq!(identity_and_body(&first), first_identity);
+            assert_eq!(identity_and_body(&second), second_identity);
+            for entry in first.iter().chain(second.iter()) {
+                entry.validate_input_metadata().unwrap();
+            }
+            assert_eq!(fs::read(&first_path).unwrap(), first_published);
+            let second_published = fs::read(&second_path).unwrap();
+            assert_ne!(second_published, old_second);
+            let manifest: SessionManifest =
+                serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+            assert_eq!(manifest.schema_version, SESSION_SCHEMA_VERSION);
+            drop(store);
+            WorkerSessionStore::new(root.path()).unwrap();
+            assert_eq!(fs::read(&first_path).unwrap(), first_published);
+            assert_eq!(fs::read(&second_path).unwrap(), second_published);
         }
-        assert_eq!(fs::read(&first_path).unwrap(), first_published);
-        let second_published = fs::read(&second_path).unwrap();
-        assert_ne!(second_published, old_second);
-        let manifest: SessionManifest =
-            serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
-        assert_eq!(manifest.schema_version, SESSION_SCHEMA_VERSION);
-        drop(store);
-        WorkerSessionStore::new(root.path()).unwrap();
-        assert_eq!(fs::read(&first_path).unwrap(), first_published);
-        assert_eq!(fs::read(&second_path).unwrap(), second_published);
     }
 
     #[test]
@@ -2367,7 +2368,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_v3_rejects_legacy_records_and_new_writes_are_canonical() {
+    fn current_schema_rejects_unannotated_records_and_new_writes_are_canonical() {
         let root = tempfile::tempdir().unwrap();
         let session_id = new_session_id();
         let segment_id = new_segment_id();
@@ -2422,7 +2423,7 @@ mod tests {
         .unwrap();
         file.write_all(b"\n").unwrap();
         let error = match WorkerSessionStore::new(root.path()) {
-            Ok(_) => panic!("schema v3 must reject a legacy history record"),
+            Ok(_) => panic!("current schema must reject an unannotated history record"),
             Err(error) => error,
         };
         assert!(matches!(error, StoreError::Corrupt { .. }));
