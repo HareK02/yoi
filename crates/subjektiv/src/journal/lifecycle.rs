@@ -7,33 +7,6 @@ use super::*;
 use crate::now;
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<(), FeatureStorageError> {
-    tx.execute_batch(
-        "ALTER TABLE journal_generations ADD COLUMN completion_json TEXT;
-        CREATE TABLE journal_generation_deliveries (
-            generation_id TEXT NOT NULL REFERENCES journal_generations(id) ON DELETE CASCADE,
-            source_order INTEGER NOT NULL,
-            ranges_json TEXT NOT NULL,
-            PRIMARY KEY(generation_id, source_order)
-        );
-        CREATE TABLE journal_erased_sessions (
-            session_id TEXT PRIMARY KEY,
-            subject_id TEXT NOT NULL,
-            request_id TEXT NOT NULL UNIQUE,
-            erased_at TEXT NOT NULL
-        );
-        DROP TRIGGER journal_operations_no_delete;
-        CREATE TRIGGER journal_operations_no_delete BEFORE DELETE ON journal_operations
-        WHEN NOT EXISTS (
-            SELECT 1 FROM journals j JOIN journal_erased_sessions e
-                ON e.session_id=j.source_session_id AND e.subject_id=j.subject_id
-            WHERE j.id=OLD.journal_id
-        )
-        BEGIN SELECT RAISE(ABORT, 'journal operation receipts are retained'); END;",
-    )?;
-    Ok(())
-}
-
 pub(super) fn reject_erased(tx: &Connection, host: &JournalHostContext) -> JournalResult<()> {
     let session = host
         .attribution

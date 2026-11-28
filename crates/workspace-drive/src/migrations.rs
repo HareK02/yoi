@@ -18,6 +18,38 @@ pub(super) static MIGRATIONS: &[FeatureMigration] = &[
     ),
     FeatureMigration::new(3, "name_legacy_replay_counter", name_legacy_replay_counter),
 ];
+
+// Fresh databases bypass frozen conversions; keep their resulting schema identical.
+pub(super) fn create_current_schema(tx: &Transaction<'_>) -> feature_storage::Result<()> {
+    tx.execute_batch("\
+        CREATE TABLE drive_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            workspace_id TEXT NOT NULL UNIQUE, deleting INTEGER NOT NULL DEFAULT 0 CHECK(deleting IN (0,1)));
+        CREATE TABLE drive_nodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id TEXT NOT NULL REFERENCES drive_state(workspace_id),
+            parent_id INTEGER,
+            name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) <= 255),
+            kind TEXT NOT NULL CHECK(kind IN ('file','directory')),
+            blob_key TEXT, size INTEGER NOT NULL CHECK(size >= 0 AND size <= 16777216),
+            content_type TEXT, updated_by TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+            last_mutation_id TEXT NOT NULL DEFAULT '',
+            UNIQUE(workspace_id,id),
+            FOREIGN KEY(workspace_id,parent_id) REFERENCES drive_nodes(workspace_id,id),
+            CHECK((kind='directory' AND blob_key IS NULL AND size=0 AND content_type IS NULL)
+                OR (kind='file' AND blob_key IS NOT NULL AND content_type IS NOT NULL)));
+        CREATE UNIQUE INDEX drive_sibling_name ON drive_nodes(workspace_id,ifnull(parent_id,0),name);
+        CREATE INDEX drive_children ON drive_nodes(parent_id,id);
+        CREATE INDEX drive_blob_reference ON drive_nodes(blob_key) WHERE blob_key IS NOT NULL;
+        CREATE UNIQUE INDEX drive_single_root ON drive_nodes(workspace_id) WHERE parent_id IS NULL;
+        CREATE TABLE drive_receipts (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+            result_json TEXT NOT NULL, committed_at_ms INTEGER NOT NULL);
+        CREATE TABLE drive_legacy_replays (
+            request_id TEXT PRIMARY KEY REFERENCES drive_receipts(request_id) ON DELETE CASCADE,
+            expected_mutation_id TEXT NOT NULL, legacy_expected_counter TEXT NOT NULL);
+    ")?;
+    Ok(())
+}
+
 fn create_original_schema(tx: &Transaction<'_>) -> feature_storage::Result<()> {
     tx.execute_batch("\
         CREATE TABLE drive_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -204,6 +236,9 @@ pub(super) fn matches_legacy_replay(
         .collect();
     Ok(candidate == fingerprint)
 }
+
+#[cfg(test)]
+mod baseline_tests;
 
 #[cfg(test)]
 mod tests {

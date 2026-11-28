@@ -88,155 +88,7 @@ const DIRECT: &[&str] = &[
     "subjects",
 ];
 
-fn owner_expression(table: &str, row: &str) -> String {
-    match table {
-        "legacy_record_archive" => format!("json_extract({row}.row_json, '$.subject_id')"),
-        "journal_generation_input_deliveries" | "journal_generation_deliveries" => format!(
-            "(SELECT j.subject_id FROM journal_generations g JOIN journals j ON j.id=g.journal_id WHERE g.id={row}.generation_id)"
-        ),
-        "journal_operations" | "journal_generations" | "journal_sources" => {
-            format!("(SELECT subject_id FROM journals WHERE id={row}.journal_id)")
-        }
-        "journal_session_bindings" => format!(
-            "(SELECT subject_id FROM journal_writer_bindings WHERE binding_id={row}.binding_id)"
-        ),
-        _ => format!("{row}.subject_id"),
-    }
-}
-
-pub(super) fn migrate(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE subject_deletions (
-        subject_id TEXT PRIMARY KEY,
-        operation_id TEXT NOT NULL UNIQUE,
-        completed INTEGER NOT NULL CHECK(completed IN (0,1)),
-        started_at TEXT NOT NULL
-    );
-    CREATE TABLE subject_deleted_workers (
-        subject_id TEXT NOT NULL REFERENCES subject_deletions(subject_id) ON DELETE RESTRICT,
-        runtime_id TEXT NOT NULL,
-        worker_id TEXT NOT NULL,
-        PRIMARY KEY(subject_id,runtime_id,worker_id)
-    );
-    CREATE TABLE subject_deleted_sessions (
-        subject_id TEXT NOT NULL REFERENCES subject_deletions(subject_id) ON DELETE RESTRICT,
-        session_id TEXT NOT NULL UNIQUE,
-        PRIMARY KEY(subject_id,session_id)
-    );
-    CREATE TRIGGER subject_deleted_sessions_retained BEFORE DELETE ON subject_deleted_sessions
-        BEGIN SELECT RAISE(ABORT, 'deleted Session fences are permanent'); END;
-    CREATE TRIGGER subject_deleted_sessions_immutable BEFORE UPDATE ON subject_deleted_sessions
-        BEGIN SELECT RAISE(ABORT, 'deleted Session fences are immutable'); END;
-    CREATE INDEX subject_deleted_worker_identity ON subject_deleted_workers(runtime_id,worker_id);
-    CREATE TRIGGER subject_deletions_retained BEFORE DELETE ON subject_deletions
-        BEGIN SELECT RAISE(ABORT, 'Subject deletion fences are permanent'); END;
-    CREATE TRIGGER subject_deletions_identity BEFORE UPDATE ON subject_deletions
-        WHEN OLD.subject_id<>NEW.subject_id OR OLD.operation_id<>NEW.operation_id
-            OR OLD.started_at<>NEW.started_at OR OLD.completed>NEW.completed
-        BEGIN SELECT RAISE(ABORT, 'Subject deletion identity is permanent'); END;
-    CREATE TRIGGER subject_deleted_workers_retained BEFORE DELETE ON subject_deleted_workers
-        BEGIN SELECT RAISE(ABORT, 'deleted Worker fences are permanent'); END;
-    CREATE TRIGGER subject_deleted_workers_immutable BEFORE UPDATE ON subject_deleted_workers
-        BEGIN SELECT RAISE(ABORT, 'deleted Worker fences are immutable'); END;",
-    )?;
-
-    // Preserve each existing history-retention condition, adding only the explicit Subject
-    // erasure exception. Frozen earlier migrations are not edited. Normal history deletion
-    // (including another Subject's history) remains forbidden.
-    let triggers = tx
-        .prepare("SELECT name,tbl_name,sql FROM sqlite_master WHERE type='trigger'")?
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for (name, table, sql) in triggers {
-        if !DIRECT.contains(&table.as_str()) && !INDIRECT.iter().any(|(t, _)| *t == table) {
-            continue;
-        }
-        let upper = sql.to_ascii_uppercase();
-        if !upper.contains("BEFORE DELETE") {
-            continue;
-        }
-        let begin = upper.find("BEGIN").expect("trigger body");
-        let (header, body) = sql.split_at(begin);
-        let exception = format!(
-            "NOT EXISTS(SELECT 1 FROM subject_deletions WHERE subject_id={})",
-            owner_expression(&table, "OLD")
-        );
-        let header = if let Some(when) = header.to_ascii_uppercase().find("WHEN") {
-            format!(
-                "{} WHEN ({}) AND {exception} ",
-                &header[..when],
-                header[when + 4..].trim()
-            )
-        } else {
-            format!("{header} WHEN {exception} ")
-        };
-        tx.execute_batch(&format!("DROP TRIGGER \"{name}\"; {header}{body}"))?;
-    }
-    for table in DIRECT
-        .iter()
-        .copied()
-        .chain(INDIRECT.iter().map(|(t, _)| *t))
-        .chain(["journal_erased_sessions"])
-    {
-        for action in ["INSERT", "UPDATE"] {
-            let new_owner = owner_expression(table, "NEW");
-            let predicate = if action == "UPDATE" {
-                format!(
-                    "subject_id={new_owner} OR subject_id={}",
-                    owner_expression(table, "OLD")
-                )
-            } else {
-                format!("subject_id={new_owner}")
-            };
-            tx.execute_batch(&format!(
-                "CREATE TRIGGER deletion_fence_{table}_{action} BEFORE {action} ON {table}
-                WHEN EXISTS(SELECT 1 FROM subject_deletions WHERE {predicate})
-                BEGIN SELECT RAISE(ABORT, 'Subject deletion has begun'); END;"
-            ))?;
-        }
-    }
-    // Identity reuse must not reconnect purged content or turn a deleted child into
-    // an unscoped Worker. Check both old and new on ownership-changing UPDATEs.
-    for table in [
-        "subject_session_attributions",
-        "journal_writer_bindings",
-        "worker_execution_grants",
-    ] {
-        for action in ["INSERT", "UPDATE"] {
-            let rows = if action == "UPDATE" {
-                vec!["OLD", "NEW"]
-            } else {
-                vec!["NEW"]
-            };
-            let mut predicates = Vec::new();
-            for row in rows {
-                predicates.push(format!("EXISTS(SELECT 1 FROM subject_deleted_workers WHERE runtime_id={row}.runtime_id AND worker_id={row}.worker_id)"));
-                if table == "subject_session_attributions" {
-                    predicates.push(format!("EXISTS(SELECT 1 FROM subject_deleted_sessions WHERE session_id={row}.session_id)"));
-                }
-                if table == "worker_execution_grants" {
-                    predicates.push(format!("EXISTS(SELECT 1 FROM subject_deleted_workers WHERE runtime_id=json_extract({row}.record_json,'$.origin_runtime_id') AND worker_id=json_extract({row}.record_json,'$.origin_worker_id'))"));
-                }
-            }
-            tx.execute_batch(&format!("CREATE TRIGGER deletion_identity_{table}_{action} BEFORE {action} ON {table} WHEN {} BEGIN SELECT RAISE(ABORT, 'deleted Subject execution identity'); END;", predicates.join(" OR ")))?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn is_deleting(connection: &Connection, subject: &str) -> Result<bool> {
-    // Older migration fixtures deliberately use current Rust reads before upgrade. Production
-    // opens only registered current stores and must fail closed if the fence table is absent.
-    #[cfg(test)]
-    if !connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='subject_deletions' AND type='table')", [], |r|r.get::<_,bool>(0))? {
-        return Ok(false);
-    }
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM subject_deletions WHERE subject_id=?1)",
         [subject],
@@ -255,8 +107,6 @@ pub(crate) fn require_live_worker(
     runtime: &str,
     worker: &str,
 ) -> Result<()> {
-    #[cfg(test)]
-    if !connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='subject_deleted_workers' AND type='table')", [], |r|r.get::<_,bool>(0))? { return Ok(()); }
     if connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM subject_deleted_workers WHERE runtime_id=?1 AND worker_id=?2)",
         params![runtime, worker],
@@ -273,8 +123,6 @@ pub(crate) fn deleted_session_subject(
     connection: &Connection,
     session: &str,
 ) -> Result<Option<String>> {
-    #[cfg(test)]
-    if !connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='subject_deleted_sessions' AND type='table')", [], |r|r.get::<_,bool>(0))? { return Ok(None); }
     Ok(connection
         .query_row(
             "SELECT subject_id FROM subject_deleted_sessions WHERE session_id=?1",

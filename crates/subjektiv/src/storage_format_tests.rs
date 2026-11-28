@@ -11,9 +11,7 @@ use rusqlite::types::Value;
 use std::path::Path;
 
 const SCOPE: &str = "published-subjektiv-formats";
-const PUBLISHED: [Format; 6] = [
-    Format::Consolidation18,
-    Format::Fixed18,
+const PUBLISHED: [Format; 4] = [
     Format::Cancellation19,
     Format::Consolidation20,
     Format::Fixed20,
@@ -118,33 +116,6 @@ fn assert_foreign_keys(connection: &Connection) {
 
 // These fixture functions execute the historical SQL, including rebuilds and triggers. They
 // never invent alternative tables with similar names or stamp a canonical receipt on old data.
-fn permission_fixture(connection: &Connection) {
-    connection.execute_batch(PERMISSION_SEAL_SQL).unwrap();
-    for table in PERMISSION_FENCE_TABLES {
-        for action in ["INSERT", "UPDATE"] {
-            connection
-                .execute_batch(&format!(
-                    "CREATE TRIGGER permission_sealed_{table}_{action} BEFORE {action} ON {table}
-                 WHEN EXISTS(SELECT 1 FROM permission_authority_seal)
-                 BEGIN SELECT RAISE(ABORT, 'legacy permission authority is sealed'); END;"
-                ))
-                .unwrap();
-        }
-        connection
-            .execute_batch(&format!(
-                "CREATE TRIGGER permission_sealed_{table}_DELETE BEFORE DELETE ON {table}
-             WHEN EXISTS(SELECT 1 FROM permission_authority_seal)
-               AND NOT EXISTS(SELECT 1 FROM subject_deletions WHERE subject_id=OLD.subject_id)
-             BEGIN SELECT RAISE(ABORT, 'legacy permission authority is sealed'); END;"
-            ))
-            .unwrap();
-    }
-    connection.execute_batch(
-        "INSERT INTO subject_creation_receipts VALUES('creation','historical-subject','fingerprint',' {\"execution\":[]} ');
-         INSERT INTO permission_authority_seal VALUES(1,'transfer',' {\"opaque_saved_export\":true} ');"
-    ).unwrap();
-}
-
 fn scope_fixture(connection: &Connection) {
     connection.execute_batch(FIXED_SCOPE_SQL).unwrap();
     // Opaque saved payloads prove byte retention, not valid domain release authority.
@@ -198,10 +169,6 @@ fn record(connection: &Connection, version: u32, name: &str) {
 
 fn install_published_fixture(connection: &Connection, format: Format) {
     match format {
-        Format::Permission18 => {
-            permission_fixture(connection);
-            record(connection, 18, PERMISSION_18);
-        }
         Format::Consolidation18 | Format::Consolidation20 => {
             consolidation_fixture(connection);
             record(connection, 18, CONSOLIDATION_18);
@@ -225,15 +192,22 @@ fn install_published_fixture(connection: &Connection, format: Format) {
                 record(connection, 20, CONVERGENCE_20);
             }
         }
-        Format::Common(_) => unreachable!("common fixtures use their original registration"),
+        Format::Common => unreachable!("common fixtures use their original registration"),
     }
 }
 
 fn published_fixture(root: &Path, format: Format) {
-    let (scope, database) = open(
-        root,
-        FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, &MIGRATIONS[..COMMON_COUNT]),
-    );
+    let (scope, database) = open(root, FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, &[]));
+    database
+        .transaction(|tx| {
+            crate::schema::create(tx)?;
+            for (index, name) in COMMON_NAMES.iter().enumerate() {
+                record(tx, index as u32 + 1, name);
+            }
+            install_published_fixture(tx, format);
+            Ok(())
+        })
+        .unwrap();
     let store = SubjektivStore::from_database(database.clone()).unwrap();
     store
         .create_subject_with_behavior(
@@ -249,7 +223,6 @@ fn published_fixture(root: &Path, format: Format) {
              INSERT INTO subject_deleted_workers VALUES('erased-subject','old-runtime','old-worker');
              INSERT INTO subject_deleted_sessions VALUES('erased-subject','erased-session');"
         )?;
-        install_published_fixture(tx, format);
         mark_receipts(tx);
         Ok(())
     }).unwrap();
@@ -316,117 +289,8 @@ fn published_families_add_failure_receipts_without_changing_original_data() {
 }
 
 #[test]
-fn common_prefixes_migrate_to_fresh_shape_and_keep_saved_receipts_and_oldest_data() {
-    let fresh = tempfile::tempdir().unwrap();
-    let (fresh_scope, fresh_db) = open(fresh.path(), REGISTRATION);
-    let fresh_shape = fresh_db.with_connection(domain_shape).unwrap();
-    drop(fresh_db);
-    fresh_scope.shutdown().unwrap();
-
-    for count in 0..=COMMON_COUNT {
-        let temp = tempfile::tempdir().unwrap();
-        let (old_scope, old_db) = open(
-            temp.path(),
-            FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, &MIGRATIONS[..count]),
-        );
-        let original_json = serde_json::json!({
-            "schema_version": 1, "id": "oldest", "role": "preserved",
-            "state": "active", "store_revision": 0,
-            "created_at": "created", "updated_at": "updated"
-        })
-        .to_string();
-        old_db.with_connection(|connection| {
-            if count > 0 {
-                connection.execute("INSERT INTO store_scope VALUES(1,?1)", [SCOPE])?;
-            }
-            if count == 1 {
-                connection.execute(
-                    "INSERT INTO subjects VALUES('oldest','preserved','active',0,?1,'created','updated')",
-                    [&original_json],
-                )?;
-            }
-            mark_receipts(connection);
-            Ok(())
-        }).unwrap();
-        let saved = old_db.with_connection(|c| Ok(receipts(c))).unwrap();
-        drop(old_db);
-        old_scope.shutdown().unwrap();
-
-        let (scope, db) = open(temp.path(), REGISTRATION);
-        db.with_connection(|connection| {
-            assert_eq!(domain_shape(connection)?, fresh_shape, "prefix {count}");
-            assert_eq!(&receipts(connection)[..count], saved.as_slice());
-            assert_foreign_keys(connection);
-            if count > 0 {
-                assert_eq!(
-                    connection
-                        .query_row("SELECT workspace_id FROM store_scope", [], |row| row
-                            .get::<_, String>(0))?,
-                    SCOPE
-                );
-            }
-            if count == 1 {
-                let archive: String = connection.query_row(
-                    "SELECT row_json FROM legacy_record_archive WHERE source_table='subjects'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let archived: serde_json::Value = serde_json::from_str(&archive).unwrap();
-                assert_eq!(archived["record_json"], original_json);
-            }
-            Ok(())
-        })
-        .unwrap();
-        if count == 1 {
-            let store = SubjektivStore::from_database(db.clone()).unwrap();
-            let subject = store.subject("oldest").unwrap().unwrap();
-            assert_eq!(subject.role.as_str(), "preserved");
-        }
-        drop(db);
-        scope.shutdown().unwrap();
-    }
-}
-
-#[test]
 fn unknown_mixed_missing_receipts_and_shape_mismatches_refuse_without_mutation() {
     let cases = [
-        (
-            Format::Permission18,
-            "UPDATE __yoi_feature_schema_migrations SET name='unknown' WHERE version=18",
-        ),
-        (
-            Format::Permission18,
-            "DELETE FROM __yoi_feature_schema_migrations WHERE version=18",
-        ),
-        (
-            Format::Permission18,
-            "DROP TRIGGER permission_sealed_subject_permissions_INSERT",
-        ),
-        (
-            Format::Permission18,
-            "ALTER TABLE permission_authority_seal ADD COLUMN unexpected TEXT",
-        ),
-        (
-            Format::Permission18,
-            "INSERT INTO __yoi_feature_schema_migrations(version,name) VALUES(20,'converge published Journal scope and consolidation write histories')",
-        ),
-        (
-            Format::Consolidation18,
-            "UPDATE __yoi_feature_schema_migrations SET name='fixed Journal removal scopes' WHERE version=18",
-        ),
-        (
-            Format::Consolidation18,
-            "INSERT INTO __yoi_feature_schema_migrations(version,name) VALUES(19,'retain exact Subject release scope cancellations')",
-        ),
-        (
-            Format::Consolidation18,
-            "INSERT INTO __yoi_feature_schema_migrations(version,name) VALUES(20,'converge published Journal scope and consolidation write histories')",
-        ),
-        (
-            Format::Consolidation18,
-            "DROP TRIGGER consolidation_write_binding_no_delete",
-        ),
-        (Format::Fixed18, "DROP TABLE journal_scope_release_receipts"),
         (
             Format::Cancellation19,
             "DELETE FROM __yoi_feature_schema_migrations WHERE version=19",
@@ -486,7 +350,7 @@ fn unknown_mixed_missing_receipts_and_shape_mismatches_refuse_without_mutation()
 #[test]
 fn mixed_known_families_are_not_inferred_from_column_presence() {
     let temp = tempfile::tempdir().unwrap();
-    published_fixture(temp.path(), Format::Fixed18);
+    published_fixture(temp.path(), Format::Cancellation19);
     let mut raw = Connection::open(database_path(temp.path())).unwrap();
     consolidation_fixture(&raw);
     let before = all_rows(&raw);
@@ -513,7 +377,7 @@ fn mixed_known_families_are_not_inferred_from_column_presence() {
 #[test]
 fn nonempty_schema_without_receipt_table_is_not_treated_as_new() {
     let temp = tempfile::tempdir().unwrap();
-    published_fixture(temp.path(), Format::Permission18);
+    published_fixture(temp.path(), Format::Cancellation19);
     let mut raw = Connection::open(database_path(temp.path())).unwrap();
     raw.execute_batch("DROP TABLE __yoi_feature_schema_migrations;")
         .unwrap();
@@ -540,62 +404,256 @@ fn nonempty_schema_without_receipt_table_is_not_treated_as_new() {
 }
 
 #[test]
-fn common_receipt_write_failure_rolls_back_in_sqlite_then_engine_retry_succeeds() {
+fn direct_current_baseline_reopens_and_older_or_future_receipts_refuse() {
     let temp = tempfile::tempdir().unwrap();
-    let (old_scope, old_db) = open(
-        temp.path(),
-        FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, &MIGRATIONS[..16]),
-    );
-    old_db
-        .with_connection(|connection| {
-            connection.execute("INSERT INTO store_scope VALUES(1,?1)", [SCOPE])?;
-            mark_receipts(connection);
-            Ok(())
-        })
-        .unwrap();
-    drop(old_db);
-    old_scope.shutdown().unwrap();
-    let raw = Connection::open(database_path(temp.path())).unwrap();
-    let before_shape = domain_shape(&raw).unwrap();
-    let before_rows = all_rows(&raw);
-    let saved_receipts = receipts(&raw);
-    drop(raw);
-
-    // Direct SQLite transaction coverage, not engine fault injection: public opens cannot
-    // install a TEMP trigger between validation and receipt insertion. Exercise the frozen
-    // migration plus receipt-write failure here, then retry through the actual engine.
-    let mut raw = Connection::open(database_path(temp.path())).unwrap();
-    raw.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    raw.execute_batch(
-        "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON main.__yoi_feature_schema_migrations
-         WHEN NEW.version=17 BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END;",
-    )
+    let (scope, db) = open(temp.path(), REGISTRATION);
+    db.with_connection(|c| {
+        assert_eq!(
+            history(c),
+            vec![(21, crate::surface_failure::MIGRATION_NAME.into())]
+        );
+        assert_eq!(
+            domain_shape(c)?,
+            reference_shape_with_failures(Format::Common, true)?
+        );
+        Ok(())
+    })
     .unwrap();
+    let subject = SubjektivStore::from_database(db.clone())
+        .unwrap()
+        .create_subject_with_behavior(SubjectRole::new("retained").unwrap(), "current-data".into())
+        .unwrap();
+    drop(db);
+    scope.shutdown().unwrap();
+    let (scope, db) = open(temp.path(), REGISTRATION);
+    assert_eq!(
+        SubjektivStore::from_database(db.clone())
+            .unwrap()
+            .subject(&subject.id)
+            .unwrap(),
+        Some(subject)
+    );
+    drop(db);
+    scope.shutdown().unwrap();
+    for version in [18, 22] {
+        let c = Connection::open(database_path(temp.path())).unwrap();
+        c.execute(
+            "UPDATE __yoi_feature_schema_migrations SET version=?1",
+            [version],
+        )
+        .unwrap();
+        let before = all_rows(&c);
+        drop(c);
+        let scope = FeatureStorage::new(temp.path()).scope(SCOPE).unwrap();
+        let registration = scope.register(REGISTRATION).unwrap();
+        assert!(scope.open(&registration).is_err());
+        scope.shutdown().unwrap();
+        let c = Connection::open(database_path(temp.path())).unwrap();
+        assert_eq!(all_rows(&c), before);
+        c.execute("UPDATE __yoi_feature_schema_migrations SET version=21", [])
+            .unwrap();
+    }
+}
+
+#[test]
+fn retained_receipt_failure_rolls_back_schema_then_retry_reopens() {
+    let temp = tempfile::tempdir().unwrap();
+    published_fixture(temp.path(), Format::Cancellation19);
+    let mut c = Connection::open(database_path(temp.path())).unwrap();
+    let before = all_rows(&c);
+    let shape = domain_shape(&c).unwrap();
+    c.execute_batch("CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON main.__yoi_feature_schema_migrations WHEN NEW.version=21 BEGIN SELECT RAISE(ABORT,'receipt failure'); END;").unwrap();
     {
-        let tx = raw.transaction().unwrap();
+        let tx = c.transaction().unwrap();
         validate(&tx, &history(&tx)).unwrap();
-        MIGRATIONS[16].apply(&tx).unwrap();
+        crate::surface_failure::migrate(&tx).unwrap();
         assert!(
             tx.execute(
-                &format!("INSERT INTO {HISTORY_TABLE}(version,name) VALUES(?1,?2)"),
-                params![MIGRATIONS[16].version(), MIGRATIONS[16].name()],
+                "INSERT INTO __yoi_feature_schema_migrations(version,name) VALUES(21,?1)",
+                [crate::surface_failure::MIGRATION_NAME]
             )
             .is_err()
         );
     }
-    assert_eq!(domain_shape(&raw).unwrap(), before_shape);
-    assert_eq!(all_rows(&raw), before_rows);
-    drop(raw);
-    let (scope, db) = open(temp.path(), REGISTRATION);
-    db.with_connection(|connection| {
-        assert_eq!(
-            domain_shape(connection)?,
-            reference_shape_with_failures(Format::Common(17), true)?
+    assert_eq!(all_rows(&c), before);
+    assert_eq!(domain_shape(&c).unwrap(), shape);
+    drop(c);
+    for _ in 0..2 {
+        let (scope, db) = open(temp.path(), REGISTRATION);
+        db.with_connection(|c| {
+            assert_eq!(history(c).last().unwrap().0, 21);
+            assert_foreign_keys(c);
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        scope.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn retained_current_histories_keep_original_extension_shapes_and_receipt_bytes() {
+    for format in [
+        Format::Common,
+        Format::Consolidation18,
+        Format::Fixed18,
+        Format::Cancellation19,
+        Format::Consolidation20,
+        Format::Fixed20,
+        Format::Cancellation20,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        if format == Format::Common {
+            let (scope, db) = open(temp.path(), REGISTRATION);
+            db.transaction(|tx| {
+                tx.execute("DELETE FROM __yoi_feature_schema_migrations", [])?;
+                for (i, name) in COMMON_NAMES.iter().enumerate() {
+                    record(tx, i as u32 + 1, name);
+                }
+                record(tx, 21, crate::surface_failure::MIGRATION_NAME);
+                Ok(())
+            })
+            .unwrap();
+            drop(db);
+            scope.shutdown().unwrap();
+        } else {
+            published_fixture(temp.path(), format);
+            let mut c = Connection::open(database_path(temp.path())).unwrap();
+            let tx = c.transaction().unwrap();
+            crate::surface_failure::migrate(&tx).unwrap();
+            record(&tx, 21, crate::surface_failure::MIGRATION_NAME);
+            tx.commit().unwrap();
+        }
+        let c = Connection::open(database_path(temp.path())).unwrap();
+        mark_receipts(&c);
+        let before = all_rows(&c);
+        let shape = domain_shape(&c).unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let (scope, db) = open(temp.path(), REGISTRATION);
+            db.with_connection(|c| {
+                assert_eq!(all_rows(c), before);
+                assert_eq!(domain_shape(c)?, shape);
+                assert_foreign_keys(c);
+                Ok(())
+            })
+            .unwrap();
+            drop(db);
+            scope.shutdown().unwrap();
+        }
+    }
+}
+
+fn append_archive(tx: &Transaction<'_>) -> feature_storage::Result<()> {
+    tx.execute(
+        "INSERT INTO legacy_record_archive VALUES('future-test',0,'{}')",
+        [],
+    )?;
+    Ok(())
+}
+fn validate_future(tx: &Transaction<'_>, applied: &[(u32, String)]) -> feature_storage::Result<()> {
+    let history = if applied
+        .last()
+        .is_some_and(|(v, n)| *v == 22 && n == "test future archive")
+    {
+        &applied[..applied.len() - 1]
+    } else {
+        applied
+    };
+    validate(tx, history)
+}
+#[test]
+fn retained_and_direct_histories_allow_explicit_future_append_once() {
+    static PLAN: &[crate::FeatureMigration] = &[
+        crate::FeatureMigration::new(
+            21,
+            crate::surface_failure::MIGRATION_NAME,
+            crate::surface_failure::migrate,
+        ),
+        crate::FeatureMigration::new(22, "test future archive", append_archive),
+    ];
+    let registration = FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, PLAN)
+        .with_history_validation(validate_future)
+        .with_baseline(
+            21,
+            crate::surface_failure::MIGRATION_NAME,
+            crate::create_current_schema,
         );
-        assert_eq!(&receipts(connection)[..16], saved_receipts.as_slice());
+    for retained in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        if retained {
+            published_fixture(temp.path(), Format::Cancellation19);
+        }
+        for _ in 0..2 {
+            let (scope, db) = open(temp.path(), registration);
+            db.with_connection(|c|{
+                assert_eq!(history(c).last().unwrap(),&(22,"test future archive".into()));
+                assert_eq!(c.query_row("SELECT count(*) FROM legacy_record_archive WHERE source_table='future-test'",[],|r|r.get::<_,u32>(0))?,1);
+                Ok(())
+            }).unwrap();
+            drop(db);
+            scope.shutdown().unwrap();
+        }
+    }
+}
+
+#[test]
+fn retained_failure_projection_is_not_forged_into_an_attempt_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    published_fixture(temp.path(), Format::Cancellation19);
+    let (scope, db) = open(
+        temp.path(),
+        FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, &[]).with_history_validation(validate),
+    );
+    let store = SubjektivStore::from_database(db.clone()).unwrap();
+    let subject = store
+        .create_subject(SubjectRole::new("retained-failure").unwrap())
+        .unwrap();
+    let run = store
+        .prepare_job_surface_generation(&subject.id, Some(("job", "attempt")))
+        .unwrap();
+    store.memory_transaction(|tx| {
+        tx.execute("INSERT INTO surface_generation_state(subject_id,memory_fingerprint,status,reason_code,updated_at) VALUES(?1,?2,'failed','editor_failed','original-time')",
+            params![subject.id, run.memory_fingerprint])?;
         Ok(())
-    })
-    .unwrap();
+    }).unwrap();
+    drop(store);
     drop(db);
     scope.shutdown().unwrap();
+    for _ in 0..2 {
+        let (scope, db) = open(temp.path(), REGISTRATION);
+        let store = SubjektivStore::from_database(db.clone()).unwrap();
+        assert_eq!(
+            store.resident_surface(&subject.id).unwrap().availability,
+            crate::SurfaceAvailability::Failed
+        );
+        assert!(
+            crate::job::lookup_result(&store, &subject.id, &[], "job", "attempt")
+                .unwrap()
+                .is_none()
+        );
+        db.with_connection(|c| {
+            assert_eq!(
+                c.query_row(
+                    "SELECT count(*) FROM surface_generation_failures",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )?,
+                0
+            );
+            assert_eq!(
+                c.query_row(
+                    "SELECT updated_at FROM surface_generation_state WHERE subject_id=?1",
+                    [&subject.id],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "original-time"
+            );
+            Ok(())
+        })
+        .unwrap();
+        drop(store);
+        drop(db);
+        scope.shutdown().unwrap();
+    }
 }

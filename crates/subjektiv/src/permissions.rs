@@ -20,16 +20,6 @@ pub use authority::{CanonicalPermissionSource, DatabaseIdentity, PermissionAutho
 
 pub const MAX_SUBJECT_WORKER_EXECUTION_GRANTS: usize = 1_000;
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(include_str!("permissions.sql"))?;
-    migrate_current(tx)
-}
-
-pub(super) fn migrate_current(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(include_str!("permissions/current.sql"))?;
-    Ok(())
-}
-
 impl SubjektivStore {
     /// Distinguishes a saved Feature assignment from a legacy scoped source without
     /// exception-text dispatch or inferring authority from the database path.

@@ -15,25 +15,6 @@ pub struct JournalWriterBinding {
     pub binding_id: String,
 }
 
-pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<(), FeatureStorageError> {
-    tx.execute_batch("CREATE TABLE journal_writer_bindings (
-        binding_id TEXT PRIMARY KEY,
-        subject_id TEXT NOT NULL REFERENCES subjects(subject_id) ON DELETE RESTRICT,
-        runtime_id TEXT NOT NULL,
-        worker_id TEXT NOT NULL,
-        active INTEGER NOT NULL CHECK(active IN (0,1))
-    );
-    CREATE UNIQUE INDEX journal_one_body_binding ON journal_writer_bindings(subject_id) WHERE active=1;
-    CREATE TABLE journal_session_bindings (
-        session_id TEXT PRIMARY KEY REFERENCES subject_session_attributions(session_id) ON DELETE RESTRICT,
-        binding_id TEXT NOT NULL REFERENCES journal_writer_bindings(binding_id) ON DELETE RESTRICT
-    );
-    CREATE INDEX journal_body_history ON journal_writer_bindings(subject_id,active);
-    CREATE INDEX journal_body_sessions ON journal_session_bindings(binding_id);
-    CREATE INDEX journal_recent_subject ON journals(subject_id,updated_at DESC,id DESC);")?;
-    Ok(())
-}
-
 fn denied() -> JournalError {
     JournalError::PermissionDenied("Journal writer binding is absent, released or replaced".into())
 }

@@ -6,6 +6,79 @@
 mod recording_job_ownership;
 
 mod input_delivery {
+    #[test]
+    fn current_input_delivery_preserves_subjects_and_enforces_binding_constraints() {
+        for baseline in [crate::REGISTRATION] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("migration");
+            let manager = FeatureStorage::new(&root);
+            let scope = manager.scope("input-delivery-upgrade").unwrap();
+            let registration = scope.register(baseline).unwrap();
+            let store = SubjektivStore::open(&scope, &registration).unwrap();
+            let subject = store
+                .create_subject_with_behavior(
+                    SubjectRole::new("preserved").unwrap(),
+                    "Existing behavior".into(),
+                )
+                .unwrap();
+            drop(store);
+            drop(scope);
+            manager.shutdown().unwrap();
+            drop(manager);
+
+            let manager = FeatureStorage::new(&root);
+            let scope = manager.scope("input-delivery-upgrade").unwrap();
+            let registration = SubjektivStore::register(&scope).unwrap();
+            let store = SubjektivStore::open(&scope, &registration).unwrap();
+            assert_eq!(store.subject(&subject.id).unwrap(), Some(subject.clone()));
+            let host = session_host(&store, &subject.id, "migration-session");
+            let ranges = vec![source_range("migration-session", 0, 8)];
+            let id = store
+                .accept_journal_sources(&host, "Migration", &ranges)
+                .unwrap();
+            let binding = JobAttemptBinding {
+                job_id: "migration-job".into(),
+                attempt_id: "attempt".into(),
+            };
+            let generation = store
+                .prepare_journal_generation(&host, &id, binding.clone(), ranges.clone())
+                .unwrap();
+            let ctx = JournalJobContext::validated(&store, &host, &generation.id, binding).unwrap();
+            service::attest_input_delivery(&store, &ctx, &digest(), &ranges).unwrap();
+            store
+                .close_journal_generation(&host, &generation.id, &generation.job)
+                .unwrap();
+            let second = store
+                .prepare_journal_generation(
+                    &host,
+                    &id,
+                    JobAttemptBinding {
+                        job_id: "next-migration-job".into(),
+                        attempt_id: "attempt".into(),
+                    },
+                    ranges.clone(),
+                )
+                .unwrap();
+            store.database.try_transaction(|tx| {
+                let columns = tx.prepare("PRAGMA table_info(journal_generation_input_deliveries)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(columns, ["generation_id", "input_digest"]);
+                assert!(tx.execute("INSERT INTO journal_generation_input_deliveries VALUES(?1,?2)", rusqlite::params![generation.id, digest()]).is_err());
+                assert!(tx.execute("INSERT INTO journal_generation_input_deliveries VALUES('missing-generation',?1)", [digest()]).is_err());
+                assert!(tx.execute("UPDATE journal_generation_input_deliveries SET input_digest=?1", [job_request("changed body").input_digest().unwrap()]).is_err());
+                // Digest validation is a schema constraint as well as an API boundary check.
+                for invalid in malformed_digests() {
+                    assert!(tx.execute("INSERT INTO journal_generation_input_deliveries VALUES(?1,?2)", rusqlite::params![second.id, invalid]).is_err());
+                }
+                let saved: String = tx.query_row("SELECT input_digest FROM journal_generation_input_deliveries WHERE generation_id=?1", [&generation.id], |r| r.get(0))?;
+                assert_eq!(saved, digest());
+                Ok::<_, JournalError>(())
+            }).unwrap();
+            drop(store);
+            drop(scope);
+            manager.shutdown().unwrap();
+        }
+    }
+
     use super::*;
     use transport::{JournalJobRequest as Request, JournalJobResponse as Response};
 
@@ -410,181 +483,6 @@ mod input_delivery {
             ),
             Err(JournalError::Conflict(_))
         ));
-    }
-
-    #[test]
-    fn input_delivery_migration_preserves_existing_subjects_and_enforces_binding_constraints() {
-        // Exercise the oldest Journal baseline, the immediate predecessor and fresh creation.
-        for baseline in [
-            &crate::MIGRATIONS[..7],
-            &crate::MIGRATIONS[..12],
-            crate::MIGRATIONS,
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().join("migration");
-            let manager = FeatureStorage::new(&root);
-            let scope = manager.scope("input-delivery-upgrade").unwrap();
-            let registration = scope
-                .register(
-                    feature_storage::FeatureRegistration::new(
-                        crate::SUBJEKTIV_FEATURE_ID,
-                        baseline,
-                    )
-                    .with_history_validation(crate::storage_formats::validate),
-                )
-                .unwrap();
-            let store = SubjektivStore::open(&scope, &registration).unwrap();
-            let subject = if baseline.last().unwrap().version() < 12 {
-                pre_permissions_subject_fixture(&store, "preserved", "Existing behavior")
-            } else {
-                store
-                    .create_subject_with_behavior(
-                        SubjectRole::new("preserved").unwrap(),
-                        "Existing behavior".into(),
-                    )
-                    .unwrap()
-            };
-            drop(store);
-            drop(scope);
-            manager.shutdown().unwrap();
-            drop(manager);
-
-            let manager = FeatureStorage::new(&root);
-            let scope = manager.scope("input-delivery-upgrade").unwrap();
-            let registration = SubjektivStore::register(&scope).unwrap();
-            let store = SubjektivStore::open(&scope, &registration).unwrap();
-            assert_eq!(store.subject(&subject.id).unwrap(), Some(subject.clone()));
-            let host = session_host(&store, &subject.id, "migration-session");
-            let ranges = vec![source_range("migration-session", 0, 8)];
-            let id = store
-                .accept_journal_sources(&host, "Migration", &ranges)
-                .unwrap();
-            let binding = JobAttemptBinding {
-                job_id: "migration-job".into(),
-                attempt_id: "attempt".into(),
-            };
-            let generation = store
-                .prepare_journal_generation(&host, &id, binding.clone(), ranges.clone())
-                .unwrap();
-            let ctx = JournalJobContext::validated(&store, &host, &generation.id, binding).unwrap();
-            service::attest_input_delivery(&store, &ctx, &digest(), &ranges).unwrap();
-            store
-                .close_journal_generation(&host, &generation.id, &generation.job)
-                .unwrap();
-            let second = store
-                .prepare_journal_generation(
-                    &host,
-                    &id,
-                    JobAttemptBinding {
-                        job_id: "next-migration-job".into(),
-                        attempt_id: "attempt".into(),
-                    },
-                    ranges.clone(),
-                )
-                .unwrap();
-            store.database.try_transaction(|tx| {
-                let columns = tx.prepare("PRAGMA table_info(journal_generation_input_deliveries)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
-                assert_eq!(columns, ["generation_id", "input_digest"]);
-                assert!(tx.execute("INSERT INTO journal_generation_input_deliveries VALUES(?1,?2)", rusqlite::params![generation.id, digest()]).is_err());
-                assert!(tx.execute("INSERT INTO journal_generation_input_deliveries VALUES('missing-generation',?1)", [digest()]).is_err());
-                assert!(tx.execute("UPDATE journal_generation_input_deliveries SET input_digest=?1", [job_request("changed body").input_digest().unwrap()]).is_err());
-                // Digest validation is a schema constraint as well as an API boundary check.
-                for invalid in malformed_digests() {
-                    assert!(tx.execute("INSERT INTO journal_generation_input_deliveries VALUES(?1,?2)", rusqlite::params![second.id, invalid]).is_err());
-                }
-                let saved: String = tx.query_row("SELECT input_digest FROM journal_generation_input_deliveries WHERE generation_id=?1", [&generation.id], |r| r.get(0))?;
-                assert_eq!(saved, digest());
-                Ok::<_, JournalError>(())
-            }).unwrap();
-            drop(store);
-            drop(scope);
-            manager.shutdown().unwrap();
-        }
-    }
-
-    #[test]
-    fn input_delivery_migration_collision_is_rejected_before_ddl_and_retries() {
-        // A colliding trigger must be diagnosed before pending migration DDL.
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("rollback");
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("input-delivery-rollback").unwrap();
-        let registration = scope
-            .register(feature_storage::FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                &crate::MIGRATIONS[..12],
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        let subject = store
-            .create_subject_with_behavior(
-                SubjectRole::new("preserved").unwrap(),
-                "Retain on failure".into(),
-            )
-            .unwrap();
-        store.database.try_transaction(|tx| {
-            tx.execute_batch("CREATE TRIGGER journal_generation_input_delivery_no_update BEFORE UPDATE ON subjects BEGIN SELECT RAISE(ABORT, 'injected migration collision'); END;")?;
-            Ok::<_, JournalError>(())
-        }).unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
-        drop(manager);
-
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("input-delivery-rollback").unwrap();
-        let registration = SubjektivStore::register(&scope).unwrap();
-        match SubjektivStore::open(&scope, &registration) {
-            Err(crate::SubjektivError::Storage(
-                feature_storage::FeatureStorageError::MigrationHistory { detail, .. },
-            )) => assert!(
-                detail.contains("journal_generation_input_delivery_no_update"),
-                "{detail}"
-            ),
-            Err(error) => panic!("expected pre-DDL shape refusal, got {error:?}"),
-            Ok(_) => panic!("colliding schema was accepted"),
-        }
-        drop(scope);
-        manager.shutdown().unwrap();
-        drop(manager);
-
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("input-delivery-rollback").unwrap();
-        let registration = scope
-            .register(feature_storage::FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                &crate::MIGRATIONS[..12],
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        assert_eq!(store.subject(&subject.id).unwrap(), Some(subject.clone()));
-        store.database.try_transaction(|tx| {
-            assert!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='journal_generation_input_deliveries')", [], |r| r.get::<_, bool>(0))?);
-            let receipts = tx.prepare("SELECT version,name FROM __yoi_feature_schema_migrations ORDER BY version")?
-                .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let expected: Vec<_> = (&crate::MIGRATIONS[..12]).iter().map(|m| (m.version(), m.name().to_string())).collect();
-            assert_eq!(receipts, expected);
-            tx.execute_batch("DROP TRIGGER journal_generation_input_delivery_no_update")?;
-            Ok::<_, JournalError>(())
-        }).unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
-        drop(manager);
-
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("input-delivery-rollback").unwrap();
-        let registration = SubjektivStore::register(&scope).unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        assert_eq!(store.subject(&subject.id).unwrap(), Some(subject));
-        store.database.try_with_connection(|tx| {
-            assert!(tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='journal_generation_input_deliveries')", [], |r| r.get::<_, bool>(0))?);
-            Ok::<_, JournalError>(())
-        }).unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
     }
 
     #[test]
@@ -1748,42 +1646,6 @@ use feature_storage::{FeatureStorage, ScopedFeatureStorage};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Barrier};
 use std::thread;
-
-pub(super) fn pre_permissions_subject_fixture(
-    store: &SubjektivStore,
-    role: &str,
-    behavior: &str,
-) -> crate::SubjectRecord {
-    // Freeze the schema 7–11 row/record shape; today's create API also writes policy tables.
-    assert!((7..=11).contains(&store.database.schema_version().unwrap()));
-    let record = serde_json::json!({
-        "schema_version": 1,
-        "id": "legacy-subject",
-        "role": role,
-        "behavior_md": behavior,
-        "state": "active",
-        "created_at": "2026-09-28T10:00:00.000Z",
-        "updated_at": "2026-09-28T10:00:00.000Z"
-    });
-    store
-        .database
-        .try_transaction::<_, crate::SubjektivError>(|tx| {
-            tx.execute(
-                "INSERT INTO subjects(subject_id,role,behavior_md,state,record_json,created_at,updated_at)
-                 VALUES(?1,?2,?3,'active',?4,?5,?5)",
-                rusqlite::params![
-                    "legacy-subject",
-                    role,
-                    behavior,
-                    record.to_string(),
-                    "2026-09-28T10:00:00.000Z",
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    serde_json::from_value(record).unwrap()
-}
 
 #[test]
 fn explicit_erasure_releases_only_after_all_body_sessions_including_unadmitted_history_are_erased()
@@ -3306,66 +3168,20 @@ impl Fixture {
     }
 
     fn with_sizes(sizes: &[u64]) -> Self {
-        Self::with_schema(sizes, false)
-    }
-
-    fn with_schema(sizes: &[u64], upgrade: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let manager = FeatureStorage::new(temp.path().join("storage"));
         let workspace = manager.workspace("journal-tests").unwrap();
-        let registration = if upgrade {
-            workspace
-                .register(feature_storage::FeatureRegistration::new(
-                    crate::SUBJEKTIV_FEATURE_ID,
-                    &crate::MIGRATIONS[..crate::MIGRATIONS
-                        .iter()
-                        .position(|migration| migration.version() == 8)
-                        .expect("Journal introduction migration")],
-                ))
-                .unwrap()
-        } else {
-            SubjektivStore::register(&workspace).unwrap()
-        };
+        let registration = SubjektivStore::register(&workspace).unwrap();
         let store = SubjektivStore::open(&workspace, &registration).unwrap();
-        let subject = if upgrade {
-            pre_permissions_subject_fixture(
-                &store,
-                "companion",
-                "Preserve existing Subject behavior",
-            )
-        } else {
-            store
-                .create_subject(SubjectRole::new("companion").unwrap())
-                .unwrap()
-        };
+        let subject = store
+            .create_subject(SubjectRole::new("companion").unwrap())
+            .unwrap();
         let attribution =
             SubjectSessionAttribution::new(&subject.id, "runtime", "worker", "source-session")
                 .unwrap();
         store
             .record_session_attribution(attribution.clone())
             .unwrap();
-        let (manager, workspace, store) = if upgrade {
-            let has_journals: bool = store.database.try_with_connection::<_, JournalError>(|connection| {
-                Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='journals')", [], |row| row.get(0))?)
-            }).unwrap();
-            assert!(!has_journals);
-            drop(store);
-            drop(workspace);
-            manager.shutdown().unwrap();
-            drop(manager);
-            let manager = FeatureStorage::new(temp.path().join("storage"));
-            let workspace = manager.workspace("journal-tests").unwrap();
-            let registration = SubjektivStore::register(&workspace).unwrap();
-            let store = SubjektivStore::open(&workspace, &registration).unwrap();
-            assert_eq!(store.subject(&subject.id).unwrap(), Some(subject.clone()));
-            assert_eq!(
-                store.session_attribution("source-session").unwrap(),
-                Some(attribution)
-            );
-            (manager, workspace, store)
-        } else {
-            (manager, workspace, store)
-        };
         let host = session_host(&store, &subject.id, "source-session");
         let ranges = sizes
             .iter()
@@ -5283,90 +5099,6 @@ fn backup_restore_preserves_generation_records_corrections_sources_position_and_
 }
 
 #[test]
-fn migrated_schema_rejects_null_fixed_order_open_tail_mutation_and_receipt_tampering() {
-    let mut fixture = Fixture::with_schema(&[256, 256], true);
-    let (_, ctx) = fixture.generation("schema", fixture.ranges.clone());
-    let fixed_id = fixture
-        .execute(
-            &ctx,
-            "fixed",
-            fixed_action("Immutable record", &fixture.ranges[0], vec![]),
-            vec![],
-        )
-        .entry_id
-        .unwrap();
-    let open_id = fixture
-        .execute(&ctx, "open", open_action("Mutable tail"), vec![])
-        .entry_id
-        .unwrap();
-    let foreign_subject = fixture
-        .store()
-        .create_subject(SubjectRole::new("foreign").unwrap())
-        .unwrap();
-    let foreign_host = session_host(
-        fixture.store(),
-        &foreign_subject.id,
-        "schema-foreign-session",
-    );
-    let foreign_source = source_range("schema-foreign-session", 0, 100);
-    let foreign_journal = fixture
-        .store()
-        .accept_journal_sources(&foreign_host, "Foreign journal", &[foreign_source])
-        .unwrap();
-    let before = fixture.state();
-    let entries = fixture.entries();
-    let journal = &fixture.journal_id;
-    let subject = &fixture.host.subject_id;
-    let invalid_sql = [
-        format!(
-            "INSERT INTO journal_entries(id,subject_id,journal_id,position,state,title,body,ongoing,created_at,updated_at) VALUES('foreign-owner','{subject}','{foreign_journal}',0,'open','','','','now','now')"
-        ),
-        format!("UPDATE journal_entries SET body='changed' WHERE id='{fixed_id}'"),
-        format!("UPDATE journal_entries SET position=10 WHERE id='{open_id}'"),
-        format!("UPDATE journal_entries SET subject_id='missing-subject' WHERE id='{open_id}'"),
-        format!(
-            "UPDATE journal_entries SET state='fixed', source_end_json='{{}}', source_order=NULL, fixed_at='now', ongoing='' WHERE id='{open_id}'"
-        ),
-        format!(
-            "UPDATE journal_entries SET state='fixed', source_end_json='{{}}', source_order=-1, fixed_at='now', ongoing='' WHERE id='{open_id}'"
-        ),
-        format!(
-            "UPDATE journal_entries SET state='fixed', source_end_json='{{}}', source_order=1, fixed_at='now', ongoing='still open' WHERE id='{open_id}'"
-        ),
-        format!("UPDATE journal_entries SET source_end_json='{{}}' WHERE id='{open_id}'"),
-        format!(
-            "INSERT INTO journal_entries(id,subject_id,journal_id,position,state,title,body,ongoing,created_at,updated_at) VALUES('second-open','{subject}','{journal}',2,'open','','','','now','now')"
-        ),
-        format!(
-            "INSERT INTO journal_entries(id,subject_id,journal_id,position,state,title,body,ongoing,source_end_json,source_order,created_at,updated_at,fixed_at) VALUES('after-open','{subject}','{journal}',2,'fixed','','','','{{}}',1,'now','now','now')"
-        ),
-        format!(
-            "UPDATE journal_operations SET receipt_json='{{}}' WHERE journal_id='{journal}' AND request_id='fixed'"
-        ),
-        format!(
-            "DELETE FROM journal_operations WHERE journal_id='{journal}' AND request_id='fixed'"
-        ),
-        format!("DELETE FROM subjects WHERE subject_id='{subject}'"),
-        format!(
-            "INSERT INTO journal_corrections(subject_id,entry_id,target_id) VALUES('{subject}','{open_id}','{open_id}')"
-        ),
-    ];
-    for sql in invalid_sql {
-        assert!(
-            matches!(fixture.sql(&sql), Err(JournalError::Storage(_))),
-            "schema accepted {sql}"
-        );
-        assert_eq!(fixture.state(), before);
-        assert_eq!(fixture.entries(), entries);
-    }
-    fixture.reopen();
-    assert_eq!(fixture.state(), before);
-    assert_eq!(fixture.entries(), entries);
-    assert!(fixture.receipt("fixed").is_some());
-    assert!(fixture.receipt("open").is_some());
-}
-
-#[test]
 fn failure_before_receipt_rolls_back_record_and_checkpoint_then_exact_retry_succeeds() {
     let mut fixture = Fixture::new();
     let (_, ctx) = fixture.generation("transaction-fault", fixture.ranges.clone());
@@ -5690,107 +5422,6 @@ fn serialized_metadata_and_text_budgets_preserve_continuation_and_availability_r
         .unwrap();
     assert!(fixture.entries()[0].source_available);
     assert_eq!(fixture.state().0.process_order, 0);
-}
-
-#[test]
-fn journal_migration_collision_is_rejected_before_ddl_and_retries_without_changing_existing_subject()
- {
-    for (baseline, collision, rolled_back) in [
-        (&crate::MIGRATIONS[..7], "journal_entries", "journals"),
-        (
-            &crate::MIGRATIONS[..9],
-            "journal_session_bindings",
-            "journal_writer_bindings",
-        ),
-    ] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("storage");
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("migration-rollback").unwrap();
-        let registration = scope
-            .register(feature_storage::FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                baseline,
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        let subject = pre_permissions_subject_fixture(&store, "preserved", "Original behavior");
-        store
-            .database
-            .try_transaction::<_, JournalError>(|tx| {
-                tx.execute_batch(&format!("CREATE TABLE {collision}(injected INTEGER)"))?;
-                Ok(())
-            })
-            .unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
-        drop(manager);
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("migration-rollback").unwrap();
-        let registration = SubjektivStore::register(&scope).unwrap();
-        match SubjektivStore::open(&scope, &registration) {
-            Err(crate::SubjektivError::Storage(
-                feature_storage::FeatureStorageError::MigrationHistory { detail, .. },
-            )) => assert!(detail.contains(collision), "{detail}"),
-            Err(error) => panic!("expected pre-DDL shape refusal, got {error:?}"),
-            Ok(_) => panic!("colliding schema was accepted"),
-        }
-        drop(scope);
-        manager.shutdown().unwrap();
-        drop(manager);
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("migration-rollback").unwrap();
-        let registration = scope
-            .register(feature_storage::FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                baseline,
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        assert_eq!(store.subject(&subject.id).unwrap(), Some(subject.clone()));
-        store
-            .database
-            .try_transaction::<_, JournalError>(|tx| {
-                assert!(!tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
-                    [rolled_back],
-                    |r| r.get::<_, bool>(0)
-                )?);
-                let receipts = tx
-                    .prepare(
-                        "SELECT version,name FROM __yoi_feature_schema_migrations ORDER BY version",
-                    )?
-                    .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let expected: Vec<_> = (baseline)
-                    .iter()
-                    .map(|m| (m.version(), m.name().to_string()))
-                    .collect();
-                assert_eq!(receipts, expected);
-                tx.execute_batch(&format!("DROP TABLE {collision}"))?;
-                Ok(())
-            })
-            .unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
-        drop(manager);
-        let manager = FeatureStorage::new(&root);
-        let scope = manager.scope("migration-rollback").unwrap();
-        let registration = SubjektivStore::register(&scope).unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        assert_eq!(store.subject(&subject.id).unwrap(), Some(subject.clone()));
-        let host = session_host(&store, &subject.id, "post-migration-session");
-        let range = source_range("post-migration-session", 0, 8);
-        let id = store
-            .accept_journal_sources(&host, "Recovered migration", &[range])
-            .unwrap();
-        assert_eq!(
-            store.read_journal(&host, &id).unwrap().source_session_id,
-            "post-migration-session"
-        );
-    }
 }
 
 #[test]
@@ -6280,4 +5911,88 @@ fn subject_deletion_during_source_callback_cannot_return_or_attest_cached_materi
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn current_schema_rejects_null_fixed_order_open_tail_mutation_and_receipt_tampering() {
+    let mut fixture = Fixture::with_sizes(&[256, 256]);
+    let (_, ctx) = fixture.generation("schema", fixture.ranges.clone());
+    let fixed_id = fixture
+        .execute(
+            &ctx,
+            "fixed",
+            fixed_action("Immutable record", &fixture.ranges[0], vec![]),
+            vec![],
+        )
+        .entry_id
+        .unwrap();
+    let open_id = fixture
+        .execute(&ctx, "open", open_action("Mutable tail"), vec![])
+        .entry_id
+        .unwrap();
+    let foreign_subject = fixture
+        .store()
+        .create_subject(SubjectRole::new("foreign").unwrap())
+        .unwrap();
+    let foreign_host = session_host(
+        fixture.store(),
+        &foreign_subject.id,
+        "schema-foreign-session",
+    );
+    let foreign_source = source_range("schema-foreign-session", 0, 100);
+    let foreign_journal = fixture
+        .store()
+        .accept_journal_sources(&foreign_host, "Foreign journal", &[foreign_source])
+        .unwrap();
+    let before = fixture.state();
+    let entries = fixture.entries();
+    let journal = &fixture.journal_id;
+    let subject = &fixture.host.subject_id;
+    let invalid_sql = [
+        format!(
+            "INSERT INTO journal_entries(id,subject_id,journal_id,position,state,title,body,ongoing,created_at,updated_at) VALUES('foreign-owner','{subject}','{foreign_journal}',0,'open','','','','now','now')"
+        ),
+        format!("UPDATE journal_entries SET body='changed' WHERE id='{fixed_id}'"),
+        format!("UPDATE journal_entries SET position=10 WHERE id='{open_id}'"),
+        format!("UPDATE journal_entries SET subject_id='missing-subject' WHERE id='{open_id}'"),
+        format!(
+            "UPDATE journal_entries SET state='fixed', source_end_json='{{}}', source_order=NULL, fixed_at='now', ongoing='' WHERE id='{open_id}'"
+        ),
+        format!(
+            "UPDATE journal_entries SET state='fixed', source_end_json='{{}}', source_order=-1, fixed_at='now', ongoing='' WHERE id='{open_id}'"
+        ),
+        format!(
+            "UPDATE journal_entries SET state='fixed', source_end_json='{{}}', source_order=1, fixed_at='now', ongoing='still open' WHERE id='{open_id}'"
+        ),
+        format!("UPDATE journal_entries SET source_end_json='{{}}' WHERE id='{open_id}'"),
+        format!(
+            "INSERT INTO journal_entries(id,subject_id,journal_id,position,state,title,body,ongoing,created_at,updated_at) VALUES('second-open','{subject}','{journal}',2,'open','','','','now','now')"
+        ),
+        format!(
+            "INSERT INTO journal_entries(id,subject_id,journal_id,position,state,title,body,ongoing,source_end_json,source_order,created_at,updated_at,fixed_at) VALUES('after-open','{subject}','{journal}',2,'fixed','','','','{{}}',1,'now','now','now')"
+        ),
+        format!(
+            "UPDATE journal_operations SET receipt_json='{{}}' WHERE journal_id='{journal}' AND request_id='fixed'"
+        ),
+        format!(
+            "DELETE FROM journal_operations WHERE journal_id='{journal}' AND request_id='fixed'"
+        ),
+        format!("DELETE FROM subjects WHERE subject_id='{subject}'"),
+        format!(
+            "INSERT INTO journal_corrections(subject_id,entry_id,target_id) VALUES('{subject}','{open_id}','{open_id}')"
+        ),
+    ];
+    for sql in invalid_sql {
+        assert!(
+            matches!(fixture.sql(&sql), Err(JournalError::Storage(_))),
+            "schema accepted {sql}"
+        );
+        assert_eq!(fixture.state(), before);
+        assert_eq!(fixture.entries(), entries);
+    }
+    fixture.reopen();
+    assert_eq!(fixture.state(), before);
+    assert_eq!(fixture.entries(), entries);
+    assert!(fixture.receipt("fixed").is_some());
+    assert!(fixture.receipt("open").is_some());
 }

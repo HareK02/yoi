@@ -13,16 +13,11 @@ use super::{
 };
 use crate::{MAX_STAGING_ANCHORS, SubjectStagingRecord, SubjektivStore};
 use memory::schema::SourceEvidenceRef;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) fn migrate(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(include_str!("schema.sql"))?;
-    Ok(())
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

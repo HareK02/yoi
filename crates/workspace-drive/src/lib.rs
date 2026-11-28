@@ -206,7 +206,13 @@ pub struct Drive {
 
 impl Drive {
     pub fn register(storage: &ScopedFeatureStorage) -> feature_storage::Result<RegisteredFeature> {
-        storage.register(FeatureRegistration::new("workspace-drive", MIGRATIONS))
+        storage.register(
+            FeatureRegistration::new("workspace-drive", MIGRATIONS).with_baseline(
+                3,
+                "name_legacy_replay_counter",
+                migrations::create_current_schema,
+            ),
+        )
     }
     pub fn open(
         storage: &ScopedFeatureStorage,

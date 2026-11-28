@@ -1,6 +1,5 @@
 use super::*;
 use crate::tests::{candidate, legacy_retired_fixture, open_store, role};
-use feature_storage::FeatureStorage;
 use memory::extract::CandidateKind;
 
 fn draft() -> MemoryDraft {
@@ -370,65 +369,6 @@ fn legacy_retired_is_readable_serde_compatible_and_explicitly_deletable() {
 }
 
 #[test]
-fn migration_preserves_legacy_content_until_explicit_delete_including_archive() {
-    let temp = tempfile::tempdir().unwrap();
-    let id: String;
-    {
-        let manager = FeatureStorage::new(temp.path());
-        let scope = manager.workspace("workspace-a").unwrap();
-        let registration = scope
-            .register(FeatureRegistration::new(
-                SUBJEKTIV_FEATURE_ID,
-                &MIGRATIONS[..6],
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        id = "legacy-subject".into();
-        store.database.try_transaction::<_, SubjektivError>(|tx| {
-            let raw = serde_json::json!({"schema_version":1,"id":id,"role":"workspace_companion","behavior_md":"legacy private behavior","state":"active","created_at":"2026-01-01","updated_at":"2026-01-01"}).to_string();
-            tx.execute("INSERT INTO subjects(subject_id,role,state,store_revision,record_json,created_at,updated_at) VALUES(?1,'workspace_companion','active',0,?2,'2026-01-01','2026-01-01')", params![id,raw])?;
-            Ok(())
-        }).unwrap();
-        // Build a saved SQL fixture rather than using current-only APIs against an old schema.
-        store
-            .database
-            .try_transaction::<_, SubjektivError>(|tx| {
-                let raw: String = tx.query_row(
-                    "SELECT record_json FROM subjects WHERE subject_id=?1",
-                    [&id],
-                    |r| r.get(0),
-                )?;
-                let mut value: serde_json::Value = serde_json::from_str(&raw)?;
-                value["state"] = "retired".into();
-                tx.execute(
-                    "UPDATE subjects SET state='retired',record_json=?2 WHERE subject_id=?1",
-                    params![id, value.to_string()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
-    }
-    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
-    assert_eq!(
-        store.subject(&id).unwrap().unwrap().state,
-        SubjectState::LegacyRetired
-    );
-    assert!(count(&store, "legacy_record_archive") > 1);
-    store.begin_subject_deletion(&id, "delete").unwrap();
-    store.finish_subject_deletion(&id, "delete").unwrap();
-    store.database.try_with_connection::<_, SubjektivError>(|c| {
-        let remaining: i64 = c.query_row("SELECT COUNT(*) FROM legacy_record_archive WHERE json_extract(row_json,'$.subject_id')=?1", [&id], |r|r.get(0))?;
-        assert_eq!(remaining, 0);
-        // Workspace-only metadata remains and is not a copy of the Subject's content.
-        assert_eq!(c.query_row("SELECT COUNT(*) FROM legacy_record_archive WHERE source_table='store_scope'", [], |r|r.get::<_,i64>(0))?, 1);
-        Ok(())
-    }).unwrap();
-}
-
-#[test]
 fn concurrent_deletions_on_independent_connections_save_one_request_identity() {
     let temp = tempfile::tempdir().unwrap();
     let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
@@ -467,79 +407,4 @@ fn concurrent_deletions_on_independent_connections_save_one_request_identity() {
         let b = scope.spawn(|| second.finish_subject_deletion(&id, &saved.operation_id));
         assert_eq!(a.join().unwrap().unwrap(), b.join().unwrap().unwrap());
     });
-}
-
-#[test]
-fn deletion_migration_failure_rolls_back_fences_and_trigger_rewrites_then_retries() {
-    let temp = tempfile::tempdir().unwrap();
-    let id;
-    {
-        let manager = FeatureStorage::new(temp.path());
-        let scope = manager.workspace("workspace-a").unwrap();
-        let registration = scope
-            .register(FeatureRegistration::new(
-                SUBJEKTIV_FEATURE_ID,
-                &MIGRATIONS[..13],
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&scope, &registration).unwrap();
-        id = store.create_subject(role()).unwrap().id;
-        store
-            .stage_candidate(candidate(&id, "preserved", store.workspace_id()))
-            .unwrap();
-        store.database.try_with_connection::<_, SubjektivError>(|c| {
-            // Fail near the end, after retention triggers have already been rewritten.
-            c.execute_batch("CREATE TRIGGER deletion_fence_journal_sources_INSERT BEFORE INSERT ON journal_sources BEGIN SELECT 1; END;")?;
-            Ok(())
-        }).unwrap();
-        drop(store);
-        drop(scope);
-        manager.shutdown().unwrap();
-    }
-    let manager = FeatureStorage::new(temp.path());
-    let scope = manager.workspace("workspace-a").unwrap();
-    let current = SubjektivStore::register(&scope).unwrap();
-    assert!(SubjektivStore::open(&scope, &current).is_err());
-    drop(scope);
-    manager.shutdown().unwrap();
-    let manager = FeatureStorage::new(temp.path());
-    let scope = manager.workspace("workspace-a").unwrap();
-    // Reopen only the fixture's pre-deletion registration to inspect the failed migration.
-    let old = scope
-        .register(FeatureRegistration::new(
-            SUBJEKTIV_FEATURE_ID,
-            &MIGRATIONS[..13],
-        ))
-        .unwrap();
-    let store = SubjektivStore::open(&scope, &old).unwrap();
-    store
-        .database
-        .try_with_connection::<_, SubjektivError>(|c| {
-            assert!(!c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='subject_deletions')",
-                [],
-                |r| r.get::<_, bool>(0)
-            )?);
-            let sql: String = c.query_row(
-                "SELECT sql FROM sqlite_master WHERE name='staging_records_no_delete'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert!(!sql.contains("subject_deletions"));
-            assert!(
-                c.execute("DELETE FROM staging_records WHERE subject_id=?1", [&id])
-                    .is_err()
-            );
-            c.execute_batch("DROP TRIGGER deletion_fence_journal_sources_INSERT;")?;
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-    drop(scope);
-    manager.shutdown().unwrap();
-    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
-    assert!(store.staging_candidate(&id, "preserved").unwrap().is_some());
-    assert!(store.pending_subject_deletions().unwrap().is_empty());
-    store.begin_subject_deletion(&id, "delete").unwrap();
-    store.finish_subject_deletion(&id, "delete").unwrap();
 }

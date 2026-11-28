@@ -39,11 +39,9 @@
 
 pub mod binding;
 pub use binding::JournalWriterBinding;
-pub(crate) use binding::migrate as migrate_binding;
 pub mod browser;
 mod lifecycle;
 pub mod memory_links;
-pub(crate) use lifecycle::migrate as migrate_lifecycle;
 pub mod recording;
 pub mod service;
 mod source_status;
@@ -55,7 +53,6 @@ pub mod transport;
 
 use crate::{SubjectSessionAttribution, SubjektivStore, api::JobAttemptBinding};
 use feature_storage::FeatureStorageError;
-use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -486,9 +483,4 @@ pub struct JournalTextPage {
     pub text: String,
     pub next_byte: Option<usize>,
     pub content_token: String,
-}
-
-pub(super) fn migrate(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(include_str!("schema.sql"))?;
-    Ok(())
 }

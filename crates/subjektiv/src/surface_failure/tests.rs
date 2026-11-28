@@ -131,67 +131,6 @@ fn failure_receipt_retains_bounded_detail_and_rejects_rewriting() {
 }
 
 #[test]
-fn migration_does_not_assign_legacy_failure_to_a_prepared_attempt() {
-    let temp = tempfile::tempdir().unwrap();
-    let (subject, run);
-    {
-        let store = open(
-            temp.path(),
-            FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, &MIGRATIONS[..17]),
-        );
-        subject = store
-            .create_subject(SubjectRole::new("legacy").unwrap())
-            .unwrap();
-        run = store
-            .prepare_job_surface_generation(&subject.id, Some(("job", "attempt")))
-            .unwrap();
-        store.memory_transaction(|tx| {
-            tx.execute("INSERT INTO surface_generation_state(subject_id,memory_fingerprint,status,reason_code,updated_at) VALUES(?1,?2,'failed','editor_failed','original-time')",
-                params![subject.id,run.memory_fingerprint])?;
-            Ok(())
-        }).unwrap();
-    }
-    let store = open(temp.path(), REGISTRATION);
-    assert_eq!(
-        store.resident_surface(&subject.id).unwrap().availability,
-        SurfaceAvailability::Failed
-    );
-    assert!(
-        crate::job::lookup_result(&store, &subject.id, &[], "job", "attempt")
-            .unwrap()
-            .is_none()
-    );
-    store
-        .memory_connection(|c| {
-            assert_eq!(
-                c.query_row(
-                    "SELECT count(*) FROM surface_generation_failures",
-                    [],
-                    |r| r.get::<_, u64>(0)
-                )?,
-                0
-            );
-            assert_eq!(
-                c.query_row(
-                    "SELECT updated_at FROM surface_generation_state WHERE subject_id=?1",
-                    [&subject.id],
-                    |r| r.get::<_, String>(0)
-                )?,
-                "original-time"
-            );
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-    let reopened = open(temp.path(), REGISTRATION);
-    assert!(
-        crate::job::lookup_result(&reopened, &subject.id, &[], "job", "attempt")
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
 fn failure_receipt_and_projection_roll_back_together() {
     let temp = tempfile::tempdir().unwrap();
     let store = open(temp.path(), REGISTRATION);

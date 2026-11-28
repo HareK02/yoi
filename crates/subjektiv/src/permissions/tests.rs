@@ -3,8 +3,6 @@
 //! Journal fixtures exercise defensive attribution only, never execution authority.
 use super::*;
 use crate::tests::{open_store, role};
-use feature_storage::FeatureStorage;
-use std::path::Path;
 
 fn permission(operation: &str, path: &str, recursive: bool) -> ScopedPermission {
     ScopedPermission {
@@ -45,29 +43,6 @@ fn grant(subject: &str, source: &str, worker: &str) -> WorkerExecutionGrant {
     }
 }
 
-fn schema(store: &SubjektivStore) -> Vec<(String, String)> {
-    store.database.try_with_connection::<_, SubjektivError>(|connection| {
-        let mut statement = connection.prepare("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name")?;
-        Ok(statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<std::result::Result<_, _>>()?)
-    }).unwrap()
-}
-
-fn open_version(
-    root: &Path,
-    version: usize,
-) -> (FeatureStorage, ScopedFeatureStorage, SubjektivStore) {
-    let manager = FeatureStorage::new(root);
-    let scope = manager.scope("workspace-a").unwrap();
-    let registration = scope
-        .register(FeatureRegistration::new(
-            SUBJEKTIV_FEATURE_ID,
-            &MIGRATIONS[..version],
-        ))
-        .unwrap();
-    let store = SubjektivStore::open(&scope, &registration).unwrap();
-    (manager, scope, store)
-}
-
 fn legacy_unset_source_fixture(store: &SubjektivStore, subject: &str) {
     // Model an unset legacy source without deleting immutable permission history or receipts.
     store
@@ -84,38 +59,6 @@ fn legacy_unset_source_fixture(store: &SubjektivStore, subject: &str) {
         })
         .unwrap();
     assert!(store.subject_permissions(subject).unwrap().is_none());
-}
-
-fn pre_permissions_subject_fixture(store: &SubjektivStore, behavior: &str) -> SubjectRecord {
-    // Freeze the version-11 row/record shape rather than invoking today's initializing create API.
-    assert_eq!(store.database.schema_version().unwrap(), 11);
-    let record = serde_json::json!({
-        "schema_version": 1,
-        "id": "legacy-subject",
-        "role": role().as_str(),
-        "behavior_md": behavior,
-        "state": "active",
-        "created_at": "2026-09-28T10:00:00.000Z",
-        "updated_at": "2026-09-28T10:00:00.000Z"
-    });
-    store
-        .database
-        .try_transaction::<_, SubjektivError>(|tx| {
-            tx.execute(
-                "INSERT INTO subjects(subject_id,role,behavior_md,state,record_json,created_at,updated_at)
-                 VALUES(?1,?2,?3,'active',?4,?5,?5)",
-                params![
-                    "legacy-subject",
-                    role().as_str(),
-                    behavior,
-                    record.to_string(),
-                    "2026-09-28T10:00:00.000Z",
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    serde_json::from_value(record).unwrap()
 }
 
 #[test]
@@ -557,36 +500,6 @@ fn failed_grant_insert_leaves_no_binding_and_can_retry_same_grant() {
 }
 
 #[test]
-fn current_schema_migration_preserves_subject_and_matches_new_database() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("migrated");
-    let original;
-    {
-        let (_old_manager, _old_scope, old) = open_version(&root, 11);
-        original = pre_permissions_subject_fixture(&old, "Keep behavior separate");
-    }
-    let (_migrated_manager, _migrated_scope, migrated) = open_store(&root, "workspace-a");
-    assert_eq!(
-        migrated.subject(&original.id).unwrap(),
-        Some(original.clone())
-    );
-    assert!(
-        migrated
-            .subject_permissions(&original.id)
-            .unwrap()
-            .is_none()
-    );
-    let (_fresh_manager, _fresh_scope, fresh) =
-        open_store(&temp.path().join("fresh"), "workspace-a");
-    assert_eq!(schema(&migrated), schema(&fresh));
-    let source = migrated
-        .set_subject_permissions(&original.id, &update("new-source", None, Vec::new()))
-        .unwrap();
-    assert!(!source.change_id.is_empty());
-    assert_eq!(migrated.subject(&original.id).unwrap(), Some(original));
-}
-
-#[test]
 fn unset_or_execution_only_source_cannot_issue_child_grants_and_saved_grants_survive_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let saved;
@@ -728,36 +641,6 @@ fn subject_grant_listing_is_scoped_retained_ordered_and_fails_on_overflow() {
         foreign.list_subject_worker_execution_grants(&subject),
         Err(SubjektivError::SubjectNotFound(_))
     ));
-}
-
-#[test]
-fn failed_schema_migration_rolls_back_new_tables_and_preserves_old_data() {
-    let temp = tempfile::tempdir().unwrap();
-    let original;
-    {
-        let (_old_manager, _old_scope, old) = open_version(temp.path(), 11);
-        original = pre_permissions_subject_fixture(&old, "");
-        old.database
-            .try_transaction::<_, SubjektivError>(|tx| {
-                tx.execute_batch("CREATE TABLE subject_permissions (collision TEXT)")?;
-                Ok(())
-            })
-            .unwrap();
-    }
-    {
-        let manager = FeatureStorage::new(temp.path());
-        let scope = manager.scope("workspace-a").unwrap();
-        let registration = SubjektivStore::register(&scope).unwrap();
-        assert!(SubjektivStore::open(&scope, &registration).is_err());
-    }
-    let (_old_manager, _old_scope, old) = open_version(temp.path(), 11);
-    assert_eq!(old.database.schema_version().unwrap(), 11);
-    assert_eq!(old.subject(&original.id).unwrap(), Some(original));
-    old.database.try_with_connection::<_, SubjektivError>(|connection| {
-        let created: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='subject_permission_changes')", [], |row| row.get(0))?;
-        assert!(!created);
-        Ok(())
-    }).unwrap();
 }
 
 #[test]

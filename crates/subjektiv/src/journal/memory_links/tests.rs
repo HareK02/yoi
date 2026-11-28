@@ -20,28 +20,16 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        Self::with_migrations(crate::MIGRATIONS)
-    }
-    fn with_migrations(migrations: &'static [feature_storage::FeatureMigration]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let manager = FeatureStorage::new(temp.path().join("storage"));
         let workspace = manager
             .workspace(&format!("memory-journal-test-{}", Uuid::now_v7()))
             .unwrap();
-        let registration = workspace
-            .register(
-                feature_storage::FeatureRegistration::new(crate::SUBJEKTIV_FEATURE_ID, migrations)
-                    .with_history_validation(crate::storage_formats::validate),
-            )
-            .unwrap();
+        let registration = workspace.register(crate::REGISTRATION).unwrap();
         let store = SubjektivStore::open(&workspace, &registration).unwrap();
-        let subject = if migrations.last().unwrap().version() < 12 {
-            crate::journal::tests::pre_permissions_subject_fixture(&store, "companion", "")
-        } else {
-            store
-                .create_subject(SubjectRole::new("companion").unwrap())
-                .unwrap()
-        };
+        let subject = store
+            .create_subject(SubjectRole::new("companion").unwrap())
+            .unwrap();
         let attr =
             SubjectSessionAttribution::new(&subject.id, "runtime", "worker", "session").unwrap();
         store.record_session_attribution(attr.clone()).unwrap();
@@ -966,204 +954,6 @@ fn historical_candidates_page_all_immutable_sources_without_reextracting_or_losi
         panic!("links required")
     };
     assert_eq!(saved, last);
-}
-
-fn before_links() -> &'static [feature_storage::FeatureMigration] {
-    &crate::MIGRATIONS[..crate::MIGRATIONS
-        .iter()
-        .position(|m| m.version() == 11)
-        .unwrap()]
-}
-
-fn schema_objects(store: &SubjektivStore) -> Vec<(String, String, Option<String>)> {
-    store.database.try_with_connection(|tx| {
-        let mut stmt=tx.prepare("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")?;
-        Ok::<_,JournalError>(stmt.query_map([], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
-            .collect::<Result<Vec<_>,_>>()?)
-    }).unwrap()
-}
-
-#[test]
-fn populated_pre_link_schema_upgrade_preserves_history_and_matches_fresh_schema() {
-    let mut old = Fixture::with_migrations(before_links());
-    let staged = old.stage("pre-link-candidate", &[0, 2]);
-    let selector = old.apply(&staged);
-    let first = old.fixed("old-first", 1, vec![]);
-    old.fixed("old-second", 3, vec![]);
-    let before = old.snapshot();
-    let prior_entries = old
-        .store()
-        .list_journal_entries(&old.host, &old.journal_id, None, 32)
-        .unwrap();
-    assert!(
-        !schema_objects(old.store())
-            .iter()
-            .any(|(_, name, _)| name == "memory_journal_links")
-    );
-    old.reopen();
-    assert_eq!(old.snapshot(), before);
-    assert_eq!(
-        old.store()
-            .list_journal_entries(&old.host, &old.journal_id, None, 32)
-            .unwrap(),
-        prior_entries
-    );
-    assert_eq!(linked(&old.links(&selector, true).sources[0]).1, first);
-    assert_eq!(old.snapshot(), before);
-    let fresh = Fixture::new();
-    assert_eq!(schema_objects(old.store()), schema_objects(fresh.store()));
-    // Verify the introduced constraints, not merely migration history numbers.
-    old.store()
-        .database
-        .try_with_connection(|tx| {
-            assert!(
-                tx.execute(
-                    "INSERT INTO memory_journal_links(subject_id,candidate_id,source_index,reason)
-            VALUES(?1,?2,-1,'insufficient_source')",
-                    params![old.host.subject_id, staged.id]
-                )
-                .is_err()
-            );
-            assert!(
-                tx.execute(
-                    "INSERT INTO memory_journal_links(subject_id,candidate_id,source_index,reason)
-            VALUES(?1,'absent-candidate',0,'insufficient_source')",
-                    [&old.host.subject_id]
-                )
-                .is_err()
-            );
-            assert!(
-                tx.execute("UPDATE memory_journal_links SET entry_id='retarget'", [])
-                    .is_err()
-            );
-            Ok::<_, JournalError>(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn oldest_supported_schema_upgrade_matches_fresh_and_preserves_staged_original_evidence() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("storage");
-    let subject = "oldest-subject";
-    let candidate = crate::tests::candidate(subject, "oldest-candidate", "oldest-scope");
-    let raw = serde_json::to_string(&candidate).unwrap();
-    {
-        let manager = FeatureStorage::new(&root);
-        let workspace = manager.workspace("oldest-scope").unwrap();
-        let registration = workspace
-            .register(feature_storage::FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                &crate::MIGRATIONS[..1],
-            ))
-            .unwrap();
-        let store = SubjektivStore::open(&workspace, &registration).unwrap();
-        let timestamp = crate::now();
-        let subject_json = serde_json::json!({"schema_version":crate::SUBJEKTIV_SCHEMA_VERSION,
-            "id":subject,"role":"companion","state":"active","store_revision":0,
-            "created_at":timestamp,"updated_at":timestamp});
-        store.database.try_transaction(|tx| {
-            tx.execute("INSERT INTO subjects(subject_id,role,state,store_revision,record_json,created_at,updated_at)
-                VALUES(?1,'companion','active',0,?2,?3,?3)",params![subject,subject_json.to_string(),timestamp])?;
-            tx.execute("INSERT INTO staging_records(subject_id,candidate_id,kind,record_json,created_at)
-                VALUES(?1,?2,'constraint',?3,?4)",params![subject,candidate.id,raw,timestamp])?;
-            Ok::<_,JournalError>(())
-        }).unwrap();
-        drop(store);
-        drop(workspace);
-        manager.shutdown().unwrap();
-    }
-    let manager = FeatureStorage::new(&root);
-    let workspace = manager.workspace("oldest-scope").unwrap();
-    let registration = SubjektivStore::register(&workspace).unwrap();
-    let store = SubjektivStore::open(&workspace, &registration).unwrap();
-    let preserved = store
-        .staging_candidate(subject, &candidate.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(preserved).unwrap(),
-        serde_json::to_value(candidate).unwrap()
-    );
-    assert_eq!(store.subject(subject).unwrap().unwrap().id, subject);
-    let fresh = Fixture::new();
-    assert_eq!(schema_objects(&store), schema_objects(fresh.store()));
-    drop(store);
-    drop(workspace);
-    manager.shutdown().unwrap();
-}
-
-fn fail_after_link_schema(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    super::migrate(tx)?;
-    Err(feature_storage::FeatureStorageError::operation(
-        "injected after link DDL",
-    ))
-}
-
-#[test]
-fn failed_link_migration_rolls_back_ddl_and_preserves_existing_data_for_retry() {
-    static FAILED_PLAN: std::sync::LazyLock<Vec<feature_storage::FeatureMigration>> =
-        std::sync::LazyLock::new(|| {
-            crate::MIGRATIONS
-                .iter()
-                .map(|migration| {
-                    if migration.version() == 11 {
-                        feature_storage::FeatureMigration::new(
-                            11,
-                            migration.name(),
-                            fail_after_link_schema,
-                        )
-                    } else {
-                        *migration
-                    }
-                })
-                .collect()
-        });
-    let mut f = Fixture::with_migrations(before_links());
-    let selector = f.apply(&f.stage("rollback-candidate", &[0]));
-    let entry = f.fixed("before-failed-upgrade", 1, vec![]);
-    let before = f.snapshot();
-    let before_schema = schema_objects(f.store());
-    f.store.take();
-    f.workspace.take();
-    f.manager.take().unwrap().shutdown().unwrap();
-    {
-        let manager = FeatureStorage::new(f.temp.path().join("storage"));
-        let workspace = manager.workspace(&f.host.scope_id).unwrap();
-        let registration = workspace
-            .register(
-                feature_storage::FeatureRegistration::new(
-                    crate::SUBJEKTIV_FEATURE_ID,
-                    FAILED_PLAN.as_slice(),
-                )
-                .with_history_validation(crate::storage_formats::validate),
-            )
-            .unwrap();
-        assert!(matches!(
-            SubjektivStore::open(&workspace, &registration),
-            Err(crate::SubjektivError::Storage(
-                feature_storage::FeatureStorageError::MigrationFailed { version: 11, .. }
-            ))
-        ));
-        drop(workspace);
-        manager.shutdown().unwrap();
-    }
-    let manager = FeatureStorage::new(f.temp.path().join("storage"));
-    let workspace = manager.workspace(&f.host.scope_id).unwrap();
-    let registration = workspace
-        .register(feature_storage::FeatureRegistration::new(
-            crate::SUBJEKTIV_FEATURE_ID,
-            before_links(),
-        ))
-        .unwrap();
-    f.store = Some(SubjektivStore::open(&workspace, &registration).unwrap());
-    f.workspace = Some(workspace);
-    f.manager = Some(manager);
-    assert_eq!(f.snapshot(), before);
-    assert_eq!(schema_objects(f.store()), before_schema);
-    f.reopen();
-    assert_eq!(linked(&f.links(&selector, true).sources[0]).1, entry);
-    assert_eq!(f.snapshot(), before);
 }
 
 #[test]

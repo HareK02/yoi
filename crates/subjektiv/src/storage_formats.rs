@@ -5,15 +5,34 @@
 //! stay physically intact: this module never installs a permission policy, transforms Job states,
 //! or advances Journal scopes on the target. Those transitions belong to their domain owners.
 
-use crate::{MIGRATIONS, SUBJEKTIV_FEATURE_ID};
+use crate::SUBJEKTIV_FEATURE_ID;
 use feature_storage::FeatureStorageError;
-use rusqlite::{Connection, Transaction, params};
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::{Connection, Transaction};
 use std::sync::OnceLock;
 
+#[cfg(test)]
 const HISTORY_TABLE: &str = "__yoi_feature_schema_migrations";
-const COMMON_COUNT: usize = 17;
-const PERMISSION_18: &str =
-    "seal legacy permission authority and retain creation enrollment defaults";
+const COMMON_NAMES: &[&str] = &[
+    "create subjektiv subject memory store",
+    "add immutable subject session attribution",
+    "add idempotent atomic candidate decision receipts",
+    "add bounded surface generation state and runs",
+    "add user-managed subject behavior",
+    "bind surface generation provenance to Job attempts",
+    "replace counters with immutable changes and content conditions",
+    "add durable journal operations and processing ranges",
+    "fence erased journal Sessions and permit explicit content erasure",
+    "fence journal writers by explicit body binding lifetime",
+    "add immutable candidate Journal context links",
+    "add explicit Subject permission sources and immutable child execution grants",
+    "bind Journal generation delivery to immutable Job input digest",
+    "add permanent Subject deletion fences and explicit erasure",
+    "add retained text-only conversations",
+    "retain replayable Subject creation receipts",
+    "add stable conversation presentation references",
+];
 const CONSOLIDATION_18: &str = "retain irreversible consolidation write bindings";
 const FIXED_18: &str = "fixed Journal removal scopes";
 const CANCELLATION_19: &str = "retain exact Subject release scope cancellations";
@@ -21,10 +40,7 @@ const CONVERGENCE_20: &str = "converge published Journal scope and consolidation
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
-    Common(usize),
-    // Retired layout is constructed only by rejection fixtures.
-    #[cfg(test)]
-    Permission18,
+    Common,
     Consolidation18,
     Fixed18,
     Cancellation19,
@@ -42,27 +58,25 @@ fn incompatible(detail: impl Into<String>) -> FeatureStorageError {
 }
 
 fn recognize(applied: &[(u32, String)]) -> feature_storage::Result<Format> {
-    let count = applied.len().min(COMMON_COUNT);
-    if !applied[..count]
-        .iter()
-        .zip(&MIGRATIONS[..count])
-        .all(|((version, name), expected)| {
-            *version == expected.version() && name == expected.name()
-        })
+    if applied.len() < COMMON_NAMES.len()
+        || !applied[..COMMON_NAMES.len()]
+            .iter()
+            .zip(COMMON_NAMES)
+            .enumerate()
+            .all(|(index, ((version, name), expected))| {
+                *version == index as u32 + 1 && name == expected
+            })
     {
         return Err(incompatible(
-            "receipt prefix differs from published Subjektiv 1..17",
+            "receipt prefix differs from published Subjektiv identities",
         ));
     }
-    if applied.len() <= COMMON_COUNT {
-        return Ok(Format::Common(count));
-    }
-    let tail: Vec<_> = applied[COMMON_COUNT..]
+    let tail: Vec<_> = applied[COMMON_NAMES.len()..]
         .iter()
         .map(|(version, name)| (*version, name.as_str()))
         .collect();
     match tail.as_slice() {
-        [(18, PERMISSION_18)] => Err(incompatible("retired permission storage is not supported")),
+        [] => Ok(Format::Common),
         [(18, CONSOLIDATION_18)] => Ok(Format::Consolidation18),
         [(18, FIXED_18)] => Ok(Format::Fixed18),
         [(18, FIXED_18), (19, CANCELLATION_19)] => Ok(Format::Cancellation19),
@@ -91,10 +105,22 @@ pub(super) fn validate(
     } else {
         applied
     };
-    let format = recognize(base)?;
-    if has_failure_receipts && matches!(format, Format::Common(count) if count != COMMON_COUNT) {
+    let format = if has_failure_receipts && base.is_empty() {
+        Format::Common
+    } else {
+        recognize(base)?
+    };
+    if !has_failure_receipts
+        && !matches!(
+            format,
+            Format::Cancellation19
+                | Format::Consolidation20
+                | Format::Fixed20
+                | Format::Cancellation20
+        )
+    {
         return Err(incompatible(
-            "surface failure receipt migration requires the complete common history",
+            "Subjektiv storage before retained version 19 is unsupported",
         ));
     }
     let transfer = tx.query_row(
@@ -145,18 +171,16 @@ fn reference_shape_with_failures(
     failures: bool,
 ) -> feature_storage::Result<Vec<SchemaObject>> {
     // Cache reference shapes only; every target is reread under its caller's transaction.
-    static SHAPES: [OnceLock<Vec<SchemaObject>>; 52] = [const { OnceLock::new() }; 52];
+    static SHAPES: [OnceLock<Vec<SchemaObject>>; 14] = [const { OnceLock::new() }; 14];
     let index = match format {
-        Format::Common(count) => count,
-        #[cfg(test)]
-        Format::Permission18 => 18,
-        Format::Consolidation18 => 19,
-        Format::Fixed18 => 20,
-        Format::Cancellation19 => 21,
-        Format::Consolidation20 => 22,
-        Format::Fixed20 => 23,
-        Format::Cancellation20 => 24,
-    } + if failures { 26 } else { 0 };
+        Format::Common => 0,
+        Format::Consolidation18 => 1,
+        Format::Fixed18 => 2,
+        Format::Cancellation19 => 3,
+        Format::Consolidation20 => 4,
+        Format::Fixed20 => 5,
+        Format::Cancellation20 => 6,
+    } + if failures { 7 } else { 0 };
     if let Some(shape) = SHAPES[index].get() {
         return Ok(shape.clone());
     }
@@ -168,40 +192,10 @@ fn reference_shape_with_failures(
             version INTEGER PRIMARY KEY CHECK(version>0), name TEXT NOT NULL,
             applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);",
     )?;
-    let common = match format {
-        Format::Common(count) => count,
-        _ => COMMON_COUNT,
-    };
-    for migration in &MIGRATIONS[..common] {
-        migration.apply(&tx)?;
-        tx.execute(
-            &format!("INSERT INTO {HISTORY_TABLE}(version,name) VALUES(?1,?2)"),
-            params![migration.version(), migration.name()],
-        )?;
-    }
-    // These frozen DDL fragments run ONLY on the disposable reference, never on a target.
-    // Preserve ALTER/rebuild provenance: sqlite_schema text can differ for equal columns.
+    crate::schema::create(&tx)?;
+    // Only retained layouts (including their original ALTER provenance) are shape evidence.
     match format {
-        Format::Common(_) => {}
-        #[cfg(test)]
-        Format::Permission18 => {
-            tx.execute_batch(PERMISSION_SEAL_SQL)?;
-            for table in PERMISSION_FENCE_TABLES {
-                for action in ["INSERT", "UPDATE"] {
-                    tx.execute_batch(&format!(
-                        "CREATE TRIGGER permission_sealed_{table}_{action} BEFORE {action} ON {table}
-                 WHEN EXISTS(SELECT 1 FROM permission_authority_seal)
-                 BEGIN SELECT RAISE(ABORT, 'legacy permission authority is sealed'); END;"
-                    ))?;
-                }
-                tx.execute_batch(&format!(
-                    "CREATE TRIGGER permission_sealed_{table}_DELETE BEFORE DELETE ON {table}
-             WHEN EXISTS(SELECT 1 FROM permission_authority_seal)
-               AND NOT EXISTS(SELECT 1 FROM subject_deletions WHERE subject_id=OLD.subject_id)
-             BEGIN SELECT RAISE(ABORT, 'legacy permission authority is sealed'); END;"
-                ))?;
-            }
-        }
+        Format::Common => {}
         Format::Consolidation18 => tx.execute_batch(CONSOLIDATION_SQL)?,
         Format::Fixed18 => tx.execute_batch(FIXED_SCOPE_SQL)?,
         Format::Cancellation19 => {
@@ -221,39 +215,6 @@ fn reference_shape_with_failures(
     let _ = SHAPES[index].set(shape.clone());
     Ok(shape)
 }
-
-#[cfg(test)]
-const PERMISSION_FENCE_TABLES: [&str; 4] = [
-    "subject_permissions",
-    "subject_permission_changes",
-    "subject_permission_receipts",
-    "worker_execution_grants",
-];
-
-// Published DDL is retained byte-for-byte as physical shape evidence. Only the permission
-// fragment is also reused by the explicit separate-domain initializer above, never as migration 18.
-// Permission SQL is from
-// 9edebfa5936f2411adb6affffc793d3e93cc21bd:crates/subjektiv/src/permissions/authority.rs.
-// Journal/consolidation SQL is from 7b39a44ca698c474287e5511f674f2e8baae4c03:
-// crates/subjektiv/src/{consolidation_write_bindings.sql,journal/final_scope.sql,
-// journal/final_scope/cancellation.sql}. Receipt provenance follows that ref's recognizer;
-// no permission-seal -> 20 history is published there.
-
-#[cfg(test)]
-const PERMISSION_SEAL_SQL: &str = r#"CREATE TABLE permission_authority_seal (
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            transfer_id TEXT NOT NULL CHECK(length(transfer_id)>0),
-            export_json TEXT NOT NULL
-        );
-        CREATE TRIGGER permission_authority_seal_immutable BEFORE UPDATE ON permission_authority_seal
-            BEGIN SELECT RAISE(ABORT, 'permission authority seal is immutable'); END;
-        CREATE TRIGGER permission_authority_seal_retained BEFORE DELETE ON permission_authority_seal
-            BEGIN SELECT RAISE(ABORT, 'permission authority seal is permanent'); END;
-        ALTER TABLE subject_creation_receipts ADD COLUMN permission_enrollment_json TEXT;
-        CREATE TRIGGER subject_creation_receipts_immutable BEFORE UPDATE ON subject_creation_receipts
-            BEGIN SELECT RAISE(ABORT, 'Subject creation receipts are immutable'); END;
-        CREATE TRIGGER subject_creation_receipts_retained BEFORE DELETE ON subject_creation_receipts
-            BEGIN SELECT RAISE(ABORT, 'Subject creation receipts are retained'); END;"#;
 
 const CONSOLIDATION_SQL: &str = r#"-- Domain write fence only: no Job runner state and no Subject content.
 -- Deliberately no Subject foreign key: erasure must retain this identity fence.

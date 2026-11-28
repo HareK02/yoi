@@ -58,7 +58,7 @@ Retained records contain only deletion operation/time/completion and execution/s
 identities needed to prevent reuse; existing content-free Session-erasure markers and
 workspace-only migration metadata remain. Other Subjects and storage scopes are untouched.
 
-The deletion migration adds fences without erasing or reactivating existing data. Old `retired`
+Deletion fences do not erase or reactivate existing data. Retained `retired`
 JSON/SQL records deserialize as `SubjectState::LegacyRetired` and remain readable
 until explicitly deleted. There is no current retirement API. Normal Worker deletion
 still does not implicitly delete Subject memory.

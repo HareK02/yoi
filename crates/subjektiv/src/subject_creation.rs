@@ -8,17 +8,6 @@ use server_api::authorization::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) fn migrate(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE subject_creation_receipts (
-            operation_id TEXT PRIMARY KEY CHECK(length(operation_id)>0),
-            subject_id TEXT NOT NULL UNIQUE,
-            request_fingerprint TEXT NOT NULL
-        );",
-    )?;
-    Ok(())
-}
-
 impl SubjektivStore {
     /// Creation-only enrollment evidence for the canonical domain. Never a current permission
     /// source or a read-time default; the Host must not apply it to an existing/unset policy.

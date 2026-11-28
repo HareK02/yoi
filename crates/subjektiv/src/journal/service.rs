@@ -101,21 +101,6 @@ pub fn execute(
     })
 }
 
-pub(crate) fn migrate_input_delivery(
-    tx: &rusqlite::Transaction<'_>,
-) -> feature_storage::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE journal_generation_input_deliveries (
-            generation_id TEXT PRIMARY KEY NOT NULL REFERENCES journal_generations(id) ON DELETE CASCADE,
-            input_digest TEXT NOT NULL CHECK(length(input_digest)=71 AND substr(input_digest,1,7)='sha256:' AND substr(input_digest,8) NOT GLOB '*[^0-9a-f]*')
-        );
-        CREATE TRIGGER journal_generation_input_delivery_no_update
-        BEFORE UPDATE ON journal_generation_input_deliveries
-        BEGIN SELECT RAISE(ABORT, 'Journal input delivery bindings are immutable'); END;",
-    )?;
-    Ok(())
-}
-
 fn validate_input_digest(input_digest: &str) -> JournalResult<()> {
     // Preserve JobRequest::input_digest() verbatim, including its algorithm prefix.
     if input_digest.strip_prefix("sha256:").is_none_or(|hex| {

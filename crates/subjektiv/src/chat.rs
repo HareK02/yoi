@@ -46,16 +46,6 @@ impl From<rusqlite::Error> for ChatError {
     }
 }
 
-pub(crate) fn migrate(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(include_str!("chat/schema.sql"))?;
-    Ok(())
-}
-
-pub(crate) fn migrate_references(tx: &Transaction<'_>) -> feature_storage::Result<()> {
-    tx.execute_batch(include_str!("chat/references.sql"))?;
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 enum Principal<'a> {
     Account(&'a str),

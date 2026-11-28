@@ -3,7 +3,6 @@
 //! supplied here model the Host's observed existing policy, not a new authority source.
 use super::*;
 use crate::tests::{open_store, role};
-use feature_storage::{FeatureRegistration, FeatureStorage};
 use std::sync::{Arc, Barrier};
 
 fn create(
@@ -532,108 +531,6 @@ fn subject_erasure_fences_replay_then_purges_chat_without_touching_other_subject
     assert_eq!(page(&store, &d).messages, vec![retained]);
 }
 
-fn schema(store: &SubjektivStore) -> Vec<(String, String, String)> {
-    store.database.with_connection(|db| {
-        Ok(db.prepare("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type,name")?
-            .query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
-    }).unwrap()
-}
-
-#[test]
-fn oldest_supported_store_upgrades_to_fresh_schema_preserving_subjects_and_constraints() {
-    let temp = tempfile::tempdir().unwrap();
-    let subject = {
-        let manager = FeatureStorage::new(temp.path());
-        let scope = manager.workspace("upgraded").unwrap();
-        let registered = scope
-            .register(FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                &crate::MIGRATIONS[..1],
-            ))
-            .unwrap();
-        let old = SubjektivStore::open(&scope, &registered).unwrap();
-        let subject = crate::SubjectRecord {
-            schema_version: crate::SUBJEKTIV_SCHEMA_VERSION,
-            id: "preserved-subject".into(),
-            role: role(),
-            behavior_md: String::new(),
-            state: crate::SubjectState::Active,
-            created_at: crate::now(),
-            updated_at: crate::now(),
-        };
-        old.database
-            .with_connection(|db| {
-                db.execute(
-                    "INSERT INTO subjects VALUES (?1,?2,'active',0,?3,?4,?5)",
-                    params![
-                        subject.id,
-                        subject.role.as_str(),
-                        serde_json::to_string(&subject).unwrap(),
-                        subject.created_at,
-                        subject.updated_at
-                    ],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        subject
-    };
-    let (_manager, _scope, upgraded) = open_store(temp.path(), "upgraded");
-    let (_fresh_manager, _fresh_scope, fresh) = open_store(temp.path(), "fresh");
-    assert_eq!(
-        upgraded.subject(&subject.id).unwrap(),
-        Some(subject.clone())
-    );
-    assert_eq!(schema(&upgraded), schema(&fresh));
-    let c = create(&upgraded, "alice", &subject.id, "create");
-    upgraded
-        .chat_append_user_message("alice", &c.id, &user("input", "preserved subject"))
-        .unwrap();
-    let write = upgraded.database.with_connection(|db| {
-        db.execute("UPDATE chat_messages SET text='tampered'", [])?;
-        Ok(())
-    });
-    assert!(write.is_err());
-    let delete = upgraded.database.with_connection(|db| {
-        db.execute("DELETE FROM chat_messages", [])?;
-        Ok(())
-    });
-    assert!(delete.is_err());
-    assert_eq!(page(&upgraded, &c).messages[0].text, "preserved subject");
-}
-
-#[test]
-fn failed_chat_migration_rolls_back_all_ddl_and_can_be_retried() {
-    let connection = Connection::open_in_memory().unwrap();
-    connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE subjects(subject_id TEXT PRIMARY KEY); CREATE TABLE subject_deletions(subject_id TEXT PRIMARY KEY); CREATE TABLE chat_messages(blocker TEXT);").unwrap();
-    {
-        let tx = connection.unchecked_transaction().unwrap();
-        assert!(migrate(&tx).is_err());
-    }
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='chat_conversations')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!exists);
-    connection
-        .execute_batch("DROP TABLE chat_messages;")
-        .unwrap();
-    let tx = connection.unchecked_transaction().unwrap();
-    migrate(&tx).unwrap();
-    tx.commit().unwrap();
-    assert!(
-        connection
-            .execute(
-                "INSERT INTO chat_conversations VALUES ('c','missing','a',NULL,'op')",
-                []
-            )
-            .is_err()
-    );
-}
-
 fn policy(
     store: &SubjektivStore,
     subject: &str,
@@ -844,53 +741,6 @@ fn schema_rejects_dangling_cross_conversation_or_subject_authored_user_identity(
 }
 
 #[test]
-fn previous_schema_upgrade_preserves_policy_and_matches_fresh_database() {
-    let temp = tempfile::tempdir().unwrap();
-    let (subject, observed) = {
-        let manager = FeatureStorage::new(temp.path());
-        let scope = manager.workspace("upgraded").unwrap();
-        let registered = scope
-            .register(FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                &crate::MIGRATIONS[..14],
-            ))
-            .unwrap();
-        let old = SubjektivStore::open(&scope, &registered).unwrap();
-        let subject = old
-            .create_subject_with_behavior(role(), "preserved behavior".into())
-            .unwrap();
-        let observed = policy(&old, &subject.id, "initial", None);
-        (subject, observed)
-    };
-    let (_manager, _scope, upgraded) = open_store(temp.path(), "upgraded");
-    let (_fresh_manager, _fresh_scope, fresh) = open_store(temp.path(), "fresh");
-    assert_eq!(schema(&upgraded), schema(&fresh));
-    assert_eq!(
-        upgraded.subject(&subject.id).unwrap(),
-        Some(subject.clone())
-    );
-    assert_eq!(
-        upgraded
-            .current_subject_policy(&subject.id)
-            .unwrap()
-            .unwrap()
-            .change_id,
-        observed
-    );
-    let c = create(&upgraded, "alice", &subject.id, "create");
-    let input = upgraded
-        .chat_append_user_message("alice", &c.id, &user("input", "preserved subject"))
-        .unwrap();
-    upgraded
-        .chat_send_message_authorized(&subject.id, &send(&c, "answer", Some(&input.id)), &observed)
-        .unwrap();
-    assert_eq!(
-        page(&upgraded, &c).conversation.last_user_message_id,
-        Some(input.id)
-    );
-}
-
-#[test]
 fn policy_replacement_and_read_serialize_across_sqlite_connections() {
     let temp = tempfile::tempdir().unwrap();
     let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
@@ -1019,73 +869,6 @@ fn conversation_references_preserve_authorization_replay_and_input_fences() {
         reopened.chat_messages_for_subject(&foreign, &reference, &query),
         Err(ChatError::ConversationNotFound)
     ));
-}
-
-#[test]
-fn conversation_reference_upgrade_backfills_existing_messages_without_rewriting_them() {
-    let temp = tempfile::tempdir().unwrap();
-    let (c, input) = {
-        let manager = FeatureStorage::new(temp.path());
-        let scope = manager.workspace("upgraded").unwrap();
-        let registered = scope
-            .register(FeatureRegistration::new(
-                crate::SUBJEKTIV_FEATURE_ID,
-                &crate::MIGRATIONS[..16],
-            ))
-            .unwrap();
-        let old = SubjektivStore::open(&scope, &registered).unwrap();
-        let subject = old.create_subject(role()).unwrap().id;
-        let c = create(&old, "alice", &subject, "create");
-        let input = old
-            .chat_append_user_message("alice", &c.id, &user("input", "retained"))
-            .unwrap();
-        (c, input)
-    };
-    let (_manager, _scope, store) = open_store(temp.path(), "upgraded");
-    let reference = store
-        .chat_conversation_reference(&c.subject_id, &c.id)
-        .unwrap();
-    assert_eq!(
-        store
-            .chat_messages_for_subject(&c.subject_id, &reference, &ChatMessagePageQuery::default())
-            .unwrap()
-            .messages,
-        vec![input]
-    );
-    let (_fresh_manager, _fresh_scope, fresh) = open_store(temp.path(), "fresh");
-    assert_eq!(schema(&store), schema(&fresh));
-}
-
-#[test]
-fn failed_conversation_reference_migration_rolls_back_and_retries() {
-    let connection = Connection::open_in_memory().unwrap();
-    connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE chat_conversations(id TEXT PRIMARY KEY); INSERT INTO chat_conversations VALUES ('existing'); CREATE TRIGGER chat_conversation_reference_insert AFTER INSERT ON chat_conversations BEGIN SELECT 1; END;").unwrap();
-    {
-        let tx = connection.unchecked_transaction().unwrap();
-        assert!(migrate_references(&tx).is_err());
-    }
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='chat_conversation_references')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!exists);
-    connection
-        .execute_batch("DROP TRIGGER chat_conversation_reference_insert;")
-        .unwrap();
-    let tx = connection.unchecked_transaction().unwrap();
-    migrate_references(&tx).unwrap();
-    tx.commit().unwrap();
-    let id: String = connection
-        .query_row(
-            "SELECT conversation_id FROM chat_conversation_references WHERE number=1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(id, "existing");
 }
 
 #[test]

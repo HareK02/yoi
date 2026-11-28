@@ -128,6 +128,7 @@ pub struct FeatureRegistration {
     feature_id: &'static str,
     migrations: &'static [FeatureMigration],
     history_validation: Option<FeatureHistoryValidation>,
+    baseline: Option<FeatureMigration>,
 }
 
 impl FeatureRegistration {
@@ -136,6 +137,7 @@ impl FeatureRegistration {
             feature_id,
             migrations,
             history_validation: None,
+            baseline: None,
         }
     }
 
@@ -154,6 +156,21 @@ impl FeatureRegistration {
     /// the resulting history on subsequent opens.
     pub const fn with_history_validation(mut self, validate: FeatureHistoryValidation) -> Self {
         self.history_validation = Some(validate);
+        self
+    }
+
+    /// Initializes an empty database directly, atomically with a single baseline receipt.
+    /// The baseline identity must occur in the plan; existing histories are never rewritten.
+    /// Custom history validation must accept the single baseline receipt and its schema.
+    /// Without a custom validator, both the original prefix and baseline-started prefix
+    /// are accepted. Registered migrations above the baseline still run on first creation.
+    pub const fn with_baseline(
+        mut self,
+        version: u32,
+        name: &'static str,
+        initialize: FeatureMigrationApply,
+    ) -> Self {
+        self.baseline = Some(FeatureMigration::new(version, name, initialize));
         self
     }
 
@@ -422,6 +439,17 @@ impl FeatureStorage {
             registration.migrations,
             registration.history_validation.is_some(),
         )?;
+        if let Some(baseline) = registration.baseline
+            && !registration
+                .migrations
+                .iter()
+                .any(|m| m.version == baseline.version && m.name == baseline.name)
+        {
+            return Err(FeatureStorageError::InvalidMigrationPlan {
+                feature: feature_id,
+                detail: "baseline identity must occur in the migration plan".into(),
+            });
+        }
         let mut state = self.lock_state()?;
         ensure_running(&state)?;
         if state.registrations.contains_key(&feature_id) {
@@ -1712,6 +1740,34 @@ CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(statement);
 
+    if applied.is_empty()
+        && let Some(baseline) = registration.baseline
+    {
+        let nonempty: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'
+             AND name NOT IN ('__yoi_feature_schema_migrations', '__yoi_storage_identity', '__yoi_storage_origins', '__yoi_feature_database_identity', '__yoi_feature_provisioning_receipt'))",
+            [], |row| row.get(0),
+        )?;
+        if nonempty {
+            return Err(FeatureStorageError::MigrationHistory {
+                feature: feature_id.into(),
+                detail: "cannot initialize a nonempty database without migration receipts".into(),
+            });
+        }
+        (baseline.apply)(transaction).map_err(|error| FeatureStorageError::MigrationFailed {
+            feature: feature_id.into(),
+            version: baseline.version,
+            name: baseline.name.into(),
+            detail: error.to_string(),
+        })?;
+        transaction.execute(
+            &format!("INSERT INTO {MIGRATION_TABLE} (version,name) VALUES (?1,?2)"),
+            params![baseline.version, baseline.name],
+        )?;
+        // Validate the initialized shape and apply future additions in this transaction.
+        return migrate(transaction, feature_id, registration);
+    }
+
     if let Some(validate) = registration.history_validation {
         for (version, name) in &applied {
             if let Some(expected) = migrations
@@ -1740,8 +1796,21 @@ CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (
                 supported,
             });
         }
+        let offset = registration
+            .baseline
+            .and_then(|baseline| {
+                applied
+                    .first()
+                    .filter(|(version, name)| *version == baseline.version && name == baseline.name)
+                    .and_then(|_| {
+                        migrations
+                            .iter()
+                            .position(|m| m.version == baseline.version)
+                    })
+            })
+            .unwrap_or(0);
         for (index, (version, name)) in applied.iter().enumerate() {
-            let Some(expected) = migrations.get(index) else {
+            let Some(expected) = migrations.get(index + offset) else {
                 return Err(FeatureStorageError::UnsupportedSchema {
                     feature: feature_id.to_string(),
                     actual: *version,
@@ -2932,3 +3001,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod baseline_tests;

@@ -8,16 +8,11 @@ pub mod job;
 pub use deletion::{DeletionSubjectJob, SubjectDeletion};
 mod job_migration;
 pub mod journal;
-mod legacy_migrations;
 pub mod permissions;
 pub use permissions::{CanonicalPermissionSource, DatabaseIdentity};
 mod schema;
 mod subject_creation;
 mod surface_failure;
-use legacy_migrations::{
-    add_candidate_decision_receipts, add_subject_behavior, add_subject_session_attribution,
-    add_surface_generation_state, add_surface_job_provenance, create_schema,
-};
 
 use std::collections::HashSet;
 
@@ -603,93 +598,23 @@ pub struct CandidateDecisionReceipt {
     pub surface_dirty: bool,
 }
 
-static MIGRATIONS: &[FeatureMigration] = &[
-    FeatureMigration::new(1, "create subjektiv subject memory store", create_schema),
-    FeatureMigration::new(
-        2,
-        "add immutable subject session attribution",
-        add_subject_session_attribution,
-    ),
-    FeatureMigration::new(
-        3,
-        "add idempotent atomic candidate decision receipts",
-        add_candidate_decision_receipts,
-    ),
-    FeatureMigration::new(
-        4,
-        "add bounded surface generation state and runs",
-        add_surface_generation_state,
-    ),
-    FeatureMigration::new(5, "add user-managed subject behavior", add_subject_behavior),
-    FeatureMigration::new(
-        6,
-        "bind surface generation provenance to Job attempts",
-        add_surface_job_provenance,
-    ),
-    FeatureMigration::new(
-        7,
-        "replace counters with immutable changes and content conditions",
-        schema::migrate,
-    ),
-    FeatureMigration::new(
-        8,
-        "add durable journal operations and processing ranges",
-        journal::migrate,
-    ),
-    FeatureMigration::new(
-        9,
-        "fence erased journal Sessions and permit explicit content erasure",
-        journal::migrate_lifecycle,
-    ),
-    FeatureMigration::new(
-        10,
-        "fence journal writers by explicit body binding lifetime",
-        journal::migrate_binding,
-    ),
-    FeatureMigration::new(
-        11,
-        "add immutable candidate Journal context links",
-        journal::memory_links::migrate,
-    ),
-    FeatureMigration::new(
-        12,
-        "add explicit Subject permission sources and immutable child execution grants",
-        permissions::migrate,
-    ),
-    FeatureMigration::new(
-        13,
-        "bind Journal generation delivery to immutable Job input digest",
-        journal::service::migrate_input_delivery,
-    ),
-    FeatureMigration::new(
-        14,
-        "add permanent Subject deletion fences and explicit erasure",
-        deletion::migrate,
-    ),
-    FeatureMigration::new(15, "add retained text-only conversations", chat::migrate),
-    FeatureMigration::new(
-        16,
-        "retain replayable Subject creation receipts",
-        subject_creation::migrate,
-    ),
-    FeatureMigration::new(
-        17,
-        "add stable conversation presentation references",
-        chat::migrate_references,
-    ),
-    // 18..20 are published extension histories recognized by storage_formats.
-    FeatureMigration::new(
-        21,
-        surface_failure::MIGRATION_NAME,
-        surface_failure::migrate,
-    ),
-];
+static MIGRATIONS: &[FeatureMigration] = &[FeatureMigration::new(
+    21,
+    surface_failure::MIGRATION_NAME,
+    surface_failure::migrate,
+)];
+
+fn create_current_schema(tx: &Transaction<'_>) -> feature_storage::Result<()> {
+    schema::create(tx)?;
+    surface_failure::migrate(tx)
+}
 
 mod storage_formats;
 
 pub const REGISTRATION: FeatureRegistration =
     FeatureRegistration::new(SUBJEKTIV_FEATURE_ID, MIGRATIONS)
-        .with_history_validation(storage_formats::validate);
+        .with_history_validation(storage_formats::validate)
+        .with_baseline(21, surface_failure::MIGRATION_NAME, create_current_schema);
 
 /// Subject Memory repository restricted to a Host storage scope.
 /// Owns schemas, validation, queries, and domain transactions; delegates physical layout
