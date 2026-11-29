@@ -8,7 +8,7 @@
 
 | 返却箱／既存ID | 取り込んだ到達・採否 | 残る具体項目／領域記録 |
 |---|---|---|
-| A Runtime/Worker：RUST-X1/X3/X4 | 14binary/82suite/2617登録、両run2607pass/9fail/1ignored。warm581.755suite-s。性能変更採用0、thread増加/skip/timeout延長は選ばない | 旧long-poll期待1件とretention8失敗を6署名群へ分離。正常lost-ACK/cleanup deadline、257MiB保持、Git/profile準備のphaseは未分離。[Rust領域](rust.md)へ接続。Standalone/flow/job全体はA対象外 |
+| A Runtime/Worker：RUST-X1/X3/X4 | 14binary/82suite/2617登録、両run2607pass/9fail/1ignored。warm581.755suite-s。性能変更採用0、thread増加/skip/timeout延長は選ばない | 旧long-poll期待1件とretention8失敗を6署名群へ分離。正常lost-ACK/cleanup deadline、257MiB保持、Git/profile準備のphaseは未分離。[Rust領域](rust.md)へ接続。残3packageは後続A/Cで7binary/12suite/267名265pass1fail1ignoredへ補完、全保証は未完。cleanup5秒は既存paused時計の論理期限（実5秒仮説撤回）。[追補](rust.md)参照 |
 | B その他Rust/doc：RUST-X1〜4、DOC-X1/X2 | 40package/110binary/3230登録、両run3221pass/1fail/8ignored、warm289.423suite-s。doc46所有/34実名のinclude・compile_fail/no_runまで対応。新最適化採用0 | 非Server DB群219.730suite-sのSubjektiv open_store/Ticket openを代表に準備/実操作を分離。agenの拒否診断render差は導入原因未分類。doc117秒表示/lock/本文の精密分離は残る。[Rust領域](rust.md)参照 |
 | C Web/UX/tool：WEB-X1〜3、UX-X1〜3、TOOL-X1/X2、BUILD-X3 | Subject採否：通常4suiteの設定/cache群は現状維持、既存棄却案を再実験しない。最新unit940/UX26/tool27は実名集合一致、component923はfile別件数一致まで | component最新個別実名unknown。全Web・生成Wasm・明示E2Eの改善不要判定ではない。生成辺/明示接続の残りと再調査条件は[Web領域](web.md)へ |
 | D runner/内部build：RUNNER-X1〜3、BUILD-X1〜3 | artifact/list→8415選択名→403Rust inventoryRef/terminal集合の欠落重複なし。Subject採否：guest3targetは各1processで過剰guest-shard説不支持。初回26.655秒モデルをwarm予測へ転用しない | 追加解析で旧383曖昧＋子出力重複を解消しW/C各8415名の親case終端status照合、unknown0。新fail0/除去10/保持53（1件mode変更で未分類）。子OS回収/全保証監査は別。 生成TSの直接writeを1辺に特定、出力隔離/canonical formatの所有判断は未決。[Build/runner領域](build-runner.md)参照 |
