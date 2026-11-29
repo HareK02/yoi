@@ -20,7 +20,7 @@ CREATE TABLE ticket_assignment_operations (
             failure_reason TEXT,
             binding_recovery_json TEXT,
             PRIMARY KEY (workspace_id, operation_id),
-            
+
             CHECK(claim_state = 'committed' OR assignment_id IS NULL),
             CHECK((claim_state = 'failed') = (failure_reason IS NOT NULL))
         );
@@ -87,7 +87,7 @@ CREATE TABLE ticket_worker_assignments (
             UNIQUE (workspace_id, ticket_id, assignment_id),
             UNIQUE (workspace_id, ticket_id, role, assignment_id),
             UNIQUE (workspace_id, ticket_id, role, assignment_id, principal_kind, principal_id, runtime_id, worker_id),
-            
+
             CHECK(
                 (principal_kind = 'worker' AND runtime_id IS NOT NULL AND worker_id IS NOT NULL AND principal_id IS NULL)
                 OR

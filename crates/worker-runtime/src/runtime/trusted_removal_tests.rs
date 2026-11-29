@@ -105,28 +105,6 @@ mod trusted_removal_tests {
                 drop(store);
                 drop(runtime);
                 drop(backend);
-                if lifecycle != "not-started" {
-                    // Frozen schema-17 envelopes feed the actual migration on
-                    // cold open; consumers never classify old schemas themselves.
-                    let path = worker_root(root.path(), worker.worker_id).join("worker.json");
-                    let mut document: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                    document["schema_version"] = serde_json::json!(17);
-                    if lifecycle == "stopped-with-create-metadata" {
-                        document["execution_state"]["state"] = serde_json::json!("available");
-                        // This field belongs only to the frozen pre-migration input.
-                        document["execution_state"]["execution"]["restore_intent"] =
-                            serde_json::json!("explicit");
-                    } else {
-                        document["execution_state"] = serde_json::json!({"state": "unavailable"});
-                    }
-                    std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
-                    let path = root.path().join("runtime.json");
-                    let mut document: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                    document["schema_version"] = serde_json::json!(17);
-                    std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
-                }
 
                 // An attached backend with no previous execution or receipt
                 // must not be asked to stop/reconcile this settled catalog row.

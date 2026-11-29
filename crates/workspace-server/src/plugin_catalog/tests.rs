@@ -549,15 +549,17 @@ async fn upload_and_publish_failures_leave_no_authority_and_restart_gc_recovers_
     assert_eq!(f.count("plugin_uploads"), 0);
     assert_eq!(fs::read_dir(f.root().join("blobs")).unwrap().count(), 1);
     fs::write(f.root().join("blobs/.pending-interrupted"), "partial").unwrap();
-    let reopened = SqliteWorkspaceStore::open_for_test(f.dir.path().join("server.db")).unwrap();
-    assert_eq!(reopened.plugin_gc(&f.root()).unwrap(), 2);
-    assert_eq!(fs::read_dir(f.root().join("blobs")).unwrap().count(), 0);
+    // The injected write fault is not persisted product schema. Remove it before
+    // strict reopen; the orphaned blobs still exercise restart GC unchanged.
     f.store
         .with_conn(|c| {
             c.execute_batch("DROP TRIGGER fail_upload_commit")?;
             Ok(())
         })
         .unwrap();
+    let reopened = SqliteWorkspaceStore::open_for_test(f.dir.path().join("server.db")).unwrap();
+    assert_eq!(reopened.plugin_gc(&f.root()).unwrap(), 2);
+    assert_eq!(fs::read_dir(f.root().join("blobs")).unwrap().count(), 0);
     let upload = f.upload();
     let first = f.install(&upload, "echo");
     fs::write(

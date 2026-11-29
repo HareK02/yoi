@@ -1452,8 +1452,8 @@ mod lifecycle_tests {
         }
     }
     #[test]
-    fn schema17_metadata_free_terminal_replay_retains_recovery_owner_on_save_and_reopen() {
-        for status in ["idle", "stopped"] {
+    fn metadata_free_terminal_replay_retains_recovery_owner_on_save_and_reopen() {
+        for status in [WorkerStatus::Idle, WorkerStatus::Stopped] {
             let dir = tempfile::tempdir().unwrap();
             let options = FsRuntimeStoreOptions::new(dir.path().join("runtime"))
                 .with_runtime_id("metadata-free-finalization");
@@ -1466,49 +1466,23 @@ mod lifecycle_tests {
             let receipt = runtime
                 .restore_worker_operation(&worker.worker_ref, request.clone())
                 .unwrap();
-            let worker_path = dir
-                .path()
-                .join("runtime/workers")
-                .join(worker.worker_id.to_string())
-                .join("worker.json");
-            let mut document: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&worker_path).unwrap()).unwrap();
-            fn remove_lifecycle(value: &mut serde_json::Value) {
-                match value {
-                    serde_json::Value::Object(fields) => {
-                        fields.remove("lifecycle");
-                        for value in fields.values_mut() {
-                            remove_lifecycle(value);
-                        }
-                    }
-                    serde_json::Value::Array(values) => {
-                        for value in values {
-                            remove_lifecycle(value);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            remove_lifecycle(&mut document);
-            let guard = document["restore_guard"].as_object_mut().unwrap();
-            guard.remove("automatic_restore_suppressed");
-            if let Some(mut results) = guard.remove("stop_results") {
-                for result in results.as_object_mut().unwrap().values_mut() {
-                    result["operation_id"] = serde_json::json!(WorkerLifecycleOperationId::new());
-                    result.as_object_mut().unwrap().remove("failure");
-                }
-                guard.insert("stop_owners".into(), results);
-            }
-            document["schema_version"] = serde_json::json!(17);
-            document["status"] = serde_json::json!(status);
-            document["execution_state"] = serde_json::json!({"state":"unavailable"});
-            document["restore_guard"]["active_request_id"] = serde_json::json!(request.request_id);
-            std::fs::write(&worker_path, serde_json::to_vec(&document).unwrap()).unwrap();
-            let manifest_path = dir.path().join("runtime/runtime.json");
-            let mut manifest: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-            manifest["schema_version"] = serde_json::json!(17);
-            std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            // Exercise the current finalization consumer, not the removed
+            // schema-17 normalizer. The owner and receipt come from a real
+            // Restore; only the loss of execution metadata is simulated.
+            let store = runtime_store(&runtime);
+            let mut saved = store.read_worker_record(&worker.worker_ref).unwrap();
+            let operation_id = saved.restore_guard.owners[&request.request_id].operation_id;
+            saved.status = status;
+            saved.restore_guard.active_request_id = Some(request.request_id.clone());
+            saved.execution_state = PersistedWorkerExecutionState::RestoreFinalization(
+                PersistedWorkerRestoreFinalization {
+                    operation_id,
+                    execution: None,
+                    evidence: RestoreFinalizationEvidence::ReceiptStored,
+                },
+            );
+            store.write_worker_record(&saved).unwrap();
+            drop(store);
             drop(runtime);
             drop(backend);
 

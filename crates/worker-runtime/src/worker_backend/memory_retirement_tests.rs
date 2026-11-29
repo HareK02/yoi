@@ -191,29 +191,24 @@ mod memory_retirement_tests {
         ProfileRuntimeWorkerFactory::reject_retired_memory_profile(&request).unwrap();
         let before_request = serde_json::to_value(&request).unwrap();
         for name in ["memory-consolidation", "builtin:memory-consolidation"] {
-            for wrapped in [true, false] {
-                let mut snapshot = metadata.resolved_manifest_snapshot.clone().unwrap();
-                snapshot["manifest"]["profile"] = serde_json::json!({
-                    "source": {"kind":"registry", "source":"builtin", "name":name}
-                });
-                if !wrapped {
-                    snapshot = snapshot["manifest"].clone();
-                }
-                // Provenance alone is valid Manifest data, not a retired field
-                // for the strict decoder to reject. Restore must check it too.
-                manifest::read_persisted_worker_manifest_snapshot(snapshot.clone()).unwrap();
-                let mut metadata = metadata.clone();
-                metadata.resolved_manifest_snapshot = Some(snapshot.clone());
-                let error = ProfileRuntimeWorkerFactory::manifest_for_restore(&metadata, &request)
-                    .err()
-                    .expect("saved retired Profile must not execute via a supported selector");
-                assert!(
-                    error.contains("memory-consolidation Profile provenance"),
-                    "{error}"
-                );
-                assert_eq!(metadata.resolved_manifest_snapshot, Some(snapshot));
-                assert_eq!(serde_json::to_value(&request).unwrap(), before_request);
-            }
+            let mut snapshot = metadata.resolved_manifest_snapshot.clone().unwrap();
+            snapshot["manifest"]["profile"] = serde_json::json!({
+                "source": {"kind":"registry", "source":"builtin", "name":name}
+            });
+            // Provenance alone is valid Manifest data, not a retired field
+            // for the strict decoder to reject. Restore must check it too.
+            manifest::read_persisted_worker_manifest_snapshot(snapshot.clone()).unwrap();
+            let mut metadata = metadata.clone();
+            metadata.resolved_manifest_snapshot = Some(snapshot.clone());
+            let error = ProfileRuntimeWorkerFactory::manifest_for_restore(&metadata, &request)
+                .err()
+                .expect("saved retired Profile must not execute via a supported selector");
+            assert!(
+                error.contains("memory-consolidation Profile provenance"),
+                "{error}"
+            );
+            assert_eq!(metadata.resolved_manifest_snapshot, Some(snapshot));
+            assert_eq!(serde_json::to_value(&request).unwrap(), before_request);
         }
         let mut metadata = metadata;
         metadata.resolved_manifest_snapshot.as_mut().unwrap()["manifest"]["profile"] = serde_json::json!({

@@ -16596,48 +16596,39 @@ mod tests {
     #[cfg(feature = "fs-store")]
     #[test]
     fn restore_guard_terminal_commit_is_atomic_and_settled_owner_never_resumes() {
-        fn rewrite_legacy_finalization(runtime: &Runtime, worker: &WorkerRef) {
+        fn persist_finalization(
+            runtime: &Runtime,
+            worker: &WorkerRef,
+            request_id: &str,
+            receipt_stored: bool,
+        ) {
             let store = runtime_store(runtime);
-            let path = store
-                .runtime_dir()
-                .join("workers")
-                .join(worker.worker_id.to_string())
-                .join("worker.json");
-            let mut saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            let spec = runtime
-                .lock()
-                .unwrap()
-                .worker(worker)
-                .unwrap()
-                .request
-                .clone()
-                .unwrap();
-            fn remove_projection(value: &mut serde_json::Value) {
-                match value {
-                    serde_json::Value::Object(fields) => {
-                        fields.remove("lifecycle");
-                        for value in fields.values_mut() {
-                            remove_projection(value);
-                        }
-                    }
-                    serde_json::Value::Array(values) => {
-                        for value in values {
-                            remove_projection(value);
-                        }
-                    }
-                    _ => {}
-                }
+            let mut saved = store.read_worker_record(worker).unwrap();
+            let execution = match &saved.execution_state {
+                PersistedWorkerExecutionState::Runnable(execution) => execution.clone(),
+                other => panic!("expected writer-produced Restore execution: {other:?}"),
+            };
+            assert!(execution.binding.is_some());
+            let owner = saved.restore_guard.owners.get_mut(request_id).unwrap();
+            assert!(owner.execution_started);
+            assert!(owner.receipt.is_some());
+            let operation_id = owner.operation_id;
+            if !receipt_stored {
+                owner.receipt = None;
             }
-            remove_projection(&mut saved);
-            saved["schema_version"] = serde_json::json!(17);
-            saved["execution_state"] = serde_json::json!({"state":"available", "execution":{"request":spec,"binding":{},"restore_intent":"automatic"}});
-            std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
-            let manifest_path = store.runtime_dir().join("runtime.json");
-            let mut manifest: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-            manifest["schema_version"] = serde_json::json!(17);
-            std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            saved.restore_guard.active_request_id = Some(request_id.into());
+            saved.execution_state = PersistedWorkerExecutionState::RestoreFinalization(
+                PersistedWorkerRestoreFinalization {
+                    operation_id,
+                    execution: Some(execution),
+                    evidence: if receipt_stored {
+                        RestoreFinalizationEvidence::ReceiptStored
+                    } else {
+                        RestoreFinalizationEvidence::LegacyAggregatePublished
+                    },
+                },
+            );
+            store.write_worker_record(&saved).unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
         let options = FsRuntimeStoreOptions::new(dir.path().join("runtime"))
@@ -16670,16 +16661,9 @@ mod tests {
             aggregate["restore_guard"]["owners"][&request.request_id]["receipt"],
             serde_json::to_value(&receipt).unwrap()
         );
-        // Simulate a legacy/inconsistent active marker on an already-settled
-        // owner. Startup must not silently create a new execution for it.
-        {
-            let mut state = runtime.lock().unwrap();
-            let mut candidate = state.worker(&worker.worker_ref).unwrap().clone();
-            candidate.restore_guard.active_request_id = Some(request.request_id.clone());
-            state.persist_worker_record(&candidate).unwrap();
-            state.workers.insert(worker.worker_id, candidate);
-        }
-        rewrite_legacy_finalization(&runtime, &worker.worker_ref);
+        // Model the current receipt-finalization recovery state using the real
+        // Restore's owner, receipt and execution binding, not pre-20 inference.
+        persist_finalization(&runtime, &worker.worker_ref, &request.request_id, true);
         drop(runtime);
         let resumed_backend = Arc::new(TestExecutionBackend::default());
         let resumed =
@@ -16705,22 +16689,9 @@ mod tests {
             assert!(record.worker_state().is_none());
         }
         assert_eq!(*resumed_backend.restore_count.lock().unwrap(), 0);
-        // Also exercise the accepted-aggregate/receipt-pending crash gap.
-        {
-            let mut state = resumed.lock().unwrap();
-            let mut candidate = state.worker(&worker.worker_ref).unwrap().clone();
-            let owner = candidate
-                .restore_guard
-                .owners
-                .get_mut(&request.request_id)
-                .unwrap();
-            assert!(owner.execution_started);
-            owner.receipt = None;
-            candidate.restore_guard.active_request_id = Some(request.request_id.clone());
-            state.persist_worker_record(&candidate).unwrap();
-            state.workers.insert(worker.worker_id, candidate);
-        }
-        rewrite_legacy_finalization(&resumed, &worker.worker_ref);
+        // The retained aggregate-published recovery form must also preserve
+        // that same Restore operation without constructing a new execution.
+        persist_finalization(&resumed, &worker.worker_ref, &request.request_id, false);
         drop(resumed);
         let gap_backend = Arc::new(TestExecutionBackend::default());
         let gap_resumed = Runtime::with_fs_store_and_execution_backend(

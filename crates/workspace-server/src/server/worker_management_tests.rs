@@ -527,7 +527,7 @@ async fn management_continuity_preserves_connected_endpoint_constraints_and_reje
     assert!(
         error
             .to_string()
-            .contains("Worker management receipt/shape mismatch"),
+            .contains("schema drift: worker_control_grant_registry_identity_changed"),
         "{error}"
     );
     assert_eq!(
