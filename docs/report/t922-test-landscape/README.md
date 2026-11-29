@@ -83,3 +83,7 @@ T-871等の旧成功や特殊leaf LLD/opt0診断は[既存report](../test-cost-2
 | WEB-X1/X2 | 通常104unit/940名・70component/923名、失敗の導入履歴、warm/準備診断、局所棄却比較 | helper/import全帰属・明示入口・初回内訳/Wasm単独/root同時条件は未完。計測経路修復≠最適化 |
 | RUST-X2/X3/X4・RUST-J | R-G01〜09の主担当保証/代替/共有単位/内部build・規模と代表assertを読取で対応 | 全実名未列挙、全名への保証対応と現在phase費用/J全体は未完。R-G01/02/04/07/08をその他へ統合せず個別保持 |
 | 他のL/M/J/I/V/R/P・24X | 通常JS/toolの1916登録はこの4suiteだけの実到達 | Rust/doc/root/E2E/browser/manual未実行。固定64項目10checked/54未完、24X未完、追加ID/分母増分0。今回fixture修復MRのreview/反映は将来最適化R/Pの達成ではない |
+
+## 次のRust小対象（基点ed8aab32、code2c814f350）
+
+[R-G06 workdirの実測・待機置換と保証](rust.md#t921次有限区間-r-g06の実測とstreaming待機の置換)、[全実行記録と除外](inventory/rust-workdir-runs.json)、[210登録/8 binary](inventory/rust-workdir-observed.tsv)を追加した。package204pass/6既存ignored、doc0、選択crate check/全Rust fmt成功。streaming1caseはconsumerがprefixとRunningを観測した後でproducerを解放し、同条件3対で約0.222→0.021秒。ただしlib全体/root全体wallの安定改善は未証明で、取消500msの陰性保証は維持する。全標準suite/workspace root checkは未実行。局所1caseをRUST-L/M/J/I/V/R/P全体の完了へ繰り上げず、固定64項目10checked/54未完＋24X未完/分母増分0を維持する。

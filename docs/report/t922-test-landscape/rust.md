@@ -188,3 +188,62 @@ RUST-X2/X3は代表caller/assertの読取が増えたが、要求された**全�
 文書検証は新規実行した。Node/assertで元106行prefix不変、追記の9群×4表=36行、相対link12件の存在、47package行＋所属外restore helperの8,741＋1属性/1,357＋1ファイル、64段階/checked10/24 unique X不変、13代表symbolのsource存在を照合しexit0（`/bash-output/01a22475-5a35-7b23-9729-f6d99469d792/stdout`）。共有helperの3箇所のinclude先も`rg`で確認した（`/bash-output/01a22475-dd77-7072-bd6a-82dc2a7cd4f4/stdout`）。初回命名CLIは継承LD_LIBRARY_PATHに対するDeno限定spawn権限のNotCapableで検査未到達（`/bash-output/01a22474-a016-7373-b5fd-34eff122cca3/stderr`）。権限を広げず、既存検証規則同様に当該子invocationだけ`env -u LD_LIBRARY_PATH`とし、`timeout 30s ... deno run --cached-only --allow-read --allow-run=git tools/check-state-contract-names.ts`を実行、exit0/634 matching/未承認0/古い例外0。`git diff --check HEAD`もexit0（`/bash-output/01a22474-da66-7d50-abb7-e473c520f197/stdout`）。永続環境設定・cache操作・Rust実行で復旧していない。これらは文書検証であり故障保証の実行成功や性能測定ではない。補助読取R-G01/02/04/08は子Sessionの保存結果`E01a22471-a9b6-7083-91d1-502f7f8975f3`を観測し、採用したprotocol/config/Engine/FS/metrics/CLI/TUI/lint代表は親でもsource再確認した。
 
 最終照合中に共有checkoutのHEADは`56fd92e415021ea0eae1bc0c045cc988fdb1bf83`へ動いた。本追読でGit変更操作はしていない。`git diff --name-status bbe8989e HEAD`はWeb fixture4pathのみで、参照した`crates/`・`tests/e2e`・`tests/support`・`tools/test.ts`・Cargo設定/lockにcommit差分なし、本書の元106行も不変と確認した（`/bash-output/01a22477-2fce-7201-a13c-41bef3dc0adb/stdout`）。同時に別作業のWeb dirty2pathを観測したが変更・回収していない。したがってRust読取基点はbbe8989eのままとし、Webの新差分/計測結果は本報告へ採用していない。追記末尾直前の文書検証再確認はexit0/12link/36行/命名634・未承認0・古い例外0（`/bash-output/01a22476-f69e-7b82-88f4-c392e5775d0e/stdout`）。
+
+## T921次有限区間: R-G06の実測とstreaming待機の置換
+
+**Rust全体ではなく、workdirの1 packageで実列挙と通常実行へ到達した。** 基点は反映済み`ed8aab32894986777bcd44c50d17835ff495a027` / tree `c1a54654e588026bc65761f1f23006029c1d0701`。変更codeは`2c814f350d74227a71fd3fb6a5ae6f74bc6f3766` / tree `63da6be1409ab4f49a258530c222c8be7d7c5288`、`crates/workdir/src/local.rs`の既存test 1件だけで、製品実装・型/API/認可、Cargo/lock/feature/profile、runner、共有初期化は不変。前区間のWeb最適化採用0という判断はその区間のまま維持する。
+
+### 実行入口・範囲・cost
+
+開始時の`target/debug/deps`にはproc-macroの`.so`だけで実行可能なRust test binaryはなかった。R-G06の独立targetを選び、`cargo test -p workdir --lib --features http-client --no-run --message-format=json`を1回有限compileしてartifactを取得した。`http-client`は現在のServer/Runtime等が通常有効にする製品featureであり、特殊profileや`--no-default-features`は使わない。artifact featuresは`default,http-client`、profileはopt0/debug_assertions/overflow_checks=true、debuginfo=line-tables-only。これは選択packageの通常targetであり、workspace全体のfeature統合graphと同一だとは主張しない。
+
+[38 invocation/78 processの記録](inventory/rust-workdir-runs.json)はcommand/env・source/tree/dirty hash・exit/秒・156 rawのbytes/SHA-256・一次summaryと除外理由を保持する。[210登録](inventory/rust-workdir-observed.tsv)は最終package実結果から抽出し、lib175名を実`--list --format terse`の175名と全件一致で照合した。lib169pass/6ignored＋integration7target/35pass＝**8 binary・210登録・204pass/0fail/6ignored**。doctestは起動して0登録/0passであり、未起動とは別にする。6ignoredは既存の実systemd manager/cgroup/実OOM/再exec場面で、今回は通常のignoreを維持しただけで新たにskipを追加していない。R-G06全crateの登録数ではない。
+
+| 新規実行（top-level逐次） | 結果・phase | execute / outer秒、user/sys秒 |
+|---|---|---|
+| base lib no-run | exit0、初回選択closure。Cargo/npm/schema由来の既存artifactはwarm、完全coldではない | 34.940 / 34.996、139.654/19.003 |
+| base list | exit0、175名。libを既存`shardRustCommand`で35名×5・2threadsへ分配、欠落/重複0 | 0.011 / 0.057、0.032/0.037 |
+| base lib通常5shard | 169pass/6ignored、全exit0 | 0.556/0.194/0.190/0.361/0.271、driver outer1.646 |
+| gate初回有効lib再compile | exit0、依存warm。同codeをcommit後確認したno-runはfreshで0.244秒 | 5.619 / 5.831、4.800/1.650 |
+| 最終 `cargo test -p workdir --features http-client` | exit0、上記204pass/6ignored、doc0。Cargo build表示9.03秒、lib0.54秒、他target表示0.00/0.00/0.00/0.00/0.02/0.05/0.74秒（丸め） | 11.070 / 11.114、31.312/9.042 |
+| `cargo check -p workdir --features http-client` | exit0、選択crate closure。workspace root checkではない | 16.066 / 16.111、69.599/11.182 |
+| `cargo fmt --all -- --check` | exit0、Rust全file formatの確認。試験ではない | outer6.247、6.023/0.184 |
+
+build初回と再compileでは依存/cache条件が異なるので、34.940→5.619秒を最適化のbuild短縮としない。packageの11.070秒からCargoの丸めbuild秒やtest表示秒を差し引いて精密な実行phaseを作らない。全Rust/root全体wallは未測定。CPU user/sysは並列compilerを含みwallへ足さない。
+
+### 測定から選んだ1caseの変更と保証
+
+本番`WorkdirSession::start_command`→実shell/pipe→`subscribe_command_events`→consumer→terminal/snapshot/collectを通る既存`provider_streams_bounded_command_lifecycle_and_distinct_output`は、`printf ready; ...; sleep 0.2; printf done`でstdoutを2chunk以上にしていた。単独反復は0.216/0.216/0.215秒で、固定200msがこのcaseの支配待機だった。他方`cancellation_kills_command_process_group_descendants`は0.521/0.519秒で、子のmarker非生成を待つ500msの陰性保証を持つため変更しない。timeout試験の仮想時刻化等の既存改善も再提案しない。
+
+producerを`while [ ! -f output-gate ]; do sleep 0.001; done`で待たせ、consumerがstdout prefix **readyを実観測**し、同handleの`command_status == Running`を確認してから、case専有TempDir内のgateを書いて解放する。1ms sleepは完了を推測する固定待機ではなく条件を再確認するpoll間隔。既存5秒command timeout・2秒event timeout・Drop/runnerのprocess group回収を維持する。gateの事前再利用・成功marker cache・他caseとの共有はない。
+
+これにより単なるassert削除ではなく、**完了前の配信を観測しなければproducerが完了できない**同期へ変えた。stdout2chunk以上、stdout/stderr区別・完全値、Startedのhandle/tool_call_id、Terminalのstatus/exit/offset/time、snapshot内容、collect後のsnapshot回収assertは全て残る。製品にtest用APIや環境変数を追加していない。
+
+### 同条件比較・失敗対照・採否の限界
+
+成功buildから実binary bytesを専用target内へcopyしてhash固定し、旧source/新sourceを同じdriver・同じisolation/feature/profile・同時suite1で交互に実行した。copy/hash費用は`execute.seconds`の外側であり、比較の両側に同じ処理を入れた。元の初期driverと改訂driverのouterを混ぜて改善率にしない。
+
+| 対象 | before3回（秒） | after3回（秒） | 判断 |
+|---|---|---|---|
+| streaming case execute | 0.220557 / 0.221826 / 0.223826 | 0.021459 / 0.022686 / 0.020707 | 約0.20秒/caseの短縮を反復確認。局所中央値約90%減 |
+| 同libの通常5shard・逐次driver outer | 1.718 / 1.695 / 1.659 | 1.625 / 1.599 / 1.720 | 安定したtarget全体短縮とはしない。3回目は他shardの変動で悪化 |
+
+最長shardはbefore/afterとも約0.56秒で取消陰性保証を含み不変。root通常並列時のcritical path短縮、全体wall改善率、buildと実行の正味短縮は**未証明**。今回選ぶ最適化は局所の待機置換1件であり、検証済み効果はこのcaseの約0.20秒だけ。T921の主コスト全体を解消したとは扱わない。
+
+失敗対照として、同じfixtureの`ready`出力をgate待機の後へ一時移動した。実provider/consumer/gateはそのままでprefixが配信されない場面を作ると、2秒event timeoutで**0pass/1fail、Rust exit101、execute2.020秒**になった。wrapperは期待101を照合してexit0だが、失敗を通常suite成功へ混ぜない。これはfixtureでprefix非配送を再現した対照であり、製品のbuffering実装自体をmutationした証拠ではない。元のcodeへ完全復元し、hash固定した候補binaryで0.019秒/passを確認、その後の最終package全体もpassした。
+
+途中の最初の編集に余分なcommaがあり、fmt/compileが構文エラーで停止した。古いdriverがその後の3case＋1suite invocationを旧binaryで続行したため、**`stream-gate-1..3`と`workdir-suite-gate-1`は候補成功/比較から除外**した。旧binaryを基点としてコピーした時点では候補compile成功はなく、そのbytes/hashも保持した。構文を直した後に成功compileした実binaryで比較をやり直した。driverをsource/dirty hash一致＋実binary hash検査でfail-closedにし、mutant後に古いartifactを選ぶ実対照もexecute前exit1で拒否できた。これらの誤試行・build failureをbaselineの製品故障や正常test passへ繰り上げない。
+
+### 条件・証拠の再利用・未完
+
+Linux/24CPU/約62GiB、Rust1.99.1/Cargo1.99.0/Deno2.9.8/Node24.22.2。初期load20.15/14.10/12.69→比較末尾2.90/6.34/9.62、host競合は未分離。既存Cargo/schema/npm/OS cache未clear。通常の`prepareTestIsolation/execute`、空wrappers/SCCACHE_DISABLE=1、CARGO_HOME/RUSTUP_HOME通常場所維持、540秒compile/check/package上限・180秒lib実行上限・TERM1s→KILL/close5s。通常rootのbuildはwrapper継承だが今回は比較両側とも空wrapperで、この差を明記する。追加RUSTFLAGS/jobs/特殊profileなし。無監視background/他Workdir/稼働環境操作はない。
+
+一時driverは`target/t921-rust/observe.ts`、hash `d776f3ae35be1d6ad9a5903db1a09f579fc5ae7f1d9e9ae6c00aa1c5b81e9b12`。root cwdで`env -u LD_LIBRARY_PATH deno run --allow-read --allow-write=target --allow-run --allow-env --allow-sys=uid target/t921-rust/observe.ts <build|list|suite|case|package|check> <label> [case名]`。有限compileは540秒、外側Bash上限570秒。比較だけ`baseline-case/baseline-suite`が固定基点ed8aab32のcopyを選ぶ。lib実行cwdはcrates/workdir/CARGO_MANIFEST_DIR同値、cargoはroot。通常再現には上記Cargo command、binaryの`--list --format terse`、本番runnerの`shardRustCommand`を使える。driver/bytes/rawはtargetだけで別clone可用性を保証せず、Gitの正規化210名・全command/env/result/hash/除外理由を一次判断用に保持した。
+
+主要Session参照: `/bash-output/01a2248e-fe60-7e81-85e0-deb487af6d93/{stdout,stderr}`（初compile）、`01a22494-3de0-7d42-9f88-734e9a81c787/{stdout,stderr}`（同driver交互比較）、`01a22494-e336-77b2-97b2-bfc8f014818f/{stdout,stderr}`（期待負例）、`01a22495-66bb-7660-98ba-71a1f00817ac/{stdout,stderr}`（restore/guard/package/check/fmt）。
+
+最終codeから後続reportだけの更新へ上記実測を再利用する。Web/toolのcode/lock/生成元/共有初期化は不変なので、前MR01a22482-aebeの660414d04実測（940/923/26/27 pass）を適用可能な非影響範囲の証拠として参照し、新規再実行とはしない。標準定義は現tools/test.tsの全Rust build/list/shards＋全doctest＋Web/UX/tool。今回の有限選択compile許可は全Rust build/root mainの許可ではなく、**最終候補でも標準全体・workspace root cargo checkは未実行**、E2E/browser/manual、systemd ignoredの実環境、guest/trybuild/製品build等も未実行。選択crate check成功をroot check成功へ付け替えない。
+
+RUST-X1の一部（workdir 8binary/210名）とX3/X4のstreaming/取消・待機比較は増えたが、46通常package全体の全名/保証/phase/主コスト/全体wallは残る。RUST-L/M/J/I/V/R/Pの領域全体は未完、DOC-Xもworkdirの0登録以外は未確認。固定64段階のchecked10/54未完＋24X未完、新ID/分母増分0を維持する。今回codeにはfresh独立reviewが必要であり、旧Web MRの承認は流用しない。
+
+記録検証は新規実行した。追記直前snapshot tree `2249388bdea8413810dac0c0d69f27bda79d8386`でNodeの121相対link/64固定checked10/24X、旧32run64raw/1916名/45+15+1hash・Rust元106行不変、38 invocation/78process/156raw hash・210名/8binary・4除外/期待101・driver hash照合が全exit0（0.050秒/新記録照合0.033秒）。命名CLI634matching/未承認0/stale0がexit0/0.285秒、diff check成功。初回は末尾空行3fileをdiff checkが拒否したため除去して再確認した。通常testの失敗ではない。ログ: `/bash-output/01a2249a-250b-75c1-8e9a-892501a10fac/{stdout,stderr}`（新記録hash照合含む）、`01a2249a-67f5-7d20-89fc-c583769d801b/{stdout,stderr}`（snapshot/修正後diff/命名）。
