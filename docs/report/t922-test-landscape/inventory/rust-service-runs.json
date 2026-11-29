@@ -1,0 +1,4145 @@
+{
+  "baseline": {
+    "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+    "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+    "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "artifact": {
+      "reason": "compiler-artifact",
+      "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+      "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+      "target": {
+        "kind": [
+          "test"
+        ],
+        "crate_types": [
+          "bin"
+        ],
+        "name": "service_component",
+        "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+        "edition": "2024",
+        "doc": false,
+        "doctest": false,
+        "test": true
+      },
+      "profile": {
+        "opt_level": "0",
+        "debuginfo": "line-tables-only",
+        "debug_assertions": true,
+        "overflow_checks": true,
+        "test": true
+      },
+      "features": [],
+      "filenames": [
+        "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+      ],
+      "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+      "fresh": false
+    },
+    "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+    "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+    "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+  },
+  "candidate": {
+    "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+    "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+    "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "artifact": {
+      "reason": "compiler-artifact",
+      "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+      "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+      "target": {
+        "kind": [
+          "test"
+        ],
+        "crate_types": [
+          "bin"
+        ],
+        "name": "service_component",
+        "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+        "edition": "2024",
+        "doc": false,
+        "doctest": false,
+        "test": true
+      },
+      "profile": {
+        "opt_level": "0",
+        "debuginfo": "line-tables-only",
+        "debug_assertions": true,
+        "overflow_checks": true,
+        "test": true
+      },
+      "features": [],
+      "filenames": [
+        "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+      ],
+      "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+      "fresh": false
+    },
+    "executableCopy": "$CHECKOUT/target/t921-repeat/service-restored-build-1795912124018/test-binary",
+    "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+    "buildObservation": "$CHECKOUT/target/t921-repeat/service-restored-build-1795912124018"
+  },
+  "notes": [
+    "Only immutable-artifact paired runs are the repeated final-candidate timing comparison. phase is temporary instrumentation, not normal timing.",
+    "Warm package baseline uses cd0 HEAD with file restored to baseline: git diff 10a40928 --exit-code succeeded before invocation. Dirty hash identifies this observation; it is not clean cd0 execution.",
+    "root-check is cargo check at workspace root, not tests; its source was clean cd0.",
+    "python3 was absent before control setup; that shell failed 127, trap restored source; no Rust/control outcome came from that attempt."
+  ],
+  "driver": "import { execute, installCancellationHandlers, prepareTestIsolation, resultSummary, parseRustListing } from '../../tools/test.ts';\nconst root=Deno.cwd(), [rawMode,kind,label,filter]=Deno.args;\nconst baseline=rawMode.startsWith('baseline-');\nconst mode=baseline?rawMode.slice('baseline-'.length):rawMode;\nconst specs={server:{pkg:'yoi-workspace-server',target:['--lib']},service:{pkg:'yoi-plugin-runtime',target:['--test','service_component']}};\nif(!(kind in specs))throw Error('unknown selected target');\nconst spec=specs[kind as keyof typeof specs];\nconst dir=`${root}/target/t921-repeat/${label}-${Date.now()}`;\nawait Deno.mkdir(dir,{recursive:true});\nconst git=async(...args:string[])=>new TextDecoder().decode((await new Deno.Command('git',{args,stdout:'piped'}).output()).stdout).trim();\nconst hash=async(b:Uint8Array)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).map(n=>n.toString(16).padStart(2,'0')).join('');\nconst source=await git('rev-parse','HEAD'),tree=await git('rev-parse','HEAD^{tree}');\nconst dirtyBytes=(await new Deno.Command('git',{args:['diff','HEAD'],stdout:'piped'}).output()).stdout;\nconst dirtyHash=await hash(dirtyBytes);\nconst isolation=await prepareTestIsolation(root,dir.split('/').at(-1)!);\nconst cancellation=installCancellationHandlers();\nlet artifact:unknown=null;\ntry{\n let task:any, timeoutMs=180000;\n if(mode==='build'){\n  task={name:`${spec.pkg}/selected-build`,command:'cargo',args:['test','-p',spec.pkg,...spec.target,'--no-run','--message-format=json'],cwd:root}; timeoutMs=540000;\n } else if(mode==='package'||mode==='check') {\n  if(baseline)throw Error('baseline prefix only selects immutable binary modes');\n  task={name:`${spec.pkg}/${mode}`,command:'cargo',args:[mode==='package'?'test':'check','-p',spec.pkg],cwd:root};timeoutMs=540000;\n } else {\n  const saved=JSON.parse(await Deno.readTextFile(`${root}/target/t921-repeat/${kind}-${baseline?'baseline-artifact':'artifact'}.json`));\n  if(baseline){\n   if(saved.source!=='10a40928ebfd388cb16950d01d96b28ed007a230'||saved.dirtyHash!=='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')throw Error('not the fixed clean baseline');\n  } else if(saved.source!==source||saved.dirtyHash!==dirtyHash)throw Error('artifact source/snapshot mismatch');\n  if(await hash(await Deno.readFile(saved.executableCopy))!==saved.executableHash)throw Error('artifact hash mismatch');\n  artifact=saved;\n  let args:string[];\n  if(mode==='list')args=['--list','--format','terse'];\n  else if(mode==='run'||mode==='normal'){\n   if(!filter)throw Error('explicit small selector required');\n   const names: string[]=JSON.parse(await Deno.readTextFile(`${root}/target/t921-repeat/${kind}-names.json`));\n   const selected=filter==='__all__'?names:names.filter(n=>n.includes(filter));\n   if(!selected.length||selected.length>16)throw Error(`selector must choose 1..16 cases, got ${selected.length}`);\n   args=['--exact',...selected,...(mode==='run'?['--test-threads','1']:[]),'--nocapture'];\n   await Deno.writeTextFile(`${dir}/selected.json`,JSON.stringify(selected,null,2));\n  } else throw Error('unknown mode');\n  task={name:`${spec.pkg}/selected-${mode}`,command:saved.executableCopy,args,cwd:`${root}/crates/${kind==='server'?'workspace-server':'plugin-runtime'}`,env:{CARGO_MANIFEST_DIR:`${root}/crates/${kind==='server'?'workspace-server':'plugin-runtime'}`}};\n }\n const wrapped=await isolation.wrapCommand(task,label);\n const result=await execute(wrapped,{output:dir,label:mode,timeoutMs,signal:cancellation.signal});\n await Deno.writeTextFile(`${dir}/observation.json`,JSON.stringify({source,tree,dirtyHash,kind,mode,rawMode,baseline,task,artifact,isolationRoot:isolation.root,environment:Object.fromEntries(['RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','SCCACHE_DISABLE','CARGO_HOME','RUSTUP_HOME','RUSTFLAGS','CARGO_BUILD_JOBS','RUST_TEST_THREADS'].map(k=>[k,wrapped.env?.[k]??Deno.env.get(k)??null])),result:resultSummary(result)},null,2));\n console.log(JSON.stringify({dir,...resultSummary(result)}));\n Deno.exitCode=result.code;\n if(result.code===0&&mode==='build'){\n  const artifacts=result.stdout.trim().split('\\n').map(l=>JSON.parse(l)).filter(a=>a.reason==='compiler-artifact'&&a.profile?.test&&a.executable);\n  if(artifacts.length!==1)throw Error(`expected one selected artifact, got ${artifacts.length}`);\n  const bytes=await Deno.readFile(artifacts[0].executable),copy=`${dir}/test-binary`,digest=await hash(bytes);\n  await Deno.writeFile(copy,bytes,{mode:0o755});\n  await Deno.writeTextFile(`${root}/target/t921-repeat/${kind}-artifact.json`,JSON.stringify({source,tree,dirtyHash,artifact:artifacts[0],executableCopy:copy,executableHash:digest,buildObservation:dir},null,2));\n }\n if(result.code===0&&mode==='list')await Deno.writeTextFile(`${root}/target/t921-repeat/${kind}-names.json`,JSON.stringify(parseRustListing(result.stdout),null,2));\n} finally {cancellation.dispose();}\n",
+  "phasePatch": "diff --git a/crates/plugin-runtime/tests/service_component.rs b/crates/plugin-runtime/tests/service_component.rs\nindex 6152a0ba0..30e3cfee7 100644\n--- a/crates/plugin-runtime/tests/service_component.rs\n+++ b/crates/plugin-runtime/tests/service_component.rs\n@@ -24,6 +24,7 @@ fn component() -> &'static [u8] {\n     COMPONENT.get_or_init(|| {\n         let target =\n             Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../target/plugin-service-fixture/guest\");\n+        let guest_started = std::time::Instant::now();\n         let output = Command::new(env!(\"CARGO\"))\n             .args([\n                 \"build\",\n@@ -45,6 +46,7 @@ fn component() -> &'static [u8] {\n             &output.stderr,\n         )\n         .unwrap();\n+        eprintln!(\"T921_PHASE guest_cargo_seconds={:.9}\", guest_started.elapsed().as_secs_f64());\n         assert!(\n             output.status.success(),\n             \"Service fixture requires wasm32 std + lld on PATH: {}\",\n@@ -52,6 +54,7 @@ fn component() -> &'static [u8] {\n         );\n         let core = fs::read(target.join(\"wasm32-unknown-unknown/release/service_test_guest.wasm\"))\n             .unwrap();\n+        let encode_started = std::time::Instant::now();\n         let bytes = wit_component::ComponentEncoder::default()\n             .module(&core)\n             .unwrap()\n@@ -63,6 +66,7 @@ fn component() -> &'static [u8] {\n             &bytes,\n         )\n         .unwrap();\n+        eprintln!(\"T921_PHASE encode_and_fixture_write_seconds={:.9}\", encode_started.elapsed().as_secs_f64());\n         bytes\n     })\n }\n@@ -87,14 +91,25 @@ fn package_bytes(\n     plugin::pack_plugin_package(&materialized, &PluginPackageLimits::default())\n }\n fn compile(ex: &Executor) -> CompiledService {\n+    let preparation_started = std::time::Instant::now();\n     let p = package(MANIFEST).unwrap();\n-    ex.compile_service(\n+    let package_seconds = preparation_started.elapsed().as_secs_f64();\n+    let compile_started = std::time::Instant::now();\n+    let result = ex.compile_service(\n         &p.bytes,\n         &p.package_digest,\n         &p.artifact_digest,\n         p.artifact_size,\n     )\n-    .unwrap()\n+    .unwrap();\n+    eprintln!(\"T921_PHASE package_including_first_guest_seconds={package_seconds:.9} compile_service_seconds={:.9}\", compile_started.elapsed().as_secs_f64());\n+    result\n+}\n+fn probe_executor() -> Executor {\n+    let started = std::time::Instant::now();\n+    let result = Executor::new(Limits::default()).unwrap();\n+    eprintln!(\"T921_PHASE engine_seconds={:.9}\", started.elapsed().as_secs_f64());\n+    result\n }\n #[derive(Clone, Copy, Default)]\n enum Fault {\n@@ -308,7 +323,7 @@ fn envelope() -> PluginTicketEventEnvelope {\n }\n #[tokio::test]\n async fn authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     let c = compile(&ex);\n     let owner = Owner::new(Fault::None);\n     let host = host(&c, owner.clone()).await;\n@@ -383,7 +398,7 @@ async fn authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutat\n }\n #[tokio::test]\n async fn lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     let c = compile(&ex);\n     let owner = Owner::new(Fault::None);\n     let host = host(&c, owner.clone()).await;\n@@ -424,7 +439,7 @@ async fn lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http(\n }\n #[tokio::test]\n async fn guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     let c = compile(&ex);\n     for fault in [\n         Fault::HttpUnknown,\n@@ -461,7 +476,7 @@ async fn guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup() {\n }\n #[tokio::test]\n async fn cancellation_during_effect_wait_preserves_unknown_observation() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     let c = compile(&ex);\n     for fault in [Fault::HttpWait, Fault::DataWait] {\n         let owner = Owner::new(fault);\n@@ -501,7 +516,7 @@ async fn cancellation_during_effect_wait_preserves_unknown_observation() {\n }\n #[tokio::test]\n async fn deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     let c = compile(&ex);\n     let owner = Owner::new(Fault::ReadDenied);\n     let host = host(&c, owner.clone()).await;\n@@ -564,7 +579,7 @@ fn service_manifest_rejects_old_world_subscription_and_grant_mismatches() {\n \n #[tokio::test]\n async fn service_host_and_guest_limits_fail_before_publication() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     let c = compile(&ex);\n     let host = host(&c, Owner::new(Fault::None)).await;\n     let invalid = ex\n@@ -706,7 +721,7 @@ fn startup_component(logging: bool) -> Vec<u8> {\n }\n #[tokio::test]\n async fn component_start_sections_never_receive_a_service_export_context() {\n-    let ex = Executor::new(Limits::default()).unwrap();\n+    let ex = probe_executor();\n     for logging in [false, true] {\n         let p = package_bytes(MANIFEST, &startup_component(logging)).unwrap();\n         let c = ex\n",
+  "negativeControl": {
+    "replacement": [
+      "let healthy = self::host(c, healthy_owner.clone()).await;",
+      "let healthy = host.clone(); // negative control: reuse the cancelled Host"
+    ],
+    "expectedExit": 101,
+    "restoredBinarySha256": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de"
+  },
+  "times": [
+    {
+      "id": "service-paired-normal-after-1.time",
+      "text": "outer_real=1.956 user=2.299 sys=0.255\n"
+    },
+    {
+      "id": "service-paired-normal-after-2.time",
+      "text": "outer_real=1.939 user=2.280 sys=0.249\n"
+    },
+    {
+      "id": "service-paired-normal-before-2.time",
+      "text": "outer_real=2.072 user=10.259 sys=0.314\n"
+    },
+    {
+      "id": "service-paired-normal-before-1.time",
+      "text": "outer_real=2.043 user=10.247 sys=0.290\n"
+    },
+    {
+      "id": "service-paired-normal-before-3.time",
+      "text": "outer_real=2.045 user=10.227 sys=0.291\n"
+    },
+    {
+      "id": "service-paired-serial-after-2.time",
+      "text": "outer_real=2.559 user=2.276 sys=0.263\n"
+    },
+    {
+      "id": "service-paired-serial-after-1.time",
+      "text": "outer_real=2.534 user=2.264 sys=0.261\n"
+    },
+    {
+      "id": "service-paired-serial-before-1.time",
+      "text": "outer_real=10.382 user=10.009 sys=0.271\n"
+    },
+    {
+      "id": "service-paired-normal-after-3.time",
+      "text": "outer_real=1.995 user=2.333 sys=0.248\n"
+    },
+    {
+      "id": "service-paired-serial-after-3.time",
+      "text": "outer_real=2.546 user=2.267 sys=0.262\n"
+    },
+    {
+      "id": "service-paired-serial-before-2.time",
+      "text": "outer_real=10.282 user=9.948 sys=0.278\n"
+    },
+    {
+      "id": "service-paired-serial-before-3.time",
+      "text": "outer_real=10.172 user=9.831 sys=0.273\n"
+    }
+  ],
+  "runs": [
+    {
+      "id": "root-check-1795912265615",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "task": {
+          "name": "root/cargo-check",
+          "command": "cargo",
+          "args": [
+            "check"
+          ],
+          "cwd": "$CHECKOUT",
+          "env": {
+            "HOME": "$CHECKOUT/target/restore-test-environment/runner-be56c5d8c93e-1c2e39d0-73b1-40ba-a217-e69a107b7e67/root-cargo-check-0/home",
+            "YOI_HOME": "$CHECKOUT/target/restore-test-environment/runner-be56c5d8c93e-1c2e39d0-73b1-40ba-a217-e69a107b7e67/root-cargo-check-0/data",
+            "YOI_CONFIG_DIR": "$CHECKOUT/target/restore-test-environment/runner-be56c5d8c93e-1c2e39d0-73b1-40ba-a217-e69a107b7e67/root-cargo-check-0/config",
+            "YOI_DATA_DIR": "$CHECKOUT/target/restore-test-environment/runner-be56c5d8c93e-1c2e39d0-73b1-40ba-a217-e69a107b7e67/root-cargo-check-0/data",
+            "YOI_RUNTIME_DIR": "$CHECKOUT/target/restore-test-environment/runner-be56c5d8c93e-1c2e39d0-73b1-40ba-a217-e69a107b7e67/root-cargo-check-0/run",
+            "TMPDIR": "$CHECKOUT/target/t",
+            "TMP": "$CHECKOUT/target/t",
+            "TEMP": "$CHECKOUT/target/t",
+            "GIT_TEMPLATE_DIR": "$CHECKOUT/target/restore-test-environment/runner-be56c5d8c93e-1c2e39d0-73b1-40ba-a217-e69a107b7e67/root-cargo-check-0/git-template",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_CEILING_DIRECTORIES": "$CHECKOUT",
+            "GIT_AUTHOR_NAME": "Normal test runner",
+            "GIT_AUTHOR_EMAIL": "normal-tests@example.invalid",
+            "GIT_COMMITTER_NAME": "Normal test runner",
+            "GIT_COMMITTER_EMAIL": "normal-tests@example.invalid",
+            "RUSTC_WRAPPER": "",
+            "RUSTC_WORKSPACE_WRAPPER": "",
+            "SCCACHE_DISABLE": "1",
+            "CARGO_HOME": "$CARGO_HOME",
+            "RUSTUP_HOME": "$RUSTUP_HOME"
+          }
+        },
+        "result": {
+          "name": "root/cargo-check",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 106.01362487600001,
+          "log": "check",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 45s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/root-check-1795912265615/check.stdout",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/root-check-1795912265615/check.result.json",
+          "bytes": 180,
+          "sha256": "4ca048c81b6b70f48a8e891e5b58374d151138bc4efd986fb626e18dfde79e99"
+        },
+        {
+          "path": "target/t921-repeat/root-check-1795912265615/check.stderr",
+          "bytes": 27838,
+          "sha256": "2987b49442b32bc5198486ad2b8d15a0a894f6125f31933a6a86dfed0c0669d4"
+        }
+      ]
+    },
+    {
+      "id": "service-build-base-1795911356035",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "build",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime",
+            "--test",
+            "service_component",
+            "--no-run",
+            "--message-format=json"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-c308ade4cbba-337dc501-726e-4a34-b1a5-37870e037f6e",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 69.97401796,
+          "log": "build",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 09s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-build-base-1795911356035/build.result.json",
+          "bytes": 190,
+          "sha256": "752d358c2c4a4e7debddc9378717f4c79e4302f0c0f7ab07da1ca9d9e738fc96"
+        },
+        {
+          "path": "target/t921-repeat/service-build-base-1795911356035/build.stdout",
+          "bytes": 368144,
+          "sha256": "182a94f62c117f579e9a3d4e66f9abb119a6fe86826f313143adbb06868282c2"
+        },
+        {
+          "path": "target/t921-repeat/service-build-base-1795911356035/build.stderr",
+          "bytes": 7585,
+          "sha256": "4451cfee0c5d46e197f7f285a28d897967b57e06d4505853a882779ffba1d190"
+        }
+      ]
+    },
+    {
+      "id": "service-crate-check-1795912185356",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "check",
+        "rawMode": "check",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/check",
+          "command": "cargo",
+          "args": [
+            "check",
+            "-p",
+            "yoi-plugin-runtime"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-62dfdd6fe912-b372ace8-3eab-47a4-ae69-d463d4bb4d83",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/check",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 44.3766453,
+          "log": "check",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 44.33s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-crate-check-1795912185356/check.stdout",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-crate-check-1795912185356/check.result.json",
+          "bytes": 180,
+          "sha256": "be9e93f03d041cbe4beacf333d81cdde690604dcb0cf5f3427c255937b935bd6"
+        },
+        {
+          "path": "target/t921-repeat/service-crate-check-1795912185356/check.stderr",
+          "bytes": 7515,
+          "sha256": "749c76542fcaf23df6fb315ce201bf97cc9c38f13cafd0b0111f05e3c1c78cc1"
+        }
+      ]
+    },
+    {
+      "id": "service-final-build-1795911852288",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "build",
+        "rawMode": "build",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime",
+            "--test",
+            "service_component",
+            "--no-run",
+            "--message-format=json"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-925c352546fd-418859ce-7de5-4913-8a97-ddf6a3c698cf",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 6.767248532000001,
+          "log": "build",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.72s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-final-build-1795911852288/build.result.json",
+          "bytes": 196,
+          "sha256": "ebc5824921cda6b6c45bc86043158414af8977e081be5e90b21b03eadcb67f14"
+        },
+        {
+          "path": "target/t921-repeat/service-final-build-1795911852288/build.stdout",
+          "bytes": 367992,
+          "sha256": "ee89f4619c57535e7fa5816512b2df7145ffb96b73b76be72ffcbef2673eaead"
+        },
+        {
+          "path": "target/t921-repeat/service-final-build-1795911852288/build.stderr",
+          "bytes": 1314,
+          "sha256": "00bb57c959911c45dfef895bc9c61542b29293f63ce45807c807d06378e46066"
+        }
+      ]
+    },
+    {
+      "id": "service-final-list-1795911859420",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "list",
+        "rawMode": "list",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-list",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--list",
+            "--format",
+            "terse"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-0d283c8d2b22-deab8bef-dabc-418e-acd7-b82c01584aef",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-list",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 0.01988826400000002,
+          "log": "list",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-final-list-1795911859420/list.stdout",
+          "bytes": 671,
+          "sha256": "f9a4fbe871e0e6da2362e184a51a45160808d5d4e130d4eb595a01cdcc15afb2"
+        },
+        {
+          "path": "target/t921-repeat/service-final-list-1795911859420/list.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-final-list-1795911859420/list.result.json",
+          "bytes": 196,
+          "sha256": "7031b72ce443e4994f242736dd382e0ffc1ae58ec1ec13e790139732d2805ddd"
+        }
+      ]
+    },
+    {
+      "id": "service-final-positive-1795911859704",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "normal",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-ab12899d5e07-6505c556-460f-4a91-9b5f-6def587f345f",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.736056387,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.71
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-final-positive-1795911859704/normal.result.json",
+          "bytes": 192,
+          "sha256": "a4b385c6ef6339b50a647c77127da8145b64a47c71c2d5dd3d50db83c72f373f"
+        },
+        {
+          "path": "target/t921-repeat/service-final-positive-1795911859704/normal.stdout",
+          "bytes": 838,
+          "sha256": "b0832c447a959b24dc29ef520c80ccfd6e9930e013b8bcc6d7da8c421d041662"
+        },
+        {
+          "path": "target/t921-repeat/service-final-positive-1795911859704/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-leaked-host-control-1795912122037",
+      "role": "expected-negative-control",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "954aa814de5ee1fdcbef25de68a4aa89c2c45df5f7412cad8deeec96035a8ab7",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "run",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-leaked-host-control-build-1795912114963/test-binary",
+          "args": [
+            "--exact",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "954aa814de5ee1fdcbef25de68a4aa89c2c45df5f7412cad8deeec96035a8ab7",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-leaked-host-control-build-1795912114963/test-binary",
+          "executableHash": "00fb18d49eb312523b004d09810ebc15223a47fc09cac29969036e6449f0b075",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-leaked-host-control-build-1795912114963"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-890eea78ae84-fa36b4d7-8549-488f-8596-7d1f9670293a",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 101,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.724430566,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "FAILED",
+          "pass": 0,
+          "fail": 1,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 8,
+          "seconds": 1.7
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-leaked-host-control-1795912122037/run.stdout",
+          "bytes": 282,
+          "sha256": "ad911850373a5c7c9c33a7aa35426990df19381913839aa832fecc08ca992b26"
+        },
+        {
+          "path": "target/t921-repeat/service-leaked-host-control-1795912122037/run.stderr",
+          "bytes": 322,
+          "sha256": "29ea1cf483ba5d9dcb4b5970dd771b8b3c26bb8a31dc7769bd6254efc8ecadb8"
+        },
+        {
+          "path": "target/t921-repeat/service-leaked-host-control-1795912122037/run.result.json",
+          "bytes": 188,
+          "sha256": "919016cb6b680009e03c16e4d1200805addec317ef96d1eb656aafe8df9427f2"
+        }
+      ]
+    },
+    {
+      "id": "service-leaked-host-control-build-1795912114963",
+      "role": "expected-negative-control",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "954aa814de5ee1fdcbef25de68a4aa89c2c45df5f7412cad8deeec96035a8ab7",
+        "kind": "service",
+        "mode": "build",
+        "rawMode": "build",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime",
+            "--test",
+            "service_component",
+            "--no-run",
+            "--message-format=json"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-8d99773064cf-a9066bac-8ed9-4d67-85b9-0d4910213222",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 6.709401631,
+          "log": "build",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.66s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-leaked-host-control-build-1795912114963/build.result.json",
+          "bytes": 190,
+          "sha256": "00c1fadb35f56a795db88fd212139587150261278c907c521edc153da332d1ef"
+        },
+        {
+          "path": "target/t921-repeat/service-leaked-host-control-build-1795912114963/build.stdout",
+          "bytes": 367992,
+          "sha256": "89d1bf506a9519666b06de87043fe1d3cca01f17d1d60cb49da04618ad519e52"
+        },
+        {
+          "path": "target/t921-repeat/service-leaked-host-control-build-1795912114963/build.stderr",
+          "bytes": 1314,
+          "sha256": "1f177c476caa9ff0f5da3d55b9440c4a26530571ada06fdd83d7a056b10ecfd6"
+        }
+      ]
+    },
+    {
+      "id": "service-list-base-1795911450033",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "list",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-list",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--list",
+            "--format",
+            "terse"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-e9e82145de09-1914e650-2d37-4514-a26b-3054de85dbd8",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-list",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 0.019934833999999995,
+          "log": "list",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-list-base-1795911450033/list.stdout",
+          "bytes": 671,
+          "sha256": "f9a4fbe871e0e6da2362e184a51a45160808d5d4e130d4eb595a01cdcc15afb2"
+        },
+        {
+          "path": "target/t921-repeat/service-list-base-1795911450033/list.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-list-base-1795911450033/list.result.json",
+          "bytes": 197,
+          "sha256": "f34dbbf4f9657fe4c686a69eecc894976bb86fae517cd210632ed8d3e8577f99"
+        }
+      ]
+    },
+    {
+      "id": "service-normal-warm-1-1795911558240",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-ca91a4ee9797-f554dc0f-0401-4d86-91dc-53376843531b",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.8178756629999997,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.8
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-normal-warm-1-1795911558240/normal.result.json",
+          "bytes": 199,
+          "sha256": "7807cf50be9814d71cb18994ad781093a81a8097ba8fb9a1db90de390f58aa90"
+        },
+        {
+          "path": "target/t921-repeat/service-normal-warm-1-1795911558240/normal.stdout",
+          "bytes": 838,
+          "sha256": "29673806429bb2af62d2d4c80cbcbebf43a4a540db3c56e0f1e2ef42fcfe3a0b"
+        },
+        {
+          "path": "target/t921-repeat/service-normal-warm-1-1795911558240/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-normal-warm-2-1795911570817",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-6938a3746f72-aadca38a-2921-49d0-b4a3-c8e125734345",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.8101312930000002,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.79
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-normal-warm-2-1795911570817/normal.result.json",
+          "bytes": 199,
+          "sha256": "c61e145c0a18ed803ec67d961ae84bbd092c206424e85af2cb460a3bf70460ed"
+        },
+        {
+          "path": "target/t921-repeat/service-normal-warm-2-1795911570817/normal.stdout",
+          "bytes": 838,
+          "sha256": "8fdf2bff5b8899e88bc4f795a3a6773b80ccf956b7660f12495a756500b62666"
+        },
+        {
+          "path": "target/t921-repeat/service-normal-warm-2-1795911570817/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-package-first-1795911861700",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "package",
+        "rawMode": "package",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/package",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-87b5dfe66d6f-781abd14-e523-43a1-a947-76fa57290c3b",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/package",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 40.957268371,
+          "log": "package",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 26,
+          "fail": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.71
+        },
+        {
+          "status": "ok",
+          "pass": 24,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 14.98
+        },
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.7
+        },
+        {
+          "status": "ok",
+          "pass": 2,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 13.04
+        },
+        {
+          "status": "ok",
+          "pass": 0,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.23s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-package-first-1795911861700/package.result.json",
+          "bytes": 186,
+          "sha256": "9ccc8a8f6b63b9576da3becae50d4aad2c7cc5b3f6a80bf3a79219dd7dfab04b"
+        },
+        {
+          "path": "target/t921-repeat/service-package-first-1795911861700/package.stderr",
+          "bytes": 1701,
+          "sha256": "310ab57f537b56a4482ca5a534abaceb7df71794907900e3e43afd64c63d8f75"
+        },
+        {
+          "path": "target/t921-repeat/service-package-first-1795911861700/package.stdout",
+          "bytes": 5775,
+          "sha256": "cfdd5b12b7b87e434883cde5a958750e13e4afd90e84709bd42404ceb2bac96f"
+        }
+      ]
+    },
+    {
+      "id": "service-package-warm-after-1795912167494",
+      "role": "candidate-after-baseline-restore",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "package",
+        "rawMode": "package",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/package",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-28309cd0f412-7ce214de-da83-4951-9ec8-df3906030aed",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/package",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 17.812247163,
+          "log": "package",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 26,
+          "fail": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.63
+        },
+        {
+          "status": "ok",
+          "pass": 24,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 5.39
+        },
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.71
+        },
+        {
+          "status": "ok",
+          "pass": 2,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.83
+        },
+        {
+          "status": "ok",
+          "pass": 0,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.97s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-package-warm-after-1795912167494/package.result.json",
+          "bytes": 186,
+          "sha256": "99f35482300a401e74958e60564ebbae280403fbd3e2605149fa8c22c32e427b"
+        },
+        {
+          "path": "target/t921-repeat/service-package-warm-after-1795912167494/package.stderr",
+          "bytes": 1701,
+          "sha256": "694fbc147e1d592228e69b551f399f68f96245f5477ec097c3fd82206fdc3573"
+        },
+        {
+          "path": "target/t921-repeat/service-package-warm-after-1795912167494/package.stdout",
+          "bytes": 5773,
+          "sha256": "4a2a42e5c1cabf1ff0746bb74b3e50311bc1a6617dd1fd11bc277037cc1b62ba"
+        }
+      ]
+    },
+    {
+      "id": "service-package-warm-before-1795912149875",
+      "role": "baseline-code-restored-in-dirty-cd0-snapshot",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "b2a0971af6753a6f6724d9ebf68b9d9cf5cef98a64f8a3fc201617c60b887fd0",
+        "kind": "service",
+        "mode": "package",
+        "rawMode": "package",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/package",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-ad984361f839-887e18e0-ea00-4c7a-80e6-35857137dd8f",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/package",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 17.570487645,
+          "log": "package",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 26,
+          "fail": 0,
+          "ignored": 1,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.7
+        },
+        {
+          "status": "ok",
+          "pass": 24,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 5.3
+        },
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.76
+        },
+        {
+          "status": "ok",
+          "pass": 2,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.8
+        },
+        {
+          "status": "ok",
+          "pass": 0,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 0
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.71s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-package-warm-before-1795912149875/package.result.json",
+          "bytes": 186,
+          "sha256": "f552291fb5c344632a7242be5ac12b87b0b80b52771f453ce6e79d7a2085ce17"
+        },
+        {
+          "path": "target/t921-repeat/service-package-warm-before-1795912149875/package.stderr",
+          "bytes": 1701,
+          "sha256": "8c0e2c9cf5a60ccdbf056cddcfc4b2067a5312edcfee29367303e0dcac986350"
+        },
+        {
+          "path": "target/t921-repeat/service-package-warm-before-1795912149875/package.stdout",
+          "bytes": 5773,
+          "sha256": "3407118cd2ea5f2cdfaad6a691017d5c6332723692c4d5896a5fbca74b4cfd9e"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-normal-after-1-1795911963643",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "normal",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-c207e735c1c1-c6a04b65-cfde-43db-8bf6-93048cc63680",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.689291159,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.67
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-1-1795911963643/normal.result.json",
+          "bytes": 192,
+          "sha256": "ae786219f0efa6ffb0b0e525ae856028416e0c20c7410e1f9fd558670ce7a02d"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-1-1795911963643/normal.stdout",
+          "bytes": 838,
+          "sha256": "524e929715cf6fd87ac16b0f12f908b77745835dd06c9402381c5fd760d0eb74"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-1-1795911963643/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-normal-after-2-1795911980516",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "normal",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-4cc16f2153de-953ef63f-36f4-4085-a4e4-5bb4eb6f81b9",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.6783258669999999,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.66
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-2-1795911980516/normal.result.json",
+          "bytes": 199,
+          "sha256": "419a50bb4880563938ea6086d4015f87d5a6c2bfb19e999b70d8853a27d91898"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-2-1795911980516/normal.stdout",
+          "bytes": 838,
+          "sha256": "882f2ba2ff815b0d062ea124477012589889c9eab8b87a21a559c3792c2ec7a6"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-2-1795911980516/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-normal-after-3-1795911997223",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "normal",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-921bea3a5a4c-d9d0a6a8-d03b-4a10-aa23-5083b2c7273a",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.721546921,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.7
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-3-1795911997223/normal.result.json",
+          "bytes": 192,
+          "sha256": "ef37cd04210ce77210d04726076492b0e589735e99c697379bd52aca0856192f"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-3-1795911997223/normal.stdout",
+          "bytes": 838,
+          "sha256": "d29640d3f9ae11d86e2edf87a861e4e7129e65455653dda4e95e92bd44407078"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-after-3-1795911997223/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-normal-before-1-1795911961598",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "baseline-normal",
+        "baseline": true,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-85795af5f0f6-b038ee93-de7f-4763-802e-bfe1c8c89195",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.776604982,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.76
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-1-1795911961598/normal.result.json",
+          "bytes": 192,
+          "sha256": "7845fc63616785ad11afc0361bc521d30bb672102fbbc519e0aa633dbdd066e1"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-1-1795911961598/normal.stdout",
+          "bytes": 838,
+          "sha256": "1002230d2884ca2db568a563a9a5e2bf280046f7f0f0379b248de8f28f37d851"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-1-1795911961598/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-normal-before-2-1795911978444",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "baseline-normal",
+        "baseline": true,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-6680a5a7acf9-6d5ebae7-da64-4a96-9722-52dac71dd41c",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.7957953000000002,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.77
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-2-1795911978444/normal.result.json",
+          "bytes": 199,
+          "sha256": "be133be8ac77032515b93db440e91971124f76df927afc4f82cdb805559f2678"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-2-1795911978444/normal.stdout",
+          "bytes": 838,
+          "sha256": "5991bc0191bc417c268b60344945bbc4acdd0d79a9bdbe4753be6eb7a2e88291"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-2-1795911978444/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-normal-before-3-1795911995177",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "normal",
+        "rawMode": "baseline-normal",
+        "baseline": true,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-096e1ff31fc6-89e7d45c-ff62-43b1-9369-f44ed92ce3c3",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.7840038089999999,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.76
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-3-1795911995177/normal.result.json",
+          "bytes": 199,
+          "sha256": "712f5e51e065998c71a803bc50d83b05c949431d16433a1efc165bc08d5f16a5"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-3-1795911995177/normal.stdout",
+          "bytes": 838,
+          "sha256": "58abb9e7f93bcfa7c93f07bee302edfa63dfd035526d6d2e586fb2e5d6d91c9f"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-normal-before-3-1795911995177/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-serial-after-1-1795911959063",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "run",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-4d090dc1393d-22a22b3e-6359-4ad7-b90c-1bd3d7952879",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 2.2690329,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 2.25
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-1-1795911959063/run.stdout",
+          "bytes": 838,
+          "sha256": "301c26c248a7b34d7aa48e740d5763de38a7778cc78a93b2711b81749f5562e0"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-1-1795911959063/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-1-1795911959063/run.result.json",
+          "bytes": 184,
+          "sha256": "4ecb78069df743c29bc2215c69af921738a59ab85b32297fa88fd6548f75916a"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-serial-after-2-1795911975881",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "run",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-0677f153bb11-77ba9a69-64fd-4212-9015-a1f9275cde03",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 2.296635636,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 2.27
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-2-1795911975881/run.stdout",
+          "bytes": 838,
+          "sha256": "0706fdc0d252151c36ed40084e1b7e46026f5761edbf65eca5530c34105c00f2"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-2-1795911975881/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-2-1795911975881/run.result.json",
+          "bytes": 186,
+          "sha256": "a86c212a06b7909658b22d546193a026dd3466cdbce5f2e229438d83510eea0a"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-serial-after-3-1795911992629",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "run",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-final-build-1795911852288"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-af9381377b84-25a764c9-1582-4a04-b7b6-7ae754fe7a82",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 2.283070585,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 2.26
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-3-1795911992629/run.stdout",
+          "bytes": 838,
+          "sha256": "8878584f70957ca8932834e49ad995a8590b95fa7470a128ad944790775b04d2"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-3-1795911992629/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-after-3-1795911992629/run.result.json",
+          "bytes": 186,
+          "sha256": "8867cccad87591064f983435d2625e995d82fe8adf9817d419be06351078ab99"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-serial-before-1-1795911948681",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "baseline-run",
+        "baseline": true,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-3beb958c6b3c-fdd2c244-7a2e-49db-a97a-b1db359a712e",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 10.109908963999999,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 10.09
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-1-1795911948681/run.stdout",
+          "bytes": 839,
+          "sha256": "8ae2082882e77980ee7ada7c196b76ffc8ab56c6e370cc7d5f074e273947b65d"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-1-1795911948681/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-1-1795911948681/run.result.json",
+          "bytes": 193,
+          "sha256": "aad49451a8893d2930cc2765223b533561c16f23fc6feb55797bc9ebe9dab512"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-serial-before-2-1795911965599",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "baseline-run",
+        "baseline": true,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-f6d9a2887446-a8a6d232-ccce-41b4-8655-d62798ae72b8",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 10.017219987999999,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 10
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-2-1795911965599/run.stdout",
+          "bytes": 839,
+          "sha256": "1f1794a681daf82c33ab9cca51f9b7aab87a350158517419582a3bcea70cb759"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-2-1795911965599/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-2-1795911965599/run.result.json",
+          "bytes": 193,
+          "sha256": "106a9620057ac3585ac3e4903d46bdc4030ee2e96db9d24ae87cb46be341f231"
+        }
+      ]
+    },
+    {
+      "id": "service-paired-serial-before-3-1795911982457",
+      "role": "controlled-immutable-artifact-comparison",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "baseline-run",
+        "baseline": true,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-035f1941b903-50e7cf5e-cc6e-4a75-9981-c64c0fa8b00d",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 9.905563684,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 9.89
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-3-1795911982457/run.stdout",
+          "bytes": 838,
+          "sha256": "e8effec44e133a481548bac777d671dc9d1eb8e5d2d33d03b2d0f5b2e3539bb9"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-3-1795911982457/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-paired-serial-before-3-1795911982457/run.result.json",
+          "bytes": 186,
+          "sha256": "2f97112262ce445b270c14bf4bc4d8e0a29002d2e051504bdf30ebd1ae472ebf"
+        }
+      ]
+    },
+    {
+      "id": "service-phase-build-1795911634764",
+      "role": "instrumented-diagnostic-not-normal-timing",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e498250f8b18f295502960544d35c930ba8562fd7f91e22a51b413377bc70ce8",
+        "kind": "service",
+        "mode": "build",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime",
+            "--test",
+            "service_component",
+            "--no-run",
+            "--message-format=json"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-8b0549fc9146-22502578-9617-4700-9a7c-b7fdca2d3c6f",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 6.936582114,
+          "log": "build",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.89s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-phase-build-1795911634764/build.result.json",
+          "bytes": 190,
+          "sha256": "515e6c1f0ee5764757a972bb99f2280b83e361d5709927b2ab1302ddbf839a33"
+        },
+        {
+          "path": "target/t921-repeat/service-phase-build-1795911634764/build.stdout",
+          "bytes": 367992,
+          "sha256": "97e3a564cd507e529b16f19721fce5504a6b93c3c4b02229147fd50d136d1e01"
+        },
+        {
+          "path": "target/t921-repeat/service-phase-build-1795911634764/build.stderr",
+          "bytes": 1314,
+          "sha256": "79970847793037d12606436f3c48dd6d3ac51dd268ada9a8ed24dfd166669301"
+        }
+      ]
+    },
+    {
+      "id": "service-phase-serial-1795911642047",
+      "role": "instrumented-diagnostic-not-normal-timing",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e498250f8b18f295502960544d35c930ba8562fd7f91e22a51b413377bc70ce8",
+        "kind": "service",
+        "mode": "run",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-phase-build-1795911634764/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e498250f8b18f295502960544d35c930ba8562fd7f91e22a51b413377bc70ce8",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-phase-build-1795911634764/test-binary",
+          "executableHash": "e45eb0c7904c9d987c7f25dbee3470846ca8055a01cbe1862a572ec1e90fea9e",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-phase-build-1795911634764"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-aa0bee90e7fd-aa277204-45da-4ac9-b3c2-ef6cfa27b97e",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 10.345097121,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 10.32
+        }
+      ],
+      "phaseLines": [
+        "T921_PHASE guest_cargo_seconds=0.138266610",
+        "T921_PHASE encode_and_fixture_write_seconds=0.020840324",
+        "T921_PHASE engine_seconds=0.000186069",
+        "T921_PHASE package_including_first_guest_seconds=0.064255041 compile_service_seconds=1.577499566",
+        "T921_PHASE engine_seconds=0.000063168",
+        "T921_PHASE package_including_first_guest_seconds=0.062908577 compile_service_seconds=1.523744583",
+        "T921_PHASE engine_seconds=0.000082445",
+        "T921_PHASE engine_seconds=0.000050975",
+        "T921_PHASE package_including_first_guest_seconds=0.061447158 compile_service_seconds=1.547554208",
+        "T921_PHASE engine_seconds=0.000082625",
+        "T921_PHASE package_including_first_guest_seconds=0.060749580 compile_service_seconds=1.524815401",
+        "T921_PHASE engine_seconds=0.000082074",
+        "T921_PHASE package_including_first_guest_seconds=0.063336219 compile_service_seconds=1.505281574",
+        "T921_PHASE engine_seconds=0.000088626",
+        "T921_PHASE package_including_first_guest_seconds=0.060479573 compile_service_seconds=1.491430848"
+      ],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-phase-serial-1795911642047/run.stdout",
+          "bytes": 839,
+          "sha256": "d20efb3910a68ba67c709a0f449976b1c225b1dfb77a895b6c9d2d7077365857"
+        },
+        {
+          "path": "target/t921-repeat/service-phase-serial-1795911642047/run.stderr",
+          "bytes": 947,
+          "sha256": "06cba9c35b543fe6a3e54089f9a6c25cfacf25250b996e18238cc54bd02622aa"
+        },
+        {
+          "path": "target/t921-repeat/service-phase-serial-1795911642047/run.result.json",
+          "bytes": 187,
+          "sha256": "8446c4346960fcc01fdb4e1066c6e6597ffec4bf6272eb04fd066f375402e3cb"
+        }
+      ]
+    },
+    {
+      "id": "service-restored-build-1795912124018",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "build",
+        "rawMode": "build",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime",
+            "--test",
+            "service_component",
+            "--no-run",
+            "--message-format=json"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-6b2bc6dcc944-986b03ba-fead-4e87-93b7-e3939526c02a",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 6.7895214919999995,
+          "log": "build",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.74s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-restored-build-1795912124018/build.result.json",
+          "bytes": 197,
+          "sha256": "a7a76346a9944eb24eaaf721f696d7c926d9cfc39b0511a6365bcc220cf4a5b2"
+        },
+        {
+          "path": "target/t921-repeat/service-restored-build-1795912124018/build.stdout",
+          "bytes": 367992,
+          "sha256": "41c2517f5decf90d8eb749121f594cd01d6bb48195895f17023cf5ff3c79ea8d"
+        },
+        {
+          "path": "target/t921-repeat/service-restored-build-1795912124018/build.stderr",
+          "bytes": 1314,
+          "sha256": "9d975a90ca081e92d36d3bd6342bff3b6e9d86083c3917f3c8eb20443612ce88"
+        }
+      ]
+    },
+    {
+      "id": "service-restored-positive-1795912131172",
+      "role": "observation",
+      "observation": {
+        "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+        "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "rawMode": "run",
+        "baseline": false,
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-restored-build-1795912124018/test-binary",
+          "args": [
+            "--exact",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b",
+          "tree": "32c9c61e77361e84adb1205984889ff852129fcd",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-restored-build-1795912124018/test-binary",
+          "executableHash": "9778bb04a5b498d030a11dace04443445411af9b9683faf5959494996c7515de",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-restored-build-1795912124018"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-f13bfd3995c4-f33e60fd-b298-4b25-b09f-062f57c858b2",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.7828007579999998,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 1,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 8,
+          "seconds": 1.76
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-restored-positive-1795912131172/run.stdout",
+          "bytes": 186,
+          "sha256": "9a5697c66cf9b650fa233b1cd9370f84810946f08bd3f7b1559c556fd4279e0e"
+        },
+        {
+          "path": "target/t921-repeat/service-restored-positive-1795912131172/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-restored-positive-1795912131172/run.result.json",
+          "bytes": 193,
+          "sha256": "f40cbdd1f8417567c925864089f1dffe78948984dfef670fc4b83722764dfa51"
+        }
+      ]
+    },
+    {
+      "id": "service-serial-base-1795911450320",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-e67b252131b1-cf3e0d59-751a-4802-ae2f-9c9cc6fcb220",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 21.176048029999997,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 21.15
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-serial-base-1795911450320/run.stdout",
+          "bytes": 839,
+          "sha256": "328d9f9676a1c45baf8521aa22870d83052bccc59c4c54454d13b78fbe2be733"
+        },
+        {
+          "path": "target/t921-repeat/service-serial-base-1795911450320/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-serial-base-1795911450320/run.result.json",
+          "bytes": 193,
+          "sha256": "ceb40b1f9569a0564e1907948c214b1ec83376c7b7649b325df441dcf1e4ac2f"
+        }
+      ]
+    },
+    {
+      "id": "service-serial-warm-1-1795911548156",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-2672ce3f75df-f4ac429e-cbb3-41b2-a002-ceba35dbd1bc",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 9.816555354,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 9.79
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-serial-warm-1-1795911548156/run.stdout",
+          "bytes": 838,
+          "sha256": "5586910cbaa2289c565da362b7aac2fb8dbebd6c38d9e4bc6d7f9fe5ada7416a"
+        },
+        {
+          "path": "target/t921-repeat/service-serial-warm-1-1795911548156/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-serial-warm-1-1795911548156/run.result.json",
+          "bytes": 186,
+          "sha256": "a05c415f2b618150989d2404ab794203c37c3e5e62a45e5ef729941bc6e4c46c"
+        }
+      ]
+    },
+    {
+      "id": "service-serial-warm-2-1795911560327",
+      "role": "observation",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "kind": "service",
+        "mode": "run",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035/test-binary",
+          "executableHash": "3fd152cdc157c4de00e5e6bbe29b5f405e211685e0a666aab5b75beef36396a8",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-build-base-1795911356035"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-22383c919218-04f6d74d-c846-46ee-b511-d63e39946e7a",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 10.223335490000002,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 10.2
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-serial-warm-2-1795911560327/run.stdout",
+          "bytes": 839,
+          "sha256": "87bcdc0739565542c5262e2f5d81bcec125ddf158ede13eabc82ad6e4a7f64d3"
+        },
+        {
+          "path": "target/t921-repeat/service-serial-warm-2-1795911560327/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-serial-warm-2-1795911560327/run.result.json",
+          "bytes": 193,
+          "sha256": "fe18a7fb0e5fb3c0ed57ae391345b27859bcec13d2ee80eaeb95a064adfcc3e4"
+        }
+      ]
+    },
+    {
+      "id": "service-shared-build-1795911708563",
+      "role": "early-candidate-not-final-cd0",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "57dd85a51496457231ec1f81652dc0f976757218d6c351bd3e235ed675e3d332",
+        "kind": "service",
+        "mode": "build",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "command": "cargo",
+          "args": [
+            "test",
+            "-p",
+            "yoi-plugin-runtime",
+            "--test",
+            "service_component",
+            "--no-run",
+            "--message-format=json"
+          ],
+          "cwd": "$CHECKOUT"
+        },
+        "artifact": null,
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-7fcc5d1674c7-e52df774-00c2-451f-ad61-768500b1e1ad",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-build",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 6.765069521,
+          "log": "build",
+          "timeoutMs": 540000
+        }
+      },
+      "results": [],
+      "phaseLines": [],
+      "cargoFinished": [
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.72s"
+      ],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-shared-build-1795911708563/build.result.json",
+          "bytes": 190,
+          "sha256": "9a0782316127cfc83f14730872216fbb3c375788f5f3684601ae5ddf1caf620a"
+        },
+        {
+          "path": "target/t921-repeat/service-shared-build-1795911708563/build.stdout",
+          "bytes": 367992,
+          "sha256": "34804d144c21afe67558f0f7769d0854c7f3cc5a260f906385fc19f872beb030"
+        },
+        {
+          "path": "target/t921-repeat/service-shared-build-1795911708563/build.stderr",
+          "bytes": 1314,
+          "sha256": "00bb57c959911c45dfef895bc9c61542b29293f63ce45807c807d06378e46066"
+        }
+      ]
+    },
+    {
+      "id": "service-shared-normal-1-1795911718226",
+      "role": "early-candidate-not-final-cd0",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "57dd85a51496457231ec1f81652dc0f976757218d6c351bd3e235ed675e3d332",
+        "kind": "service",
+        "mode": "normal",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "command": "$CHECKOUT/target/t921-repeat/service-shared-build-1795911708563/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "57dd85a51496457231ec1f81652dc0f976757218d6c351bd3e235ed675e3d332",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-shared-build-1795911708563/test-binary",
+          "executableHash": "c2a34f77aaebf8249f8227799d6575d37c64c08dcd8a9aa97dda8475ba4a8f4f",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-shared-build-1795911708563"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-aef390b97053-5924392e-4204-4827-9b47-ac3adb6f0869",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-normal",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 1.7013669580000002,
+          "log": "normal",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 1.68
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-shared-normal-1-1795911718226/normal.result.json",
+          "bytes": 199,
+          "sha256": "5b9981b4647b2c7265d9621f1bd5532e16eddcc5eaf0513383f7df3e0f7d4e05"
+        },
+        {
+          "path": "target/t921-repeat/service-shared-normal-1-1795911718226/normal.stdout",
+          "bytes": 838,
+          "sha256": "c6baa5024972d5951ce7a9bff8f08b58b0657c0dcdc2cdfd236433c4e8e5b93d"
+        },
+        {
+          "path": "target/t921-repeat/service-shared-normal-1-1795911718226/normal.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "id": "service-shared-serial-1-1795911715689",
+      "role": "early-candidate-not-final-cd0",
+      "observation": {
+        "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+        "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+        "dirtyHash": "57dd85a51496457231ec1f81652dc0f976757218d6c351bd3e235ed675e3d332",
+        "kind": "service",
+        "mode": "run",
+        "task": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "command": "$CHECKOUT/target/t921-repeat/service-shared-build-1795911708563/test-binary",
+          "args": [
+            "--exact",
+            "artifact_delivery_binds_service_names_and_subscriptions_to_component_package",
+            "authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation",
+            "cancellation_during_effect_wait_preserves_unknown_observation",
+            "component_start_sections_never_receive_a_service_export_context",
+            "deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure",
+            "guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup",
+            "lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http",
+            "service_host_and_guest_limits_fail_before_publication",
+            "service_manifest_rejects_old_world_subscription_and_grant_mismatches",
+            "--test-threads",
+            "1",
+            "--nocapture"
+          ],
+          "cwd": "$CHECKOUT/crates/plugin-runtime",
+          "env": {
+            "CARGO_MANIFEST_DIR": "$CHECKOUT/crates/plugin-runtime"
+          }
+        },
+        "artifact": {
+          "source": "10a40928ebfd388cb16950d01d96b28ed007a230",
+          "tree": "0914bbb7939acde684942abd4f81ad3710da3b0e",
+          "dirtyHash": "57dd85a51496457231ec1f81652dc0f976757218d6c351bd3e235ed675e3d332",
+          "artifact": {
+            "reason": "compiler-artifact",
+            "package_id": "path+file://$CHECKOUT/crates/plugin-runtime#yoi-plugin-runtime@0.1.0",
+            "manifest_path": "$CHECKOUT/crates/plugin-runtime/Cargo.toml",
+            "target": {
+              "kind": [
+                "test"
+              ],
+              "crate_types": [
+                "bin"
+              ],
+              "name": "service_component",
+              "src_path": "$CHECKOUT/crates/plugin-runtime/tests/service_component.rs",
+              "edition": "2024",
+              "doc": false,
+              "doctest": false,
+              "test": true
+            },
+            "profile": {
+              "opt_level": "0",
+              "debuginfo": "line-tables-only",
+              "debug_assertions": true,
+              "overflow_checks": true,
+              "test": true
+            },
+            "features": [],
+            "filenames": [
+              "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c"
+            ],
+            "executable": "$CHECKOUT/target/debug/deps/service_component-238b7ed6c345d43c",
+            "fresh": false
+          },
+          "executableCopy": "$CHECKOUT/target/t921-repeat/service-shared-build-1795911708563/test-binary",
+          "executableHash": "c2a34f77aaebf8249f8227799d6575d37c64c08dcd8a9aa97dda8475ba4a8f4f",
+          "buildObservation": "$CHECKOUT/target/t921-repeat/service-shared-build-1795911708563"
+        },
+        "isolationRoot": "$CHECKOUT/target/restore-test-environment/runner-9d573eb76346-991963b9-4fa3-4ff0-9088-bdcd7ef01cb5",
+        "environment": {
+          "RUSTC_WRAPPER": "",
+          "RUSTC_WORKSPACE_WRAPPER": "",
+          "SCCACHE_DISABLE": "1",
+          "CARGO_HOME": "$CARGO_HOME",
+          "RUSTUP_HOME": "$RUSTUP_HOME",
+          "RUSTFLAGS": null,
+          "CARGO_BUILD_JOBS": null,
+          "RUST_TEST_THREADS": null
+        },
+        "result": {
+          "name": "yoi-plugin-runtime/selected-run",
+          "code": 0,
+          "signal": null,
+          "timedOut": false,
+          "cancelled": false,
+          "seconds": 2.2725701359999997,
+          "log": "run",
+          "timeoutMs": 180000
+        }
+      },
+      "results": [
+        {
+          "status": "ok",
+          "pass": 9,
+          "fail": 0,
+          "ignored": 0,
+          "measured": 0,
+          "filtered": 0,
+          "seconds": 2.25
+        }
+      ],
+      "phaseLines": [],
+      "cargoFinished": [],
+      "raw": [
+        {
+          "path": "target/t921-repeat/service-shared-serial-1-1795911715689/run.stdout",
+          "bytes": 838,
+          "sha256": "301c26c248a7b34d7aa48e740d5763de38a7778cc78a93b2711b81749f5562e0"
+        },
+        {
+          "path": "target/t921-repeat/service-shared-serial-1-1795911715689/run.stderr",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "path": "target/t921-repeat/service-shared-serial-1-1795911715689/run.result.json",
+          "bytes": 193,
+          "sha256": "df25e51c77c567d5e8d4288cffe9814cab22dcf5a48f4f2c4f39dddc13e121bb"
+        }
+      ]
+    }
+  ]
+}

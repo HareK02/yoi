@@ -87,3 +87,7 @@ Git正規化snapshotには全実名/結果、command/env/phase/失敗要約、lo
 [workdirの有限compile/list/run・streaming待機の比較](rust.md#t921次有限区間-r-g06の実測とstreaming待機の置換)、[38 invocation/78 process/156 raw hashと除外理由](inventory/rust-workdir-runs.json)、[8 binary/210登録の実結果](inventory/rust-workdir-observed.tsv)へ進む。code差分は既存test1件のみ。通常feature/default profileでpackage204pass/6既存ignored、doctest0、crate checkと全Rust fmt成功。局所caseの約0.20秒短縮は同driverの交互3対で反復したが、通常lib全体/標準root全体の安定短縮は未証明。500msの取消陰性保証は維持する。
 
 初期の構文build failure後に旧binaryが実行された4 invocationは候補成功から明示除外し、source/dirty/hash fence導入後に有効artifactで比較をやり直した。prefix非配送のfixture対照は期待fail101で、通常suite passではない。最終package/check/全Rust fmtは新規実行、非影響のWeb/toolは前区間の同code証拠を参照して再利用。最終標準全体・workspace root cargo checkは有限scope外で未実行と記録する。Rust全域のID/check分母を変更せず、fresh独立review/反映はこの新codeについて別に確認する。
+
+## Serviceの反復準備（基点10a40928、code cd0d58bf）
+
+[有限測定と採用境界](rust-service-fixture.md)、[36 invocation/108 raw hash](inventory/rust-service-runs.json)、[4 binary/62登録](inventory/rust-service-observed.tsv)を参照する。通常並列targetの局所約0.095秒とCPU削減を、逐次診断の約77%やcrate全体ゼロ効果から区別した。取消後のfresh Host回復、誤共有の期待fail101/復旧passを確認。code cd0のcrate61pass/1既存ignored/doc0、root cargo check/crate check/fmt/命名成功は新規証拠で、前区間のroot未実行を遡って成功へ変えない。非影響のJS/workdirは以前の証拠参照とし、新規再実行ではない。最終root標準suiteの全体wall・全Rust artifact/list/doctest/E2E/browserは未完、54未完/24未知とID分母を維持する。
