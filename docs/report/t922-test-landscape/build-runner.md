@@ -1,5 +1,15 @@
 # Build・生成・内部build / runner制御 / tool
 
+## event12のD返却：選択集合と名別statusを分離
+
+[runner/内部build診断](../../../target/t921-area-runner/REPORT.md)を実読した。b0794e9/tree310bec55の既存初回/warm rawの読取集計で新test/buildではない。RUNNER-X1/RUST-X1は890artifact→134実binary/list→8415選択名→403Rust shard/inventoryRef/terminalの集合照合まで到達し、欠落/重複なし。単純1行parserの旧383曖昧＋`subject_process_child`子出力重複は[追加解析](../../../target/t921-area-runner/STATUS-RECONCILIATION.md)で解消した。親開始名と選択集合の各1回対応・親failure/ignored名・最終footer/exitの完全一致条件により、W/C各8415名の親case終端statusを照合しunknown0。新規fail名0/除去10/保持53、保持1caseはfailure mode変更で未分類。これは子OS回収や全保証の監査完了ではない。[候補検証の集計](inventory/rust-warm-status-summary.json)へ接続する。
+
+Subject採否：BUILD-X2/R-G07のguest3target（executor24/service9/ticket2名）は**各1process**で、過剰guest-shard反復説は不支持。PDK二templateの共用target lock、Cargo/encode/package/Wasmtime compile/invokeは未分離で、各suite秒をcompile秒へ移さない。RUNNER-X2の初回duration固定FIFO余地26.655秒はwarm予測にしない（warm trybuildは各約1秒で旧tail前提が違う）。順序変更・jobs/threads増加を先行採用しないが、全runner改善不要の判定ではない。
+
+BUILD-X3/B-G06の具体辺は `crates/config-source/src/lib.rs::tests::exports_typescript_contract` → ts-rs `export_all` → tracked `web/workspace/src/lib/workspace/config-source/generated/types/ConfigTreeSnapshot.ts` の直接write。warmの当該test成功、保存済み[整形patch](../../../target/t921-integrated/generated-format-initial.patch)とsourceを照合する根拠がある。Deno親のwrite=target制限はspawn済みRustのwrite制限ではない。出力隔離比較かcanonical formatterを含む生成規約かの所有判断は未決で、全generator再実行・TS復旧・性能効果認定は今回行わない。Web/生成側にはこの1辺を返し、別問題として重複登録しない。
+
+RUNNER-X3の通常終了・最終sampleに残留観測子なしは、SIGKILL/OOM/保存不能/transport全fault実証ではない。BUILD-X1の外側447→0.971秒は準備差。DOC-X1/X2の所有/34実名・compile/lock残りは[RustのB返却](rust.md)、TOOL-X1/X2の設定/負例現状維持は[WebのC返却](web.md)へ接続する。全固定ID/分母は維持し、ローカル診断の別clone可用性を保証しない。
+
 ## BUILD-S: buildを外側と内側に分離する
 
 外側Cargo test build、rustdoc、Web unit生成、trybuild、guest生成、E2E製品起動前buildは別のphaseである。外側がwarmでも内部buildが0になるとは限らない。[build-sites.tsv](inventory/build-sites.tsv)は`Command::new`/trybuild/includeの**候補地点461行**で、全部がcompile呼出しという意味ではない。下表は現ソースを読んで特定した入口。

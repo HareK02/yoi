@@ -1,6 +1,62 @@
-# T-922: 全テスト領域の初回観察（2026-11-28）
+# T-922 / T-921: 全テスト領域の分析索引
 
-これはT-921の改善対象を選ぶための**commit固定の分析記録**であり、現行仕様・成功台帳・schedulerではない。静的に分かった所属と、実行して分かった結果、まだ分からない箱を分ける。製品・fixture・runnerの最適化は変更していない。
+これはT-922の初回観察とT-921の追観測を固定IDへ対応させる**source固定の分析記録**であり、現行仕様・成功台帳・schedulerではない。静的所属、実行結果、改善の採否、残る未知を分ける。初回snapshotは保存し、現在の到達は直下の表から読む。チェック数を全体改善率にしない。
+
+## event12の4領域返却と候補root（2026-11-29追補）
+
+**以下が今回の追加到達であり、下のb079表の「未確認」はこの範囲だけ更新する。** A–Dはb079既存raw/codeの有限診断、候補最終rootはacaf20aeb/tree1ab9f1daの別実行である。固定ID/チェック分母は変更せず、各報告の全表・全名は複写しない。target内の一次資料はローカル限定で、Git公開/別clone可読とは扱わない。
+
+| 返却箱／既存ID | 取り込んだ到達・採否 | 残る具体項目／領域記録 |
+|---|---|---|
+| A Runtime/Worker：RUST-X1/X3/X4 | 14binary/82suite/2617登録、両run2607pass/9fail/1ignored。warm581.755suite-s。性能変更採用0、thread増加/skip/timeout延長は選ばない | 旧long-poll期待1件とretention8失敗を6署名群へ分離。正常lost-ACK/cleanup deadline、257MiB保持、Git/profile準備のphaseは未分離。[Rust領域](rust.md)へ接続。Standalone/flow/job全体はA対象外 |
+| B その他Rust/doc：RUST-X1〜4、DOC-X1/X2 | 40package/110binary/3230登録、両run3221pass/1fail/8ignored、warm289.423suite-s。doc46所有/34実名のinclude・compile_fail/no_runまで対応。新最適化採用0 | 非Server DB群219.730suite-sのSubjektiv open_store/Ticket openを代表に準備/実操作を分離。agenの拒否診断render差は導入原因未分類。doc117秒表示/lock/本文の精密分離は残る。[Rust領域](rust.md)参照 |
+| C Web/UX/tool：WEB-X1〜3、UX-X1〜3、TOOL-X1/X2、BUILD-X3 | Subject採否：通常4suiteの設定/cache群は現状維持、既存棄却案を再実験しない。最新unit940/UX26/tool27は実名集合一致、component923はfile別件数一致まで | component最新個別実名unknown。全Web・生成Wasm・明示E2Eの改善不要判定ではない。生成辺/明示接続の残りと再調査条件は[Web領域](web.md)へ |
+| D runner/内部build：RUNNER-X1〜3、BUILD-X1〜3 | artifact/list→8415選択名→403Rust inventoryRef/terminal集合の欠落重複なし。Subject採否：guest3targetは各1processで過剰guest-shard説不支持。初回26.655秒モデルをwarm予測へ転用しない | 追加解析で旧383曖昧＋子出力重複を解消しW/C各8415名の親case終端status照合、unknown0。新fail0/除去10/保持53（1件mode変更で未分類）。子OS回収/全保証監査は別。 生成TSの直接writeを1辺に特定、出力隔離/canonical formatの所有判断は未決。[Build/runner領域](build-runner.md)参照 |
+
+候補acaf20aebはMR/chatの2fixtureだけList→Details追随、製品変更なし。親のtargeted9case＋Details拒否負例1caseは局所10pass、通常rootは**wall1124.650s / build0.383s / execution1124.171s、408suite中363pass/45fail/timeout・取消0、exit1**。[候補rootの証跡と条件](rust-root-once.md)へ接続する。b079 warm1183.623→1124.650sはsingle前後で、失敗経路から本題への到達差・cache条件差を含む。一般成功経路の速度改善率、独立review/反映、T921全完了を認定しない。
+
+## 現況の全体表（2026-11-29、b0794e9）
+
+対象sourceは`b0794e955ea123e1700667376b77b2af8d9c28fe` / tree `310bec553d8e207bb76e9d2b6224594b39e881a6`。更新中にHEADは`acaf20aeb7a21116cc49761f52e7cff8822aac9a` / tree `1ab9f1da5bdc82921df710b7228ae65b68ff0715`へ進み、MR/chatのList→Details fixture2fileだけのcommitを観測した。この後続sourceの効果・保証検証・review/反映は未確認で、以下のb079実測/採否へ付け替えない。T-921 discussion event0/event10に従い、以下は既存8領域・既存Xの照合更新であって棚卸しのやり直しではない。`S/L/M/J`は観察/実列挙/測定/判断、`I/V/R/P`は採用改善の実装/効果・保証検証/review/反映を指す。領域全体と局所を分け、改善不要・未測定・最新source再確認必要を区別する。
+
+| 領域・対象規模 | 観察・測定・判断済みと残り（S/L/M/J） | 問題・仮説ID／採用・棄却・未決（I/V/R/P） | 次の具体項目 |
+|---|---|---|---|
+| RUST：通常46 package、134実binary・8,415登録、403 suite/shard。R-G01〜08、明示R-G09はE2Eへ | Sの群分け＋全通常artifact/list・terminal取得。初回8,296pass/64fail/55ignored、warm8,297pass/63fail/55ignored。全名→保証・macro/cfg帰属、case/fixture/cleanup別MとJ全体は残る | RUST-X1は列挙到達、X2/X3は代表保証まで、X4はServer主costまで。stream gateとServiceの局所I/V/R/Pは下記2件。List旧契約9caseは追随候補、passing Server主costは未決。R-G01/02/04/07/08も全監査済みではない | X4：passing通常API2case＋connected1caseの準備/本体/cleanupを分離（計測中の値は未採用）。X2/X3：失敗群と主担当保証を照合。X1：旧登録との差の全名帰属 |
+| DOC：通常46所有crate、1 top-level suite。warm13pass/0fail/21ignored | 初回はcompile/lock中181.006s timeoutで本文未到達。warmは138.542sで終了、46 `Doc-tests`出力と結果を確認。DOC-Lのinclude/compile_fail/全名対応、Mのcompile/実行/競合分離、Jは残る | DOC-X1/X2。timeout延長・opt-out・結果cacheは不採用。warm終了はsource改善ではなく準備差。I/V/R/Pに採用最適化なし、改善不要の確定ではない | warmの13成功/21ignoredを所有README/include/compile_failへ対応し、Cargo表示117sと残余を正確なphaseと誤認しない |
+| WEB：通常unit104file/940pass、component70file/923pass（b079の両rootでも成功） | 通常名は既存1916登録索引の内訳へ接続。warm root unit7.764s/component7.494s、過去transform/body/schema診断あり。全helper/import帰属・明示入口・Wasm単独・生成元一致/phase/J全体は残る | WEB-X1〜3、BUILD-X3。fixture4file整合は計測経路修復で速度最適化ではない。maxWorkers4/8・threads・fsModuleCacheは棄却（効果不足/環境未対応/外部transform false green）。速度I/V/R/P採用0 | cache案を再提案せず、まず現manifest/生成schema変更辺とsaved Wasm/TSの検査担当を照合。必要接続はAPI/protocolと受信unitへ分ける |
+| UX：通常5file/26pass、明示browser15file＋manual script（静的snapshot） | 通常名/結果は取得、warm root4.355s。明示browser/manualの実登録・build/fixture/teardownは未測定。UX全体L/M/J未完 | UX-X1〜3。速度I/V/R/P採用なし。通常unit成功はbrowser/目視成功ではない。UI操作シナリオE2Eは採用しない方針で、改善不要の実測判定とは別 | 既存15入口/review scriptの保証をAPI/protocol・表示目視・syntheticへ分類し、未実行の範囲を返す。新browser基盤を作らない |
+| TOOL：通常2file/27pass、明示命名CLI/WIP/systemd/CI | 通常実名・wallは再確認済み、warm root7.906s。typecheck/起動/負例待機/回収の内訳、明示入口/CI接続のJは残る | TOOL-X1/X2。速度I/V/R/P採用なし。4s/2s timeout/KILL負例を削減候補と決めない。命名helper成功≠全repo CLI/CI成功 | 既存27名を再利用し、支配性が必要な時だけphaseを分離。CI定義/明示systemd前提の所在を読取で返す |
+| E2E：1明示package、9 integration targets＋lib/example、71 lexical地点（初回snapshot） | Sは入口/保証境界まで。b079通常rootはpackage除外、実binary/list/時間は未測定。L/M/J未完 | E2E-X1〜4。速度I/V/R/P採用なし。実Server接続を持つ通常RustをE2Eへ数え替えない。browser固有保証の扱いは未決 | configuration_cliのBackend-only1場面→featureless製品provider/署名・DB/restart/cleanupの範囲・前提を返す。restore fixture取得やSubject割当を開始しない |
+| BUILD：通常外側134binary、compiler-artifact890（warm889fresh）。B-G01〜08、workspace外manifest5等は横断費用 | 初回外側447.378s、warm0.971s。内部trybuild/guest/schema/docも一部実行到達。compile/link/cache/全内部build反復のphase分離、全生成checkの到達は残る | BUILD-X1〜3。Service固定compile準備を局所採用（RUSTと同一成果、二重計上なし）。初回外側fresh build高速化は主目的外、未測定≠不要。T-920移行整理の速度効果を混ぜない | X2：trybuild診断失敗と内部build/lockを分離。X3：R-G01生成feature→現出力→checkの1系統を照合。全generatorを再起動しない |
+| RUNNER：通常408 suite＝Rust403＋doc1＋JS/tool4、jobs8 | mainのbuild→134list→shards→terminal/summaryに到達。旧有限root取消/queue/保存と現root終了を別証拠で保持。全名/欠落重複照合は下記証跡、全fault/異常transportや並列数別M/Jは残る | RUNNER-X1〜3。初回duration固定モデルの順序変更余地は最大約26.7s、主因でなく今回は採用しない。これは全jobs最適値や改善不要の確定ではない。速度I/V/R/P採用なし | warm8179suite-sのServer本体を先に分解。順序モデルの26.7sをwarm改善予測に転用せず、取消/SIGKILL/保存不能の未実証境界を保持 |
+
+**現時点の判定は、分析の初回成果・計測経路復旧・局所2改善・全体改善未確定の4つに分かれる。** 固定64セル/24問いは索引の形を保持するが、下の10checked/54未完・24未知は各旧source時点のsnapshotであり、現在値として流用しない。現在の領域全体にはいずれも残りがあり、局所I/V/R/Pや不採用Jを全域完了チェックへ繰り上げない。新ID・新台帳・新たな分母は作らず、上表の具体到達と残りを返す。改善不要と断定できた**領域全体はない**。
+
+### 採用した2局所改善と再確認の境界
+
+| 既存ID／反映source・MR | 実装・効果/保証検証・review/反映 | b079での意味・残り |
+|---|---|---|
+| R-G06 / RUST-X3/X4：stream gate `10a40928ebfd388cb16950d01d96b28ed007a230`、MR `01a2249b-3c9a-7b22-af37-70f944c6db44` | [ready＋Running実観測後のgate解放](rust.md#t921次有限区間-r-g06の実測とstreaming待機の置換)。同条件3対でcase中央値約0.222→0.021s、約0.20s短縮。配信停止対照は期待fail、取消500ms陰性保証維持。独立approve＋published | b079の祖先、gateは残る。ただしWorkdir command start/transport/scope/cleanupは後続変更、旧8binary210名に対し現222名。旧局所比較を最新source再比較/critical-path効果とはしない |
+| R-G07 / RUST-X4・BUILD-X2：Service fixture `2402cce1ea0165ff550d8a2cf3441023a077b12f`、MR `01a224bb-69a6-7613-9ef6-bf4b98a75c5a` | [固定Engine/CompiledService pairだけprocess内共有](rust-service-fixture.md)。通常並列9caseの中央値約0.095s、user CPU約7.95s削減。逐次約77%は診断値。fresh Host/取消回復と誤共有負例、独立approve＋published | b079の祖先、service file不変・現rootでも9pass。crate build込み17.570→17.812sで正味短縮未確認。後続依存実装の変更とroot競合があるため旧比較を現root効果へ外挿しない |
+
+MRのpublishedは当時の承認sourceの反映証拠。現在のTicket digestは更新されており、その旧承認を新しい候補/要求のapprovalとして扱わない。
+
+### 現通常warm基点・失敗群と次の分担
+
+[通常rootの追照合](rust-root-once.md#b079統合後の通常rootとwarm基点2026-11-29)にraw・source差分・失敗群・診断の対応を保持する。初回はwall1671.270/build447.378/execution1223.794s、353pass/54fail/1docTimeout。未変更sourceのwarmはwall1183.623/build0.971/execution1182.555s、355pass/53fail/0timeout。**準備差であって速度改善成果ではない**。target/Cargo/sccacheを保持、jobs8である。warmでもServer143shardは8179.342suite-s、うちpassing5232.713suite-sで主cost未分解。List旧契約9caseの750suite-sは失敗後の設定待機量であり、成功経路の削減実測値ではない。
+
+主担当がpassing2case＋connected1caseを一時instrument中だが、未commit printの途中値・採否は本索引へ採用しない。独立に切り出せる未知は以下の**範囲/問いだけ**であり、分担の採用・Subject割当変更は行わない。
+
+- **RUST-X2/X3（失敗fixture）**：MR/chatの2helperだけ、現List→exact targetのDetails→live binding選択→claim→submitへ対応するか。9失敗caseの本題未到達/親への失敗伝播と必要な拒否負例を返す。passing startup測定や製品認可修理と分離する。
+- **BUILD-X3 / R-G01（生成）**：現artifact featureからprotocol/typescriptとprofile schema→saved Wasm/TS検査担当を1系統照合。現manifest変更で再確認が必要な辺と未配線/未取得を返す。新build/全生成/書換えはこの更新では行わない。
+- **RUST-X2/X3 / R-G04（保存）**：Session/retentionの既存失敗signatureをproduction reader→reopen/rollback/current ownerの主担当へ読取対応し、共通文言だけの統合を避ける。最小比較が必要なcaseを返すだけで全面修理しない。
+- **UX-X1〜3・E2E-X1〜4 / R-G08/09（明示境界）**：CLIのBackend-only場面とbrowser固有/目視保証の境界・前提を既存入口から返す。通常runnerの全体時間へ未測定の明示suiteを加えない。
+
+この照合更新自体は文書と既存rawの読取だけであり、新test/build・コード編集・commit/pushを含まない。
+
+---
+
+以下はsourceごとの歴史的snapshot。未実行・チェック数・次の提案はその時点のもので、現在の到達は上表を優先する。
 
 ## 基点と読み方
 

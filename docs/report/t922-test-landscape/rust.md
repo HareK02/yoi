@@ -1,5 +1,17 @@
 # Rust / doctest: 所属・保証・未把握
 
+## event12のA/B返却：既存IDへの追補（b079既存raw）
+
+初回の未実行記述は歴史的snapshot。Aの[REPORT](../../../target/t921-area-runtime-worker/REPORT.md)・[evidence](../../../target/t921-area-runtime-worker/evidence.json)・[validation](../../../target/t921-area-runtime-worker/validation.json)、Bの[REPORT](../../../target/t921-area-other-rust/REPORT.md)・[110target](../../../target/t921-area-other-rust/TARGETS.md)・[doc所有/全名](../../../target/t921-area-other-rust/DOCTESTS.md)・[evidence](../../../target/t921-area-other-rust/evidence.json)・[verification](../../../target/t921-area-other-rust/verification.json)を実読し、以下へ接続した。詳細全表は再複写しない。sourceはb0794e9/tree310bec55、両runの再集計で新測定ではなく、無視対象rawの別clone可用性は保証しない。
+
+| 既存ID／範囲 | 説明できたこと・判断 | 残る具体的な問い |
+|---|---|---|
+| RUST-X1/X3/X4、R-G03のWorker/Runtime（A） | 14binary/82suite/2617登録、両run2607pass/9fail/1ignored。Runtime lib425.198・Worker lib132.775suite-s（warm）。9失敗は同sourceで反復、変更前baseline認定ではない。新最適化採用0 | Workerの空pageを返す現契約と旧350ms long-poll期待1件の主担当を照合。Runtime8失敗はpending workspace/retained identity/erase後inventory/cleanup数/fence/checkpointの6群を混同しない。正常lost-ACK9秒×2・cleanup5秒・257MiB保持・Git/profile準備は代表phase未測定。全thread増加、負例削除/timeout延長は選ばない |
+| RUST-X1〜4、R-G01/02/04/05（Server除外）/06/07/08（B） | 40package/110binary/164process/3230登録、両run3221pass/1fail/8ignored、warm289.423suite-s。箱内の名別status不明0は全8415名監査ではない。新最適化採用0、既存stream/Serviceの局所成果だけ再利用 | R-G05 DB群219.730suite-s：Subjektiv `bounded_memory_reads_are_scoped_ordered_and_immutable` のopen_store、Ticket `sqlite_backend_persists_core_ticket_operations` のopen→open_verifiedを各代表callerとして分ける。期待shape共有は既存。agen trybuildはE0599拒否を保ったrender差、履歴/同toolchain比較は未実施。protocol/typescript非到達・Engine fixture早期return/表示のみの保証gap、R-G04実保存、R-G08製品/目視境界を残す |
+| DOC-X1/X2（B） | 46所有/34登録、13pass/21ignored、compile_fail9・no_run1をinclude元まで対応。47footerはfeature-permissionsのrun/compile_fail分離。全名/所有対応の旧未知はこの通常条件で減った | ignore例の実compileや他feature/明示docは未実行。Cargo表示117秒、lock4行、rustdoc小区間の包含を説明できても精密なcompile/lock/body秒は未分離。timeout延長/除外/成功cacheは棄却 |
+
+AのStandalone/flow/job全体、B以外のServer、全assertへの保証対応は未完。現rootでの採否と局所比較は[索引](README.md)、guestの各1process/生成feature/runner名別statusの残りは[Build/runner](build-runner.md)へ接続し、横断費用を追加caseに数えない。次に必要な実験の範囲を具体化しただけで、今回新build/testやSubject割当は行っていない。
+
 ## RUST-S: Cargoの定義とcase候補を分けた観察
 
 [targets](inventory/rust-targets.tsv)は47 packageの全180 targetについてpackage/name/kind/source/test/doctest/required-features/default-memberを持つ。通常入口は`tools/test.ts:rustBuildCommand → rustTestCommands → discoverRustCommands → execute`、すなわち`cargo test --workspace --exclude yoi-e2e --no-run --message-format=json`で得た**実artifact**を列挙する。root default-members46の単純合計ではない。通常Rustのtest flag true134も実binary数の代替にしない（features・同一executable・Cargo選択の差がある）。

@@ -1,5 +1,13 @@
 # Web / UX: 通常入口・明示入口・共有生成物
 
+## event12のC返却：通常設定/cache群の局所判断
+
+[診断](../../../target/t921-area-web/diagnosis.md)と[一次hash/実名照合](../../../target/t921-area-web/warmraw-evidence.json)を実読した。b0794e9/tree310bec55の初回/warm既存rawの再利用で、新test/buildではない。WEB-X1/X2の通常unit940実名・UX-X1の26実名・TOOL-X1/X2の27実名は旧TSVと重複込み集合一致、component70file/923成功はfile別件数一致までで、**最新923個別実名はunknown**。旧実名TSVを最新rawの全名出力へ読み替えない。
+
+Subject採否は**通常4suiteの設定/cache候補群を現状維持**。maxWorkers4/8は悪化/明確効果なし、threadsはDeno未実装、fsModuleCacheは外部transform入力変更のfalse greenを理由に既存棄却を維持し、同案の追加実験は行わない。TOOLのtimeout/KILL負例とUXのowned process回収は維持する。速度改善I/V/R/Pの採用0であり、全Web・生成Wasm・明示E2Eの改善不要判定ではない。
+
+残る問いはWEB-X3の合成startup409/502 unitとRust/API/protocol実接続・明示TS bridgeの主担当対応、BUILD-X3/WEB-X2のauthoring schema→saved Wasm最新性、UX-X1〜3の15入口/manualのAPI/protocol・synthetic・目視の帰属、TOOL-X2のCLI/CI/systemd前提。生成TS直接writeの具体辺は[Build/runner](build-runner.md)へ一元接続する。通常4suiteのsource/依存/lock/生成元/選択変更、同等条件で持続的遅延・失敗、または棄却前提を変える具体証拠が出た時に再判断する。transform累積割合や初回/warm差だけで再開しない。ローカル診断はGit公開/別clone可読を保証しない。
+
 ## WEB-S / UX-S: 実行種別の所属
 
 [entrypoints.tsv](inventory/entrypoints.tsv)はroot/Web/UXのdeno.json全task40個をそのまま所属付きで持つ（testだけでなくbuild/generate/checkも含む）。[JSファイル](inventory/js-files.tsv)と[登録地点](inventory/js-registration-sites.tsv)はhelperや単なる`.test(...)`呼出しを含むlexical索引で、動的loop/steps・import先・生成validatorのstring/regexを評価しない。**登録地点数は実case数ではない。** `no-direct-task-reference`は未配線の断定ではなく、import/helper/手動入口の追加調査が必要という意味。

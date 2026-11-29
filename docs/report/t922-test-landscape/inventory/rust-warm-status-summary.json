@@ -1,0 +1,123 @@
+{
+  "kind": "derived validation evidence, not a handling or success ledger",
+  "sources": {
+    "warm": "b0794e955ea123e1700667376b77b2af8d9c28fe",
+    "candidate": "acaf20aeb7a21116cc49761f52e7cff8822aac9a",
+    "candidateTree": "1ab9f1da5bdc82921df710b7228ae65b68ff0715"
+  },
+  "evidenceManifest": [
+    {
+      "path": "target/normal-tests/2026-11-29T08-27-25.591Z-bf44df35-ff31-4e0d-bc40-a126088ff906/summary.json",
+      "sha256": "14e88bef9538fe74c6e5c38aee06d5e154e1710b18be0fa7f038c765e5f60cca"
+    },
+    {
+      "path": "target/normal-tests/2026-11-29T08-27-25.591Z-bf44df35-ff31-4e0d-bc40-a126088ff906/inventory.json",
+      "sha256": "09fc9a7ce493e38031ea9aef676e65c9a52f1274794358bc0012e5c5ea7effc0"
+    },
+    {
+      "path": "target/t921-area-runner/status-evidence.json",
+      "sha256": "99d314cdc67f6d10850ec9eeee0f82d18a7d2389f5ba61354773573dcf3414bc"
+    },
+    {
+      "path": "target/t921-area-runner/reconcile.cjs",
+      "sha256": "57f587603ec78556386b62a3a7a23bdfde5581b3b4123a8d1ce470586be44d2e"
+    },
+    {
+      "path": "target/t921-phase/parent-area-hash-verification.json",
+      "sha256": "03b300f8cf85422b7fdaac53de0c87d481fbf9539502e917f8295b1a4a86a510"
+    }
+  ],
+  "measurement": {
+    "rawDirectory": "target/normal-tests/2026-11-29T08-27-25.591Z-bf44df35-ff31-4e0d-bc40-a126088ff906",
+    "observerDirectory": "target/t921-integrated/integrated-candidate-1795940845513",
+    "rootSeconds": 1124.650226193,
+    "buildSeconds": 0.383155901,
+    "executionSeconds": 1124.171237138,
+    "rustBinaries": 134,
+    "selectedNamesIncludingIgnored": 8415,
+    "suites": 408,
+    "suitePass": 363,
+    "suiteFail": 45,
+    "timedOut": 0,
+    "cancelled": 0,
+    "rootCode": 1
+  },
+  "statusReconciliation": {
+    "warm": {
+      "pass": 8297,
+      "ignored": 55,
+      "fail": 63
+    },
+    "candidate": {
+      "pass": 8307,
+      "ignored": 55,
+      "fail": 53
+    },
+    "uncertifiedWarm": [],
+    "uncertifiedCandidate": [],
+    "selection": {
+      "warmOnly": [],
+      "candidateOnly": []
+    },
+    "failures": {
+      "warm": 63,
+      "candidate": 53,
+      "removed": [
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::chat_delegation_connected::reassignment_during_private_chat_result_evaluation_refuses_old_report_as_execution_authority",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::chat_delegation_connected::restricted_chat_uses_current_ticket_assignee_target_and_saved_result_before_publication",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::integration_scope_conflict_returns_question_without_mutation_or_publication",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::ordinary_coder_integrates_conflicting_target_and_reviews_changed_source_before_auto_publication",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unreviewed_wait",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::ordinary_subject_independent_approval_automatically_publishes_and_completion_requires_evidence",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::ordinary_subject_mr_valid_approval_rejects_retained_old_body_after_explicit_replacement",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::rejected_publication_recovers_with_ordinary_git_and_verified_completion",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject_mr::stopped_coder_continues_on_another_worker_without_replacing_ticket_assignment",
+        "yoi-workspace-server/yoi_workspace_server|server::tests::external_grant_failure_tests::external_grant_failure_terminal_primary_survives_state_or_audit_failure"
+      ],
+      "added": [],
+      "retained": 53
+    },
+    "suiteChanges": [
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-59-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-61-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-117-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-119-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-120-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-121-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-122-of-143",
+        "warm": 101,
+        "candidate": 0
+      },
+      {
+        "name": "yoi-workspace-server/yoi_workspace_server/shard-139-of-143",
+        "warm": 101,
+        "candidate": 0
+      }
+    ]
+  }
+}

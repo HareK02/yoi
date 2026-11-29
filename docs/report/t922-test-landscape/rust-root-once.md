@@ -1,4 +1,106 @@
-# T921 通常rootの有限1試行（source 2402cce1）
+# T921 通常rootの実行証拠（source別）
+
+## acaf20aeb候補の最終通常root（event12追補）
+
+親が実行した候補の[runner raw](../../../target/normal-tests/2026-11-29T08-27-25.591Z-bf44df35-ff31-4e0d-bc40-a126088ff906/)と[observer](../../../target/t921-integrated/integrated-candidate-1795940845513/)のsummary/start/observationを読取確認した。source `acaf20aeb7a21116cc49761f52e7cff8822aac9a` / tree `1ab9f1da5bdc82921df710b7228ae65b68ff0715`、b079からMR/chatの2fixtureだけList→Details追随、製品変更なし。start.jsonは並行docs-only dirty2fileを記録し、同observerの[docs-before.patch](../../../target/t921-integrated/integrated-candidate-1795940845513/docs-before.patch)がその差分を保持する。code固定とdocs dirtyを混同しない。実行後の生成TS副作用は[BUILD-X3のD返却](build-runner.md)へ接続する。
+
+結果はroot **1124.650226s、build0.383156s、execution1124.171237s（discovery内包）**、jobs8、134binary/8415選択名、408suite＝363pass/45fail、timeout・取消0、exit1。先行する[targeted raw](../../../target/t921-phase/fixture-1795940332962/)のsummaryと10結果は旧失敗9case＋Details現在開示grantの拒否負例1caseが全pass。選択build247.874sは準備枠であり実行短縮へ混ぜない。対象9caseの本題到達回復は確認できるが、標準全体成功ではない。
+
+b079 warm1183.623→候補1124.650sはsingle前後で、失敗待機経路からclaim/review等の本題への到達差とcache条件差を含む。**一般成功経路の速度改善率とはしない。** 適合復旧をT921全完了、全失敗解消、独立review/target反映へ繰り上げない。A–Dのb079診断は[索引](README.md)と領域記録に接続する。D追加解析は下記の条件付き親case照合で旧383曖昧＋子1名重複を解消した。分析自体で新test/buildは実行していない。
+
+[派生照合summary](inventory/rust-warm-status-summary.json)と[方法・全参照hash](../../../target/t921-area-runner/STATUS-RECONCILIATION.md)を確認した。各inventoryRefの親開始名を選択集合へ一度ずつ対応し、親failure listとignored名を確定したうえで、最終親footer/exit/選択総数が完全一致する場合だけpass残余を帰属する。Git stdout混入やshould-panic suffixを隣接行の推測で割当てず、同名子2回を親重複としない。両run8415名ずつ、warm8297pass/63fail/55ignored→候補8307pass/53fail/55ignored、status unknown0。選択集合差/新fail名0、10fail名除去/53保持。対象9case全て回復、同居plugin失敗が残る2shardと対象外external-grant1caseの回復によりsuite増は8で整合する。対象外回復をfixture変更の効果としない。保持52caseは限定panic signature一致、残る `embedded_service_audited_recovery_wakes_same_controller_and_restore_keeps_cursor` は `runnable/available` から `Service initial factory lease did not converge` へfailure modeが変化し、回帰/環境とも未分類。全名statusの照合を全原因・全子回収・全保証監査へ繰り上げない。
+
+### 候補の検証・再利用・残る失敗
+
+候補の新規検証は通常root全体（Rust全134binary/全403shard、workspace doctest、Web unit/component、UX/tool）、先行10case、root `cargo check`（90.206s、pass）、`cargo fmt --all -- --check`（5.946s、pass）である。rootには変更crateの全通常targetを含み、同じ試験を別feature-unificationの `cargo test -p` で重複実行していない。命名検査は新report proseの不許可語1行で最初failし、語彙修正後の再実行はpass（`final-check/names-fixed.stdout`）。生成TSは候補でも初回保全patchとbyte一致する整形差が再発し、保全後に復旧した。製品の型・認可・API、依存/lock、features、runner、既存timeout、assert/ignoreは変更していない。
+
+候補追加失敗の `workspace_admission_tests::create_and_restore_session_callbacks_finish_while_deletion_start_waits` は、保存したb079 binaryと候補binaryで交互2対の単独実行を行い、**両方とも2/2で同じ `create/restore did not reach Runtime: Elapsed` を実再現**した。baseline6.967/7.709s、候補6.363/6.396s、各exit101、suite timeout/取消なし。rawは [added-failure-check](../../../target/t921-phase/added-failure-check/)、baseline binaryのSHA-256は [instrument-identity.txt](../../../target/t921-phase/instrument-identity.txt)。これはこの1caseだけの変更前再現証拠であり、残る全失敗の免責や原因確定ではない。単独比較は通常root jobs8の速度比較ではない。旧/new exact failuresetの追加解析と合わせて分類する。
+
+passing普通API2case＋実接続1caseの一時phase計測は [run-1795939676757](../../../target/t921-phase/run-1795939676757/) と [run-1795939986685](../../../target/t921-phase/run-1795939986685/) に保持する。後者は3case pass、普通API template準備約636ms（587page）、Backup約31.5ms/configure約16.7ms、次の別DBはBackup約40.8ms/configure約18.6ms、seed約25〜27ms、startup約212〜231ms。実接続startup約523ms、case全体約4.686sだった。これらは局所診断で、jobs8 rootの同じphase秒ではなく、fixtureが全Server費用を支配すると認定しない。schema compose/materializationも本体/回収も残るため、未測定の期待DDL/cache案は実装していない。一時printはpatch保全後すべて復旧済み。
+
+診断の最初に `cargo test -p yoi-workspace-server --lib --no-run` を選び、通常workspaceと異なるfeature-unificationの準備が発生して300sで未完timeoutになった（test到達なし）。その後は通常 `rustBuildCommand` のclosureへ戻し、229.579s/156.093sと候補準備247.874sを実行時間と別記録にした。既存target/cacheは消さず、これら準備費を改善効果へ混ぜない。候補rootのobserver設定にはpublic ceiling3600sとあるが、実際の公開Bash指定は2400sで、1124.650sの通常終了までどちらの上限・guardも発火していない。
+
+最終MR sourceがこの後のreport-only commitを含む場合、acafのcode/runner/Cargo/lock/生成元と不変であることを差分確認して本root証拠を再利用する。文書更新だけを理由に全suiteを再実行せず、link/diff/命名検査を別に行う。[親によるA/B/C raw hash再照合](../../../target/t921-phase/parent-area-hash-verification.json)は522/1218/32参照すべて一致（対象間重複は別計上、unique1764）で、新test実行ではない。明示E2E/実systemd/全生成feature/目視は未実行。全体改善の受入は未完である。
+
+## b079統合後の通常rootとwarm基点（2026-11-29）
+
+**通常rootは終了まで到達したが失敗を含み、全体改善率は未確定である。** 下の2402cce1有限試行は当時のまま保存する。最新の8領域・既存IDの到達/残り/採否は[索引の現況表](README.md#現況の全体表2026-11-29b0794e9)へ戻した。この節は既存raw・診断の再照合で、新規test/buildではない。
+
+### source・条件・rawの対応
+
+両runのsourceは`b0794e955ea123e1700667376b77b2af8d9c28fe` / tree `310bec553d8e207bb76e9d2b6224594b39e881a6`。observerのstart.jsonは両方tracked cleanを記録する。正規入口はroot `deno task test`の展開と同じ `deno run --allow-read --allow-write=target --allow-run --allow-env --allow-sys=uid tools/test.ts`。Linux、jobs8、Server/Worker/Runtimeは1 libtest thread、他大shardは2、既存target/Cargo/sccacheを保持しprofile/featuresを速度都合で変えていない。外側buildはwrapper継承、doc/内部Cargo/testは通常isolationで、この違いは以前の条件と同じ。環境/入力hashは各start.json、Cargo/rustc版は`target/t921-integrated/{cargo-version,rustc-version}.txt`にある。
+
+| 既存run | runner raw（summary/inventory/build/list/全result/stdout/stderr） | 外側observer（start/observation/monitor/root.result） |
+|---|---|---|
+| 初回 | [2026-11-29T07-09-21.228Z-57dad38b-2d82-4afa-9362-f0b1929950eb](../../../target/normal-tests/2026-11-29T07-09-21.228Z-57dad38b-2d82-4afa-9362-f0b1929950eb/) | [integrated-baseline-1795936161163](../../../target/t921-integrated/integrated-baseline-1795936161163/) |
+| warm（同source再実行） | [2026-11-29T07-39-32.675Z-7c7f6a9b-e703-4dfd-b176-87b7427b5df6](../../../target/normal-tests/2026-11-29T07-39-32.675Z-7c7f6a9b-e703-4dfd-b176-87b7427b5df6/) | [integrated-baseline-1795937972610](../../../target/t921-integrated/integrated-baseline-1795937972610/) |
+
+`integrated-baseline-1795936104668`はstart/monitorだけの先行記録で、上の初回root結果の参照先にしない。raw/診断はこのWorkdirの無視対象で、別cloneでの可用性は保証しない。一次判断に必要な条件・到達・残りは本節へ保持し、生ログは転載しない。[照合結果と参照hash](../../../target/t921-map-evidence/verification.json)は新inventoryではなく、この文書更新時の既存証拠照合記録である。
+
+| 指標（秒、件数） | 初回 | warm | 意味/未確認 |
+|---|---:|---:|---|
+| root execute wall | 1671.270 | 1183.623 | いずれもexit1、root timeout/cancelなし。observer全体秒とは別 |
+| 外側build | 447.378 | 0.971 | compiler-artifact890のfresh771→889。freshはcache hit率ではない |
+| discovery（executionの内数） | 0.698 | 0.657 | 134binaryのlist成功、8,415選択名 |
+| execution wall | 1223.794 | 1182.555 | build後の列挙・実行・保存等。suite秒の和ではない |
+| suite terminal | 353pass / 54fail / 1timeout | 355pass / 53fail / 0timeout | 全408＝Rust403＋doc1＋JS/tool4、未起動/取消0。全体passではない |
+| Rust最終footer合計 | 8,296pass / 64fail / 55ignored | 8,297pass / 63fail / 55ignored | 各suite最後のfooterのみ（子process footer二重計上なし）。合計8,415はselectedNamesと一致 |
+| Server本体（143shard） | 8182.214suite-s | 8179.342suite-s | passing shardは98→99、累積5174.745→5232.713suite-s。case秒/fixture秒ではない |
+| doctest | 181.006、timeout | 138.542、pass | 初回stdout空、compile/lock中TERM。warm46 `Doc-tests`・47 footer合計13pass/0fail/21ignored。include/compile_fail/完全名対応とcompile/実行分離は残る |
+| Web unit / component | 19.766 / 8.890 | 7.764 / 7.494 | 両run940/923pass。旧fixture失敗を上書きせず、現sourceの新実行として区別 |
+| UX unit / tool unit | 4.461 / 7.928 | 4.355 / 7.906 | 両run26/27pass。明示browser/E2E/CIの成功ではない |
+
+**初回→warmの差は同じsourceの準備/cache差であり、速度改善の採用成果ではない。** 初回外側build447秒やdoctest timeoutの消失をT921の最適化率へ混ぜない。warm docでもCargo表示は117秒で、本文前の再準備が残り得るが、138.542−117を精密な本文時間と推定しない。47 footerは46所有crateと異なる出力単位であり、crate数を増やさない。warm全体は一度の基点であり、同条件反復の安定改善/最終source成功はまだない。
+
+### b079統合による証拠の影響範囲
+
+`git diff --name-only 8ea54335 b0794e9`は239 path（workspace-server102、subjektiv29、ticket22、worker-runtime22、workdir16、standalone13、merge-request10、session-store8、tools5、worker5、workspace-drive3、feature-storage2、manifest1、docs1）。通常runner、Cargo manifests/lock、deno/JS/Vitest設定・生成済みJS/Wasmのpath差分はこの区間にないが、manifest/保存/commandの**実装とtest集合**は変わった。したがって古い全名/保証・fixture費用・成功を無条件に流用できない。T-920の移行整理とcommand経路等の統合を含むため、旧sourceとの速度差をT921局所2改善へ帰属させない。
+
+- 旧2402cce1の134binary/8,724名/419Rust shard→現134binary/8,415名/403Rust shard。package別登録差はfeature-storage +3、merge-request -3、session-store -3、subjektiv -16、ticket -19、tools +6、workdir +12、worker-runtime -28、workspace-drive +4、Server -265、他不変、合計**-309**。これはsnapshot間の観測差で、今回skipした数や速度効果ではない。各削除/追加名の全保証への帰属はRUST-X1/X2/X3に残す。
+- R-G01はmanifest/schema準備と生成feature/出力の再確認、R-G03/04/05はretained schema/Session/Job/owner/retention/reopenの保証・fixtureの再確認が必要。`b0794e9`自身もServer retained schema収束の変更であり、古いDB費用は現値にしない。
+- R-G06のstream gate commit `10a40928`、R-G07 Service commit `2402cce1`はともにb079の祖先（各ancestor exit0）。Service test fileは2402→b079不変だが、依存closure全体が不変という意味ではない。Workdir local/start/transport/cleanup/scopeは変更され、gate testにもstart_id追随がある。両局所改善の当時の比較・独立review/publishedと、現sourceでのroot到達/未比較を分ける。
+- Web/UX/toolの通常4suiteは今回b079で実行成功している。一方、BUILD-X3の全生成元/feature/check・saved Wasm最新性、明示E2E/実systemd/目視はこの成功では埋まらない。R-G02/07/08の代表所属・保証読取は再利用できても、全保証の監査や通常時間の再測定とはしない。
+
+### 支配コスト・採否を既存IDへ戻す
+
+既存の[REPORT](../../../target/t921-cost-analysis/REPORT.md)、[aggregation.json](../../../target/t921-cost-analysis/aggregation.json)、[failure-classes.json](../../../target/t921-cost-analysis/failure-classes.json)、[schedule-model.json](../../../target/t921-cost-analysis/schedule-model.json)は**初回raw**の読取集計。新test/buildを起動した診断ではない。[WARM-PASSING-STARTUP](../../../target/t921-cost-analysis/WARM-PASSING-STARTUP.md)だけはwarm rawも参照し、passing接続の次のphase位置を示す。初回64failureの分類をwarm63へ同じ件数のまま移さない。
+
+| 既存ID | 観察/判断 | 残りと採否 |
+|---|---|---|
+| RUST-X4 / R-G05 | warm Server143shard＝8179.342suite-s、passing99shard＝5232.713suite-sが残る。ordinary APIは既に空DB template→独立Backup、reopenはproduction startup。全case毎回full migrationという前提は誤り | fixture/DB/config評価/実操作/待機/cleanupは未分解。passing2case＋connected1caseの一時phase instrumentは進行中・値未採用。config materialization反復、期待DDL再構築とactual scanは**仮説**で、cache案は未決 |
+| RUST-X2/X3 / R-G05 | MR7＋chat2caseのscriptがWorkerListに旧workdir_connectionsを期待してpanic。本番Listは一覧、Detailsがexact targetのlive bindingsを返す。claim/submit前に止まり、親が90s×7＋60s×2＝750suite-sの設定待機 | List→Details契約追随＋script失敗の即時伝播が局所候補。750はphase実測削減でなく、成功後の本題処理も未到達。現時点は未採用、認可拡大/旧field復活/timeout変更は選ばない |
+| RUNNER-X2 | 初回durationを固定したFIFO8モデル1222.790s、理想下限1196.135sで順序だけの理論余地は最大約26.7s | 今回順序変更を採用しない。warmでの同じ効果や全jobs最適値を証明せず、Server主costを先に分解。失敗待機だけを引く仮想93.843s差も成功経路の実測改善ではない |
+| BUILD-X1/X2 / DOC-X2 | 初回docはpackage-cache/build lock・compile出力後timeout、trybuild2suiteも内部compileを含む。warmでdocは終了するが主Server費はほぼ不変 | doc timeout延長/除外/結果cacheは棄却。外側fresh build高速化へ主目的を移さない。trybuild/guestのcompile/lock/encode/invokeと全反復数は残る |
+| WEB-X1/X2/J / UX-X1 / TOOL-X1 | [JS fixture4file追随と採否](js-observation.md#次の有限区間-fixture追随と棄却実験2026-11-28)、[stream gate](rust.md#t921次有限区間-r-g06の実測とstreaming待機の置換)、[Service](rust-service-fixture.md)の当時の比較と負例を再利用 | JS計測経路復旧・maxWorkers/threads/cache棄却は局所判断、最適化採用0。stream約0.20s/case・Service通常約0.095s/targetとCPU約7.95s削減の2件だけ採用。Service crate全体正味短縮未確認、root改善未確定 |
+
+### 失敗群：signatureと回帰分類を分ける
+
+以下は初回64caseのsignature分類であり、baseline実再現/今回回帰/環境依存の確定分類ではない。doc timeoutは別。warmはこの集合から下記1caseだけpassへ変わり、残る63caseを保存stdout終端のfailures名で照合した。過去passing sourceとの最小同条件比較は未実施で、全件を既存免責や製品修理対象にしない。
+
+| 初回signature（failure-classes.jsonに全名/ログ対応） | case数 | 所属/残る問い |
+|---|---:|---|
+| WorkerList旧detail読取→panic→親待機 | 9 | R-G05 / RUST-X2/X3、上の2fixture候補 |
+| plugin state runnable vs available | 6 | R-G05/07、契約/fixture履歴の照合が必要 |
+| 明示Workspace membership required403 | 7 | R-G03/05、現認可とfixture membershipの照合 |
+| 理由本文なしearly403 vs409/404 | 2 | 上段と同一原因とは未断定 |
+| erased_removal_outcome_unknown（planned/executing/failed×reopen/resend） | 6 | R-G03/04、保持・再送の本番境界 |
+| Feature initializations map vs bounded array422 | 2 | R-G01/03、JS側追随とRust fixtureを混同しない |
+| control_operation_id欠落400 | 2 | R-G03/05、正確なoperation fieldのfixture照合 |
+| Host照会/失効Job restore assertion | 2 | R-G03、共通原因未確定 |
+| pending migration Workspace unavailable | 2 | R-G05、b079保存schemaとstartupの照合 |
+| inventoryでSession permanently erased | 2 | R-G03/04、read/erase境界 |
+| Erased parent has no cleanup ownership checkpoint | 2 | R-G03/04、文言だけで修理先を統合しない |
+| retention_inventory_unavailable | 2 | R-G03/04、inventory取得と保持の境界 |
+| lifecycle stale/conflict / termination proof | 2 | R-G03、同root cause未確定 |
+| その他18別signature | 18 | logging cause、BrokenPipe、revoked-policy spawn、concurrent body start、schema22vs21、accounts table、purge inventory、primary manifest、immutable input、embedded detail、callback待ち、external grant待ち、retained identity、delete count、physical erase fence、remote pacing、Session attribution、trybuild診断。詳細はREPORT/JSONへ |
+
+初回のみfail→warm passは `server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject::ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_track`（lifecycle stale/conflict群、body/stopの409 vs200）。warm-only fail追加0。これは不安定性/条件差の観測であり修理済みや環境原因確定とはしない。**53fail suiteと63fail caseは別分母**である。
+
+この更新では上のrawと保存集計、Gitのsource/tree・path差分・ancestorだけを新規照合した。更新開始時には親の`server.rs`/`store_test_support.rs`のdirty計測を観測したが、b079 committed treeと別で、その実験値を採用しない。通常warm基点は未instrumented b079のまま。検証中には親のcommit `acaf20aeb7a21116cc49761f52e7cff8822aac9a` / tree `1ab9f1da5bdc82921df710b7228ae65b68ff0715`を観測した。b079との差は`chat_delegation_connected_tests.rs`と`subject_ticket_mr_connected_tests.rs`のList→Details追随2file（25追加/2削除）だけであり、その後続候補の効果/保証検証・review/反映は本節では未確認とする。記録確認だけのfull build/testや、新sourceの性能比較は実行していない。
+
+---
+
+# 歴史的記録：通常rootの有限1試行（source 2402cce1）
 
 **通常Rustのbuildと全artifact/listは到達したが、通常rootは未完である。** build489.460秒がこの有限観測を支配し、実行開始後約30秒で全体期限へ達した。これはbuildの改善率や全体速度改善率を測った結果ではない。追加compile/test・warm再開・大容量複製・cache/target削除・daemon停止・統計resetは行わず、現在の証拠を保全して返す。
 
