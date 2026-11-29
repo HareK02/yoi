@@ -3450,7 +3450,7 @@ mod tests {
             CommandRequest {
                 start_id: uuid::Uuid::now_v7().to_string(),
                 transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
-                command: "printf ready; printf warning >&2; sleep 0.2; printf done".into(),
+                command: "printf ready; printf warning >&2; while [ ! -f output-gate ]; do sleep 0.001; done; printf done".into(),
                 timeout_secs: 5,
 
                 cwd: WorkdirPath::root(),
@@ -3463,6 +3463,7 @@ mod tests {
 
         let mut stdout = String::new();
         let mut stdout_chunks = 0;
+        let mut output_released = false;
         let mut stderr = String::new();
         let mut terminal = None;
         while terminal.is_none() {
@@ -3490,6 +3491,19 @@ mod tests {
                         CommandStream::Stdout => {
                             stdout_chunks += 1;
                             stdout.push_str(&content);
+                            // The producer cannot finish until the consumer observes its prefix
+                            // while running; a timed delay alone cannot prove live streaming.
+                            if stdout == "ready" && !output_released {
+                                assert_eq!(
+                                    WorkdirSession::command_status(&workdir, handle.clone())
+                                        .await
+                                        .unwrap(),
+                                    CommandStatus::Running
+                                );
+                                std::fs::write(dir.path().join("output-gate"), b"continue")
+                                    .unwrap();
+                                output_released = true;
+                            }
                         }
                         CommandStream::Stderr => stderr.push_str(&content),
                     }

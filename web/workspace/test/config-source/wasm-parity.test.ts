@@ -746,6 +746,7 @@ Deno.test("generated WASM authors value-based Profiles using the Backend schema 
       ["{ worker = { mode = 42; }; }", "mode", "main.dcdl"],
       ["{ feature = { task = { enabled = 42; }; }; }", "enabled", "main.dcdl"],
       ['{ worker = { typo = "wip"; }; }', "typo", "main.dcdl"],
+      ["{ feature = { memory = { extraction = {}; }; }; }", "memory", "main.dcdl"],
       ['import "./recipe.dcdl"', "mode", "recipe.dcdl"],
       [
         '(import "./recipe.dcdl") // { worker = { mode = 42; }; }',
@@ -949,7 +950,6 @@ Deno.test("generated WASM authors value-based Profiles using the Backend schema 
       ["compaction", "req", "request"],
       ["compaction", "wor", "worker"],
       ["compaction", "compact_ret", "compact_retained_tokens"],
-      ["feature.memory.extraction", "reas", "reasoning"],
       ["feature.subjektiv.extraction", "reas", "reasoning"],
     ]
   ) {
@@ -965,6 +965,18 @@ Deno.test("generated WASM authors value-based Profiles using the Backend schema 
       `${path}.${label}`,
     );
   }
+  const retiredBody =
+    "{ profile.entries = [{ profile.feature = { mem } }]; } as WorkspaceConfigSchema";
+  const retiredCompletion = complete_current(
+    "main.dcdl",
+    retiredBody,
+    retiredBody.lastIndexOf("mem") + 3,
+    true,
+  ) as { items: Array<{ label: string }> };
+  assertEquals(
+    retiredCompletion.items.some((item) => item.label === "memory"),
+    false,
+  );
   // Neither completion nor diagnostic shape checking changes the saved value.
   assertEquals(evaluate_snapshot(fixtureSnapshot(tree), valueContract), evaluated);
 });

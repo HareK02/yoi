@@ -96,6 +96,17 @@ fn compile(ex: &Executor) -> CompiledService {
     )
     .unwrap()
 }
+// Share only immutable preparation for this fixed artifact and default limits.
+// Each invocation still creates its own Store, Host, effects and cancellation state.
+fn service_fixture() -> &'static (Executor, CompiledService) {
+    static FIXTURE: OnceLock<(Executor, CompiledService)> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let executor = Executor::new(Limits::default()).unwrap();
+        let compiled = compile(&executor);
+        (executor, compiled)
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 enum Fault {
     #[default]
@@ -308,13 +319,12 @@ fn envelope() -> PluginTicketEventEnvelope {
 }
 #[tokio::test]
 async fn authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutation() {
-    let ex = Executor::new(Limits::default()).unwrap();
-    let c = compile(&ex);
+    let (ex, c) = service_fixture();
     let owner = Owner::new(Fault::None);
-    let host = host(&c, owner.clone()).await;
+    let host = host(c, owner.clone()).await;
     assert!(matches!(
         ex.service_start(
-            &c,
+            c,
             host.context().clone(),
             host.clone(),
             "ticket_events",
@@ -329,7 +339,7 @@ async fn authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutat
         e.attempt = attempt;
         let result = ex
             .service_event(
-                &c,
+                c,
                 host.context().clone(),
                 host.clone(),
                 "ticket_events",
@@ -351,7 +361,7 @@ async fn authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutat
     }
     assert!(matches!(
         ex.service_stop(
-            &c,
+            c,
             host.context().clone(),
             host.clone(),
             "ticket_events",
@@ -383,15 +393,14 @@ async fn authored_service_recovers_with_receipt_lookup_before_rebuilding_a_mutat
 }
 #[tokio::test]
 async fn lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http() {
-    let ex = Executor::new(Limits::default()).unwrap();
-    let c = compile(&ex);
+    let (ex, c) = service_fixture();
     let owner = Owner::new(Fault::None);
-    let host = host(&c, owner.clone()).await;
+    let host = host(c, owner.clone()).await;
     for mode in ["open", "resolve", "read", "data", "http"] {
         let config = format!(r#"{{"mode":"{mode}"}}"#);
         let start = ex
             .service_start(
-                &c,
+                c,
                 host.context().clone(),
                 host.clone(),
                 "ticket_events",
@@ -400,7 +409,7 @@ async fn lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http(
             .await;
         let stop = ex
             .service_stop(
-                &c,
+                c,
                 host.context().clone(),
                 host.clone(),
                 "ticket_events",
@@ -424,18 +433,17 @@ async fn lifecycle_hooks_allow_logging_but_never_open_resolve_read_data_or_http(
 }
 #[tokio::test]
 async fn guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup() {
-    let ex = Executor::new(Limits::default()).unwrap();
-    let c = compile(&ex);
+    let (ex, c) = service_fixture();
     for fault in [
         Fault::HttpUnknown,
         Fault::DataUnknown,
         Fault::LookupUnavailable,
         Fault::LookupExpired,
     ] {
-        let host = host(&c, Owner::new(fault)).await;
+        let host = host(c, Owner::new(fault)).await;
         let result = ex
             .service_event(
-                &c,
+                c,
                 host.context().clone(),
                 host.clone(),
                 "ticket_events",
@@ -461,17 +469,16 @@ async fn guest_ack_cannot_hide_unknown_http_data_or_failed_receipt_lookup() {
 }
 #[tokio::test]
 async fn cancellation_during_effect_wait_preserves_unknown_observation() {
-    let ex = Executor::new(Limits::default()).unwrap();
-    let c = compile(&ex);
+    let (ex, c) = service_fixture();
     for fault in [Fault::HttpWait, Fault::DataWait] {
         let owner = Owner::new(fault);
-        let host = host(&c, owner.clone()).await;
+        let host = host(c, owner.clone()).await;
         let cancellation = host.context().cancellation.clone();
         let e = envelope();
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 ex.service_event(
-                    &c,
+                    c,
                     host.context().clone(),
                     host.clone(),
                     "ticket_events",
@@ -497,17 +504,45 @@ async fn cancellation_during_effect_wait_preserves_unknown_observation() {
             ),
             "{result:?}"
         );
+        // Shared compilation must not retain a cancelled token, pending effects or receipts.
+        let healthy_owner = Owner::new(Fault::None);
+        let healthy = self::host(c, healthy_owner.clone()).await;
+        let recovered = ex
+            .service_event(
+                c,
+                healthy.context().clone(),
+                healthy,
+                "ticket_events",
+                &envelope(),
+                r#"{"mode":"normal"}"#,
+            )
+            .await;
+        assert!(
+            matches!(
+                recovered.outcome,
+                Ok(ServiceOutput::Event(PluginServiceEventResult::Ack))
+            ),
+            "{recovered:?}"
+        );
+        assert!(
+            matches!(
+                recovered.effect,
+                host::errors::EffectObservation::ResponseObserved
+            ),
+            "{recovered:?}"
+        );
+        let state = healthy_owner.state.lock().unwrap();
+        assert_eq!((state.writes, state.sends), (1, 1));
     }
 }
 #[tokio::test]
 async fn deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a_failure() {
-    let ex = Executor::new(Limits::default()).unwrap();
-    let c = compile(&ex);
+    let (ex, c) = service_fixture();
     let owner = Owner::new(Fault::ReadDenied);
-    let host = host(&c, owner.clone()).await;
+    let host = host(c, owner.clone()).await;
     let result = ex
         .service_event(
-            &c,
+            c,
             host.context().clone(),
             host.clone(),
             "ticket_events",
@@ -527,7 +562,7 @@ async fn deleted_metadata_never_resolves_a_ticket_and_live_read_denial_remains_a
     e.content_digest.clear();
     let result = ex
         .service_event(
-            &c,
+            c,
             host.context().clone(),
             host,
             "ticket_events",
@@ -564,12 +599,11 @@ fn service_manifest_rejects_old_world_subscription_and_grant_mismatches() {
 
 #[tokio::test]
 async fn service_host_and_guest_limits_fail_before_publication() {
-    let ex = Executor::new(Limits::default()).unwrap();
-    let c = compile(&ex);
-    let host = host(&c, Owner::new(Fault::None)).await;
+    let (ex, c) = service_fixture();
+    let host = host(c, Owner::new(Fault::None)).await;
     let invalid = ex
         .service_event(
-            &c,
+            c,
             host.context().clone(),
             host.clone(),
             "ticket_events",
@@ -585,7 +619,7 @@ async fn service_host_and_guest_limits_fail_before_publication() {
     ctx.grants.ticket_events = false;
     let denied = ex
         .service_event(
-            &c,
+            c,
             ctx,
             host.clone(),
             "ticket_events",
@@ -601,7 +635,7 @@ async fn service_host_and_guest_limits_fail_before_publication() {
     e.version = 2;
     assert!(matches!(
         ex.service_event(
-            &c,
+            c,
             host.context().clone(),
             host.clone(),
             "ticket_events",
@@ -616,7 +650,7 @@ async fn service_host_and_guest_limits_fail_before_publication() {
     e.correlation_id = "x".repeat(65536);
     assert!(matches!(
         ex.service_event(
-            &c,
+            c,
             host.context().clone(),
             host.clone(),
             "ticket_events",
@@ -630,7 +664,7 @@ async fn service_host_and_guest_limits_fail_before_publication() {
     let ctx = host.context().clone();
     ctx.cancellation.cancel();
     assert!(matches!(
-        ex.service_start(&c, ctx, host.clone(), "ticket_events", "{}")
+        ex.service_start(c, ctx, host.clone(), "ticket_events", "{}")
             .await
             .outcome,
         Err(ExecutionError::Cancelled)

@@ -1,0 +1,260 @@
+{
+  "source": "2b911594178df147b228dc158b8e297cdc445605",
+  "tree": "52bbaf1d6cb22c692baad71dac3c19f95a8ad04d",
+  "method": "tracked files + offline Cargo metadata --no-deps; regex lexical only, no cfg/module/macro resolution, no test binary listing",
+  "packages": 47,
+  "defaultMembers": 46,
+  "targets": 180,
+  "targetKinds": {
+    "lib": 43,
+    "example": 33,
+    "test": 93,
+    "proc-macro": 3,
+    "cdylib,rlib": 1,
+    "bin": 5,
+    "custom-build": 2
+  },
+  "rustLexicalAttributes": 8742,
+  "rustFiles": 1358,
+  "rustMacroDefinitions": 79,
+  "docFenceCandidates": 44,
+  "jsFiles": 324,
+  "jsRegistrationSites": 1902,
+  "packageSizes": [
+    {
+      "package": "agen",
+      "targets": 18,
+      "lexicalAttributes": 387
+    },
+    {
+      "package": "agen-macros",
+      "targets": 1,
+      "lexicalAttributes": 5
+    },
+    {
+      "package": "api-macros",
+      "targets": 9,
+      "lexicalAttributes": 29
+    },
+    {
+      "package": "api-macros-impl",
+      "targets": 1,
+      "lexicalAttributes": 0
+    },
+    {
+      "package": "builtin-source",
+      "targets": 2,
+      "lexicalAttributes": 4
+    },
+    {
+      "package": "client",
+      "targets": 2,
+      "lexicalAttributes": 59
+    },
+    {
+      "package": "config-schema-derive",
+      "targets": 1,
+      "lexicalAttributes": 2
+    },
+    {
+      "package": "config-source",
+      "targets": 2,
+      "lexicalAttributes": 56
+    },
+    {
+      "package": "config-source-wasm",
+      "targets": 1,
+      "lexicalAttributes": 3
+    },
+    {
+      "package": "content-history",
+      "targets": 3,
+      "lexicalAttributes": 14
+    },
+    {
+      "package": "content-history-adapters",
+      "targets": 3,
+      "lexicalAttributes": 12
+    },
+    {
+      "package": "content-history-store",
+      "targets": 2,
+      "lexicalAttributes": 10
+    },
+    {
+      "package": "error-contract",
+      "targets": 3,
+      "lexicalAttributes": 32
+    },
+    {
+      "package": "feature-permissions",
+      "targets": 5,
+      "lexicalAttributes": 28
+    },
+    {
+      "package": "feature-storage",
+      "targets": 1,
+      "lexicalAttributes": 57
+    },
+    {
+      "package": "flow",
+      "targets": 1,
+      "lexicalAttributes": 22
+    },
+    {
+      "package": "fs-operation",
+      "targets": 2,
+      "lexicalAttributes": 65
+    },
+    {
+      "package": "job",
+      "targets": 2,
+      "lexicalAttributes": 11
+    },
+    {
+      "package": "lint-common",
+      "targets": 1,
+      "lexicalAttributes": 8
+    },
+    {
+      "package": "manifest",
+      "targets": 2,
+      "lexicalAttributes": 253
+    },
+    {
+      "package": "mcp",
+      "targets": 3,
+      "lexicalAttributes": 19
+    },
+    {
+      "package": "memory",
+      "targets": 1,
+      "lexicalAttributes": 5
+    },
+    {
+      "package": "merge-request",
+      "targets": 3,
+      "lexicalAttributes": 69
+    },
+    {
+      "package": "plugin-plan",
+      "targets": 1,
+      "lexicalAttributes": 9
+    },
+    {
+      "package": "project-record",
+      "targets": 1,
+      "lexicalAttributes": 5
+    },
+    {
+      "package": "protocol",
+      "targets": 2,
+      "lexicalAttributes": 111
+    },
+    {
+      "package": "runtime-api",
+      "targets": 5,
+      "lexicalAttributes": 54
+    },
+    {
+      "package": "secrets",
+      "targets": 1,
+      "lexicalAttributes": 5
+    },
+    {
+      "package": "server-api",
+      "targets": 25,
+      "lexicalAttributes": 195
+    },
+    {
+      "package": "session-analytics",
+      "targets": 1,
+      "lexicalAttributes": 12
+    },
+    {
+      "package": "session-metrics",
+      "targets": 1,
+      "lexicalAttributes": 5
+    },
+    {
+      "package": "session-store",
+      "targets": 4,
+      "lexicalAttributes": 282
+    },
+    {
+      "package": "standalone",
+      "targets": 4,
+      "lexicalAttributes": 234
+    },
+    {
+      "package": "subjektiv",
+      "targets": 1,
+      "lexicalAttributes": 201
+    },
+    {
+      "package": "subjektiv-api",
+      "targets": 2,
+      "lexicalAttributes": 11
+    },
+    {
+      "package": "ticket",
+      "targets": 4,
+      "lexicalAttributes": 177
+    },
+    {
+      "package": "tools",
+      "targets": 3,
+      "lexicalAttributes": 170
+    },
+    {
+      "package": "tui",
+      "targets": 1,
+      "lexicalAttributes": 358
+    },
+    {
+      "package": "workdir",
+      "targets": 8,
+      "lexicalAttributes": 210
+    },
+    {
+      "package": "worker",
+      "targets": 14,
+      "lexicalAttributes": 1711
+    },
+    {
+      "package": "worker-runtime",
+      "targets": 4,
+      "lexicalAttributes": 925
+    },
+    {
+      "package": "workspace-drive",
+      "targets": 3,
+      "lexicalAttributes": 67
+    },
+    {
+      "package": "yoi",
+      "targets": 2,
+      "lexicalAttributes": 198
+    },
+    {
+      "package": "yoi-e2e",
+      "targets": 11,
+      "lexicalAttributes": 71
+    },
+    {
+      "package": "yoi-plugin-pdk",
+      "targets": 5,
+      "lexicalAttributes": 14
+    },
+    {
+      "package": "yoi-plugin-runtime",
+      "targets": 4,
+      "lexicalAttributes": 62
+    },
+    {
+      "package": "yoi-workspace-server",
+      "targets": 4,
+      "lexicalAttributes": 2504
+    }
+  ]
+}

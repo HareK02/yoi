@@ -1,0 +1,462 @@
+package_by_path	file	line	candidate_source
+agen-macros	crates/agen-macros/src/lib.rs	1	#![doc = include_str!("../README.md")]
+agen	crates/agen/src/lib.rs	1	#![doc = include_str!("../README.md")]
+agen	crates/agen/tests/compile_fail.rs	3	let t = trybuild::TestCases::new();
+agen	crates/agen/tests/compile_fail.rs	4	t.compile_fail("tests/ui/locked_register_tool.rs");
+agen	crates/agen/tests/compile_fail.rs	5	t.compile_fail("tests/ui/tool_server_handle_register_tool.rs");
+api-macros-impl	crates/api-macros-impl/src/lib.rs	1	#![doc = include_str!("../README.md")]
+api-macros	crates/api-macros/src/lib.rs	1	#![doc = include_str!("../README.md")]
+api-macros	crates/api-macros/tests/compile_fail.rs	3	let tests = trybuild::TestCases::new();
+api-macros	crates/api-macros/tests/compile_fail.rs	4	tests.compile_fail("tests/ui/*.rs");
+api-macros	crates/api-macros/tests/renamed_dependency.rs	86	let output = Command::new(env!("CARGO"))
+builtin-source	crates/builtin-source/src/lib.rs	1	#![doc = include_str!("../README.md")]
+builtin-source	crates/builtin-source/src/lib.rs	46	source: include_str!("../../../resources/profiles/base.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	53	source: include_str!("../../../resources/profiles/default.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	60	source: include_str!("../../../resources/profiles/standalone.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	67	source: include_str!("../../../resources/profiles/standalone-subjektiv.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	77	source: include_str!("../../../resources/profiles/standalone-subjektiv-consolidation.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	87	source: include_str!("../../../resources/profiles/subjektiv-journal-recording.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	97	source: include_str!("../../../resources/profiles/ticket-worker.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	107	source: include_str!("../../../resources/profiles/coder.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	114	source: include_str!("../../../resources/profiles/async-chat.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	121	source: include_str!("../../../resources/profiles/companion.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	128	source: include_str!("../../../resources/profiles/intake.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	135	source: include_str!("../../../resources/profiles/reviewer.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	142	source: include_str!("../../../resources/profiles/orchestrator.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	149	source: include_str!("../../../resources/profiles/job.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	156	source: include_str!("../../../resources/profiles/backend-job.dcdl"),
+builtin-source	crates/builtin-source/src/lib.rs	163	source: include_str!("../../../resources/profiles/subjektiv-memory-consolidation.dcdl"),
+client	crates/client/src/lib.rs	1	#![doc = include_str!("../README.md")]
+config-source-wasm	crates/config-source-wasm/src/lib.rs	1	#![doc = include_str!("../README.md")]
+config-source	crates/config-source/examples/unicode_parity.rs	8	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+config-source	crates/config-source/src/lib.rs	1	#![doc = include_str!("../README.md")]
+config-source	crates/config-source/src/lib.rs	2380	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+config-source	crates/config-source/src/lib.rs	3050	include_str!("../../../resources/config-schema/profile.dcdl"),
+config-source	crates/config-source/src/lib.rs	3351	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+config-source	crates/config-source/src/lib.rs	4309	let fixture: serde_json::Value = serde_json::from_str(include_str!(
+content-history-adapters	crates/content-history-adapters/src/lib.rs	1	#![doc = include_str!("../README.md")]
+content-history-store	crates/content-history-store/src/lib.rs	1	#![doc = include_str!("../README.md")]
+content-history-store	crates/content-history-store/src/lib.rs	10	pub const SCHEMA: &str = include_str!("schema.sql");
+content-history	crates/content-history/src/lib.rs	1	#![doc = include_str!("../README.md")]
+content-history	crates/content-history/tests/contracts.rs	39	let lines: Vec<_> = include_str!("fixtures/v1.tsv")
+error-contract	crates/error-contract/src/lib.rs	1	#![doc = include_str!("../README.md")]
+error-contract	crates/error-contract/src/test_support.rs	7	pub const SUBJECT_FIXTURE: &str = include_str!("../fixtures/subject-denied.json");
+error-contract	crates/error-contract/src/test_support.rs	8	pub const WORKDIR_FIXTURE: &str = include_str!("../fixtures/workdir-in-use.json");
+feature-permissions	crates/feature-permissions/src/lib.rs	1	#![doc = include_str!("../README.md")]
+feature-permissions	crates/feature-permissions/tests/wire_contract.rs	14	const ASSIGNMENT_JSON: &str = include_str!("fixtures/assignment.json");
+feature-permissions	crates/feature-permissions/tests/wire_contract.rs	15	const ASSIGNMENT_TOML: &str = include_str!("fixtures/assignment.toml");
+feature-permissions	crates/feature-permissions/tests/wire_contract.rs	16	const CATALOG_JSON: &str = include_str!("fixtures/catalog.json");
+feature-permissions	crates/feature-permissions/tests/wire_contract.rs	17	const CATALOG_TOML: &str = include_str!("fixtures/catalog.toml");
+feature-storage	crates/feature-storage/src/identity_tests.rs	933	Command::new(std::env::current_exe().unwrap())
+feature-storage	crates/feature-storage/src/lib.rs	1	#![doc = include_str!("../README.md")]
+flow	crates/flow/src/builtin.rs	11	const CODER_REVIEW_FLOW_SOURCE: &str = include_str!("../../../resources/flows/coder-review.dcdl");
+flow	crates/flow/src/lib.rs	1	#![doc = include_str!("../README.md")]
+fs-operation	crates/fs-operation/src/lib.rs	1	#![doc = include_str!("../README.md")]
+job	crates/job/src/lib.rs	1	#![doc = include_str!("../README.md")]
+lint-common	crates/lint-common/src/lib.rs	1	#![doc = include_str!("../README.md")]
+manifest	crates/manifest/src/lib.rs	1	#![doc = include_str!("../README.md")]
+manifest	crates/manifest/src/model_catalog.rs	22	const BUILTIN_PROVIDERS: &str = include_str!("../../../resources/providers/builtin.toml");
+manifest	crates/manifest/src/model_catalog.rs	23	const BUILTIN_MODELS: &str = include_str!("../../../resources/models/builtin.toml");
+manifest	crates/manifest/src/plugin.rs	55	contents: include_str!("../../../resources/plugin/wit/yoi-plugin-v2.wit"),
+manifest	crates/manifest/src/plugin.rs	59	contents: include_str!("../../../resources/plugin/wit/deps/yoi-host/yoi-host-v2.wit"),
+manifest	crates/manifest/src/plugin.rs	63	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	69	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	75	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	81	contents: include_str!("../../../resources/plugin/templates/rust-component-tool/README.md"),
+manifest	crates/manifest/src/plugin.rs	89	contents: include_str!("../../../resources/plugin/wit/yoi-plugin-v2.wit"),
+manifest	crates/manifest/src/plugin.rs	93	contents: include_str!("../../../resources/plugin/wit/deps/yoi-host/yoi-host-v2.wit"),
+manifest	crates/manifest/src/plugin.rs	97	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	103	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	109	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	115	contents: include_str!(
+manifest	crates/manifest/src/plugin.rs	1879	include_str!("../../../resources/plugin/wit/deps/yoi-host/yoi-host-v2.wit"),
+manifest	crates/manifest/src/plugin.rs	1885	include_str!("../../../resources/plugin/wit/yoi-plugin-v2.wit"),
+manifest	crates/manifest/src/plugin.rs	2181	let source = include_str!("plugin.rs")
+manifest	crates/manifest/src/plugin.rs	2211	let mut manifest: PluginPackageManifest = toml::from_str(include_str!(
+manifest	crates/manifest/src/plugin.rs	2247	toml::from_str(include_str!(
+manifest	crates/manifest/src/plugin/component.rs	11	const PLUGIN_WIT: &str = include_str!("../../../../resources/plugin/wit/yoi-plugin-v2.wit");
+manifest	crates/manifest/src/plugin/component.rs	13	include_str!("../../../../resources/plugin/wit/deps/yoi-host/yoi-host-v2.wit");
+manifest	crates/manifest/src/plugin/component.rs	119	include_str!(
+manifest	crates/manifest/src/plugin/component.rs	127	include_str!("../../../../resources/plugin/wit-ticket/yoi-plugin-v2.1.wit"),
+manifest	crates/manifest/src/plugin/component.rs	137	include_str!("../../../../resources/plugin/wit-service/yoi-plugin-v2.2.wit"),
+manifest	crates/manifest/src/profile.rs	21	const BUILTIN_MODEL_CATALOG: &str = include_str!("../../../resources/models/builtin.toml");
+manifest	crates/manifest/src/profile.rs	745	let envelope = include_str!("../../../resources/config-schema/profile.dcdl");
+mcp	crates/mcp/src/lib.rs	1	#![doc = include_str!("../README.md")]
+mcp	crates/mcp/src/stdio.rs	691	let mut command = Command::new(&spec.command);
+memory	crates/memory/src/lib.rs	1	#![doc = include_str!("../README.md")]
+merge-request	crates/merge-request/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi-plugin-pdk	crates/plugin-pdk/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi-plugin-pdk	crates/plugin-pdk/src/lib.rs	12	pub const TOOL_WIT: &str = include_str!("../../../resources/plugin/wit/yoi-plugin-v2.wit");
+yoi-plugin-pdk	crates/plugin-pdk/src/lib.rs	14	include_str!("../../../resources/plugin/wit/deps/yoi-host/yoi-host-v2.wit");
+yoi-plugin-pdk	crates/plugin-pdk/src/lib.rs	18	include_str!("../../../resources/plugin/wit-ticket/yoi-plugin-v2.1.wit");
+yoi-plugin-pdk	crates/plugin-pdk/src/lib.rs	20	include_str!("../../../resources/plugin/wit-ticket/deps/yoi-host-v2.1/yoi-host-v2.1.wit");
+yoi-plugin-pdk	crates/plugin-pdk/src/lib.rs	23	include_str!("../../../resources/plugin/wit-service/yoi-plugin-v2.2.wit");
+yoi-plugin-pdk	crates/plugin-pdk/tests/service_bindings.rs	36	include_str!("../../../resources/plugin/wit-service/deps/yoi-host-v2/yoi-host-v2.wit")
+yoi-plugin-pdk	crates/plugin-pdk/tests/service_bindings.rs	40	include_str!("../../../resources/plugin/wit-service/deps/yoi-host-v2.1/yoi-host-v2.1.wit")
+yoi-plugin-pdk	crates/plugin-pdk/tests/service_bindings.rs	48	include_str!("../../../resources/plugin/wit-service/yoi-plugin-v2.2.wit")
+yoi-plugin-pdk	crates/plugin-pdk/tests/template.rs	107	let output = Command::new(env!("CARGO"))
+yoi-plugin-pdk	crates/plugin-pdk/tests/template.rs	199	let cargo: Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+yoi-plugin-pdk	crates/plugin-pdk/tests/ticket_bindgen_probe.rs	36	include_str!("../../../resources/plugin/wit/yoi-plugin-v2.wit"),
+yoi-plugin-pdk	crates/plugin-pdk/tests/ticket_bindgen_probe.rs	37	include_str!("../../../resources/plugin/wit-ticket/deps/yoi-plugin-v2/yoi-plugin-v2.wit")
+yoi-plugin-pdk	crates/plugin-pdk/tests/ticket_bindgen_probe.rs	40	include_str!("../../../resources/plugin/wit/deps/yoi-host/yoi-host-v2.wit"),
+yoi-plugin-pdk	crates/plugin-pdk/tests/ticket_bindgen_probe.rs	41	include_str!("../../../resources/plugin/wit-ticket/deps/yoi-host-v2/yoi-host-v2.wit")
+plugin-plan	crates/plugin-plan/src/lib.rs	1	#![doc = include_str!("../README.md")]
+plugin-plan	crates/plugin-plan/src/tests.rs	89	let expected = include_str!("fixtures/canonical-plan.json").trim_end();
+plugin-plan	crates/plugin-plan/src/tests.rs	267	serde_json::from_str(include_str!("fixtures/canonical-plan.json")).unwrap();
+yoi-plugin-runtime	crates/plugin-runtime/src/delivery/tests.rs	20	include_str!("../../../../resources/plugin/templates/rust-component-tool/plugin.toml");
+yoi-plugin-runtime	crates/plugin-runtime/src/delivery/tests.rs	22	include_bytes!("../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm");
+yoi-plugin-runtime	crates/plugin-runtime/src/delivery/tests.rs	846	let mut child = Command::new(std::env::current_exe().unwrap())
+yoi-plugin-runtime	crates/plugin-runtime/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi-plugin-runtime	crates/plugin-runtime/tests/executor.rs	27	include_str!("../../../resources/plugin/templates/rust-component-tool/plugin.toml");
+yoi-plugin-runtime	crates/plugin-runtime/tests/executor.rs	29	include_str!("../../../resources/plugin/templates/rust-component-https/plugin.toml");
+yoi-plugin-runtime	crates/plugin-runtime/tests/executor.rs	31	include_bytes!("../../plugin-pdk/tests/fixtures/tool-v2.component.wasm");
+yoi-plugin-runtime	crates/plugin-runtime/tests/executor.rs	33	include_bytes!("../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm");
+yoi-plugin-runtime	crates/plugin-runtime/tests/executor.rs	64	let output = Command::new(env!("CARGO"))
+yoi-plugin-runtime	crates/plugin-runtime/tests/service_component.rs	27	let output = Command::new(env!("CARGO"))
+yoi-plugin-runtime	crates/plugin-runtime/tests/service_component.rs	69	const MANIFEST: &str = include_str!("service-guest/plugin.toml");
+yoi-plugin-runtime	crates/plugin-runtime/tests/ticket_component.rs	28	let output = Command::new(env!("CARGO"))
+yoi-plugin-runtime	crates/plugin-runtime/tests/ticket_component.rs	279	let artifact = artifact(include_str!("ticket-guest/plugin.toml"));
+yoi-plugin-runtime	crates/plugin-runtime/tests/ticket_component.rs	309	let artifact = artifact(include_str!("ticket-guest/plugin.toml"));
+project-record	crates/project-record/src/lib.rs	1	#![doc = include_str!("../README.md")]
+protocol	crates/protocol/src/lib.rs	1	#![doc = include_str!("../README.md")]
+protocol	crates/protocol/src/typescript.rs	259	include_str!("typescript_validator_template.ts")
+runtime-api	crates/runtime-api/src/lib.rs	1	#![doc = include_str!("../README.md")]
+runtime-api	crates/runtime-api/tests/startup_contract.rs	130	include_bytes!("fixtures/startup-browser-session-record-denied.problem.json")
+runtime-api	crates/runtime-api/tests/startup_contract.rs	136	include_bytes!("fixtures/startup-browser-registration-response-lost.problem.json")
+secrets	crates/secrets/src/lib.rs	1	#![doc = include_str!("../README.md")]
+server-api	crates/server-api/src/feature_permissions.rs	77	let catalog: PermissionCatalog = serde_json::from_str(include_str!(
+server-api	crates/server-api/src/feature_permissions.rs	92	let assignment: PermissionAssignment = serde_json::from_str(include_str!(
+server-api	crates/server-api/src/lib.rs	1	#![doc = include_str!("../README.md")]
+server-api	crates/server-api/src/lib.rs	15674	let checked_in = include_str!("../../../openapi/server-api.json");
+server-api	crates/server-api/src/plugin_types.rs	132	let output = std::process::Command::new("deno")
+server-api	crates/server-api/src/plugin_types.rs	245	include_str!("../../../web/workspace/src/lib/generated/plugin-api.ts")
+server-api	crates/server-api/src/repository_openapi_typescript.rs	2304	const OPENAPI: &str = include_str!("../../../openapi/server-api.json");
+server-api	crates/server-api/src/repository_openapi_typescript.rs	2306	include_str!("../../../web/workspace/src/lib/generated/repository-api.ts");
+server-api	crates/server-api/src/repository_openapi_typescript.rs	2308	include_str!("../../../web/workspace/src/lib/generated/runtime-api.ts");
+server-api	crates/server-api/src/repository_openapi_typescript.rs	2310	include_str!("../../../web/workspace/src/lib/generated/ticket-api.ts");
+server-api	crates/server-api/tests/worker_create_contract.rs	46	(409, include_bytes!("../../runtime-api/tests/fixtures/startup-browser-session-record-denied.problem.json").to_vec()),
+server-api	crates/server-api/tests/worker_create_contract.rs	47	(502, include_bytes!("../../runtime-api/tests/fixtures/startup-browser-registration-response-lost.problem.json").to_vec()),
+session-analytics	crates/session-analytics/src/lib.rs	1	#![doc = include_str!("../README.md")]
+session-metrics	crates/session-metrics/src/lib.rs	1	#![doc = include_str!("../README.md")]
+session-store	crates/session-store/src/legacy_session_log/tests/v5.rs	7	const V4: &str = include_str!("fixtures/v4-system-inputs.jsonl");
+session-store	crates/session-store/src/legacy_session_log/tests/v5.rs	8	const V1: &str = include_str!("fixtures/v1-system-inputs.jsonl");
+session-store	crates/session-store/src/legacy_session_log/tests/v5.rs	652	const V5: &str = include_str!("fixtures/v5-role-metadata.jsonl");
+session-store	crates/session-store/src/lib.rs	1	#![doc = include_str!("../README.md")]
+session-store	crates/session-store/src/system_item.rs	302	for line in include_str!("legacy_session_log/tests/fixtures/v4-system-inputs.jsonl")
+session-store	crates/session-store/src/worker_session_store.rs	2169	include_str!("legacy_session_log/tests/fixtures/v4-system-inputs.jsonl");
+standalone	crates/standalone/src/lib.rs	1	#![doc = include_str!("../README.md")]
+standalone	crates/standalone/tests/host.rs	264	let manifest = include_str!("../Cargo.toml");
+standalone	crates/standalone/tests/jobs.rs	497	let output = std::process::Command::new(std::env::current_exe().unwrap())
+standalone	crates/standalone/tests/subjektiv.rs	1036	let mut command = Command::new(std::env::current_exe().unwrap());
+subjektiv-api	crates/subjektiv-api/src/chat.rs	178	include_str!("messaging_validator_template.ts")
+subjektiv-api	crates/subjektiv-api/src/lib.rs	1	#![doc = include_str!("../README.md")]
+subjektiv-api	crates/subjektiv-api/src/messaging.rs	341	serde_json::from_str(include_str!("../fixtures/chat-whitespace.json")).unwrap();
+subjektiv	crates/subjektiv/src/chat.rs	50	tx.execute_batch(include_str!("chat/schema.sql"))?;
+subjektiv	crates/subjektiv/src/chat.rs	55	tx.execute_batch(include_str!("chat/references.sql"))?;
+subjektiv	crates/subjektiv/src/journal/memory_links/mod.rs	23	tx.execute_batch(include_str!("schema.sql"))?;
+subjektiv	crates/subjektiv/src/journal/mod.rs	492	tx.execute_batch(include_str!("schema.sql"))?;
+subjektiv	crates/subjektiv/src/lib.rs	1	#![doc = include_str!("../README.md")]
+subjektiv	crates/subjektiv/src/permissions.rs	24	tx.execute_batch(include_str!("permissions.sql"))?;
+subjektiv	crates/subjektiv/src/permissions.rs	29	tx.execute_batch(include_str!("permissions/current.sql"))?;
+subjektiv	crates/subjektiv/src/schema.rs	13	tx.execute_batch(include_str!("schema.sql"))?;
+ticket	crates/ticket/src/assignment_tracking.rs	20	pub const TICKET_ASSIGNMENT_SCHEMA_SQL: &str = include_str!("assignment_schema.sql");
+ticket	crates/ticket/src/assignment_tracking.rs	513	conn.execute_batch(include_str!("assignment_tracking_schema.sql"))
+ticket	crates/ticket/src/assignment_tracking.rs	592	.execute_batch(include_str!("assignment_tracking_schema.sql"))
+ticket	crates/ticket/src/assignment_tracking_tests.rs	330	conn.execute_batch(include_str!("frozen_schema_v10.sql"))
+ticket	crates/ticket/src/assignment_tracking_tests.rs	867	conn.execute_batch(include_str!("post_migration.sql"))
+ticket	crates/ticket/src/assignment_tracking_tests.rs	869	conn.execute_batch(include_str!("content_changes.sql"))
+ticket	crates/ticket/src/config.rs	73	let production = include_str!("config.rs")
+ticket	crates/ticket/src/lib.rs	1	#![doc = include_str!("../README.md")]
+ticket	crates/ticket/src/lib.rs	4158	let production = include_str!("lib.rs")
+ticket	crates/ticket/src/lib.rs	5317	let source = include_str!("lib.rs");
+ticket	crates/ticket/src/parent_links.rs	22	pub(crate) const SCHEMA_SQL: &str = include_str!("parent_links.sql");
+ticket	crates/ticket/src/service_outbox.rs	11	pub const OUTBOX_SCHEMA_SQL: &str = include_str!("service_outbox.sql");
+ticket	crates/ticket/src/sqlite_schema.rs	408	.execute_batch(include_str!("frozen_schema_v10.sql"))
+ticket	crates/ticket/src/sqlite_schema.rs	862	let canonical = include_str!("case_schema.sql")
+ticket	crates/ticket/src/sqlite_schema.rs	1090	.execute_batch(include_str!("content_changes.sql"))
+ticket	crates/ticket/src/sqlite_schema.rs	1120	let ddl = include_str!("content_changes.sql");
+ticket	crates/ticket/src/sqlite_schema.rs	1238	.execute_batch(include_str!("post_migration.sql"))
+ticket	crates/ticket/src/sqlite_schema.rs	1286	.execute_batch(include_str!("case_schema.sql"))
+ticket	crates/ticket/src/sqlite_schema.rs	1321	let (_, tag_schema) = include_str!("frozen_schema_v10.sql")
+ticket	crates/ticket/src/sqlite_schema.rs	1893	.execute_batch(include_str!("../tests/fixtures/schema7.sql"))
+ticket	crates/ticket/src/sqlite_schema.rs	2023	let legacy_sql = include_str!("../tests/fixtures/schema7.sql");
+ticket	crates/ticket/src/subject_assignment.rs	14	pub(crate) const SUBJECT_GUARDS: &str = include_str!("subject_assignment_schema.sql");
+ticket	crates/ticket/src/subject_assignment.rs	167	canonical.execute_batch(include_str!("assignment_tracking_schema.sql"))?;
+ticket	crates/ticket/tests/migration.rs	9	.execute_batch(include_str!("fixtures/schema7.sql"))
+ticket	crates/ticket/tests/migration.rs	427	.execute_batch(include_str!("fixtures/schema8_tags.sql"))
+ticket	crates/ticket/tests/migration.rs	618	.execute_batch(include_str!("fixtures/schema9_cases.sql"))
+ticket	crates/ticket/tests/migration.rs	734	.execute_batch(include_str!("fixtures/schema9_cases.sql"))
+ticket	crates/ticket/tests/migration.rs	792	let schema = include_str!("fixtures/schema7.sql");
+ticket	crates/ticket/tests/migration.rs	804	let tags = include_str!("fixtures/schema8_tags.sql")
+ticket	crates/ticket/tests/posts.rs	171	conn.execute_batch(include_str!("../src/frozen_schema_v10.sql"))
+ticket	crates/ticket/tests/posts.rs	173	conn.execute_batch(include_str!("../src/assignment_schema.sql"))
+ticket	crates/ticket/tests/posts.rs	175	conn.execute_batch(include_str!("../src/assignment_tracking_schema.sql"))
+ticket	crates/ticket/tests/posts/content_changes.rs	406	conn.execute_batch(include_str!("../../src/post_migration.sql"))
+ticket	crates/ticket/tests/posts/content_changes.rs	594	let sql = include_str!("../../src/content_changes.sql").replace(from, to);
+tools	crates/tools/src/lib.rs	1	#![doc = include_str!("../README.md")]
+tools	crates/tools/tests/integration.rs	121	include_bytes!("fixtures/view-image/valid.png"),
+tools	crates/tools/tests/integration.rs	186	let fixture = include_bytes!("fixtures/view-image/valid.gif");
+tools	crates/tools/tests/integration.rs	529	include_bytes!("fixtures/view-image/valid.png")
+tools	crates/tools/tests/integration.rs	614	let png: &[u8] = include_bytes!("fixtures/view-image/valid.png");
+tools	crates/tools/tests/integration.rs	615	let gif: &[u8] = include_bytes!("fixtures/view-image/valid.gif");
+tools	crates/tools/tests/integration.rs	747	include_bytes!("fixtures/view-image/valid.png")
+tools	crates/tools/tests/integration.rs	839	let png = include_bytes!("fixtures/view-image/valid.png");
+tools	crates/tools/tests/integration.rs	1184	let png = include_bytes!("fixtures/view-image/valid.png");
+tools	crates/tools/tests/integration.rs	1201	std::fs::write(&image_path, include_bytes!("fixtures/view-image/valid.png")).unwrap();
+tools	crates/tools/tests/integration.rs	1272	include_bytes!("fixtures/view-image/valid.png"),
+tools	crates/tools/tests/integration.rs	1277	include_bytes!("fixtures/view-image/valid.jpg"),
+tools	crates/tools/tests/integration.rs	1282	include_bytes!("fixtures/view-image/valid.gif"),
+tools	crates/tools/tests/integration.rs	1287	include_bytes!("fixtures/view-image/valid.webp"),
+tools	crates/tools/tests/integration.rs	1305	let fixture = include_bytes!("fixtures/view-image/valid.png");
+tools	crates/tools/tests/integration.rs	1343	let png = include_bytes!("fixtures/view-image/valid.png");
+tui	crates/tui/src/input.rs	1572	serde_json::from_str(include_str!(
+tui	crates/tui/src/lib.rs	1	#![doc = include_str!("../README.md")]
+workdir	crates/workdir/src/lib.rs	1	#![doc = include_str!("../README.md")]
+workdir	crates/workdir/src/local/command_transport.rs	420	let mut command = Command::new("bash");
+workdir	crates/workdir/src/local/command_transport/systemd.rs	37	let mut command = Command::new("systemctl");
+workdir	crates/workdir/src/local/command_transport/systemd.rs	102	let mut command = Command::new("systemd-run");
+workdir	crates/workdir/src/local/command_transport/systemd.rs	235	if let Ok(mut child) = std::process::Command::new("systemctl")
+workdir	crates/workdir/src/local/command_transport/tests.rs	1120	let Ok(mut child) = std::process::Command::new(&self.systemctl)
+workdir	crates/workdir/src/local/command_transport/tests.rs	1214	let mut child = Command::new(std::env::current_exe().unwrap());
+workdir	crates/workdir/src/local/command_transport/tests.rs	1241	Command::new(real_systemctl)
+workdir	crates/workdir/src/local/command_transport/tests.rs	1287	let mut command = Command::new(std::env::var_os("YOI_R2_REAL_CTL").unwrap());
+workdir	crates/workdir/src/local/command_transport/tests.rs	1556	let mut command = Command::new(std::env::var_os("YOI_R2_REAL_CTL").unwrap());
+worker-runtime	crates/worker-runtime/src/fs_store.rs	4342	let child = std::process::Command::new(std::env::current_exe().unwrap())
+worker-runtime	crates/worker-runtime/src/fs_store.rs	4372	let child = std::process::Command::new(std::env::current_exe().unwrap())
+worker-runtime	crates/worker-runtime/src/lib.rs	1	#![doc = include_str!("../README.md")]
+worker-runtime	crates/worker-runtime/src/retention.rs	5593	include_str!("retention/fixtures/system-input-v4.jsonl")
+worker-runtime	crates/worker-runtime/src/retention/legacy_removal_tests.rs	15	const LEGACY_SUCCESS: &str = include_str!("fixtures/legacy-removal-success.json");
+worker-runtime	crates/worker-runtime/src/retention/runtime_v5_tests.rs	11	const V4_SYSTEM_INPUTS: &str = include_str!("fixtures/system-input-v4.jsonl");
+worker-runtime	crates/worker-runtime/src/retention/runtime_v5_tests.rs	759	let source = include_str!(
+worker-runtime	crates/worker-runtime/src/ssh_host_key_probe.rs	80	let mut command = Command::new(program);
+worker-runtime	crates/worker-runtime/src/worker_backend.rs	9340	let production = include_str!("worker_backend.rs")
+worker-runtime	crates/worker-runtime/src/worker_backend.rs	13918	let status = Command::new("git")
+worker-runtime	crates/worker-runtime/src/worker_backend/publication_tests.rs	73	let output = std::process::Command::new("git")
+worker-runtime	crates/worker-runtime/src/worker_backend/spawn_tool_startup_tests.rs	52	include_str!(concat!(
+worker-runtime	crates/worker-runtime/src/worker_backend/spawn_tool_startup_tests.rs	56	include_str!(concat!(
+worker-runtime	crates/worker-runtime/src/working_directory.rs	1525	let mut child = Command::new("ssh-agent")
+worker-runtime	crates/worker-runtime/src/working_directory.rs	1563	let mut add = match Command::new("ssh-add")
+worker-runtime	crates/worker-runtime/src/working_directory.rs	1830	let mut command = Command::new("ssh");
+worker-runtime	crates/worker-runtime/src/working_directory.rs	2567	let mut command = Command::new("git");
+worker-runtime	crates/worker-runtime/src/working_directory.rs	2625	let status = Command::new("git")
+worker-runtime	crates/worker-runtime/src/working_directory.rs	3094	let output = Command::new("git")
+worker-runtime	crates/worker-runtime/src/working_directory.rs	3395	let status = Command::new("git")
+worker-runtime	crates/worker-runtime/src/working_directory.rs	3927	let status = Command::new("ssh-keygen")
+worker-runtime	crates/worker-runtime/src/working_directory.rs	3996	let wrapper_status = Command::new(&command_access.ssh_command)
+worker-runtime	crates/worker-runtime/src/working_directory.rs	4009	let identities = Command::new("ssh-add")
+worker-runtime	crates/worker-runtime/src/working_directory/publication.rs	1043	let mut command = Command::new("sh");
+worker-runtime	crates/worker-runtime/src/working_directory/publication.rs	1090	let mut command = Command::new("sh");
+worker	crates/worker/src/controller.rs	4451	let production = include_str!("controller.rs")
+worker	crates/worker/src/controller.rs	5228	let source = include_str!("controller.rs");
+worker	crates/worker/src/feature.rs	2695	let feature_source = include_str!("feature.rs")
+worker	crates/worker/src/feature.rs	2699	let controller_source = include_str!("controller.rs")
+worker	crates/worker/src/feature/builtin/manage_worker_startup_tests.rs	6	const DENIED: &str = include_str!(concat!(
+worker	crates/worker/src/feature/builtin/manage_worker_startup_tests.rs	10	const LOST: &str = include_str!(concat!(
+worker	crates/worker/src/feature/builtin/memory_lifecycle.rs	1828	let worker_source = include_str!("../../worker.rs");
+worker	crates/worker/src/feature/builtin/ticket.rs	3962	let production = include_str!("ticket.rs")
+worker	crates/worker/src/lib.rs	1	#![doc = include_str!("../README.md")]
+worker	crates/worker/src/plugin/service/tests.rs	15	const MANIFEST: &str = include_str!("../../../../plugin-runtime/tests/service-guest/plugin.toml");
+worker	crates/worker/src/plugin/service/tests.rs	17	include_bytes!("../../../../workspace-server/tests/fixtures/ticket-service-v2.component.wasm");
+worker	crates/worker/src/plugin/tests.rs	27	include_str!("../../../../resources/plugin/templates/rust-component-tool/plugin.toml");
+worker	crates/worker/src/plugin/tests.rs	29	include_bytes!("../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm");
+worker	crates/worker/src/wip.rs	5399	include_bytes!("../../tools/tests/fixtures/view-image/valid.png").to_vec(),
+worker	crates/worker/src/wip.rs	5491	include_bytes!("../../tools/tests/fixtures/view-image/valid.png")
+worker	crates/worker/src/wip.rs	5965	include_bytes!("../../tools/tests/fixtures/view-image/valid.png")
+worker	crates/worker/tests/service_contract_architecture_test.rs	80	("contracts", include_str!("../src/feature/contracts.rs")),
+worker	crates/worker/tests/service_contract_architecture_test.rs	83	include_str!("../src/feature/builtin/worker_observation.rs"),
+workspace-drive	crates/workspace-drive/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi-workspace-server	crates/workspace-server/src/activation.rs	186	tx.execute_batch(include_str!("activation_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/assignment_delivery.rs	132	conn.execute_batch(include_str!("assignment_content_inputs.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/assignment_tracking_tests.rs	317	conn.execute_batch(include_str!("frozen_ticket_schema_v10.sql"))
+yoi-workspace-server	crates/workspace-server/src/assignment_tracking_tests.rs	320	create_workspace_schema_structure_from_sql(&conn, include_str!("frozen_schema_v93.sql"), false)
+yoi-workspace-server	crates/workspace-server/src/backend_job_upgrade.rs	27	pub(super) const SCHEMA: &str = include_str!("backend_job_upgrade.sql");
+yoi-workspace-server	crates/workspace-server/src/combined_failure_migration_tests.rs	22	const STARTUP_DDL: &str = include_str!("worker_create_failure_schema.sql");
+yoi-workspace-server	crates/workspace-server/src/combined_failure_migration_tests.rs	782	include_str!("fixtures/published_journal124_ordered.sql"),
+yoi-workspace-server	crates/workspace-server/src/combined_failure_migration_tests.rs	783	include_str!("fixtures/published_journal124_fresh.sql"),
+yoi-workspace-server	crates/workspace-server/src/config_adoption.rs	21	pub(crate) const SCHEMA: &str = include_str!("config_adoption.sql");
+yoi-workspace-server	crates/workspace-server/src/config_publication.rs	19	pub(crate) const SCHEMA: &str = include_str!("config_publication.sql");
+yoi-workspace-server	crates/workspace-server/src/external_workdir_connection_observations.rs	10	pub(crate) const SCHEMA: &str = include_str!("external_workdir_connection_observations.sql");
+yoi-workspace-server	crates/workspace-server/src/frozen_content_state_tests.rs	23	let legacy = include_str!("frozen_legacy_migrations.rs");
+yoi-workspace-server	crates/workspace-server/src/frozen_content_state_tests.rs	42	let frozen = include_str!("frozen_schema_v85.sql");
+yoi-workspace-server	crates/workspace-server/src/frozen_content_state_tests.rs	268	let frozen = include_str!("frozen_schema_v85.sql");
+yoi-workspace-server	crates/workspace-server/src/frozen_legacy_migrations.rs	54	tx.execute_batch(include_str!("workspace_drive_grants.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/frozen_legacy_migrations.rs	2203	let schema = include_str!("frozen_schema_v85.sql")
+yoi-workspace-server	crates/workspace-server/src/frozen_legacy_migrations.rs	2229	tx.execute_batch(include_str!("assignment_work.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/frozen_legacy_migrations.rs	2301	let schema = include_str!("frozen_schema_v85.sql");
+yoi-workspace-server	crates/workspace-server/src/frozen_legacy_migrations.rs	2462	let schema = include_str!("frozen_schema_v85.sql");
+yoi-workspace-server	crates/workspace-server/src/frozen_legacy_migrations.rs	2477	tx.execute_batch(include_str!("workspace_config_grants.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/frozen_repository_key_migration.rs	148	tx.execute_batch(include_str!("frozen_repository_key_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/frozen_repository_key_tests.rs	20	let frozen = include_str!("frozen_schema_v85.sql");
+yoi-workspace-server	crates/workspace-server/src/frozen_runtime_binding_tests.rs	17	let frozen = include_str!("frozen_schema_v85.sql");
+yoi-workspace-server	crates/workspace-server/src/launch_policy.rs	20	pub(crate) const SCHEMA: &str = include_str!("launch_policy.sql");
+yoi-workspace-server	crates/workspace-server/src/launch_policy.rs	21	pub(crate) const CURRENT_SCHEMA: &str = include_str!("launch_policy_current.sql");
+yoi-workspace-server	crates/workspace-server/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi-workspace-server	crates/workspace-server/src/notification_routing.rs	307	conn.execute_batch(include_str!("notification_routing.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/notification_routing.rs	397	conn.execute_batch(include_str!("implementation_result.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/notification_routing.rs	445	conn.execute_batch(include_str!("implementation_result_reports.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/passkey_addition_code.rs	152	tx.execute_batch(include_str!("passkey_addition_code_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/plugin_binding/tests.rs	478	include_str!("../../../../resources/config-schema/plugins.dcdl"),
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog.rs	84	tx.execute_batch(include_str!("plugin_catalog_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog.rs	103	expected.execute_batch(include_str!("plugin_catalog_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog/permissions/tests.rs	151	let mut manifest: plugin::PluginPackageManifest = toml::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog/permissions/tests.rs	163	include_bytes!("../../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog/permissions/tests.rs	369	let mut manifest: plugin::PluginPackageManifest = toml::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog/tests.rs	75	include_str!("../../../../resources/plugin/templates/rust-component-tool/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/plugin_catalog/tests.rs	80	include_bytes!("../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/plugin_data.rs	27	pub const SCHEMA_SQL: &str = include_str!("plugin_data/schema.sql");
+yoi-workspace-server	crates/workspace-server/src/plugin_data.rs	29	pub const REFERENCE_MIGRATION_SQL: &str = include_str!("plugin_data/reference_migration.sql");
+yoi-workspace-server	crates/workspace-server/src/plugin_data/catalog_tests.rs	35	conn.execute_batch(include_str!("../plugin_catalog_schema.sql"))
+yoi-workspace-server	crates/workspace-server/src/plugin_data/tests.rs	93	conn.execute_batch(include_str!("../plugin_catalog_schema.sql"))
+yoi-workspace-server	crates/workspace-server/src/plugin_data/tests.rs	853	conn.execute_batch(include_str!("../plugin_catalog_schema.sql"))
+yoi-workspace-server	crates/workspace-server/src/plugin_delivery/tests.rs	121	include_str!("../../../../resources/plugin/templates/rust-component-tool/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/plugin_delivery/tests.rs	127	include_bytes!("../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/plugin_https/test_support.rs	133	let output = Command::new("openssl")
+yoi-workspace-server	crates/workspace-server/src/plugin_plan.rs	26	pub const SCHEMA_SQL: &str = include_str!("plugin_plan/schema.sql");
+yoi-workspace-server	crates/workspace-server/src/plugin_plan.rs	27	pub(crate) const LAUNCH_SCHEMA_SQL: &str = include_str!("plugin_plan/launch_schema.sql");
+yoi-workspace-server	crates/workspace-server/src/plugin_plan/tests.rs	97	include_str!("../../../../resources/plugin/templates/rust-component-tool/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/plugin_plan/tests.rs	103	include_bytes!("../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/plugin_receipt.rs	28	pub const SCHEMA_SQL: &str = include_str!("plugin_receipt/schema.sql");
+yoi-workspace-server	crates/workspace-server/src/plugin_receipt/tests.rs	65	conn.execute_batch(include_str!("../plugin_catalog_schema.sql"))
+yoi-workspace-server	crates/workspace-server/src/plugin_service.rs	9	pub const SCHEMA_SQL: &str = include_str!("plugin_service_schema.sql");
+yoi-workspace-server	crates/workspace-server/src/plugin_service.rs	960	conn.execute_batch(include_str!("plugin_catalog_schema.sql"))
+yoi-workspace-server	crates/workspace-server/src/plugin_service_tests.rs	26	conn.execute_batch(include_str!("plugin_catalog_schema.sql"))
+yoi-workspace-server	crates/workspace-server/src/plugin_settings.rs	23	const BOOTSTRAP: &str = include_str!("../../../resources/config-schema/plugins.dcdl");
+yoi-workspace-server	crates/workspace-server/src/plugin_settings/tests.rs	147	include_str!("../../../../resources/plugin/templates/rust-component-tool/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/plugin_settings/tests.rs	156	include_bytes!("../../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/plugin_settings/tests.rs	528	include_str!("../../../../resources/plugin/templates/rust-component-https/plugin.toml"),
+yoi-workspace-server	crates/workspace-server/src/plugin_settings/tests.rs	533	include_bytes!("../../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/profile_settings.rs	24	const PROFILE_SCHEMA_SOURCE: &str = include_str!("../../../resources/config-schema/profile.dcdl");
+yoi-workspace-server	crates/workspace-server/src/published_journal_test_support.rs	26	conn.execute_batch(include_str!("fixtures/published_journal124_values.sql"))
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	239	let status = Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	402	let valid_ref = Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	440	let output = Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	682	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	694	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	705	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	714	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	727	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	737	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/repositories.rs	750	Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/retention.rs	1895	include_str!("fixtures/published_journal124_ordered.sql"),
+yoi-workspace-server	crates/workspace-server/src/retention.rs	1896	include_str!("fixtures/published_journal124_fresh.sql"),
+yoi-workspace-server	crates/workspace-server/src/retention.rs	1988	include_str!("fixtures/published_journal124_ordered.sql"),
+yoi-workspace-server	crates/workspace-server/src/retention.rs	1989	include_str!("fixtures/published_journal124_fresh.sql"),
+yoi-workspace-server	crates/workspace-server/src/server.rs	42142	let fixture = include_bytes!("../../tools/tests/fixtures/view-image/valid.gif");
+yoi-workspace-server	crates/workspace-server/src/server.rs	45375	let source = include_str!("server.rs");
+yoi-workspace-server	crates/workspace-server/src/server.rs	45386	let source = include_str!("server.rs");
+yoi-workspace-server	crates/workspace-server/src/server.rs	45473	let source = include_str!("server.rs");
+yoi-workspace-server	crates/workspace-server/src/server.rs	45489	let publication = include_str!("server/mr_publication.rs");
+yoi-workspace-server	crates/workspace-server/src/server.rs	56706	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server.rs	59959	let status = std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server.rs	59977	let status = std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server.rs	63396	serde_json::from_str::<serde_json::Value>(include_str!(
+yoi-workspace-server	crates/workspace-server/src/server/tests/chat_binding_tests.rs	62	Command::new(std::env::current_exe().unwrap())
+yoi-workspace-server	crates/workspace-server/src/server/tests/chat_delegation_connected_tests.rs	820	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/chat_delegation_connected_tests.rs	857	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/chat_messaging_tests.rs	618	let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+yoi-workspace-server	crates/workspace-server/src/server/tests/chat_tests.rs	1891	let mut console = tokio::process::Command::new("deno");
+yoi-workspace-server	crates/workspace-server/src/server/tests/chat_web_connected.rs	131	let mut child = tokio::process::Command::new("deno")
+yoi-workspace-server	crates/workspace-server/src/server/tests/drive_web_roundtrip_tests.rs	416	let mut child = tokio::process::Command::new("deno")
+yoi-workspace-server	crates/workspace-server/src/server/tests/journal_native_authority_tests.rs	39	Command::new(std::env::current_exe().unwrap())
+yoi-workspace-server	crates/workspace-server/src/server/tests/memory_native_authority_tests.rs	85	Command::new(std::env::current_exe().unwrap())
+yoi-workspace-server	crates/workspace-server/src/server/tests/native_lock_order_tests.rs	31	Command::new(std::env::current_exe().unwrap())
+yoi-workspace-server	crates/workspace-server/src/server/tests/repository_http_contract_tests.rs	304	let mut child = tokio::process::Command::new("deno")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_authorization_tests.rs	5313	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_authorization_tests.rs	5344	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_authorization_tests.rs	5650	let branch = std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_ticket_mr_connected_tests.rs	455	let output = std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs	531	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs	553	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs	675	let clean = std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/ticket_worker_launch_tests.rs	973	let out = std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server/tests/value_profiles_tests.rs	636	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/server/tests/worker_drive_tests.rs	1417	let image = include_bytes!("../../../../tools/tests/fixtures/view-image/valid.png").to_vec();
+yoi-workspace-server	crates/workspace-server/src/server/tests/worker_drive_tests.rs	1846	include_bytes!("../../../../tools/tests/fixtures/view-image/valid.png").as_slice();
+yoi-workspace-server	crates/workspace-server/src/server/tests/worker_drive_tests.rs	1916	include_bytes!("../../../../tools/tests/fixtures/view-image/valid.gif").as_slice();
+yoi-workspace-server	crates/workspace-server/src/server/tests/worker_operations_tests.rs	1844	let fixture: serde_json::Value = serde_json::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/server_assignment_tracking_tests.rs	2064	std::process::Command::new("git")
+yoi-workspace-server	crates/workspace-server/src/server_configuration_adoption_tests.rs	1421	let fixture: Value = serde_json::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/server_plugin_controller_tests.rs	151	include_str!("../../plugin-runtime/tests/service-guest/plugin.toml"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_controller_tests.rs	152	include_bytes!("../tests/fixtures/ticket-service-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_controller_tests.rs	155	include_str!(
+yoi-workspace-server	crates/workspace-server/src/server_plugin_controller_tests.rs	158	include_bytes!("../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_controller_tests.rs	161	include_str!(
+yoi-workspace-server	crates/workspace-server/src/server_plugin_controller_tests.rs	164	include_bytes!("../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_data_tests.rs	39	let mut manifest: PluginPackageManifest = toml::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/server_plugin_data_tests.rs	71	include_bytes!("../../plugin-pdk/tests/fixtures/ticket-tool-v2.component.wasm")
+yoi-workspace-server	crates/workspace-server/src/server_plugin_data_tests.rs	1251	let mut manifest: PluginPackageManifest = toml::from_str(include_str!(
+yoi-workspace-server	crates/workspace-server/src/server_plugin_delivery_tests.rs	64	include_str!("../../../resources/plugin/templates/rust-component-tool/plugin.toml"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_delivery_tests.rs	69	include_bytes!("../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_host_tests.rs	214	(include_str!("../../../resources/plugin/templates/rust-component-https/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/server_plugin_host_tests.rs	216	include_bytes!("../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm").as_slice(),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_host_tests.rs	220	include_str!("../../../resources/plugin/templates/rust-component-tool/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/server_plugin_host_tests.rs	222	include_bytes!("../../plugin-pdk/tests/fixtures/tool-v2.component.wasm").as_slice(),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_remote_controller_tests.rs	63	include_str!("../../../resources/plugin/templates/rust-component-https/plugin.toml"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_remote_controller_tests.rs	68	include_bytes!("../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_service_runtime_tests.rs	25	include_str!("../../plugin-runtime/tests/service-guest/plugin.toml").into(),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_service_runtime_tests.rs	26	include_bytes!("../tests/fixtures/ticket-service-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_plugin_tests.rs	10	include_str!("../../../resources/plugin/templates/rust-component-tool/plugin.toml")
+yoi-workspace-server	crates/workspace-server/src/server_plugin_tests.rs	16	include_bytes!("../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi-workspace-server	crates/workspace-server/src/server_ticket_web_roundtrip_tests.rs	167	let mut child = tokio::process::Command::new("deno")
+yoi-workspace-server	crates/workspace-server/src/skills.rs	19	const BUILTIN_SKILL_SOURCE: &str = include_str!("../../../resources/skills/agent-skills/SKILL.md");
+yoi-workspace-server	crates/workspace-server/src/storage_formats.rs	590	reference.execute_batch(include_str!("worker_create_failure_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/storage_formats.rs	849	reference.execute_batch(include_str!("workspace_members_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/storage_formats.rs	866	reference.execute_batch(include_str!("passkey_addition_code_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/storage_formats.rs	3181	reference.execute_batch(include_str!("core_worker_launch.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	16201	let (_, sql) = include_str!("latest_schema.sql")
+yoi-workspace-server	crates/workspace-server/src/store.rs	16443	tx.execute_batch(include_str!("passkey_results_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	16503	tx.execute_batch(include_str!("passkey_results_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	16572	tx.execute_batch(include_str!("subject_release_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	16685	tx.execute_batch(include_str!("worker_create_failure_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	16791	include_str!("worker_create_failure_schema.sql"),
+yoi-workspace-server	crates/workspace-server/src/store.rs	16965	tx.execute_batch(include_str!("core_worker_launch.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17059	create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17065	conn.execute_batch(include_str!("core_worker_launch.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17069	conn.execute_batch(include_str!("worker_create_failure_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17082	conn.execute_batch(include_str!("passkey_addition_code_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17083	conn.execute_batch(include_str!("workspace_members_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17093	create_workspace_schema_prefix(conn, include_str!("frozen_schema_v113.sql"), false)
+yoi-workspace-server	crates/workspace-server/src/store.rs	17158	conn.execute_batch(include_str!("activation_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17159	conn.execute_batch(include_str!("passkey_results_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	17195	include_str!("plugin_catalog_schema.sql"),
+yoi-workspace-server	crates/workspace-server/src/store.rs	17203	include_str!("subject_deletion_schema.sql"),
+yoi-workspace-server	crates/workspace-server/src/store.rs	21451	conn.execute_batch(include_str!("frozen_schema_v85.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	21517	conn.execute_batch(include_str!("assignment_work.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store.rs	21980	conn.execute_batch(include_str!("frozen_ticket_schema_v10.sql"))
+yoi-workspace-server	crates/workspace-server/src/store/branch_convergence.rs	96	tx.execute_batch(include_str!("../passkey_addition_code_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store/branch_convergence.rs	97	tx.execute_batch(include_str!("../workspace_members_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/store/objective_retirement.rs	41	pub(super) const SCHEMA: &str = include_str!("objective_retirement_schema.sql");
+yoi-workspace-server	crates/workspace-server/src/store/objective_retirement.rs	373	Ok(include_str!("objective_retirement_artifacts.sql"))
+yoi-workspace-server	crates/workspace-server/src/store/objective_retirement.rs	385	let frozen = include_str!("../frozen_schema_v113.sql");
+yoi-workspace-server	crates/workspace-server/src/subject_deletion_store.rs	196	tx.execute_batch(include_str!("subject_deletion_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/subject_policy.rs	29	pub(crate) const SCHEMA: &str = include_str!("subject_policy.sql");
+yoi-workspace-server	crates/workspace-server/src/ticket_post_upgrade_tests.rs	6	conn.execute_batch(include_str!("frozen_ticket_schema_v10.sql"))
+yoi-workspace-server	crates/workspace-server/src/ticket_post_upgrade_tests.rs	11	create_workspace_schema_structure_from_sql(&conn, include_str!("frozen_schema_v93.sql"), false)
+yoi-workspace-server	crates/workspace-server/src/ticket_post_upgrade_tests.rs	13	conn.execute_batch(include_str!(
+yoi-workspace-server	crates/workspace-server/src/worker_input_handoff_store.rs	725	tx.execute_batch(include_str!("worker_create_failure_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/workspace_members.rs	187	tx.execute_batch(include_str!("workspace_members_schema.sql"))?;
+yoi-workspace-server	crates/workspace-server/src/workspace_members_store_tests.rs	285	c.execute_batch(include_str!("workspace_members_schema.sql"))
+yoi-workspace-server	crates/workspace-server/tests/server_config_cli.rs	12	let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_yoi-server"))
+yoi	crates/yoi/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi	crates/yoi/src/main.rs	3201	let production = include_str!("main.rs")
+yoi	crates/yoi/src/main.rs	3783	Command::new("git")
+yoi	crates/yoi/src/main.rs	3824	Command::new("git")
+yoi	crates/yoi/src/plugin_cli.rs	1356	include_bytes!("../../plugin-pdk/tests/fixtures/tool-v2.component.wasm"),
+yoi	crates/yoi/src/plugin_cli.rs	1521	include_bytes!("../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm"),
+yoi	crates/yoi/src/plugin_cli.rs	1597	let source = include_str!("plugin_cli.rs")
+yoi	crates/yoi/src/workspace_bootstrap.rs	193	let remote_uris = Command::new("git")
+yoi	crates/yoi/src/workspace_bootstrap.rs	213	let output = Command::new("git")
+yoi	crates/yoi/src/workspace_bootstrap.rs	456	Command::new("git")
+yoi-e2e	tests/e2e/examples/acquire_restore_fixture.rs	28	let r = Command::new("git").args(args).current_dir(root).output()?;
+yoi-e2e	tests/e2e/src/lib.rs	1	#![doc = include_str!("../README.md")]
+yoi-e2e	tests/e2e/src/lib.rs	631	let mut command = Command::new(&config.binary);
+yoi-e2e	tests/e2e/src/lib.rs	741	let mut command = Command::new("/bin/sh");
+yoi-e2e	tests/e2e/src/lib.rs	1645	let output = Command::new(&cargo)
+yoi-e2e	tests/e2e/src/worker_environment.rs	98	let output = Command::new(&cargo)
+yoi-e2e	tests/e2e/src/worker_environment.rs	1599	let mut command = Command::new(binary);
+yoi-e2e	tests/e2e/src/worker_environment.rs	1777	let mut command = Command::new(binary);
+yoi-e2e	tests/e2e/src/worker_environment.rs	2658	let mut command = Command::new("/bin/sh");
+yoi-e2e	tests/e2e/src/worker_environment.rs	2781	let mut command = Command::new("/bin/sh");
+yoi-e2e	tests/e2e/src/worker_environment.rs	3137	let mut command = std::process::Command::new("/bin/sh");
+yoi-e2e	tests/e2e/tests/worker_restore/fixture.rs	235	let commit = Command::new("git")
+yoi-e2e	tests/e2e/tests/worker_restore/fixture.rs	244	let status = Command::new("git")

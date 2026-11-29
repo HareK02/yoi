@@ -1,0 +1,6 @@
+file	membership
+crates/plugin-runtime/tests/guest/Cargo.toml	outside root workspace; internal-build/template candidate, not extra normal suite
+crates/plugin-runtime/tests/service-guest/Cargo.toml	outside root workspace; internal-build/template candidate, not extra normal suite
+crates/plugin-runtime/tests/ticket-guest/Cargo.toml	outside root workspace; internal-build/template candidate, not extra normal suite
+resources/plugin/templates/rust-component-https/Cargo.toml	outside root workspace; internal-build/template candidate, not extra normal suite
+resources/plugin/templates/rust-component-tool/Cargo.toml	outside root workspace; internal-build/template candidate, not extra normal suite

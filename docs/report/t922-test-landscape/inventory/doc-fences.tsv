@@ -1,0 +1,45 @@
+package_by_path	file	line	fence	meaning
+agen	crates/agen/examples/engine_cli.rs	8	//! ```bash	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/examples/record_test_fixtures/main.rs	7	//! ```bash	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/callback.rs	26	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/callback.rs	184	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	552	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	845	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	884	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	1265	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	1279	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	1290	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	1303	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	1314	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	1359	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	3820	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	3834	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	3865	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/engine.rs	3892	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/handler.rs	34	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/llm_client/types.rs	71	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/timeline/timeline.rs	345	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/tool.rs	328	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/tool.rs	543	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+agen	crates/agen/src/tool.rs	558	/// ```ignore	rustdoc-comment-tag; closing/untyped not counted
+error-contract	crates/error-contract/src/projection.rs	50	/// ```compile_fail	rustdoc-comment-tag; closing/untyped not counted
+error-contract	crates/error-contract/src/projection.rs	56	/// ```compile_fail	rustdoc-comment-tag; closing/untyped not counted
+error-contract	crates/error-contract/src/projection.rs	61	/// ```compile_fail	rustdoc-comment-tag; closing/untyped not counted
+manifest	crates/manifest/src/scope.rs	481	/// ```text	rustdoc-comment-tag; closing/untyped not counted
+session-store	crates/session-store/src/capture/recording.rs	51	/// ```no_run	rustdoc-comment-tag; closing/untyped not counted
+tui	crates/tui/src/tool.rs	562	/// ```text	rustdoc-comment-tag; closing/untyped not counted
+tui	crates/tui/src/ui.rs	5	//! ```text	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/examples/worker_cli.rs	9	//! ```bash	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/examples/worker_protocol.rs	3	//! ```bash	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/src/controller.rs	400	/// ```compile_fail,E0599	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/src/controller.rs	406	/// ```compile_fail,E0599	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/src/controller.rs	417	/// ```compile_fail,E0308	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/src/feature/builtin/merge_request/native.rs	11	//! ```text	rustdoc-comment-tag; closing/untyped not counted
+worker	crates/worker/src/shared_state.rs	38	/// ```compile_fail,E0599	rustdoc-comment-tag; closing/untyped not counted
+config-source	crates/config-source/README.md	23	```sh	markdown-fence; rustdoc inclusion/language unresolved
+content-history	crates/content-history/README.md	69	```text	markdown-fence; rustdoc inclusion/language unresolved
+feature-permissions	crates/feature-permissions/README.md	49	```json	markdown-fence; rustdoc inclusion/language unresolved
+feature-permissions	crates/feature-permissions/README.md	70	```rust	markdown-fence; rustdoc inclusion/language unresolved
+feature-permissions	crates/feature-permissions/README.md	99	```compile_fail	markdown-fence; rustdoc inclusion/language unresolved
+feature-permissions	crates/feature-permissions/README.md	103	```compile_fail	markdown-fence; rustdoc inclusion/language unresolved
+yoi-workspace-server	crates/workspace-server/tests/fixtures/README.md	12	```sh	markdown-fence; rustdoc inclusion/language unresolved
