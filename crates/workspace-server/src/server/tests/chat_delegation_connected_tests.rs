@@ -195,7 +195,10 @@ impl DelegationModel {
             .expect("current Subject responsibility");
         assert_eq!(assignment["principal"]["kind"], "subject");
         let c = self.context.lock().unwrap();
-        let connections = worker["workdir_connections"].as_array().unwrap();
+        let details = value(request, "ticket-details");
+        assert_eq!(details["target"], worker["target"]);
+        assert_eq!(details["worker"], worker["worker"]);
+        let connections = details["workdir_connections"].as_array().unwrap();
         assert_eq!(connections.len(), 1);
         let bindings = connections.iter().map(|connection| {
             assert_eq!(connection["alias"], "checkout");
@@ -286,6 +289,14 @@ impl agen::llm_client::LlmClient for DelegationModel {
                 // using the observed body row and its exact live connections.
                 if output(&request, "ticket-connections").is_none() {
                     Some(call("ticket-connections", "WorkerList", json!({})))
+                } else if output(&request, "ticket-details").is_none() {
+                    let worker = self.ticket_worker(&request);
+                    assert!(worker.get("workdir_connections").is_none());
+                    Some(call(
+                        "ticket-details",
+                        "WorkerDetails",
+                        json!({"target":worker["target"]}),
+                    ))
                 } else {
                     let denials = self.context.lock().unwrap().denials.clone();
                     let mut next = None;
