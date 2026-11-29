@@ -189,6 +189,10 @@ RUST-X2/X3は代表caller/assertの読取が増えたが、要求された**全�
 
 最終照合中に共有checkoutのHEADは`56fd92e415021ea0eae1bc0c045cc988fdb1bf83`へ動いた。本追読でGit変更操作はしていない。`git diff --name-status bbe8989e HEAD`はWeb fixture4pathのみで、参照した`crates/`・`tests/e2e`・`tests/support`・`tools/test.ts`・Cargo設定/lockにcommit差分なし、本書の元106行も不変と確認した（`/bash-output/01a22477-2fce-7201-a13c-41bef3dc0adb/stdout`）。同時に別作業のWeb dirty2pathを観測したが変更・回収していない。したがってRust読取基点はbbe8989eのままとし、Webの新差分/計測結果は本報告へ採用していない。追記末尾直前の文書検証再確認はexit0/12link/36行/命名634・未承認0・古い例外0（`/bash-output/01a22476-f69e-7b82-88f4-c392e5775d0e/stdout`）。
 
+## T921 通常rootの有限1試行（source 2402cce1）
+
+[phase・実名・未完・回収・次の容量条件](rust-root-once.md)に、通常build489.460秒/46package134artifact・全list8724名/419Rust shardまでの到達を記録した。rootは期限/disk安全guardで取消、424 suite中4pass/8active取消/412未起動。Serverの途中FAILED1件は未分類で、取消だけとして消さない。以前の全Rust artifact/list未到達はこの新sourceの観測で更新するが、全Rust本文/doc/全体wall・ignored総数・54未完/24未知は未完。局所2改善から全体改善率を作らない。
+
 ## T921次有限区間: R-G07の不変compile準備
 
 [Serviceの実測・採用境界・通常並列/逐次/全crate比較](rust-service-fixture.md)に、固定guestの6反復compileをprocess内1回にした結果を記録した。通常並列targetの中央値約0.095秒短縮・user CPU約7.95秒削減を確認したが、crate全体のbuild込み短縮はゼロ。取消後fresh Hostの回復と誤共有の負例、crate61pass/1既存ignored・doc0、root cargo checkの新規成功を、以前の有限区間の未実行記録と分離する。標準全体と54未完/24未知は未完維持。

@@ -88,6 +88,10 @@ Git正規化snapshotには全実名/結果、command/env/phase/失敗要約、lo
 
 初期の構文build failure後に旧binaryが実行された4 invocationは候補成功から明示除外し、source/dirty/hash fence導入後に有効artifactで比較をやり直した。prefix非配送のfixture対照は期待fail101で、通常suite passではない。最終package/check/全Rust fmtは新規実行、非影響のWeb/toolは前区間の同code証拠を参照して再利用。最終標準全体・workspace root cargo checkは有限scope外で未実行と記録する。Rust全域のID/check分母を変更せず、fresh独立review/反映はこの新codeについて別に確認する。
 
+## 通常root 1試行（source 2402cce1、未完）
+
+[有限root記録](rust-root-once.md)と[raw1688索引/134artifact/424suite結果](inventory/rust-root-once.json)、[8724実名](inventory/rust-root-once-names.tsv)、[静的属性とのpackage対応](inventory/rust-root-once-package-map.tsv)、[途中Rust完了行](inventory/rust-root-once-completions.tsv)を追加した。通常build489.460秒/list completeは新規到達。外側520秒期限の後disk8GiB guardも記録され、observer530.076秒でterminal。4 suite pass/8active取消/412未起動、Server途中FAILED1件は詳細不足で未分類、docはcompile開始後取消。全root成功/全体改善率/全ignored/全Rust本文成功へ変換しない。全rawと現binaryはread-only hash照合、追加compile/test・warm再開・大容量複製・cache削除・daemon停止・統計resetなし。既存2改善の局所値とService全crate正味ゼロを分離し、54未完/24未知とID分母を維持する。
+
 ## Serviceの反復準備（基点10a40928、code cd0d58bf）
 
 [有限測定と採用境界](rust-service-fixture.md)、[36 invocation/108 raw hash](inventory/rust-service-runs.json)、[4 binary/62登録](inventory/rust-service-observed.tsv)を参照する。通常並列targetの局所約0.095秒とCPU削減を、逐次診断の約77%やcrate全体ゼロ効果から区別した。取消後のfresh Host回復、誤共有の期待fail101/復旧passを確認。code cd0のcrate61pass/1既存ignored/doc0、root cargo check/crate check/fmt/命名成功は新規証拠で、前区間のroot未実行を遡って成功へ変えない。非影響のJS/workdirは以前の証拠参照とし、新規再実行ではない。最終root標準suiteの全体wall・全Rust artifact/list/doctest/E2E/browserは未完、54未完/24未知とID分母を維持する。
