@@ -1,7 +1,7 @@
 // These use the real store preflight/open boundary and independent file DBs.
 #[test]
 fn unsupported_server_versions_are_refused_without_rewriting_receipts() {
-    for version in [1, 50, 144, LATEST_SCHEMA_VERSION + 1] {
+    for version in [1, 50, 144, 145, LATEST_SCHEMA_VERSION + 1] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("unsupported.db");
         let conn = Connection::open(&path).unwrap();
@@ -92,13 +92,16 @@ fn corrupt_current_receipt_is_not_reinitialized() {
 }
 
 // The ordered tail dispatcher is the production mechanism. Append a test-only
-// step to it rather than pretending that rejecting schema 148 tests upgrades.
+// step to it rather than pretending that rejecting a future schema tests upgrades.
 #[test]
 fn appended_tail_executes_and_commits_ddl_data_and_receipt_once() {
     fn append(conn: &Connection) -> Result<()> {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch("CREATE TABLE future_probe(value TEXT NOT NULL CHECK(value='preserved')); INSERT INTO future_probe VALUES('preserved');")?;
-        tx.execute("INSERT INTO __yoi_schema_migrations(version,name) VALUES(148,'test-only appended tail')", [])?;
+        tx.execute(
+            "INSERT INTO __yoi_schema_migrations(version,name) VALUES(?1,'test-only appended tail')",
+            [LATEST_SCHEMA_VERSION + 1],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -109,14 +112,14 @@ fn appended_tail_executes_and_commits_ddl_data_and_receipt_once() {
     configure_sqlite(&conn).unwrap();
     let mut implementations = MIGRATIONS.to_vec();
     implementations.push(Migration {
-        version: 148,
+        version: LATEST_SCHEMA_VERSION + 1,
         name: "test-only appended tail",
         apply: append,
     });
     let steps =
         pending_workspace_migration_steps(current_schema_version(&conn).unwrap(), &implementations);
     assert_eq!(steps.len(), 1);
-    conn.execute_batch("CREATE TRIGGER fail_append BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=148 BEGIN SELECT RAISE(ABORT,'append fault'); END;").unwrap();
+    conn.execute_batch(&format!("CREATE TRIGGER fail_append BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version={} BEGIN SELECT RAISE(ABORT,'append fault'); END;", LATEST_SCHEMA_VERSION + 1)).unwrap();
     let before = workspace_schema_migration_history(&conn).unwrap();
     assert!(apply_workspace_migration_steps(&conn, &steps, &implementations).is_err());
     assert!(!table_exists(&conn, "future_probe").unwrap());
@@ -141,13 +144,13 @@ fn appended_tail_executes_and_commits_ddl_data_and_receipt_once() {
     apply_workspace_migration_steps(&conn, &steps, &implementations).unwrap();
     assert_eq!(
         workspace_schema_migration_history(&conn).unwrap().last(),
-        Some(&(148, "test-only appended tail".into()))
+        Some(&(LATEST_SCHEMA_VERSION + 1, "test-only appended tail".into()))
     );
 }
 
 #[test]
 fn retained_and_current_open_refuse_weakened_guards_without_repair() {
-    for version in 145..=147 {
+    for version in 146..=148 {
         for corruption in [
             "DROP INDEX worker_control_grants_subject;",
             "DROP TRIGGER plugin_plan_snapshot_immutable;",

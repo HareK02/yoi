@@ -542,18 +542,18 @@ async fn management_continuity_preserves_connected_endpoint_constraints_and_reje
 }
 
 #[test]
-fn management_continuity_migration_preserves_issuance_and_rolls_back_as_one_change() {
+fn retained_management_issuance_survives_convergence_failure_and_retry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade.sqlite");
-    crate::store::prepare_retained_test_schema(&path, 145);
+    crate::store::prepare_retained_test_schema(&path, 146);
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON;
         INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('owner','user','owner','Owner','1','1');
         INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at) VALUES('workspace','owner','Workspace','active','1','1');
         INSERT INTO worker_registry(workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at) VALUES('workspace','runtime','parent','Parent','normal','1','1'),('workspace','runtime','child','Child','normal','1','1');
-        INSERT INTO worker_control_grants VALUES('preserved','workspace','runtime','parent','runtime','child','spawned','worker_spawn','[\"observe\"]','original-operation','original-time','revoked-time');
+        INSERT INTO worker_control_grants(grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at) VALUES('preserved','workspace','runtime','parent','runtime','child','spawned','worker_spawn','[\"observe\"]','original-operation','original-time','revoked-time');
         INSERT INTO worker_lifecycle_scan_offers(workspace_id,grant_id,last_offered) VALUES('workspace','preserved',7);
-        CREATE TRIGGER refuse_management_marker BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=146 BEGIN SELECT RAISE(ABORT,'injected marker failure'); END;").unwrap();
+        CREATE TRIGGER refuse_management_marker BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=148 BEGIN SELECT RAISE(ABORT,'injected marker failure'); END;").unwrap();
     drop(conn);
     assert!(SqliteWorkspaceStore::open_for_test(&path).is_err());
     let conn = Connection::open(&path).unwrap();
@@ -564,9 +564,9 @@ fn management_continuity_migration_preserves_issuance_and_rolls_back_as_one_chan
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),
-        145
+        147
     );
-    assert_eq!(conn.query_row("SELECT count(*) FROM pragma_table_info('worker_control_grants') WHERE name='continuation_key'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT count(*) FROM pragma_table_info('worker_control_grants') WHERE name='continuation_key'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     conn.execute_batch("DROP TRIGGER refuse_management_marker;")
         .unwrap();
     drop(conn);

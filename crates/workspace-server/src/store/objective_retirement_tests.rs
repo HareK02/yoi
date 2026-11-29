@@ -190,7 +190,13 @@ mod objective_retirement_contract {
         populate(&conn);
         // populate gives both Workspaces single/T-10 and multiple/T-11, and
         // active/O-42. Add collisions only in w, using unused Objective keys.
-        assert_eq!(rows(&conn, "SELECT count(*) FROM workspace_resource_keys WHERE workspace_id='w' AND resource_kind='objective' AND (sequence IN (43,44) OR resource_key IN ('O-43','O-44'))"), vec![vec![Value::Integer(0)]]);
+        assert_eq!(
+            rows(
+                &conn,
+                "SELECT count(*) FROM workspace_resource_keys WHERE workspace_id='w' AND resource_kind='objective' AND (sequence IN (43,44) OR resource_key IN ('O-43','O-44'))"
+            ),
+            vec![vec![Value::Integer(0)]]
+        );
         conn.execute_batch("UPDATE typed_tickets SET slug='objective:alpha' WHERE workspace_id='w' AND ticket_id='single';
             UPDATE typed_tickets SET slug='O-43' WHERE workspace_id='w' AND ticket_id='multiple';
             INSERT INTO objectives(workspace_id,objective_id,title,state,body_md,created_at,updated_at) VALUES
@@ -205,9 +211,9 @@ mod objective_retirement_contract {
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         // A=single, D=multiple are retained Tickets; B/C are the distinct
         // migrated Objectives alpha/single, never alternate identities of A/D.
-        let (b, c) = store.with_conn(|conn| {
-            Ok((mapped(conn, "w", "alpha"), mapped(conn, "w", "single")))
-        }).unwrap();
+        let (b, c) = store
+            .with_conn(|conn| Ok((mapped(conn, "w", "alpha"), mapped(conn, "w", "single"))))
+            .unwrap();
         assert_ne!(b, c);
         for id in [&b, &c] {
             assert_ne!(id, "single");
@@ -215,7 +221,7 @@ mod objective_retirement_contract {
         }
         let assert_identities = |store: &SqliteWorkspaceStore| {
             store.with_conn(|conn| {
-                assert_eq!(current_schema_version(conn)?, 147);
+                assert_eq!(current_schema_version(conn)?, LATEST_SCHEMA_VERSION);
                 assert_eq!(mapped(conn, "w", "alpha"), b);
                 assert_eq!(mapped(conn, "w", "single"), c);
                 // Preserve every old Ticket row/event (including the slugs),
@@ -246,7 +252,13 @@ mod objective_retirement_contract {
                 let shown = ticket::TicketBackend::show(&backend, reference.into()).unwrap();
                 assert_eq!(shown.meta.id, expected, "ordinary {reference}");
                 assert_eq!(shown.document.body.as_str(), body);
-                assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
+                assert_eq!(
+                    store
+                        .resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference)
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected)
+                );
             }
             for (reference, expected, body) in [
                 ("alpha", b.as_str(), "Alpha Objective bytes 日本語"),
@@ -262,28 +274,87 @@ mod objective_retirement_contract {
                 assert_eq!(shown.document.body.as_str(), body);
             }
             for id in [&b, &c] {
-                let key = store.resource_key("w", WorkspaceResourceKind::Ticket, id).unwrap().unwrap();
-                assert_eq!(ticket::TicketBackend::show(&backend, key.clone().into()).unwrap().meta.id, *id);
-                assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, &key).unwrap().as_deref(), Some(id.as_str()));
+                let key = store
+                    .resource_key("w", WorkspaceResourceKind::Ticket, id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    ticket::TicketBackend::show(&backend, key.clone().into())
+                        .unwrap()
+                        .meta
+                        .id,
+                    *id
+                );
+                assert_eq!(
+                    store
+                        .resolve_resource_reference("w", WorkspaceResourceKind::Ticket, &key)
+                        .unwrap()
+                        .as_deref(),
+                    Some(id.as_str())
+                );
             }
             for reference in ["alpha", "objective:single", "objective:O-43"] {
-                assert!(matches!(ticket::TicketBackend::show(&backend, reference.into()), Err(ticket::TicketError::NotFound(_))), "ordinary {reference} must not imply legacy kind");
-                assert_eq!(store.resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference).unwrap(), None);
+                assert!(
+                    matches!(
+                        ticket::TicketBackend::show(&backend, reference.into()),
+                        Err(ticket::TicketError::NotFound(_))
+                    ),
+                    "ordinary {reference} must not imply legacy kind"
+                );
+                assert_eq!(
+                    store
+                        .resolve_resource_reference("w", WorkspaceResourceKind::Ticket, reference)
+                        .unwrap(),
+                    None
+                );
             }
             let other = ticket::SqliteTicketBackend::open_verified(&path, "other").unwrap();
             for (reference, expected) in [
-                ("single", "single"), ("T-10", "single"),
-                ("multiple", "multiple"), ("T-11", "multiple"),
+                ("single", "single"),
+                ("T-10", "single"),
+                ("multiple", "multiple"),
+                ("T-11", "multiple"),
             ] {
-                assert_eq!(ticket::TicketBackend::show(&other, reference.into()).unwrap().meta.id, expected);
-                assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap().as_deref(), Some(expected));
+                assert_eq!(
+                    ticket::TicketBackend::show(&other, reference.into())
+                        .unwrap()
+                        .meta
+                        .id,
+                    expected
+                );
+                assert_eq!(
+                    store
+                        .resolve_resource_reference(
+                            "other",
+                            WorkspaceResourceKind::Ticket,
+                            reference
+                        )
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected)
+                );
             }
             for reference in ["objective:alpha", "alpha", b.as_str(), c.as_str()] {
-                assert!(matches!(ticket::TicketBackend::show(&other, reference.into()), Err(ticket::TicketError::NotFound(_))));
-                assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap(), None);
+                assert!(matches!(
+                    ticket::TicketBackend::show(&other, reference.into()),
+                    Err(ticket::TicketError::NotFound(_))
+                ));
+                assert_eq!(
+                    store
+                        .resolve_resource_reference(
+                            "other",
+                            WorkspaceResourceKind::Ticket,
+                            reference
+                        )
+                        .unwrap(),
+                    None
+                );
             }
             for reference in ["alpha", "single"] {
-                assert!(matches!(other.resolve_migrated_objective(reference), Err(ticket::TicketError::NotFound(_))));
+                assert!(matches!(
+                    other.resolve_migrated_objective(reference),
+                    Err(ticket::TicketError::NotFound(_))
+                ));
             }
             for reference in ["O-43", "O-44"] {
                 // Other's migration legitimately allocates these O-keys too.
@@ -294,24 +365,51 @@ mod objective_retirement_contract {
                 assert_ne!(local, b);
                 assert_ne!(local, c);
                 assert_eq!(other.resolve_migrated_objective(reference).unwrap(), local);
-                assert_eq!(ticket::TicketBackend::show(&other, reference.into()).unwrap().meta.id, local);
-                assert_eq!(store.resolve_resource_reference("other", WorkspaceResourceKind::Ticket, reference).unwrap(), Some(local));
+                assert_eq!(
+                    ticket::TicketBackend::show(&other, reference.into())
+                        .unwrap()
+                        .meta
+                        .id,
+                    local
+                );
+                assert_eq!(
+                    store
+                        .resolve_resource_reference(
+                            "other",
+                            WorkspaceResourceKind::Ticket,
+                            reference
+                        )
+                        .unwrap(),
+                    Some(local)
+                );
             }
         };
         assert_identities(&store);
-        let after = store.with_conn(|conn| {
-            let after = snapshot(conn);
-            apply_migrations(conn)?;
-            assert_eq!(snapshot(conn), after, "second application changed identities or contents");
-            Ok(after)
-        }).unwrap();
+        let after = store
+            .with_conn(|conn| {
+                let after = snapshot(conn);
+                apply_migrations(conn)?;
+                assert_eq!(
+                    snapshot(conn),
+                    after,
+                    "second application changed identities or contents"
+                );
+                Ok(after)
+            })
+            .unwrap();
         assert_identities(&store);
         drop(store);
         let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        reopened.with_conn(|conn| {
-            assert_eq!(snapshot(conn), after, "reopen/reapply changed identities or contents");
-            Ok(())
-        }).unwrap();
+        reopened
+            .with_conn(|conn| {
+                assert_eq!(
+                    snapshot(conn),
+                    after,
+                    "reopen/reapply changed identities or contents"
+                );
+                Ok(())
+            })
+            .unwrap();
         assert_identities(&reopened);
     }
 
@@ -324,15 +422,21 @@ mod objective_retirement_contract {
         assert_eq!(snapshot(&conn), before, "preflight wrote the source");
         assert_eq!(
             plan.migrations,
-            vec![WorkspaceSchemaMigrationStep {
-                version: 147,
-                name: objective_retirement::MIGRATION_NAME.into()
-            }]
+            vec![
+                WorkspaceSchemaMigrationStep {
+                    version: 147,
+                    name: objective_retirement::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 148,
+                    name: schema_convergence::MIGRATION_NAME.into()
+                },
+            ]
         );
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         store.with_conn(|conn| {
-            assert_eq!(current_schema_version(conn)?,147);
+            assert_eq!(current_schema_version(conn)?,LATEST_SCHEMA_VERSION);
             assert_eq!(rows(conn,"SELECT count(*) FROM ticket_objective_origins"),vec![vec![Value::Integer(14)]]);
             assert_eq!(rows(conn,"SELECT * FROM __yoi_schema_migrations WHERE version<147 ORDER BY version"),before["__yoi_schema_migrations"]);
             assert_eq!(rows(conn,"SELECT o.workspace_id,o.objective_id,t.title,o.state,e.body,t.created_at,t.updated_at FROM ticket_objective_origins o JOIN typed_tickets t USING(workspace_id,ticket_id) JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE e.event_index=-1 ORDER BY o.workspace_id,o.objective_id"),before["objectives"]);
@@ -493,7 +597,7 @@ mod objective_retirement_contract {
         let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         reopened
             .with_conn(|c| {
-                storage_formats::verify_history(c, 147)?;
+                storage_formats::verify_history(c, LATEST_SCHEMA_VERSION)?;
                 Ok(())
             })
             .unwrap();
@@ -560,10 +664,10 @@ mod objective_retirement_contract {
     }
 
     #[test]
-    fn published_145_upgrades_through_unchanged_management_receipt_before_retirement() {
+    fn retained_management_generation_preserves_its_receipt_through_retirement_and_convergence() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("published-145.db");
-        prepare_retained_schema(&path, 145);
+        let path = dir.path().join("retained-management.db");
+        prepare_retained_schema(&path, 146);
         let conn = Connection::open(&path).unwrap();
         configure_sqlite(&conn).unwrap();
         let original_body = populate(&conn);
@@ -576,21 +680,21 @@ mod objective_retirement_contract {
             plan.migrations,
             vec![
                 WorkspaceSchemaMigrationStep {
-                    version: 146,
-                    name: worker_management::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
                     version: 147,
                     name: objective_retirement::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 148,
+                    name: schema_convergence::MIGRATION_NAME.into()
                 },
             ]
         );
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         store.with_conn(|conn| {
-            storage_formats::verify_history(conn, 147)?;
-            assert_eq!(rows(conn, "SELECT * FROM __yoi_schema_migrations WHERE version<=145 ORDER BY version"), receipts);
-            assert_eq!(rows(conn, "SELECT name FROM __yoi_schema_migrations WHERE version=146"), vec![vec![Value::Text(worker_management::MIGRATION_NAME.into())]]);
+            storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
+            assert_eq!(rows(conn, "SELECT * FROM __yoi_schema_migrations WHERE version<=146 ORDER BY version"), receipts);
+            assert_eq!(rows(conn, "SELECT name FROM __yoi_schema_migrations WHERE version=148"), vec![vec![Value::Text(schema_convergence::MIGRATION_NAME.into())]]);
             assert!(column_exists(conn, "worker_control_grants", "continuation_key")?);
             let body: String = conn.query_row("SELECT e.body FROM ticket_objective_origins o JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE o.workspace_id='w' AND o.objective_id='active' AND e.event_index=-1", [], |r| r.get(0))?;
             assert_eq!(body.as_bytes(), original_body.as_bytes());
@@ -646,7 +750,7 @@ mod objective_retirement_contract {
                 assert_eq!(
                     rows(c, "SELECT version,name FROM __yoi_schema_migrations"),
                     vec![vec![
-                        Value::Integer(147),
+                        Value::Integer(LATEST_SCHEMA_VERSION),
                         Value::Text(SCHEMA_BASELINE_NAME.into())
                     ]]
                 );

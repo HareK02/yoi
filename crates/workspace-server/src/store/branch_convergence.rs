@@ -57,5 +57,6 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
     };
     tail.push((146, worker_management::MIGRATION_NAME));
     tail.push((147, objective_retirement::MIGRATION_NAME));
+    tail.push((148, schema_convergence::MIGRATION_NAME));
     Ok(tail)
 }

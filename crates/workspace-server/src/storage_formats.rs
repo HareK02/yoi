@@ -1,4 +1,4 @@
-//! Physical acceptance of Server schemas 145..147 and their retained receipts.
+//! Physical acceptance of retained Server schemas and their carried receipts.
 //! Historical names and private reference DDL validate carried history; they do
 //! not authorize opening an unsupported input or replaying its retired upgrades.
 
@@ -388,7 +388,7 @@ impl FailureTail {
 }
 
 type Shape = BTreeMap<String, (String, String, Vec<String>)>;
-fn current_reference() -> Result<Connection> {
+pub(super) fn current_reference() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     super::configure_sqlite(&conn)?;
     ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
@@ -404,10 +404,6 @@ fn reference_shape(current: i64) -> Result<Shape> {
     if current < 147 {
         conn.execute_batch("DROP TABLE artifacts; DROP TABLE ticket_objective_link_origins; DROP TABLE typed_ticket_resources; DROP TABLE ticket_objective_origins;")?;
         conn.execute_batch(&super::objective_retirement::shape_sql(false)?)?;
-        if current == 145 {
-            conn.execute_batch("DROP TRIGGER worker_control_grant_registry_identity_changed; DROP TRIGGER worker_control_grant_endpoint_removed; DROP TABLE worker_control_grants;")?;
-            conn.execute_batch(include_str!("store/retained_worker_control_grants.sql"))?;
-        }
     }
     snapshot(&conn)
 }
@@ -432,6 +428,13 @@ fn expected(current: i64) -> Result<&'static Shape> {
 fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
     let expected = expected(current)?;
     let actual = snapshot(conn)?;
+    verify_assignment_workspace_parents(conn)?;
+    let receipts = super::workspace_schema_migration_history(conn)?;
+    let carried = |version| {
+        current < 148
+            && receipts.first().is_some_and(|row| row.0 < version)
+            && receipts.iter().any(|row| row.0 == version)
+    };
     let tables: BTreeSet<_> = expected
         .values()
         .filter(|o| o.0 == "table")
@@ -444,6 +447,26 @@ fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
     }
     for (name, object) in expected {
         if actual.get(name) != Some(object) {
+            if actual.get(name).is_none()
+                && super::schema_convergence::INDEX_ORIGINS
+                    .iter()
+                    .any(|(index, version)| name == index && carried(*version))
+            {
+                continue;
+            }
+            if super::schema_convergence::WORKDIR_GUARDS.contains(&name.as_str()) && carried(64) {
+                let mut variant = object.clone();
+                let when = tokens("WHEN")?;
+                if let Some(position) = variant.2.iter().position(|token| token == &when[0]) {
+                    variant.2.splice(
+                        position + 1..position + 1,
+                        tokens("NEW.runtime_id IS NOT NULL AND")?,
+                    );
+                    if actual.get(name) == Some(&variant) {
+                        continue;
+                    }
+                }
+            }
             // A published upgrade uses the same singleton guards but lacks this
             // redundant table CHECK. Preserve that exact retained program only.
             if name == "worker_create_reservations" {
@@ -484,11 +507,54 @@ fn snapshot(conn: &Connection) -> Result<Shape> {
         let (name, kind, table, sql) = row?;
         let mut tokens = tokens(&sql)?;
         if kind == "table" {
+            if ASSIGNMENT_WORKSPACE_PARENTS.contains(&name.as_str()) {
+                remove_workspace_parent(&mut tokens)?;
+            }
             tokens = declarations(tokens)?;
         }
         shape.insert(name, (kind, table, tokens));
     }
     Ok(shape)
+}
+
+// Ticket already supports both complete Host-FK generations. Compare their
+// remaining declarations exactly, without removing or weakening saved FKs.
+const ASSIGNMENT_WORKSPACE_PARENTS: [&str; 3] = [
+    "ticket_assignment_operations",
+    "ticket_worker_assignment_events",
+    "ticket_worker_assignments",
+];
+fn remove_workspace_parent(program: &mut Vec<String>) -> Result<bool> {
+    let parent = tokens(
+        ", FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE",
+    )?;
+    if let Some(position) = program
+        .windows(parent.len())
+        .position(|window| window == parent)
+    {
+        program.drain(position..position + parent.len());
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+fn verify_assignment_workspace_parents(conn: &Connection) -> Result<()> {
+    let mut selected = None;
+    for name in ASSIGNMENT_WORKSPACE_PARENTS {
+        let sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+            [name],
+            |row| row.get(0),
+        )?;
+        let parent = remove_workspace_parent(&mut tokens(&sql)?)?;
+        if selected.is_some_and(|expected| parent != expected) {
+            return Err(invalid(
+                "mixed Ticket assignment Workspace parent generations",
+            ));
+        }
+        selected = Some(parent);
+    }
+    Ok(())
 }
 
 fn extension_shape(sql: &str) -> Result<Shape> {

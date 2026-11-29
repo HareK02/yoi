@@ -393,7 +393,7 @@ fn assert_result_constraints(conn: &Connection, worker: WorkerId) {
 
 #[test]
 fn fresh_and_retained_startup_failure_column_enforces_type_and_utf8_byte_limit() {
-    for version in 145..=147 {
+    for version in OLDEST_SCHEMA_VERSION..=LATEST_SCHEMA_VERSION {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("failure-constraints.db");
         super::tests::prepare_retained_schema(&path, version);

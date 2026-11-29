@@ -133,7 +133,7 @@ pub use ticket::{
     TicketAssignmentTrackingStatus, TicketAssignmentTrackingUpdate,
 };
 
-const OLDEST_SCHEMA_VERSION: i64 = 145;
+const OLDEST_SCHEMA_VERSION: i64 = 146;
 #[path = "backend_job_recording_input.rs"]
 mod backend_job_recording_input;
 pub use backend_job_recording_input::{
@@ -182,7 +182,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 147;
+const LATEST_SCHEMA_VERSION: i64 = 148;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/feature_worker_launch.rs"]
@@ -191,6 +191,8 @@ mod feature_worker_launch;
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
 mod objective_retirement;
+#[path = "store/schema_convergence.rs"]
+mod schema_convergence;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
 #[path = "store/core_worker_launch.rs"]
 mod core_worker_launch;
@@ -398,14 +400,14 @@ const JOB_INPUT_RETENTION_NAME: &str = "Job input retirement independent of immu
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
-        version: 146,
-        name: worker_management::MIGRATION_NAME,
-        apply: worker_management::migrate,
-    },
-    Migration {
         version: 147,
         name: objective_retirement::MIGRATION_NAME,
         apply: objective_retirement::migrate,
+    },
+    Migration {
+        version: 148,
+        name: schema_convergence::MIGRATION_NAME,
+        apply: schema_convergence::migrate,
     },
 ];
 
@@ -17974,11 +17976,11 @@ mod tests {
 
     #[test]
     fn current_history_accepts_all_canonical_provenance_without_rewriting_receipts() {
-        // Enumerate receipt provenance locally; real 145/146 startup and data
+        // Enumerate receipt provenance locally; retained startup and data
         // conversion are covered by retained_server_inputs and Objective tests.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("provenance.db");
-        prepare_retained_schema(&path, 147);
+        prepare_retained_schema(&path, LATEST_SCHEMA_VERSION);
         let conn = Connection::open(&path).unwrap();
         for baseline_version in 50..=LATEST_SCHEMA_VERSION {
             conn.execute("DELETE FROM __yoi_schema_migrations", [])
@@ -17997,6 +17999,7 @@ mod tests {
                 (121, "Backend cleanup complete invocation history origins"),
                 (146, worker_management::MIGRATION_NAME),
                 (147, objective_retirement::MIGRATION_NAME),
+                (148, schema_convergence::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18326,10 +18329,11 @@ mod tests {
     include!("store/objective_retirement_tests.rs");
     include!("store/feature_initialization_tests.rs");
     include!("migration_entrypoint_tests.rs");
+    include!("store/schema_convergence_tests.rs");
 
     pub(super) fn prepare_retained_schema(path: &Path, version: i64) {
         assert!((OLDEST_SCHEMA_VERSION..=LATEST_SCHEMA_VERSION).contains(&version));
-        if version == 147 {
+        if version == LATEST_SCHEMA_VERSION {
             drop(SqliteWorkspaceStore::open_for_test(path).unwrap());
             return;
         }
@@ -18337,21 +18341,20 @@ mod tests {
         configure_sqlite(&conn).unwrap();
         ticket::migrate_sqlite_ticket_schema(&conn).unwrap();
         merge_request::migrate(&conn).unwrap();
-        // Published schema 145 (70437133a^2), not a reversed fresh-success DB.
-        // Unchanged component schemas share their production composition; the
-        // two changing domains come from the frozen host DDL and real 146 step.
+        // Freeze the supported management generation without retaining its
+        // retired upgrade. Unchanged components share production composition.
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
             .unwrap();
         let tx = conn.unchecked_transaction().unwrap();
-        create_workspace_schema_prefix(&tx, include_str!("fixtures/retained_server145.sql"), true)
+        create_workspace_schema_prefix(&tx, include_str!("fixtures/retained_server146.sql"), true)
             .unwrap();
         create_workspace_schema_extensions(&tx).unwrap();
-        tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(145,?1,'retained-baseline-time')", [SCHEMA_BASELINE_NAME]).unwrap();
+        tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(146,?1,'retained-baseline-time')", [SCHEMA_BASELINE_NAME]).unwrap();
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
             .unwrap();
-        if version == 146 {
-            worker_management::migrate(&conn).unwrap();
+        if version == 147 {
+            objective_retirement::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }
@@ -18768,7 +18771,7 @@ mod tests {
         .unwrap();
         let error = apply_migrations(&conn).unwrap_err();
         assert!(
-            matches!(&error, Error::Store(message) if message.contains("predates the oldest retained migration (145)")),
+            matches!(&error, Error::Store(message) if message.contains(&format!("predates the oldest retained migration ({OLDEST_SCHEMA_VERSION})"))),
             "{error:?}"
         );
     }
@@ -19455,7 +19458,7 @@ mod tests {
 
     #[tokio::test]
     async fn subject_create_recovery_is_durable_exact_and_cannot_release_a_new_generation() {
-        for baseline in [None, Some(145), Some(146)] {
+        for baseline in [None, Some(146), Some(147)] {
             let dir = tempfile::tempdir().unwrap();
             let database = dir.path().join("server.db");
             if let Some(baseline) = baseline {
@@ -21678,8 +21681,9 @@ INSERT INTO worker_registry (
         );
         let error = apply_migrations(&conn).unwrap_err().to_string();
         assert!(
-            error.contains("is newer than this server supports (147)")
-                && error.contains(&future_version.to_string()),
+            error.contains(&format!(
+                "is newer than this server supports ({LATEST_SCHEMA_VERSION})"
+            )) && error.contains(&future_version.to_string()),
             "{error}"
         );
 
