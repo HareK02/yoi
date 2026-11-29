@@ -108,7 +108,10 @@ async fn explicit_release_hands_off_unadmitted_multisession_history_without_wait
     let f = idle_source().await;
     let retained = f.seed_retained(vec![
         RemovalFixture::history("release-retained-first", "retained original before release"),
-        RemovalFixture::history("release-unadmitted-tail", &"未投入の原文".repeat(16000)),
+        // Cross saved capture chunks and resume one descriptor across bounded Jobs.
+        // Byte-budget/escaped UTF-8 edge cases belong to journal::snapshot_inputs;
+        // this release connection does not need a larger repeated-history stress load.
+        RemovalFixture::history("release-unadmitted-tail", &"未投入の原文".repeat(8000)),
     ]);
     let response = release(&f, "release-pending-recording").await;
     assert_eq!(
@@ -170,8 +173,97 @@ async fn explicit_release_hands_off_unadmitted_multisession_history_without_wait
             .worker,
         next
     );
+    {
+        let conn = rusqlite::Connection::open(&f.api().config.database_path).unwrap();
+        let ids = conn
+            .prepare("SELECT job_id FROM backend_job_recording_inputs WHERE workspace_id=?1 AND json_extract(scope_json,'$.session_id')=?2")
+            .unwrap()
+            .query_map(rusqlite::params![TEST_WORKSPACE_ID, retained.session_id], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        let page = f
+            .api()
+            .config_store
+            .get_backend_job_recording_chunks(TEST_WORKSPACE_ID, &ids[0], 0, 2)
+            .unwrap();
+        assert_eq!(
+            page.chunks.len(),
+            2,
+            "retained history crosses saved capture chunks"
+        );
+    }
     f.model.set(ModelAction::Record);
     wait_recorded(&f).await;
+    {
+        use sha2::Digest as _;
+
+        // Inputs are deduplicated by child Job, not by request/attempt. Compare
+        // delivered bytes with frozen originals, not hashes derived from delivery.
+        let inputs = f.model.inputs.lock().unwrap();
+        assert!(
+            inputs
+                .iter()
+                .filter(|(_, input)| input.capture.session_id == retained.session_id)
+                .count()
+                >= 2,
+            "one Session must continue across immutable Job inputs"
+        );
+        let mut retained_continued = false;
+        for member in &saved.handoff.members {
+            for descriptor in &member.descriptors {
+                let mut fragments = Vec::new();
+                for (_, input) in inputs
+                    .iter()
+                    .filter(|(_, input)| input.capture.session_id == member.session_id)
+                {
+                    for entry in &input.capture.entries {
+                        if entry.order != descriptor.canonical_order {
+                            continue;
+                        }
+                        let session_store::capture::CaptureBody::CanonicalPublic {
+                            descriptor: actual,
+                            byte_offset,
+                            text,
+                            ..
+                        } = &entry.body
+                        else {
+                            panic!("only canonical originals may be delivered");
+                        };
+                        assert_eq!(actual, descriptor);
+                        fragments.push((*byte_offset, text.as_bytes()));
+                    }
+                }
+                fragments.sort_by_key(|(offset, _)| *offset);
+                retained_continued |=
+                    member.session_id == retained.session_id && fragments.len() > 1;
+                let mut bytes = Vec::new();
+                for (offset, part) in fragments {
+                    assert_eq!(
+                        offset,
+                        bytes.len() as u64,
+                        "no source gap, overlap or duplicate"
+                    );
+                    assert!(!part.is_empty());
+                    bytes.extend_from_slice(part);
+                }
+                assert_eq!(bytes.len() as u64, descriptor.total_bytes);
+                assert_eq!(
+                    sha2::Sha256::digest(&bytes)
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                    descriptor.sha256,
+                    "every frozen descriptor is delivered completely and unchanged"
+                );
+            }
+        }
+        assert!(
+            retained_continued,
+            "the same retained descriptor resumes at a nonzero byte offset"
+        );
+    }
     assert_eq!(
         browser_recording(&f).await,
         json!({
