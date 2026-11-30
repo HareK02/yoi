@@ -1389,10 +1389,19 @@ mod service_connection {
     }
 
     async fn queued_authority_change(change: QueueChange) {
-        for remote in [false, true] {
-            for boundary in [
+        // Trust transition inputs are covered by service_authority's real Store
+        // tests. SameKeyAba retains every signed caller boundary; key rotation
+        // and reactivation retain Service disclosure and the independent Data write.
+        let boundaries: &[&str] = match change {
+            QueueChange::RuntimeTrust(
+                RuntimeTrustChange::KeyRotation | RuntimeTrustChange::ReactivateSameKey,
+            ) => &["disclose", "mutate"],
+            _ => &[
                 "acquire", "poll", "disclose", "complete", "consumer", "data", "mutate",
-            ] {
+            ],
+        };
+        for remote in [false, true] {
+            for &boundary in boundaries {
                 let peer = Peer::new(HOST, vec![]).await;
                 let mut f = fixture(&peer).await;
                 let ticket = create_ticket(&f);
