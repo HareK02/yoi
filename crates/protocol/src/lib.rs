@@ -1204,6 +1204,10 @@ pub enum SessionSnapshotEntryData {
         upload_tokens: u64,
         output_tokens: u64,
     },
+    /// Saved execution result, not evidence that the requested work was fulfilled.
+    RunCompleted {
+        result: RunResult,
+    },
     /// Durable terminal for an intentional cancellation. Consumers must not
     /// present this lifecycle result as an execution failure.
     RunCancelled,

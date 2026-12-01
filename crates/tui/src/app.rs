@@ -3191,6 +3191,7 @@ impl App {
                 | SessionSnapshotEntryData::RunStats { .. }
                 | SessionSnapshotEntryData::RunYielded { .. }
                 | SessionSnapshotEntryData::RunResumed { .. }
+                | SessionSnapshotEntryData::RunCompleted { .. }
                 | SessionSnapshotEntryData::RunCancelled => {
                     // Durable logical-Run transitions are intentionally not
                     // presentation rows and never restore runtime progress.
