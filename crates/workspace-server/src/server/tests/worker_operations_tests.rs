@@ -108,6 +108,66 @@ async fn browser_operation_context(api: &WorkspaceApi) -> (WorkerOperationContex
     )
 }
 
+#[tokio::test]
+async fn workspace_subscription_refuses_missing_revoked_and_foreign_origin_credentials() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    for condition in ["missing", "revoked", "foreign-origin"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let api = test_api(workspace.path()).await;
+        let (context, token_hash) = browser_operation_context(&api).await;
+        let WorkerOperationContext::Browser { mut headers, .. } = context else {
+            unreachable!()
+        };
+        if condition == "missing" {
+            headers.clear();
+        } else if condition == "foreign-origin" {
+            headers.insert(ORIGIN, "https://untrusted.example".parse().unwrap());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = build_router(api.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut handshake = format!("ws://{address}/api/w/{TEST_WORKSPACE_ID}/protocol/ws")
+            .into_client_request()
+            .unwrap();
+        handshake.headers_mut().extend(headers);
+        match connect_async(handshake).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_ne!(condition, "revoked", "valid credentials must connect first");
+                assert!(matches!(response.status().as_u16(), 401 | 403));
+            }
+            Ok((mut socket, _)) => {
+                if condition == "revoked" {
+                    // Prove the same real session can disclose a snapshot before
+                    // revocation; the writer must then close before further output.
+                    subscribe_workspace_worker_snapshot(&mut socket, "before-revocation").await;
+                    assert!(
+                        api.store
+                            .revoke_browser_session(&token_hash, &now_registry_timestamp())
+                            .unwrap()
+                    );
+                }
+                let message =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                        .await
+                        .expect("rejected subscription did not close")
+                        .expect("subscription ended without a policy close")
+                        .expect("subscription transport failed before the policy close");
+                let Message::Close(Some(close)) = message else {
+                    panic!("{condition} must not receive a protected frame: {message:?}");
+                };
+                assert_eq!(u16::from(close.code), 1008, "{condition}");
+            }
+            Err(error) => panic!("unexpected {condition} handshake failure: {error}"),
+        }
+        server.abort();
+        let _ = server.await;
+    }
+}
+
 fn browser_operation_methods() -> Vec<protocol::Method> {
     vec![
         protocol::Method::Pause {

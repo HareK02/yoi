@@ -68644,7 +68644,7 @@ mod tests {
         let worker_id = worker.worker_id.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = build_inner_router(api.clone()).layer(Extension(test_browser_request_actor()));
+        let app = authenticated_protocol_fixture_router(api.clone());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
