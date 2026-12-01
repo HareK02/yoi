@@ -125,7 +125,7 @@ fn server_owned_transaction_adopts_sources_projection_history_and_rolls_back_fai
 
 #[test]
 fn ticket_snapshot_and_history_restoration_do_not_rewind_separate_business_events() {
-    let db = SqliteWorkspaceStore::in_memory_for_test().unwrap();
+    let db = SqliteWorkspaceStore::in_memory_fixture().unwrap();
     db.with_immediate_transaction(|tx| {
         // Business state is deliberately not a field accepted by the content adapter.
         tx.execute_batch("CREATE TEMP TABLE business_events(kind TEXT,value TEXT); INSERT INTO business_events VALUES('state','closed'),('assignee','current-worker'),('relation','depends-on-current');")?;

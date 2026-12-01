@@ -96,7 +96,7 @@ mod membership_store {
 
     #[test]
     fn membership_requires_active_existing_user_and_owner_and_pages_consistently() {
-        let store = SqliteWorkspaceStore::in_memory_for_test().unwrap();
+        let store = SqliteWorkspaceStore::in_memory_fixture().unwrap();
         seed(&store);
         assert!(
             store
@@ -178,7 +178,7 @@ mod membership_store {
 
     #[test]
     fn membership_parallel_adds_have_one_winner_and_failed_receipt_rolls_back_grant() {
-        let store = Arc::new(SqliteWorkspaceStore::in_memory_for_test().unwrap());
+        let store = Arc::new(SqliteWorkspaceStore::in_memory_fixture().unwrap());
         seed(&store);
         store.with_conn(|c| { c.execute_batch("CREATE TRIGGER fail_membership BEFORE INSERT ON workspace_membership_operations BEGIN SELECT RAISE(ABORT,'injected'); END;")?; Ok(()) }).unwrap();
         assert!(

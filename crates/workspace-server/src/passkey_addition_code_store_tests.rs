@@ -1,4 +1,5 @@
-// Real-store migration and transaction probes; no live DB or service is used.
+// Real-store transaction probes on independent copies of the verified fixture schema.
+// Migration and persisted reopen behavior are covered by the store's startup tests.
 mod addition_code_store {
     use super::*;
 
@@ -6,7 +7,7 @@ mod addition_code_store {
 
     #[test]
     fn addition_code_issuance_rechecks_session_and_stores_only_hash() {
-        let store = SqliteWorkspaceStore::in_memory_for_test().unwrap();
+        let store = SqliteWorkspaceStore::in_memory_fixture().unwrap();
         let now = crate::auth::now_rfc3339();
         store.with_conn(|conn| {
             conn.execute("INSERT INTO accounts VALUES('a','user','owner','Owner',?1,?1)",[&now])?;
