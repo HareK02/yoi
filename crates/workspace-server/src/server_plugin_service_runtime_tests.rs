@@ -1426,18 +1426,28 @@ mod service_connection {
     }
 
     async fn queued_authority_change(change: QueueChange) {
-        // Trust transition inputs are covered by service_authority's real Store
-        // tests. SameKeyAba retains every signed caller boundary; key rotation
-        // and reactivation retain Service disclosure and the independent Data write.
-        let boundaries: &[&str] = match change {
-            QueueChange::RuntimeTrust(
-                RuntimeTrustChange::KeyRotation | RuntimeTrustChange::ReactivateSameKey,
-            ) => &["disclose", "mutate"],
-            _ => &[
-                "acquire", "poll", "disclose", "complete", "consumer", "data", "mutate",
-            ],
-        };
+        // Every non-trust condition still crosses each distinct protected owner
+        // through Embedded. Remote enters those same owners after signature/source
+        // extraction: Unchanged and SameKeyAba retain every Remote gate (including
+        // separate staging/disclosure and consumer/Data owners). Other conditions
+        // retain signed read disclosure and independent Data mutation connections,
+        // rather than repeating their full transport x condition Cartesian product.
+        // Pure permission resolution and live body/lineage predicates belong to
+        // feature_permissions and subject_authorization tests; they are not DTO rules.
         for remote in [false, true] {
+            let boundaries: &[&str] = match change {
+                QueueChange::RuntimeTrust(
+                    RuntimeTrustChange::KeyRotation | RuntimeTrustChange::ReactivateSameKey,
+                ) => &["disclose", "mutate"],
+                QueueChange::ServiceGrant
+                | QueueChange::BodyOwnership
+                | QueueChange::DelegationSource
+                | QueueChange::Feature
+                    if remote => &["disclose", "mutate"],
+                _ => &[
+                    "acquire", "poll", "disclose", "complete", "consumer", "data", "mutate",
+                ],
+            };
             for &boundary in boundaries {
                 let peer = Peer::new(HOST, vec![]).await;
                 let mut f = owner_matrix_fixture(&peer).await;
@@ -1524,9 +1534,14 @@ mod service_connection {
                 } else {
                     boundary
                 };
+                let data_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let data_seen = data_observed.clone();
                 let _registration = WorkspaceApi::observe_service_boundary(
                     f.plan.plan_id.clone(),
                     Arc::new(move |stage| {
+                        if stage == "data" {
+                            data_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if stage == boundary_observed {
                             if let Some((entered, resumed)) = gate.lock().unwrap().take() {
                                 let _ = entered.send(());
@@ -1589,6 +1604,14 @@ mod service_connection {
                         PluginHostErrorCode::Denied,
                         "{change:?} at {boundary}, remote={remote}"
                     );
+                    if boundary == "consumer" {
+                        // A later Data denial must not mask a missing consumer
+                        // recheck after its own executor wait.
+                        assert!(
+                            !data_observed.load(std::sync::atomic::Ordering::SeqCst),
+                            "stale consumer escaped into the independent Data owner"
+                        );
+                    }
                     if boundary == "poll" {
                         assert_eq!(
                             f.count("plugin_invocations"),
