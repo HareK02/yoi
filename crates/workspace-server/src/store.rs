@@ -17983,9 +17983,12 @@ mod tests {
         prepare_retained_schema(&path, LATEST_SCHEMA_VERSION);
         let conn = Connection::open(&path).unwrap();
         for baseline_version in 50..=LATEST_SCHEMA_VERSION {
-            conn.execute("DELETE FROM __yoi_schema_migrations", [])
+            // Only fixture seeding is batched; verify committed receipts outside the transaction.
+            assert!(conn.is_autocommit());
+            let tx = conn.unchecked_transaction().unwrap();
+            tx.execute("DELETE FROM __yoi_schema_migrations", [])
                 .unwrap();
-            conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(?1,?2,'original')", params![baseline_version,SCHEMA_BASELINE_NAME]).unwrap();
+            tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(?1,?2,'original')", params![baseline_version,SCHEMA_BASELINE_NAME]).unwrap();
             let mut names = HISTORICAL_MIGRATION_NAMES.to_vec();
             names.extend([
                 (
@@ -18003,20 +18006,54 @@ mod tests {
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
-                conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(?1,?2,'original')",params![version,name]).unwrap();
+                tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(?1,?2,'original')",params![version,name]).unwrap();
             }
-            verify_schema_history(&conn, LATEST_SCHEMA_VERSION).unwrap();
-            let before = fixture_query_rows(
-                &conn,
-                "SELECT * FROM __yoi_schema_migrations ORDER BY version",
-            );
-            assert_eq!(
-                fixture_query_rows(
-                    &conn,
-                    "SELECT * FROM __yoi_schema_migrations ORDER BY version"
-                ),
-                before
-            );
+            tx.commit().unwrap();
+            assert!(conn.is_autocommit());
+            assert_schema_receipts_preserved(&conn, |conn| {
+                verify_schema_history(conn, LATEST_SCHEMA_VERSION).unwrap();
+            });
+        }
+    }
+
+    fn assert_schema_receipts_preserved(conn: &Connection, verify: impl FnOnce(&Connection)) {
+        let before = fixture_query_rows(
+            conn,
+            "SELECT * FROM __yoi_schema_migrations ORDER BY version",
+        );
+        assert!(conn.is_autocommit());
+        verify(conn);
+        assert!(conn.is_autocommit());
+        assert_eq!(
+            fixture_query_rows(
+                conn,
+                "SELECT * FROM __yoi_schema_migrations ORDER BY version"
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn receipt_preservation_oracle_detects_name_and_timestamp_rewrites() {
+        for column in ["name", "applied_at"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("provenance.db");
+            prepare_retained_schema(&path, LATEST_SCHEMA_VERSION);
+            let conn = Connection::open(&path).unwrap();
+            let rewritten = std::cell::Cell::new(false);
+            let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_schema_receipts_preserved(&conn, |conn| {
+                    verify_schema_history(conn, LATEST_SCHEMA_VERSION).unwrap();
+                    conn.execute(
+                        &format!("UPDATE __yoi_schema_migrations SET {column} = 'rewritten'"),
+                        [],
+                    )
+                    .unwrap();
+                    rewritten.set(true);
+                });
+            }));
+            assert!(rewritten.get(), "mutation did not reach {column}");
+            assert!(rejected.is_err(), "oracle accepted a rewritten {column}");
         }
     }
 

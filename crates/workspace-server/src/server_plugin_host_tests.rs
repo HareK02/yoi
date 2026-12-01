@@ -53,6 +53,11 @@ struct Fixture {
     _directory: tempfile::TempDir,
 }
 
+enum FixturePolicySetup {
+    Host,
+    OwnerMatrix(feature_permissions::PermissionAssignment),
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RuntimeTrustChange {
     KeyRotation,
@@ -233,6 +238,25 @@ impl Fixture {
         tool: &'static str,
         ticket_grants: Option<Value>,
     ) -> Self {
+        Self::with_package_setup(
+            binding,
+            manifest,
+            component,
+            tool,
+            ticket_grants,
+            FixturePolicySetup::Host,
+        )
+        .await
+    }
+
+    async fn with_package_setup(
+        binding: Option<PluginConnectionBinding>,
+        manifest: String,
+        component: &[u8],
+        tool: &'static str,
+        ticket_grants: Option<Value>,
+        policy_setup: FixturePolicySetup,
+    ) -> Self {
         use manifest::plugin::*;
         let directory = tempfile::tempdir().unwrap();
         let mut api = test_api(directory.path()).await;
@@ -318,12 +342,19 @@ impl Fixture {
         let source = RuntimeWorkerRef::new(created.runtime_id, created.worker_id);
         let identity = RuntimeIdentityMaterial::generate(&source.runtime_id).unwrap();
         configure_runtime_request_auth(&mut api, &identity, &source.runtime_id);
-        set_policy(
-            &api,
-            &subject,
-            &installed.installation.installation_id,
-            true,
-        );
+        match policy_setup {
+            FixturePolicySetup::Host => set_policy(
+                &api,
+                &subject,
+                &installed.installation.installation_id,
+                true,
+            ),
+            FixturePolicySetup::OwnerMatrix(execution) => {
+                replace_config_plugin_subject_policy_for_owner_matrix_setup(
+                    &api, &subject, execution,
+                );
+            }
+        }
         // Do not guess a Subject/Worker principal spelling. The same live identity
         // owner that production admission uses constructs the retained launch plan.
         let execution = api.plugin_execution_identity(&source).await.unwrap();

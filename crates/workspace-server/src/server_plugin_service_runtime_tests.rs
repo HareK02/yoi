@@ -17,10 +17,39 @@ mod service_connection {
     }
 
     async fn fixture_with_ticket_access(peer: &Peer, ticket_access: bool) -> Fixture {
+        fixture_with_policy_setup(peer, ticket_access, FixturePolicySetup::Host).await
+    }
+
+    // This matrix calls signed owners directly: no artifact fetch or guest runs.
+    // Keep the real package/config/plan and all operation grants used by the
+    // queued calls, but install their initial policy once per isolated fixture.
+    async fn owner_matrix_fixture(peer: &Peer) -> Fixture {
+        use ::feature_permissions::{
+            NamespaceId, NamespacePermissions, PermissionKey, PermissionReference,
+        };
+        let mut execution = plugin_assignment();
+        execution
+            .grants
+            .push(PermissionReference::Namespace(NamespacePermissions {
+                namespace: NamespaceId::parse("ticket").unwrap(),
+                keys: ["ticket.read", "ticket.extension.write"]
+                    .into_iter()
+                    .map(|operation| PermissionKey::parse(operation).unwrap())
+                    .collect(),
+            }));
+        fixture_with_policy_setup(peer, true, FixturePolicySetup::OwnerMatrix(execution)).await
+    }
+
+    async fn fixture_with_policy_setup(
+        peer: &Peer,
+        ticket_access: bool,
+        policy_setup: FixturePolicySetup,
+    ) -> Fixture {
+        let artifact_delivery = matches!(&policy_setup, FixturePolicySetup::Host);
         let mut binding = peer.binding();
         binding.methods = vec![PluginHttpMethod::Post];
         binding.path_prefixes = vec!["/events".into()];
-        let mut f = Fixture::with_package(
+        let mut f = Fixture::with_package_setup(
             Some(binding),
             include_str!("../../plugin-runtime/tests/service-guest/plugin.toml").into(),
             include_bytes!("../tests/fixtures/ticket-service-v2.component.wasm"),
@@ -32,9 +61,12 @@ mod service_connection {
                 "ticket_data_write":if ticket_access { json!([{"collection":"notes","schema_id":"note","schema_version":"1"}]) } else { json!([]) },
                 "config":{"mode":"normal"}
             })),
+            policy_setup,
         ).await;
         f.api.plugin_https_transport = Some(Arc::new(peer.transport()));
-        allow_artifact_read(&f);
+        if artifact_delivery {
+            allow_artifact_read(&f);
+        }
         f
     }
 
@@ -1013,13 +1045,18 @@ mod service_connection {
     }
 
     fn create_ticket(f: &Fixture) -> String {
+        let ticket = create_ticket_record(f);
+        data::ticket_policy(f, &[(ticket.as_str(), true, true)]);
+        ticket
+    }
+
+    fn create_ticket_record(f: &Fixture) -> String {
         let mut input = ticket::NewTicket::new("private Service title");
         input.body = ticket::MarkdownText::new("private Service body");
         let ticket = browser_ticket_backend(&f.api)
             .unwrap()
             .create(input)
             .unwrap();
-        data::ticket_policy(f, &[(ticket.id.as_str(), true, true)]);
         ticket.id.to_string()
     }
 
@@ -1403,8 +1440,8 @@ mod service_connection {
         for remote in [false, true] {
             for &boundary in boundaries {
                 let peer = Peer::new(HOST, vec![]).await;
-                let mut f = fixture(&peer).await;
-                let ticket = create_ticket(&f);
+                let mut f = owner_matrix_fixture(&peer).await;
+                let ticket = create_ticket_record(&f);
                 if matches!(change, QueueChange::DelegationSource) {
                     delegate_plugin_fixture_with_permissions(
                         &mut f,
