@@ -953,7 +953,7 @@ impl WorkerOperation {
     fn description(self) -> &'static str {
         match self {
             Self::List => {
-                "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket handling, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failure fails the list rather than asserting Idle. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
+                "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket handling, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failures are shown as unavailable for that target, not Idle; other granted Workers remain listed. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
             }
             Self::Details => {
                 "Read current details of a Runtime target selected from WorkerList under its current control grant. Returns all live Workdir attachment alias/working_directory_id/connection_id for explicit TicketWorkerAssign selection when binding-read permission exists (null is not an empty set), plus the current Restore observation token when permitted. This read is not an operation receipt or a grant; effects recheck state, permissions and fences. Refresh before a new Restore intent, not for replay of an unknown outcome."

@@ -118,7 +118,16 @@ pub(super) fn scan_targets(
 ) -> Result<Vec<WorkerLifecycleScan>> {
     store.with_conn_mut(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ids = tx.prepare("SELECT g.grant_id FROM worker_control_grants g LEFT JOIN worker_lifecycle_scan_offers o ON o.workspace_id=g.workspace_id AND o.grant_id=g.grant_id WHERE g.workspace_id=?1 AND g.relation='spawned' AND g.origin='worker_spawn' AND g.revoked_at IS NULL ORDER BY COALESCE(o.last_offered,0),g.grant_id LIMIT ?2")?
+        // A retained grant identifies the recipient relationship, not a readable
+        // activity source. The catalog/projection owns source availability. Keep
+        // cursors and captured notices while absent; a later observation resumes
+        // the same scan. Stopped but retained Workers remain readable sources.
+        let ids = tx.prepare("SELECT g.grant_id FROM worker_control_grants g
+            JOIN worker_registry w ON w.workspace_id=g.workspace_id AND w.runtime_id=g.subject_runtime_id AND w.worker_id=g.subject_worker_id
+            JOIN worker_registry_observations s ON s.workspace_id=w.workspace_id AND s.runtime_id=w.runtime_id AND s.worker_id=w.worker_id AND s.availability='observed'
+            LEFT JOIN worker_lifecycle_scan_offers o ON o.workspace_id=g.workspace_id AND o.grant_id=g.grant_id
+            WHERE g.workspace_id=?1 AND g.relation='spawned' AND g.origin='worker_spawn' AND g.revoked_at IS NULL
+            ORDER BY COALESCE(o.last_offered,0),g.grant_id LIMIT ?2")?
             .query_map(params![workspace,limit.clamp(1,100) as i64], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let tick: i64 = tx.query_row("SELECT COALESCE(MAX(last_offered),0)+1 FROM worker_lifecycle_scan_offers WHERE workspace_id=?1", [workspace], |r| r.get(0))?;
         let mut targets = Vec::new();

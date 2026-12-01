@@ -28525,7 +28525,12 @@ fn workspace_worker_discovery_page(
 ) -> WorkspaceWorkerDiscoveryPage {
     let mut workers = workers
         .into_iter()
-        .filter(|worker| worker.workspace.visibility == "workspace_scoped")
+        .filter(|worker| {
+            matches!(
+                worker.workspace.visibility.as_str(),
+                "workspace_scoped" | "backend_registry"
+            )
+        })
         .filter(|worker| {
             query.is_none_or(|query| {
                 worker.resource_key == query
@@ -28636,10 +28641,23 @@ async fn list_known_workers(
             let truncated = grants.len() > limit;
             let mut items = Vec::with_capacity(grants.len().min(limit));
             for grant in grants.into_iter().take(limit) {
-                let summary = api
-                    .runtime
-                    .worker(&grant.subject)
-                    .map_err(|error| error.into_error())?;
+                // Grants authorize discovery; a failed Runtime observation is local to
+                // this target and must never be represented as Idle or hide its peers.
+                let (display_name, state) = match api.runtime.worker(&grant.subject) {
+                    Ok(summary) => (summary.display_name.clone(), worker_list_state(&summary)),
+                    Err(_) => {
+                        let record = api
+                            .store
+                            .get_worker_registry(&path.workspace_id, &grant.subject)?
+                            .ok_or_else(|| Error::UnknownWorker {
+                                worker: grant.subject.clone(),
+                            })?;
+                        (
+                            record.display_name,
+                            server_api::WorkerListState::Unavailable,
+                        )
+                    }
+                };
                 let worker_key = api
                     .store
                     .worker_resource_key(&path.workspace_id, &grant.subject)?
@@ -28652,8 +28670,8 @@ async fn list_known_workers(
                         worker_id: grant.subject.worker_id,
                     },
                     worker: worker_key,
-                    display_name: summary.display_name.clone(),
-                    state: worker_list_state(&summary),
+                    display_name,
+                    state,
                     relation: grant.relation,
                     permissions: grant.permissions,
                 });
@@ -52854,6 +52872,119 @@ mod tests {
         );
     }
 
+    // API integration: real grant/policy admission and Runtime registry, recording execution.
+    #[tokio::test]
+    async fn known_worker_list_retains_unavailable_targets_and_live_peers() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let api = test_api(workspace.path()).await;
+        let mut workers = Vec::new();
+        for name in ["controller", "live-peer"] {
+            let Json(created) = create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(CreateWorkspaceWorkerRequest {
+                    runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+                    display_name: name.into(),
+                    singleton_key: None,
+                    profile: Some("builtin:companion".into()),
+                    initial_submit: Vec::new(),
+                    workdir_attachments: Vec::new(),
+                    feature_connections: Default::default(),
+                    control_operation_id: Some(format!("list-{name}")),
+                    authorization: test_worker_operation_authorization(&[(
+                        "worker",
+                        &["worker.list"],
+                    )]),
+                }),
+            )
+            .await
+            .unwrap();
+            workers.push(RuntimeWorkerRef::new(
+                &created.runtime_id,
+                &created.worker_id,
+            ));
+        }
+        let controller = &workers[0];
+        let live = &workers[1];
+        let missing =
+            RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, WorkerId::now_v7().to_string());
+        let offline = RuntimeWorkerRef::new("offline-runtime", "retained-worker");
+        let revoked =
+            RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, WorkerId::now_v7().to_string());
+        for (index, target) in [&missing, &offline, &revoked, live].into_iter().enumerate() {
+            if target != live {
+                seed_worker_source_member(&api, &target.runtime_id, &target.worker_id);
+            }
+            api.store
+                .create_worker_control_grant(&WorkerControlGrantRecord {
+                    workspace_id: api.workspace_id().into(),
+                    grant_id: format!("list-{index}"),
+                    controller: controller.clone(),
+                    subject: target.clone(),
+                    relation: "spawned".into(),
+                    origin: "test".into(),
+                    permissions: vec!["observe".into()],
+                    operation_id: format!("list-{index}"),
+                    created_at: format!("2026-07-27T00:00:0{index}Z"),
+                    revoked_at: (target == &revoked).then(|| "2026-07-28T00:00:00Z".into()),
+                })
+                .unwrap();
+        }
+        let grants_before = api
+            .store
+            .list_active_worker_control_grants(api.workspace_id(), controller, 10)
+            .unwrap();
+        let Json(listed) = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(controller),
+        )
+        .await
+        .unwrap();
+        assert!(!listed.truncated);
+        assert_eq!(listed.items.len(), 3);
+        for (item, target) in listed.items.iter().zip([&missing, &offline, live]) {
+            assert_eq!(item.subject.runtime_id, target.runtime_id);
+            assert_eq!(item.subject.worker_id, target.worker_id);
+            assert_eq!(
+                Some(item.worker.clone()),
+                api.store
+                    .worker_resource_key(api.workspace_id(), target)
+                    .unwrap()
+            );
+            assert_eq!(item.permissions, ["observe"]);
+        }
+        assert_eq!(
+            listed.items[0].state,
+            server_api::WorkerListState::Unavailable
+        );
+        assert_eq!(listed.items[0].display_name, missing.worker_id);
+        assert_eq!(
+            listed.items[1].state,
+            server_api::WorkerListState::Unavailable
+        );
+        assert_eq!(listed.items[2].state, server_api::WorkerListState::Idle);
+        assert_eq!(
+            grants_before,
+            api.store
+                .list_active_worker_control_grants(api.workspace_id(), controller, 10)
+                .unwrap()
+        );
+        let denied = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn explicit_orchestrator_launch_marks_only_the_dedicated_worker() {
         let workspace = tempfile::tempdir().unwrap();
@@ -69433,42 +69564,13 @@ mod tests {
         assert!(before.is_empty());
 
         let discovered = workspace_worker_discovery_page(
-            vec![server_api::WorkerSummary {
-                restore_observation_token: None,
-                lifecycle: None,
-                removal: None,
-                runtime_id: target.runtime_id.clone(),
-                worker_id: target.worker_id.clone(),
-                resource_key: "W-2".to_string(),
-                host_id: "host-test".to_string(),
-                display_name: "ungranted-peer".to_string(),
-                label: "ungranted-peer".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                singleton_key: None,
-                tags: Vec::new(),
-                workspace: server_api::WorkerWorkspaceSummary {
-                    visibility: "workspace_scoped".to_string(),
-                    identity: "workspace-test".to_string(),
-                    workspace_id: Some(TEST_WORKSPACE_ID.to_string()),
-                },
-                availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
-                state: "idle".to_string(),
-                worker_state: None,
-                last_seen_at: None,
-                pinned: false,
-                retention_state: "normal".to_string(),
-                implementation: server_api::WorkerImplementationSummary {
-                    kind: "remote".to_string(),
-                    display_hint: "remote".to_string(),
-                },
-                workdir_attachments: Vec::new(),
-                diagnostics: Vec::new(),
-            }],
-            None,
+            workers_response(api.clone()).unwrap().items,
+            Some("worker-target"),
             0,
             10,
-            workspace_worker_discovery_filter_fingerprint(None),
+            workspace_worker_discovery_filter_fingerprint(Some("worker-target")),
         );
+        assert_eq!(discovered.workers.len(), 1);
         let WorkspaceWorkerSubject::RuntimeWorker {
             runtime_id,
             worker_id,
@@ -69569,7 +69671,8 @@ mod tests {
         let body: WorkspaceWorkerDiscoveryPage =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert!(body.workers.is_empty());
+        assert_eq!(body.workers.len(), 1);
+        assert_eq!(body.workers[0].resource_key, target_key);
         assert!(body.next_cursor.is_none());
     }
 

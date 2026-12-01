@@ -40,7 +40,7 @@ fn capture_scan(api: &WorkspaceApi, scan: &WorkerLifecycleScan) -> Result<()> {
     let response = api
         .runtime
         .worker_activity(&scan.grant.subject.runtime_id, request)
-        .map_err(|_| Error::Store("Worker activity source is unavailable".into()))?;
+        .map_err(|error| error.into_error())?;
     let mut next_run = scan.run_cursor.clone();
     match response.run {
         runtime_api::RunTerminalAvailability::Page { page } => {
