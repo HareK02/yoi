@@ -2045,7 +2045,7 @@ async fn failed_restore_raw_cleanup_is_operation_bound_and_does_not_follow_reuse
 #[serial_test::serial(worker_allocation)]
 fn profile_restore_cleanup_timeout_keeps_running_join_and_late_failure_reconciles_without_execution()
  {
-    let fixture = ProfileFailureFixture::new(Duration::from_secs(2));
+    let fixture = ProfileFailureFixture::new(Duration::from_millis(250));
     fixture.fail(RuntimeRestoreStage::ActivationEffects);
     let release = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered) = mpsc::channel();
@@ -2070,6 +2070,19 @@ fn profile_restore_cleanup_timeout_keeps_running_join_and_late_failure_reconcile
         .runtime
         .restore_worker_operation(&fixture.worker.worker_ref, request.clone())
         .unwrap();
+    // The shorter deadline must expire in the owned cleanup, not during
+    // reconstruction. Taking this gate precedes its entered notification.
+    assert!(
+        fixture
+            .backend
+            .factory
+            .restore_faults
+            .cleanup_gate
+            .lock()
+            .unwrap()
+            .is_none(),
+        "initial restore timed out before entering the blocked cleanup"
+    );
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         result.state,
