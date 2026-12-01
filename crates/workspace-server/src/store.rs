@@ -182,9 +182,11 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 148;
+const LATEST_SCHEMA_VERSION: i64 = 149;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
+#[path = "store/external_workdir_owner.rs"]
+pub(crate) mod external_workdir_owner;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
 #[path = "store/memory_retirement.rs"]
@@ -408,6 +410,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 148,
         name: schema_convergence::MIGRATION_NAME,
         apply: schema_convergence::migrate,
+    },
+    Migration {
+        version: 149,
+        name: external_workdir_owner::MIGRATION_NAME,
+        apply: external_workdir_owner::migrate,
     },
 ];
 
@@ -2858,6 +2865,19 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
         status: crate::hosts::RuntimeOperationStatus,
         failures: &[protocol::background_failure::BackgroundFailure],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
+    fn refresh_external_workdir_cleanup_runtime_request(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        generation: &str,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
+    fn settle_external_workdir_cleanup_resources(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
         now: &str,
     ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
     fn settle_external_workdir_cleanup_operation(
@@ -11195,8 +11215,8 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 r#"INSERT INTO external_workdir_grants (
                     grant_id, workspace_id, workdir_id, provider_instance_id, display_name,
                     permissions, created_by, created_at, expires_at, generation, status, updated_at,
-                    session_credential_digest, reconnect_deadline_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
+                    session_credential_digest, reconnect_deadline_at, resource_owner
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"#,
                 params![
                     grant.grant_id,
                     grant.workspace_id,
@@ -11212,6 +11232,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     grant.updated_at,
                     grant.session_credential_digest,
                     grant.reconnect_deadline_at,
+                    external_workdir_owner::NEVER_ATTACHED,
                 ],
             )?;
             tx.execute(
@@ -11428,6 +11449,33 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn refresh_external_workdir_cleanup_runtime_request(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        generation: &str,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::refresh_runtime_request(
+                conn,
+                expected,
+                generation,
+                attachments,
+                now,
+            )
+        })
+    }
+    fn settle_external_workdir_cleanup_resources(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::settle_resources(conn, expected, attachments, now)
+        })
+    }
     fn settle_external_workdir_cleanup_operation(
         &self,
         expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
@@ -11900,6 +11948,12 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let terminal: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM external_workdir_grants WHERE workspace_id=?1 AND workdir_id=?2 AND status IN ('revoked','expired'))",
+                params![record.workspace_id, record.workdir_id], |row| row.get(0))?;
+            if terminal {
+                return Err(Error::WorkdirAttachmentConflict("External Workdir grant is terminal".into()));
+            }
             let registered: bool = tx.query_row(
                 r#"SELECT EXISTS(
                     SELECT 1 FROM workdir_registry
@@ -15021,6 +15075,7 @@ fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
     create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
     create_workspace_schema_extensions(conn)?;
     conn.execute_batch(objective_retirement::SCHEMA)?;
+    conn.execute_batch(external_workdir_owner::SCHEMA)?;
     Ok(())
 }
 
@@ -16581,6 +16636,8 @@ mod tests {
         );
     }
 
+    include!("store/external_workdir_owner_tests.rs");
+
     // Store component coverage: real schema, grant fencing, link lifetimes and
     // transactions. SQL only seeds identity and injects competing writes/faults;
     // these tests do not claim Runtime or session-close integration coverage.
@@ -16683,7 +16740,7 @@ mod tests {
                     worker: link.worker.clone(),
                     connection_id: link.connection_id.clone(),
                     alias: link.alias.clone(),
-                    expected_generation: "runtime-generation-before".into(),
+                    expected_generation: Some("runtime-generation-before".into()),
                     logical_workdir_attachments: Vec::new(),
                 }),
             };
@@ -17329,14 +17386,10 @@ mod tests {
     }
 
     #[test]
-    fn external_workdir_cleanup_release_rejects_detached_alias_and_connection_aba() {
+    fn external_workdir_cleanup_release_accepts_absence_without_touching_reused_alias() {
         for change in ["detached", "reused_alias", "reconnected"] {
             let fixture = CleanupStoreFixture::new();
             let owner = fixture.admit();
-            fixture
-                .store
-                .validate_external_workdir_cleanup_release(&owner)
-                .unwrap();
             fixture.detach();
             if change != "detached" {
                 let mut replacement = fixture.link.clone();
@@ -17344,33 +17397,29 @@ mod tests {
                 if change == "reused_alias" {
                     replacement.workdir_id = "external-b".into();
                 }
-                let replacement = fixture.store.attach_worker_workdir(&replacement).unwrap();
-                assert_ne!(replacement.connection_id, fixture.link.connection_id);
+                let result = fixture.store.attach_worker_workdir(&replacement);
+                if change == "reconnected" {
+                    assert!(
+                        matches!(result, Err(Error::WorkdirAttachmentConflict(_))),
+                        "terminal grants cannot acquire a replacement connection"
+                    );
+                } else {
+                    assert_ne!(result.unwrap().connection_id, fixture.link.connection_id);
+                }
             }
-            let snapshot = fixture.snapshot();
             let links = fixture
                 .store
                 .list_worker_workdir_links("cleanup-ws", &fixture.link.worker)
                 .unwrap();
-            assert!(
-                matches!(
-                    fixture
-                        .store
-                        .validate_external_workdir_cleanup_release(&owner),
-                    Err(Error::WorkdirAttachmentConflict(_))
-                ),
-                "{change}"
-            );
-            assert!(
-                matches!(
-                    fixture
-                        .store
-                        .confirm_external_workdir_cleanup_release(&owner, "7"),
-                    Err(Error::WorkdirAttachmentConflict(_))
-                ),
-                "{change}"
-            );
-            assert_eq!(fixture.snapshot(), snapshot);
+            fixture
+                .store
+                .validate_external_workdir_cleanup_release(&owner)
+                .unwrap();
+            let released = fixture
+                .store
+                .confirm_external_workdir_cleanup_release(&owner, "7")
+                .unwrap();
+            assert!(released.operation().release_confirmed);
             assert_eq!(
                 fixture
                     .store
@@ -18000,6 +18049,7 @@ mod tests {
                 (146, worker_management::MIGRATION_NAME),
                 (147, objective_retirement::MIGRATION_NAME),
                 (148, schema_convergence::MIGRATION_NAME),
+                (149, external_workdir_owner::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18353,8 +18403,11 @@ mod tests {
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
             .unwrap();
-        if version == 147 {
+        if version >= 147 {
             objective_retirement::migrate(&conn).unwrap();
+        }
+        if version >= 148 {
+            schema_convergence::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

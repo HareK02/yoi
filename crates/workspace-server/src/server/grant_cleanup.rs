@@ -1,8 +1,10 @@
-//! Terminal-grant cleanup is a frozen child operation. Inspection never enters
-//! this driver; recovery observes an admitted dispatch and never sends it again.
+//! Terminal-grant cleanup follows current session and attachment state. Saved
+//! Runtime requests fence uncertain dispatches; they are not the source of truth
+//! for whether the resources still exist.
 use super::*;
 use crate::grant_cleanup_operation::{
-    CleanupAdmission, CleanupRequest, CleanupRuntimeTarget, LoadedCleanupOperation,
+    CleanupAdmission, CleanupRequest, CleanupResourceTarget, CleanupRuntimeTarget,
+    LoadedCleanupOperation,
 };
 use crate::hosts::{RuntimeOperationResponse, RuntimeOperationStatus};
 use workdir::management_failure::WorkdirManagementReason as Reason;
@@ -94,6 +96,127 @@ async fn retain_failure(
         }
         Err(followup) => external_grant_failure::combine(error, followup),
     }
+}
+
+/// Select concrete provider sessions by Workdir identity, not the historical
+/// alias (which may now belong to another grant). Failed closes remain registered.
+pub(super) async fn close_workdir_sessions(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    workdir_id: &str,
+) -> ApiResult<()> {
+    let observed = api
+        .workdir_sessions
+        .lock()
+        .expect("Workdir session registry lock poisoned")
+        .observe_worker(worker)
+        .into_iter()
+        .filter(|item| {
+            let source = match item {
+                RegisteredWorkdirSession::Attachment { session, .. } => session,
+                RegisteredWorkdirSession::Command { session, .. } => &session.source,
+                RegisteredWorkdirSession::Retired { source, .. } => source,
+            };
+            source.workdir().id().as_str() == workdir_id
+        })
+        .collect::<Vec<_>>();
+    close_observed_worker_workdir_sessions(&api.workdir_sessions, &observed)
+        .await
+        .map_err(|failure| Error::WorkdirSessionCloseFailed {
+            runtime_id: worker.runtime_id.clone(),
+            failure,
+        })?;
+    Ok(())
+}
+
+/// Ask the owners of the remaining resources, not the saved operation receipt.
+async fn observe_resources(
+    api: &WorkspaceApi,
+    guard: &Guard,
+    owner: &LoadedCleanupOperation,
+) -> ApiResult<LoadedCleanupOperation> {
+    use protocol::control_failure::RuntimeControlCause;
+    use runtime_api::WorkerWorkdirAttachmentsMatch as Match;
+    let Some(target) = &owner.operation().request.target else {
+        return Ok(owner.clone());
+    };
+    close_workdir_sessions(
+        api,
+        &target.worker,
+        &owner.operation().request.working_directory_id,
+    )
+    .await?;
+    let worker = target.worker.clone();
+    let attachments = db(api, guard, Reason::GrantCleanupQueryFailed, move |api| {
+        restore_logical_workdir_attachments(&api, &worker)
+    })
+    .await?;
+    let stage = api.clone();
+    let worker = target.worker.clone();
+    let desired = attachments.clone();
+    let held = guard.clone();
+    let observed = api
+        .host_executors
+        .host()?
+        .run(move || {
+            let _held = held;
+            stage
+                .runtime
+                .observe_worker_workdir_attachments(&worker, desired)
+                .map_err(RuntimeRegistryError::into_error)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    let absent = (observed.result == Some(Match::Matching)
+        && observed
+            .current_generation
+            .as_ref()
+            .is_some_and(|g| !g.is_empty()))
+        || observed.cause == Some(RuntimeControlCause::WorkerMissing);
+    if absent {
+        let expected = owner.clone();
+        return db(
+            api,
+            guard,
+            Reason::GrantCleanupPersistenceFailed,
+            move |api| {
+                Ok(api.store.settle_external_workdir_cleanup_resources(
+                    &expected,
+                    &attachments,
+                    &now(),
+                )?)
+            },
+        )
+        .await;
+    }
+    if observed.result != Some(Match::Different) {
+        return Err(unavailable(&target.worker, observed.cause));
+    }
+    let generation = observed
+        .current_generation
+        .filter(|g| !g.is_empty())
+        .ok_or_else(|| unavailable(&target.worker, observed.cause))?;
+    if !owner.operation().runtime_dispatched
+        && (Some(&generation) != target.expected_generation.as_ref()
+            || attachments != target.logical_workdir_attachments)
+    {
+        let expected = owner.clone();
+        return db(
+            api,
+            guard,
+            Reason::GrantCleanupPersistenceFailed,
+            move |api| {
+                Ok(api.store.refresh_external_workdir_cleanup_runtime_request(
+                    &expected,
+                    &generation,
+                    &attachments,
+                    &now(),
+                )?)
+            },
+        )
+        .await;
+    }
+    Ok(owner.clone())
 }
 
 pub(super) async fn execute(
@@ -219,8 +342,21 @@ async fn execute_inner(
             )
             .await?;
         }
+        let resource_target = intent.resource_target().cloned().or_else(|| {
+            target.as_ref().map(|link| CleanupResourceTarget {
+                worker: link.worker.clone(),
+                connection_id: link.connection_id.clone(),
+                alias: link.alias.clone(),
+            })
+        });
         let frozen_target: ApiResult<_> = async {
-            let Some(link) = &target else {
+            let Some(link) = &resource_target else {
+                if !intent.resource_snapshot_known() {
+                    return Err(Error::RegistryInconsistency(
+                        "External cleanup resource owner is unknown".into(),
+                    )
+                    .into());
+                }
                 return Ok(None);
             };
             let worker = link.worker.clone();
@@ -245,10 +381,13 @@ async fn execute_inner(
                         .map_err(ApiError::from)
                 })
                 .await?;
-            let generation = observed
-                .current_generation
-                .filter(|generation| !generation.trim().is_empty())
-                .ok_or_else(|| unavailable(&link.worker, observed.cause))?;
+            let generation = observed.current_generation.filter(|g| !g.trim().is_empty());
+            if generation.is_none()
+                && observed.cause
+                    != Some(protocol::control_failure::RuntimeControlCause::WorkerMissing)
+            {
+                return Err(unavailable(&link.worker, observed.cause));
+            }
             Ok(Some(CleanupRuntimeTarget {
                 worker: link.worker.clone(),
                 connection_id: link.connection_id.clone(),
@@ -306,6 +445,14 @@ async fn execute_inner(
             CleanupAdmission::Admitted(owner) | CleanupAdmission::Existing(owner) => owner,
         }
     };
+    if let Some(target) = &owner.operation().request.target {
+        if locked.is_none_or(|(worker, _)| worker != &target.worker) {
+            return Err(Error::WorkdirAttachmentConflict(
+                "External cleanup resource owner changed".into(),
+            )
+            .into());
+        }
+    }
     if owner.operation().settled {
         return Ok(());
     }
@@ -325,13 +472,7 @@ async fn execute_inner(
             )
             .await?;
             if let Some(target) = &owner.operation().request.target {
-                close_current_worker_attachment_session_locked(api, &target.worker).await?;
-                close_current_worker_command_sessions_for_alias_locked(
-                    api,
-                    &target.worker,
-                    &target.alias,
-                )
-                .await?;
+                close_workdir_sessions(api, &target.worker, workdir_id).await?;
             }
             let expected = owner.clone();
             owner = db(
@@ -357,7 +498,11 @@ async fn execute_inner(
                 .into());
             }
         }
-        if let Some(target) = owner.operation().request.target.clone() {
+        owner = observe_resources(api, &guard, &owner).await?;
+        if owner.operation().settled {
+            // Current resources are absent. Do not manufacture a receipt or
+            // send a historical attachment snapshot over newer connections.
+        } else if let Some(target) = owner.operation().request.target.clone() {
             let request = owner.operation().request.runtime_request().ok_or_else(|| {
                 Error::RegistryInconsistency("External cleanup request missing".into())
             })?;

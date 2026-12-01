@@ -24072,6 +24072,9 @@ async fn scoped_execute_current_worker_workdir_operation(
             output.handle = provider_handle;
             let page = session.command_output(output).await.map_err(workdir_operation_transport_error)?;
             if page.terminal.is_some() {
+                // Extraction through close/restoration shares the cleanup fence.
+                let session_lock = current_worker_session_lock(&api, &worker);
+                let _session_guard = session_lock.lock_owned().await;
                 // Retain the binding for a retry after an unknown HTTP outcome.
                 api.workdir_sessions.lock().unwrap().mark_terminal(&worker, &external_handle);
                 // Output retry retention is not ownership of the evicted provider.
@@ -31128,12 +31131,43 @@ async fn cleanup_external_workdir_attachments_with_lock(
         .store
         .db_executor()
         .run(move || {
-            stage_api
+            let target = stage_api
                 .store
-                .latest_workdir_worker_link(&stage_api.config.workspace_id, &stage_workdir_id)
+                .latest_workdir_worker_link(&stage_api.config.workspace_id, &stage_workdir_id)?;
+            // A deleted Backend link does not prove Runtime absence. Retained
+            // identity locates its owner for a read, not for alias-based effects.
+            let worker = if let Some(target) = &target {
+                Some(target.worker.clone())
+            } else if let Some(workdir) = stage_api
+                .store
+                .get_workdir_registry(&stage_api.config.workspace_id, &stage_workdir_id)?
+            {
+                if let Some(grant) = workdir.source.external_grant_id() {
+                    stage_api
+                        .store
+                        .external_workdir_cleanup_operation(&stage_api.config.workspace_id, grant)?
+                        .and_then(|owner| {
+                            owner
+                                .operation()
+                                .request
+                                .target
+                                .as_ref()
+                                .map(|t| t.worker.clone())
+                        })
+                        .or(stage_api
+                            .store
+                            .external_workdir_cleanup_intent(&stage_api.config.workspace_id, grant)?
+                            .and_then(|intent| intent.resource_target().map(|t| t.worker.clone())))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok::<_, Error>((target, worker))
         })
         .await;
-    let target = match target {
+    let (target, worker) = match target {
         Ok(target) => target,
         Err(error) => {
             let query = external_grant_failure::attributed(
@@ -31148,9 +31182,9 @@ async fn cleanup_external_workdir_attachments_with_lock(
             return Err(error);
         }
     };
-    let guard = if let Some(target) = &target {
+    let guard = if let Some(target_worker) = &worker {
         if let Some((worker, guard)) = already_locked_worker {
-            if worker != &target.worker {
+            if worker != target_worker {
                 let conflict = ApiError::from(Error::WorkdirAttachmentConflict(
                     "External cleanup attachment owner changed".into(),
                 ));
@@ -31162,7 +31196,7 @@ async fn cleanup_external_workdir_attachments_with_lock(
             Some(guard.clone())
         } else {
             Some(Arc::new(
-                current_worker_session_lock(api, &target.worker)
+                current_worker_session_lock(api, target_worker)
                     .lock_owned()
                     .await,
             ))
@@ -31173,10 +31207,10 @@ async fn cleanup_external_workdir_attachments_with_lock(
     // Keep the ordinary Worker lock through the owner reread and settlement,
     // not only detach/Runtime dispatch. A queued inspection must see completion
     // before it can replace pending state and discard independent audit causes.
-    let locked_worker = target
+    let locked_worker = worker
         .as_ref()
         .zip(guard.as_ref())
-        .map(|(target, guard)| (&target.worker, guard));
+        .map(|(worker, guard)| (worker, guard));
     cleanup_external_workdir_attachments_settle_locked(
         api,
         workdir_id,
