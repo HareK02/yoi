@@ -9221,6 +9221,42 @@ where
         )
     }
 
+    fn revoke_workdir_attachments(
+        &self,
+        worker_ref: &WorkerRef,
+        operation_id: &str,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<(), String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        if let Some(execution) = workers.get(worker_ref) {
+            execution
+                .handle
+                .revoke_workdir_attachments(operation_id, desired)?;
+        }
+        Ok(())
+    }
+
+    fn workdir_attachments_conform_to(
+        &self,
+        worker_ref: &WorkerRef,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<bool, String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        Ok(workers
+            .get(worker_ref)
+            .is_none_or(|execution| execution.handle.workdir_attachments_conform_to(desired)))
+    }
+
     #[cfg(feature = "ws-server")]
     fn worker_snapshot(&self, worker_ref: &WorkerRef) -> Option<protocol::Event> {
         let operation_lock = match self.worker_lock(worker_ref) {
@@ -16828,6 +16864,7 @@ mod tests {
 
     include!("worker_backend/publication_tests.rs");
     include!("worker_backend/routing_scope_tests.rs");
+    include!("worker_backend/workdir_disconnect_tests.rs");
 
     #[test]
     fn stopping_and_deleting_worker_preserves_bound_working_directory() {

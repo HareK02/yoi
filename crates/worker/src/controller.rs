@@ -54,6 +54,8 @@ pub struct SubmissionReceipt {
     pub disposition: protocol::SubmissionDisposition,
 }
 
+type WorkdirDisconnectNotice = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct WorkerHandle {
     method_tx: mpsc::Sender<ControllerMessage>,
@@ -71,9 +73,33 @@ pub struct WorkerHandle {
     session_id: session_store::SessionId,
     pending_activations: Arc<std::sync::Mutex<crate::worker::PendingActivationState>>,
     workdir_sessions: Arc<workdir::WorkdirSessionRouter>,
+    workdir_disconnect_notice: WorkdirDisconnectNotice,
 }
 
 impl WorkerHandle {
+    /// Host-only reconciliation after authoritative connection release. No new
+    /// provider session is opened, and existing/descendant handles are fenced by
+    /// the root router even when a tool is currently running.
+    pub fn revoke_workdir_attachments(
+        &self,
+        operation_id: &str,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<(), String> {
+        self.workdir_sessions
+            .revoke_absent(desired, |alias| {
+                (self.workdir_disconnect_notice)(operation_id, alias.as_str())
+                    .map_err(workdir::WorkdirError::Unavailable)
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn workdir_attachments_conform_to(
+        &self,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> bool {
+        self.workdir_sessions.conforms_to(desired)
+    }
+
     /// Install the storage-owned post-sync/pre-rename interruption seam for tests.
     #[cfg(feature = "test-support")]
     pub fn after_sub_worker_registry_temp_sync(
@@ -1066,6 +1092,30 @@ impl WorkerController {
             .set(release_control)
             .ok()
             .expect("one Controller release authority");
+        let pending_notices = worker.pending_submission_handle();
+        let notice_buffer = worker.notify_buffer_handle();
+        let workdir_disconnect_notice: WorkdirDisconnectNotice =
+            Arc::new(move |operation_id, alias| {
+                let source = protocol::AuthenticatedInputSource::Backend {
+                    operation_id: operation_id.to_owned(),
+                };
+                let (namespace, provenance) = resolved_input_source(&pending_notices, &source);
+                let message = format!(
+                    "Workdir share `{alias}` has ended and was automatically detached. \
+                     Its previous connection is no longer usable. A new share must be \
+                     explicitly attached before using it again; other attachments are unchanged."
+                );
+                pending_notices
+                    .accept_notification_from_source(
+                        format!("workdir-disconnected:{alias}"),
+                        message,
+                        namespace,
+                        provenance,
+                    )
+                    .map_err(|_| "Workdir disconnect notification persistence failed".to_owned())?;
+                stage_pending_notifications(&pending_notices, &notice_buffer);
+                Ok(())
+            });
         let handle = WorkerHandle {
             method_tx,
             working_event_tx: working_event_tx.clone(),
@@ -1079,6 +1129,7 @@ impl WorkerController {
             session_id,
             pending_activations,
             workdir_sessions: worker.workdir_sessions(),
+            workdir_disconnect_notice,
         };
 
         let command_events = fs_for_view
@@ -4308,6 +4359,7 @@ mod tests {
         include!("controller/self_session_tests.rs");
         include!("controller/native_record_tests.rs");
         include!("controller/internal_notification_tests.rs");
+        include!("controller/workdir_disconnect_tests.rs");
 
         struct LargeOutputTool;
 

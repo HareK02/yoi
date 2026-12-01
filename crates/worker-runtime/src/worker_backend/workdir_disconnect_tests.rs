@@ -1,0 +1,212 @@
+mod workdir_disconnect_tests {
+    // Real Runtime -> execution backend -> Controller -> router. Only factory
+    // bootstrap and the model are fixtures; provider release is explicit here.
+    use super::*;
+
+    struct DisconnectFactory {
+        root: PathBuf,
+        router: Arc<workdir::WorkdirSessionRouter>,
+    }
+
+    #[async_trait]
+    impl RuntimeWorkerFactory for DisconnectFactory {
+        async fn spawn_controller(
+            &self,
+            _: WorkerExecutionSpawnRequest,
+        ) -> Result<RuntimeWorkerController, RuntimeRestoreFailure> {
+            let manifest = WorkerManifest::from_toml("[worker]\nname='disconnect-test'\n[model]\nscheme='anthropic'\nmodel_id='test'\n[engine]\n[scope]\n").unwrap();
+            let store = CombinedStore::new(
+                FsStore::new(self.root.join("sessions")).unwrap(),
+                FsWorkerStore::new(self.root.join("workers")).unwrap(),
+            );
+            let context = WorkerWorkspaceContext::no_workspace();
+            let workspace_client = context.client_handle();
+            let mut worker = Worker::new(
+                manifest,
+                Engine::<_, agen::state::Mutable, worker::SessionHistoryMetadata>::new_annotated(
+                    MockClient::new(simple_text_events()),
+                ),
+                store,
+                context,
+                WorkerFilesystemAuthority::None,
+                Scope::empty(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            worker.bind_workdir_sessions(self.router.clone());
+            let started = worker::bootstrap::start_worker_controller(
+                worker,
+                WorkerBootstrapLayout::Direct {
+                    runtime_base: self.root.join("runtime"),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(RuntimeWorkerController {
+                handle: started.handle,
+                shutdown: Arc::new(tokio::sync::Mutex::new(Some(started.shutdown))),
+                controller_task: started.controller_task,
+                workspace_client,
+                restore_streams: None,
+            })
+        }
+
+        async fn prepare_restore(
+            &self,
+            _: WorkerExecutionRestoreRequest,
+        ) -> Result<Box<dyn RuntimeRestoreCandidate>, RuntimeRestoreFailure> {
+            Err("restore not used by disconnect fixture".into())
+        }
+    }
+
+    #[test]
+    fn workdir_disconnect_validates_authority_before_live_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let alias = workdir::WorkdirAttachmentAlias::new("source").unwrap();
+        router
+            .attach(
+                alias.clone(),
+                Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                    workdir::Workdir::new("old-share"),
+                    root.path().to_owned(),
+                    root.path().to_owned(),
+                    manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+                    workdir::WorkdirSessionCapabilities::ALL,
+                )),
+            )
+            .unwrap();
+        let backend = Arc::new(
+            WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                root: root.path().to_owned(),
+                router: router.clone(),
+            })
+            .unwrap(),
+        );
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend).unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let detail = runtime
+            .create_worker(create_request("no-workspace"))
+            .unwrap();
+        let observed = runtime
+            .observe_worker_workdir_attachments_state(&detail.worker_ref, vec![])
+            .unwrap();
+        let invalid = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "invalid-removal".into(),
+            expected_generation: observed.current_generation.unwrap(),
+            logical_workdir_attachments: vec![runtime_api::LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "new-share".into(),
+                capabilities: workdir::WorkdirSessionCapabilities::ALL,
+            }],
+        };
+        assert!(matches!(
+            runtime.apply_worker_workdir_attachments_operation(&detail.worker_ref, invalid),
+            Err(crate::error::RuntimeError::InvalidRequest(_))
+        ));
+        assert!(
+            router.conforms_to(&[(alias, "old-share".into())]),
+            "rejected request must not revoke the old connection"
+        );
+        runtime.stop_worker(&detail.worker_ref, None).unwrap();
+    }
+
+    #[test]
+    fn workdir_disconnect_checks_live_routes_and_fences_replayed_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let alias = workdir::WorkdirAttachmentAlias::new("source").unwrap();
+        let session = |id| -> workdir::WorkdirSessionHandle {
+            Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                workdir::Workdir::new(id),
+                root.path().to_owned(),
+                root.path().to_owned(),
+                manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+                workdir::WorkdirSessionCapabilities::ALL,
+            ))
+        };
+        let old_source = session("old-share");
+        router.attach(alias.clone(), old_source.clone()).unwrap();
+        let backend = Arc::new(
+            WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                root: root.path().to_owned(),
+                router: router.clone(),
+            })
+            .unwrap(),
+        );
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend).unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let mut request = create_request("disconnect");
+        request.workspace_api = Some(WorkspaceApiRef {
+            workspace_id: "disconnect-workspace".into(),
+            base_url: "http://workspace.invalid".into(),
+        });
+        let scope =
+            crate::runtime::RuntimeWorkspaceScope::new("disconnect-workspace", "test-server");
+        let detail = runtime.create_worker_scoped(&scope, request).unwrap();
+        // Saved logical set is already empty, while the live route is stale.
+        let observed = runtime
+            .observe_worker_workdir_attachments_state(&detail.worker_ref, vec![])
+            .unwrap();
+        assert_eq!(
+            observed.result,
+            runtime_api::WorkerWorkdirAttachmentsMatch::Different
+        );
+        assert!(
+            router.session(&alias).is_some(),
+            "read-only observation cannot detach"
+        );
+        futures::executor::block_on(old_source.close()).unwrap();
+        let operation = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "terminal-share-cleanup".into(),
+            expected_generation: observed.current_generation.unwrap(),
+            logical_workdir_attachments: vec![],
+        };
+        let receipt = runtime
+            .apply_worker_workdir_attachments_operation(&detail.worker_ref, operation.clone())
+            .unwrap();
+        assert!(router.is_empty());
+        assert_eq!(
+            runtime
+                .observe_worker_workdir_attachments(&detail.worker_ref, vec![])
+                .unwrap(),
+            runtime_api::WorkerWorkdirAttachmentsMatch::Matching
+        );
+        router.attach(alias.clone(), session("new-share")).unwrap();
+        let desired = vec![crate::catalog::LogicalWorkdirAttachment {
+            alias: alias.clone(),
+            working_directory_id: "new-share".into(),
+            capabilities: workdir::WorkdirSessionCapabilities::ALL,
+        }];
+        runtime
+            .replace_worker_workdir_attachments(&detail.worker_ref, desired.clone())
+            .unwrap();
+        assert_eq!(
+            runtime
+                .apply_worker_workdir_attachments_operation(&detail.worker_ref, operation.clone())
+                .unwrap(),
+            receipt
+        );
+        let stale = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "stale-cleanup".into(),
+            ..operation
+        };
+        assert!(matches!(
+            runtime.apply_worker_workdir_attachments_operation(&detail.worker_ref, stale),
+            Err(crate::error::RuntimeError::WorkdirAttachmentsGenerationStale { .. })
+        ));
+        assert_eq!(
+            router.session(&alias).unwrap().workdir().id().as_str(),
+            "new-share"
+        );
+        assert_eq!(
+            runtime
+                .observe_worker_workdir_attachments(&detail.worker_ref, desired)
+                .unwrap(),
+            runtime_api::WorkerWorkdirAttachmentsMatch::Matching
+        );
+        runtime.stop_worker(&detail.worker_ref, None).unwrap();
+    }
+}

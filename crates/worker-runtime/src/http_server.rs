@@ -4073,6 +4073,25 @@ mod tests {
     }
 
     impl WorkerExecutionBackend for AcceptingBackend {
+        // Stateless HTTP fixture: no live Controller routes. The real adapter
+        // and model notification are exercised in workdir_disconnect_tests.
+        fn revoke_workdir_attachments(
+            &self,
+            _: &WorkerRef,
+            _: &str,
+            _: &[(workdir::WorkdirAttachmentAlias, String)],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn workdir_attachments_conform_to(
+            &self,
+            _: &WorkerRef,
+            _: &[(workdir::WorkdirAttachmentAlias, String)],
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+
         fn preflight_subject_delete_worker(
             &self,
             _request: &runtime_api::SubjectDeleteWorkerRequest,

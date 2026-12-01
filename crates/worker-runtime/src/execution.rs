@@ -1216,6 +1216,26 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         ))
     }
 
+    /// Remove obsolete live routes after authoritative provider release. Must
+    /// fence issued handles and durably notify the model before acknowledging.
+    fn revoke_workdir_attachments(
+        &self,
+        _worker_ref: &WorkerRef,
+        _operation_id: &str,
+        _desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<(), String> {
+        Err("execution backend cannot revoke live Workdir attachments".into())
+    }
+
+    /// Read live routes, not Runtime's saved logical attachment projection.
+    fn workdir_attachments_conform_to(
+        &self,
+        _worker_ref: &WorkerRef,
+        _desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<bool, String> {
+        Err("execution backend cannot observe live Workdir attachments".into())
+    }
+
     fn open_workdir_session(
         &self,
         working_directory_id: &str,
@@ -1405,6 +1425,25 @@ pub(crate) struct WorkerExecutionBackendRef {
 }
 
 impl WorkerExecutionBackendRef {
+    pub(crate) fn revoke_workdir_attachments(
+        &self,
+        worker_ref: &WorkerRef,
+        operation_id: &str,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<(), String> {
+        self.backend
+            .revoke_workdir_attachments(worker_ref, operation_id, desired)
+    }
+
+    pub(crate) fn workdir_attachments_conform_to(
+        &self,
+        worker_ref: &WorkerRef,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<bool, String> {
+        self.backend
+            .workdir_attachments_conform_to(worker_ref, desired)
+    }
+
     pub(crate) fn new(backend: Arc<dyn WorkerExecutionBackend>) -> Result<Self, RuntimeError> {
         let backend_id = backend.backend_id().to_string();
         if backend_id.trim().is_empty() {
