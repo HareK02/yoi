@@ -1466,7 +1466,7 @@ Deno.test("Web Console renders the client-projected Worker task store", async ()
   );
 });
 
-Deno.test("Web Console switches main and direct SubWorker views from the Tasks row", async () => {
+Deno.test("Web Console switches main and SubWorker views from the Tasks row", async () => {
   const consolePage = await Deno.readTextFile(
     new URL(
       "./../../../routes/w/[workspaceId]/workers/[workerRef]/console/PageContent.svelte",
@@ -1475,9 +1475,6 @@ Deno.test("Web Console switches main and direct SubWorker views from the Tasks r
   );
   const tasksComponent = await Deno.readTextFile(
     new URL("./ConsoleTasks.svelte", import.meta.url),
-  );
-  const consoleModel = await Deno.readTextFile(
-    new URL("./model.ts", import.meta.url),
   );
 
   assert(
@@ -1500,13 +1497,6 @@ Deno.test("Web Console switches main and direct SubWorker views from the Tasks r
       tasksComponent.includes("onclick") &&
       tasksComponent.includes("tasks.length > 0 || workerViews.length > 1"),
     "Tasks summary should expose a clickable and accessible Worker view selector even with zero tasks",
-  );
-  assert(
-    consoleModel.includes("consoleWorkerViews") &&
-      consoleModel.includes('worker.worker.kind === "sub_worker"') &&
-      consoleModel.includes("children.map") &&
-      consoleModel.includes("resolveConsoleWorkerView"),
-    "Worker view selection should expose only direct SubWorker session identities with main fallback",
   );
 });
 

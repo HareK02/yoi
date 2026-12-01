@@ -37674,6 +37674,58 @@ pub(crate) async fn connect_workspace_worker_protocol(
     }
 }
 
+async fn connect_workspace_internal_worker_protocol(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    input_source: Option<&protocol::AuthenticatedInputSource>,
+    internal_session_id: &str,
+) -> Result<WorkspaceWorkerProtocolConnection> {
+    match workspace_worker_protocol_source(api, worker).await? {
+        RuntimeObservationSource::RemoteWs(config) => {
+            connect_remote_worker_protocol_selected(config, input_source, Some(internal_session_id))
+                .await
+        }
+        RuntimeObservationSource::Embedded(source) => {
+            let scope =
+                worker_runtime::RuntimeWorkspaceScope::new(api.workspace_id(), "embedded-backend");
+            let capture_source = source.clone();
+            let internal_session_id = internal_session_id.to_owned();
+            let mut transport = api
+                .host_executors
+                .host()?
+                .run(move || {
+                    capture_source
+                        .runtime
+                        .attach_internal_worker_protocol_scoped(
+                            &scope,
+                            &capture_source.worker_ref,
+                            &internal_session_id,
+                        )
+                        .map_err(|error| Error::RuntimeOperationFailed {
+                            runtime_id: capture_source.worker.runtime_id.clone(),
+                            code: "embedded_internal_worker_protocol_connect_failed".into(),
+                            message: error.to_string(),
+                        })
+                })
+                .await?;
+            Ok(spawn_worker_protocol_pump(
+                move |_methods, events| async move {
+                    if let Err(reason) = enqueue_worker_protocol_event(&events, transport.snapshot)
+                    {
+                        return reason;
+                    }
+                    while let Some(event) = transport.events.recv().await {
+                        if let Err(reason) = enqueue_worker_protocol_event(&events, event) {
+                            return reason;
+                        }
+                    }
+                    WorkerProtocolEnd::Disconnected
+                },
+            ))
+        }
+    }
+}
+
 // Cold source discovery includes live authority/signing reads. Keep the whole
 // synchronous callback on its admitted DB owner, not the Tokio WS task.
 async fn workspace_worker_protocol_source(
@@ -37730,9 +37782,27 @@ async fn connect_remote_worker_protocol(
     config: RuntimeObservationSourceConfig,
     input_source: Option<&protocol::AuthenticatedInputSource>,
 ) -> Result<WorkspaceWorkerProtocolConnection> {
-    let mut request = config
-        .endpoint
-        .clone()
+    connect_remote_worker_protocol_selected(config, input_source, None).await
+}
+
+async fn connect_remote_worker_protocol_selected(
+    config: RuntimeObservationSourceConfig,
+    input_source: Option<&protocol::AuthenticatedInputSource>,
+    internal_session_id: Option<&str>,
+) -> Result<WorkspaceWorkerProtocolConnection> {
+    let endpoint = match internal_session_id {
+        Some(internal_session_id) => {
+            let mut endpoint = url::Url::parse(&config.endpoint).map_err(|error| {
+                Error::Config(format!("invalid Runtime protocol endpoint: {error}"))
+            })?;
+            endpoint
+                .query_pairs_mut()
+                .append_pair("internal_session_id", internal_session_id);
+            endpoint.to_string()
+        }
+        None => config.endpoint.clone(),
+    };
+    let mut request = endpoint
         .into_client_request()
         .map_err(|error| Error::Config(format!("invalid Runtime protocol endpoint: {error}")))?;
     if let Some(token) = &config.bearer_token {
@@ -37749,7 +37819,7 @@ async fn connect_remote_worker_protocol(
         tokio_tungstenite::connect_async_with_config(
             request,
             Some(
-                // Snapshots include retained child conversations; no aggregate byte ceiling.
+                // One retained conversation can itself exceed the default frame ceiling.
                 tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
                     .max_frame_size(None)
                     .max_message_size(None),
@@ -37769,7 +37839,11 @@ async fn connect_remote_worker_protocol(
         message: error.to_string(),
     })?;
     let (sink, stream) = socket.split();
-    Ok(remote_worker_protocol_bridge(sink, stream))
+    Ok(if internal_session_id.is_some() {
+        remote_worker_protocol_bridge_with_access(sink, stream, true)
+    } else {
+        remote_worker_protocol_bridge(sink, stream)
+    })
 }
 
 async fn connect_embedded_worker_protocol(
@@ -37794,10 +37868,18 @@ async fn connect_embedded_worker_protocol(
                 })
         })
         .await?;
+    let snapshot = worker::ipc::protocol_session::project_worker_protocol_snapshot(
+        transport.snapshot.clone(),
+        None,
+    )
+    .map_err(|message| Error::RuntimeOperationFailed {
+        runtime_id: source.worker.runtime_id.clone(),
+        code: "embedded_worker_protocol_invalid_snapshot".into(),
+        message,
+    })?;
     Ok(spawn_worker_protocol_pump(
         move |mut methods, events| async move {
-            if let Err(reason) = enqueue_worker_protocol_event(&events, transport.snapshot.clone())
-            {
+            if let Err(reason) = enqueue_worker_protocol_event(&events, snapshot) {
                 return reason;
             }
             loop {
@@ -37827,6 +37909,7 @@ async fn connect_embedded_worker_protocol(
                         match result {
                             Ok(direct_events) => {
                                 for event in direct_events {
+                                    let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                                     let terminal = matches!(event, protocol::Event::Shutdown);
                                     if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
                                     if terminal { return WorkerProtocolEnd::Disconnected; }
@@ -37841,6 +37924,7 @@ async fn connect_embedded_worker_protocol(
                     }
                     event = transport.events.recv() => match event {
                         Some(event) => {
+                            let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                             let terminal = matches!(event, protocol::Event::Shutdown);
                             if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
                             if terminal { return WorkerProtocolEnd::Disconnected; }
@@ -38060,7 +38144,17 @@ async fn embedded_worker_protocol_ws_session(
             return;
         }
     };
-    if !send_protocol_event(&mut socket, &transport.snapshot).await {
+    let snapshot = match worker::ipc::protocol_session::project_worker_protocol_snapshot(
+        transport.snapshot.clone(),
+        None,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = send_protocol_event(&mut socket, &protocol_error_event(error)).await;
+            return;
+        }
+    };
+    if !send_protocol_event(&mut socket, &snapshot).await {
         return;
     }
 
@@ -38083,6 +38177,7 @@ async fn embedded_worker_protocol_ws_session(
                                 ) {
                                     Ok(events) => {
                                         for event in events {
+                                            let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                                             let terminal = matches!(event, protocol::Event::Shutdown);
                                             if !send_protocol_event(&mut socket, &event).await {
                                                 return;
@@ -38143,6 +38238,7 @@ async fn embedded_worker_protocol_ws_session(
             upstream_event = transport.events.recv() => {
                 match upstream_event {
                     Some(event) => {
+                        let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                         let terminal = matches!(event, protocol::Event::Shutdown);
                         if !send_protocol_event(&mut socket, &event).await {
                             return;
@@ -42150,6 +42246,7 @@ mod tests {
         }
     }
     mod external_grant_failure_tests;
+    mod selected_session_subscription_tests;
     mod subject_spawn_tests;
     mod subjektiv_jobs_tests;
     mod subjektiv_journal_tests;
@@ -53977,6 +54074,7 @@ mod tests {
         method_tx: tokio::sync::mpsc::Sender<protocol::Method>,
         method_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<protocol::Method>>>,
         events: tokio::sync::broadcast::Sender<protocol::Event>,
+        internal_workers: Mutex<Vec<protocol::InternalWorkerSnapshot>>,
         protocol_methods:
             Arc<std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, protocol::Method)>>>,
     }
@@ -54000,6 +54098,7 @@ mod tests {
                 method_tx,
                 method_rx: std::sync::Mutex::new(Some(method_rx)),
                 events,
+                internal_workers: Mutex::new(vec![]),
                 protocol_methods,
             }
         }
@@ -54104,7 +54203,7 @@ mod tests {
                     commands: Vec::new(),
                     compaction: None,
                 },
-                internal_workers: Vec::new(),
+                internal_workers: self.internal_workers.lock().unwrap().clone(),
                 sub_worker_restore_diagnostics: Vec::new(),
             }
         }
@@ -74088,6 +74187,7 @@ mod tests {
                         )
                         .unwrap(),
                         runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
+                        internal_session_id: None,
                     },
                 },
             ),
@@ -74133,6 +74233,7 @@ mod tests {
                         )
                         .unwrap(),
                         runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
+                        internal_session_id: None,
                     },
                 },
             ),

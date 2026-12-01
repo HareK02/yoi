@@ -147,8 +147,25 @@ pub(super) fn enqueue_worker_protocol_event(
 /// acknowledgement is synthesized. All transport waits have a deadline; cancellation
 /// of the common owner drops the pending send and both halves of this one connection.
 pub(super) fn remote_worker_protocol_bridge<S, R>(
+    sink: S,
+    stream: R,
+) -> WorkspaceWorkerProtocolConnection
+where
+    S: Sink<TungsteniteMessage> + Unpin + Send + 'static,
+    R: Stream<
+            Item = std::result::Result<TungsteniteMessage, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin
+        + Send
+        + 'static,
+    S::Error: Send,
+{
+    remote_worker_protocol_bridge_with_access(sink, stream, false)
+}
+
+pub(super) fn remote_worker_protocol_bridge_with_access<S, R>(
     mut sink: S,
     mut stream: R,
+    read_only: bool,
 ) -> WorkspaceWorkerProtocolConnection
 where
     S: Sink<TungsteniteMessage> + Unpin + Send + 'static,
@@ -162,7 +179,7 @@ where
     spawn_worker_protocol_pump(move |mut methods, events| async move {
         loop {
             tokio::select! {
-                method = methods.recv() => {
+                method = methods.recv(), if !read_only => {
                     let Some(method) = method else { return WorkerProtocolEnd::Disconnected; };
                     let Ok(text) = protocol::stream::encode_method(&method) else { return WorkerProtocolEnd::Disconnected; };
                     match tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, sink.send(TungsteniteMessage::Text(text.into()))).await {

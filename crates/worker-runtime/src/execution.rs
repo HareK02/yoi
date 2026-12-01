@@ -928,6 +928,56 @@ impl WorkerProtocolTransport {
     }
 }
 
+/// Read-only projection of a parent-owned internal conversation. The underlying
+/// paired transport stays alive until this subscription is dropped; no relay task
+/// or control dispatcher is exported for the selected Session.
+#[cfg(feature = "ws-server")]
+pub struct InternalWorkerProtocolTransport {
+    pub snapshot: protocol::Event,
+    pub events: InternalWorkerProtocolEvents,
+}
+
+#[cfg(feature = "ws-server")]
+pub struct InternalWorkerProtocolEvents {
+    transport: WorkerProtocolTransport,
+    projection: worker::ipc::protocol_session::WorkerProtocolProjection,
+}
+
+#[cfg(feature = "ws-server")]
+impl InternalWorkerProtocolEvents {
+    pub async fn recv(&mut self) -> Option<protocol::Event> {
+        if self.projection.is_terminal() {
+            return None;
+        }
+        while let Some(event) = self.transport.events.recv().await {
+            if let Some(event) = self.projection.project_event(event) {
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(feature = "ws-server")]
+impl InternalWorkerProtocolTransport {
+    pub(crate) fn select(
+        transport: WorkerProtocolTransport,
+        session_id: &str,
+    ) -> Result<Self, String> {
+        let (projection, snapshot) = worker::ipc::protocol_session::WorkerProtocolProjection::new(
+            transport.snapshot.clone(),
+            Some(session_id),
+        )?;
+        Ok(Self {
+            snapshot,
+            events: InternalWorkerProtocolEvents {
+                transport,
+                projection,
+            },
+        })
+    }
+}
+
 #[cfg(feature = "ws-server")]
 impl fmt::Debug for WorkerProtocolTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

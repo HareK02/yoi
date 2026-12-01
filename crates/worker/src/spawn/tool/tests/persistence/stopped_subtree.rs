@@ -584,7 +584,7 @@ async fn failed_ancestor_subtree(stop_leaf: bool) {
                         client = Some(crate::spawn::published::PublishedSnapshot::new(
                             protocol::InternalWorkerSnapshot {
                                 worker,
-                                session: session.clone(),
+                                session: Some(session.clone()),
                                 greeting: Some(greeting.clone()),
                                 status: state.catalog_status(),
                                 state: Some(state.clone()),
