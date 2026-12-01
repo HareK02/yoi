@@ -12,10 +12,11 @@ export const BUILD_TIMEOUT_MS = 1_800_000;
 export const MAX_JOBS = 64;
 
 export function defaultJobs(cpus = availableParallelism()): number {
-  // Each suite can spawn its own Runtime, database executors and compiler work.
-  // CPU count alone over-admits these suites and consumes their timeout budgets.
-  // Keep headroom by default; --jobs remains an explicit concurrency override.
-  return Math.min(8, Math.max(1, Math.ceil(cpus * 4 / 3)));
+  // suite内でもRuntime・DB・compilerが動くため、CPU数まで枠を増やさない。
+  // 24論理CPUでの通常Server群と全体比較に基づき、大きいhostのみ12枠を許す。
+  // 小さいhostの上限と、明示的な --jobs による負荷調整は維持する。
+  const cap = cpus >= 24 ? 12 : 8;
+  return Math.min(cap, Math.max(1, Math.ceil(cpus * 4 / 3)));
 }
 
 export function parseJobs(args: string[]): number {
