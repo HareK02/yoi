@@ -37744,20 +37744,30 @@ async fn connect_remote_worker_protocol(
         );
     }
     insert_authenticated_input_source_header(request.headers_mut(), input_source)?;
-    let (socket, _) =
-        tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, connect_async(request))
-            .await
-            .map_err(|_| Error::RuntimeOperationFailed {
-                runtime_id: config.worker.runtime_id.clone(),
-                code: "worker_protocol_connect_timeout".into(),
-                message: "Worker protocol connection handshake timed out; no method was admitted"
-                    .into(),
-            })?
-            .map_err(|error| Error::RuntimeOperationFailed {
-                runtime_id: config.worker.runtime_id.clone(),
-                code: "worker_protocol_connect_failed".into(),
-                message: error.to_string(),
-            })?;
+    let (socket, _) = tokio::time::timeout(
+        WORKER_PROTOCOL_TRANSPORT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(
+                // Snapshots include retained child conversations; no aggregate byte ceiling.
+                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                    .max_frame_size(None)
+                    .max_message_size(None),
+            ),
+            false,
+        ),
+    )
+    .await
+    .map_err(|_| Error::RuntimeOperationFailed {
+        runtime_id: config.worker.runtime_id.clone(),
+        code: "worker_protocol_connect_timeout".into(),
+        message: "Worker protocol connection handshake timed out; no method was admitted".into(),
+    })?
+    .map_err(|error| Error::RuntimeOperationFailed {
+        runtime_id: config.worker.runtime_id.clone(),
+        code: "worker_protocol_connect_failed".into(),
+        message: error.to_string(),
+    })?;
     let (sink, stream) = socket.split();
     Ok(remote_worker_protocol_bridge(sink, stream))
 }

@@ -25,7 +25,6 @@ use crate::Event as WorkerProtocolEvent;
 pub const SUBSCRIPTION_PROTOCOL_VERSION: u16 = 2;
 /// Browser/runtime wire guardrails. These bounds are generated into the Workspace
 /// Browser validator so aggregate limits remain part of the Rust-owned contract.
-pub const MAX_SUBSCRIPTION_FRAME_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SUBSCRIPTION_STRING_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SUBSCRIPTION_COLLECTION_ITEMS: usize = 100_000;
 pub const MAX_SUBSCRIPTION_VALUE_DEPTH: usize = 64;
