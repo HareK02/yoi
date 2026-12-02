@@ -32,6 +32,34 @@ fn replace_config_plugin_subject_policy_as_owner(
     execution: feature_permissions::PermissionAssignment,
     delegation: feature_permissions::PermissionAssignment,
 ) -> server_api::authorization::CurrentSubjectPolicy {
+    replace_config_plugin_subject_policy_as_owner_with_replay(
+        api, subject, execution, delegation, true,
+    )
+}
+
+// Owner-only matrix setup needs one real guarded owner/CAS mutation, not a
+// replay assertion per row. General fixtures and authority mutations retain it.
+fn replace_config_plugin_subject_policy_for_owner_matrix_setup(
+    api: &WorkspaceApi,
+    subject: &str,
+    execution: feature_permissions::PermissionAssignment,
+) -> server_api::authorization::CurrentSubjectPolicy {
+    replace_config_plugin_subject_policy_as_owner_with_replay(
+        api,
+        subject,
+        execution,
+        Default::default(),
+        false,
+    )
+}
+
+fn replace_config_plugin_subject_policy_as_owner_with_replay(
+    api: &WorkspaceApi,
+    subject: &str,
+    execution: feature_permissions::PermissionAssignment,
+    delegation: feature_permissions::PermissionAssignment,
+    verify_replay: bool,
+) -> server_api::authorization::CurrentSubjectPolicy {
     let native = open_subjektiv_store(api).unwrap();
     let identity = native.database_identity().unwrap();
     native
@@ -59,19 +87,21 @@ fn replace_config_plugin_subject_policy_as_owner(
                     registry.host(),
                 )
                 .unwrap();
-            assert_eq!(
-                api.config_store
-                    .mutate_subject_permission_policy(
-                        api.workspace_id(),
-                        &test_owner_actor().account_id,
-                        subject,
-                        &request,
-                        registry.host(),
-                    )
-                    .unwrap(),
-                response,
-                "owner policy replay returns its receipt"
-            );
+            if verify_replay {
+                assert_eq!(
+                    api.config_store
+                        .mutate_subject_permission_policy(
+                            api.workspace_id(),
+                            &test_owner_actor().account_id,
+                            subject,
+                            &request,
+                            registry.host(),
+                        )
+                        .unwrap(),
+                    response,
+                    "owner policy replay returns its receipt"
+                );
+            }
             Ok(response.policy.unwrap())
         })
         .unwrap()

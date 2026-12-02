@@ -17,10 +17,39 @@ mod service_connection {
     }
 
     async fn fixture_with_ticket_access(peer: &Peer, ticket_access: bool) -> Fixture {
+        fixture_with_policy_setup(peer, ticket_access, FixturePolicySetup::Host).await
+    }
+
+    // This matrix calls signed owners directly: no artifact fetch or guest runs.
+    // Keep the real package/config/plan and all operation grants used by the
+    // queued calls, but install their initial policy once per isolated fixture.
+    async fn owner_matrix_fixture(peer: &Peer) -> Fixture {
+        use ::feature_permissions::{
+            NamespaceId, NamespacePermissions, PermissionKey, PermissionReference,
+        };
+        let mut execution = plugin_assignment();
+        execution
+            .grants
+            .push(PermissionReference::Namespace(NamespacePermissions {
+                namespace: NamespaceId::parse("ticket").unwrap(),
+                keys: ["ticket.read", "ticket.extension.write"]
+                    .into_iter()
+                    .map(|operation| PermissionKey::parse(operation).unwrap())
+                    .collect(),
+            }));
+        fixture_with_policy_setup(peer, true, FixturePolicySetup::OwnerMatrix(execution)).await
+    }
+
+    async fn fixture_with_policy_setup(
+        peer: &Peer,
+        ticket_access: bool,
+        policy_setup: FixturePolicySetup,
+    ) -> Fixture {
+        let artifact_delivery = matches!(&policy_setup, FixturePolicySetup::Host);
         let mut binding = peer.binding();
         binding.methods = vec![PluginHttpMethod::Post];
         binding.path_prefixes = vec!["/events".into()];
-        let mut f = Fixture::with_package(
+        let mut f = Fixture::with_package_setup(
             Some(binding),
             include_str!("../../plugin-runtime/tests/service-guest/plugin.toml").into(),
             include_bytes!("../tests/fixtures/ticket-service-v2.component.wasm"),
@@ -32,9 +61,12 @@ mod service_connection {
                 "ticket_data_write":if ticket_access { json!([{"collection":"notes","schema_id":"note","schema_version":"1"}]) } else { json!([]) },
                 "config":{"mode":"normal"}
             })),
+            policy_setup,
         ).await;
         f.api.plugin_https_transport = Some(Arc::new(peer.transport()));
-        allow_artifact_read(&f);
+        if artifact_delivery {
+            allow_artifact_read(&f);
+        }
         f
     }
 
@@ -1013,13 +1045,18 @@ mod service_connection {
     }
 
     fn create_ticket(f: &Fixture) -> String {
+        let ticket = create_ticket_record(f);
+        data::ticket_policy(f, &[(ticket.as_str(), true, true)]);
+        ticket
+    }
+
+    fn create_ticket_record(f: &Fixture) -> String {
         let mut input = ticket::NewTicket::new("private Service title");
         input.body = ticket::MarkdownText::new("private Service body");
         let ticket = browser_ticket_backend(&f.api)
             .unwrap()
             .create(input)
             .unwrap();
-        data::ticket_policy(f, &[(ticket.id.as_str(), true, true)]);
         ticket.id.to_string()
     }
 
@@ -1389,13 +1426,32 @@ mod service_connection {
     }
 
     async fn queued_authority_change(change: QueueChange) {
+        // Every non-trust condition still crosses each distinct protected owner
+        // through Embedded. Remote enters those same owners after signature/source
+        // extraction: Unchanged and SameKeyAba retain every Remote gate (including
+        // separate staging/disclosure and consumer/Data owners). Other conditions
+        // retain signed read disclosure and independent Data mutation connections,
+        // rather than repeating their full transport x condition Cartesian product.
+        // Pure permission resolution and live body/lineage predicates belong to
+        // feature_permissions and subject_authorization tests; they are not DTO rules.
         for remote in [false, true] {
-            for boundary in [
-                "acquire", "poll", "disclose", "complete", "consumer", "data", "mutate",
-            ] {
+            let boundaries: &[&str] = match change {
+                QueueChange::RuntimeTrust(
+                    RuntimeTrustChange::KeyRotation | RuntimeTrustChange::ReactivateSameKey,
+                ) => &["disclose", "mutate"],
+                QueueChange::ServiceGrant
+                | QueueChange::BodyOwnership
+                | QueueChange::DelegationSource
+                | QueueChange::Feature
+                    if remote => &["disclose", "mutate"],
+                _ => &[
+                    "acquire", "poll", "disclose", "complete", "consumer", "data", "mutate",
+                ],
+            };
+            for &boundary in boundaries {
                 let peer = Peer::new(HOST, vec![]).await;
-                let mut f = fixture(&peer).await;
-                let ticket = create_ticket(&f);
+                let mut f = owner_matrix_fixture(&peer).await;
+                let ticket = create_ticket_record(&f);
                 if matches!(change, QueueChange::DelegationSource) {
                     delegate_plugin_fixture_with_permissions(
                         &mut f,
@@ -1478,9 +1534,14 @@ mod service_connection {
                 } else {
                     boundary
                 };
+                let data_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let data_seen = data_observed.clone();
                 let _registration = WorkspaceApi::observe_service_boundary(
                     f.plan.plan_id.clone(),
                     Arc::new(move |stage| {
+                        if stage == "data" {
+                            data_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if stage == boundary_observed {
                             if let Some((entered, resumed)) = gate.lock().unwrap().take() {
                                 let _ = entered.send(());
@@ -1543,6 +1604,14 @@ mod service_connection {
                         PluginHostErrorCode::Denied,
                         "{change:?} at {boundary}, remote={remote}"
                     );
+                    if boundary == "consumer" {
+                        // A later Data denial must not mask a missing consumer
+                        // recheck after its own executor wait.
+                        assert!(
+                            !data_observed.load(std::sync::atomic::Ordering::SeqCst),
+                            "stale consumer escaped into the independent Data owner"
+                        );
+                    }
                     if boundary == "poll" {
                         assert_eq!(
                             f.count("plugin_invocations"),

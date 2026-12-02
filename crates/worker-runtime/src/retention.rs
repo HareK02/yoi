@@ -5162,48 +5162,38 @@ mod tests {
         let session = session_store::new_session_id();
         let segment = session_store::new_segment_id();
         let store = session_store::WorkerSessionStore::new(worker_dir.join("session")).unwrap();
-        store
-            .create_segment(
-                session,
-                segment,
-                &[LogEntry::AnnotatedSegmentStart {
-                    ts: 1,
-                    session_id: session,
-                    system_prompt: None,
-                    config: Default::default(),
-                    history: Vec::new(),
-                    forked_from: None,
-                    compacted_from: None,
-                }],
-            )
-            .unwrap();
-        // Each record is small enough to decode independently. Only the lifetime
-        // total exceeds the former ceiling; no individual resource limit is relaxed.
-        let text = "x".repeat(1024 * 1024);
-        for index in 0..257 {
-            store
-                .append(
-                    session,
-                    segment,
-                    &LogEntry::AnnotatedUserInput {
-                        ts: index + 2,
-                        segments: Vec::new(),
-                        extensions: Vec::new(),
-                        history: vec![LoggedHistoryEntry {
-                            item: LoggedItem::Message {
-                                role: LoggedRole::User,
-                                content: vec![LoggedContentPart::Text { text: text.clone() }],
-                            },
-                            metadata: LoggedSessionHistoryMetadata {
-                                input_metadata: None,
-                                entry_id: LoggedSessionHistoryEntryId(format!("input-{index}")),
-                                origin: LoggedSessionHistoryOrigin::LocalHumanInput,
-                                derivation: None,
-                            },
-                        }],
+        {
+            let mut entries = vec![LogEntry::AnnotatedSegmentStart {
+                ts: 1,
+                session_id: session,
+                system_prompt: None,
+                config: Default::default(),
+                history: Vec::new(),
+                forked_from: None,
+                compacted_from: None,
+            }];
+            // Keep every individually decodable record and the >256 MiB lifetime
+            // boundary. Append validation belongs to session-store; seeding this
+            // archive fixture need not repeatedly parse every preceding prefix.
+            let text = "x".repeat(1024 * 1024);
+            entries.extend((0..257).map(|index| LogEntry::AnnotatedUserInput {
+                ts: index + 2,
+                segments: Vec::new(),
+                extensions: Vec::new(),
+                history: vec![LoggedHistoryEntry {
+                    item: LoggedItem::Message {
+                        role: LoggedRole::User,
+                        content: vec![LoggedContentPart::Text { text: text.clone() }],
                     },
-                )
-                .unwrap();
+                    metadata: LoggedSessionHistoryMetadata {
+                        input_metadata: None,
+                        entry_id: LoggedSessionHistoryEntryId(format!("input-{index}")),
+                        origin: LoggedSessionHistoryOrigin::LocalHumanInput,
+                        derivation: None,
+                    },
+                }],
+            }));
+            store.create_segment(session, segment, &entries).unwrap();
         }
         let mut metadata = session_store::WorkerMetadata::new(
             worker.to_string(),

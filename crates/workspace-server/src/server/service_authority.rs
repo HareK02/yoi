@@ -54,3 +54,7 @@ pub(super) fn with_service_authority<T>(
         })
     })
 }
+
+#[cfg(test)]
+#[path = "service_authority_tests.rs"]
+mod tests;
