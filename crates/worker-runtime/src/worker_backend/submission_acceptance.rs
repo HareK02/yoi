@@ -1,6 +1,8 @@
 //! Submit acknowledgement observation shared by real dispatch and clock-only tests.
 //! A single post-send deadline prevents unrelated events from extending the wait.
-use super::{Duration, Event, USER_INPUT_COMMIT_TIMEOUT};
+#[cfg(test)]
+use super::Duration;
+use super::{Event, USER_INPUT_COMMIT_TIMEOUT};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
@@ -8,7 +10,14 @@ pub(super) async fn wait_for_acceptance(
     events: &mut broadcast::Receiver<Event>,
     request_id: &str,
     #[cfg(test)] lost_ack: Option<LostSubmissionAck>,
-) -> Result<(String, protocol::SubmissionDisposition), String> {
+) -> Result<
+    (
+        String,
+        protocol::SubmissionDisposition,
+        protocol::SubmissionOutcome,
+    ),
+    String,
+> {
     let deadline = Instant::now() + USER_INPUT_COMMIT_TIMEOUT;
     #[cfg(test)]
     let mut deadline = deadline;
@@ -35,6 +44,7 @@ pub(super) async fn wait_for_acceptance(
                 submission_request_id,
                 submission_id,
                 disposition,
+                outcome,
             }) if submission_request_id == request_id => {
                 #[cfg(test)]
                 if let Some(loss) = lost_ack
@@ -53,6 +63,7 @@ pub(super) async fn wait_for_acceptance(
                                 request_id: submission_request_id,
                                 submission_id,
                                 disposition,
+                                outcome,
                                 at,
                                 deadline,
                             });
@@ -60,7 +71,7 @@ pub(super) async fn wait_for_acceptance(
                     }
                     continue;
                 }
-                return Ok((submission_id, disposition));
+                return Ok((submission_id, disposition, outcome));
             }
             Ok(Event::SubmissionRejected {
                 submission_request_id,
@@ -117,6 +128,7 @@ pub(super) enum LostAckObservation {
         request_id: String,
         submission_id: String,
         disposition: protocol::SubmissionDisposition,
+        outcome: protocol::SubmissionOutcome,
         at: Instant,
         deadline: Instant,
     },
@@ -138,6 +150,7 @@ mod tests {
             submission_request_id: id.into(),
             submission_id: format!("submission-{id}"),
             disposition,
+            outcome: protocol::SubmissionOutcome::Accepted,
         }
     }
 
@@ -207,12 +220,40 @@ mod tests {
                 tx.send(accepted("own", disposition)).unwrap();
                 assert_eq!(
                     wait_for_acceptance(&mut rx, "own", hook).await.unwrap(),
-                    ("submission-own".into(), disposition)
+                    (
+                        "submission-own".into(),
+                        disposition,
+                        protocol::SubmissionOutcome::Accepted,
+                    )
                 );
                 if let Some(evidence) = evidence {
                     assert!(evidence.lock().unwrap().is_empty());
                 }
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matching_receipt_preserves_committed_and_failed_replay_outcomes() {
+        for outcome in [
+            protocol::SubmissionOutcome::InputCommitted,
+            protocol::SubmissionOutcome::FailedBeforeCommit {
+                reason: protocol::SubmissionFailureReason::ActiveFlow,
+            },
+        ] {
+            let (tx, mut rx) = broadcast::channel(8);
+            tx.send(accepted("foreign", Started)).unwrap();
+            tx.send(Event::SubmissionAccepted {
+                submission_request_id: "own".into(),
+                submission_id: "saved-submission".into(),
+                disposition: Queued,
+                outcome,
+            })
+            .unwrap();
+            assert_eq!(
+                wait_for_acceptance(&mut rx, "own", None).await.unwrap(),
+                ("saved-submission".into(), Queued, outcome)
+            );
         }
     }
 

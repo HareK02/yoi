@@ -21,6 +21,7 @@ import type {
   WorkerRemovalObservation,
   WorkerRemovalPhase,
   WorkerRemovalState,
+  WorkerFlowObservation,
   WorkerStateSnapshot,
   WorkerSummary,
   WorkerWorkdirAttachmentSummary,
@@ -268,6 +269,42 @@ function implementationSummary(
   };
 }
 
+function workerFlowObservation(
+  value: unknown,
+  label: string,
+): WorkerFlowObservation {
+  if (value === undefined) return { kind: "unavailable" };
+  const observation = record(value, label);
+  const kind = string(observation.kind, `${label}.kind`);
+  if (kind === "none" || kind === "unavailable") {
+    exact(observation, ["kind"], label);
+    return { kind };
+  }
+  if (kind !== "observed") throw new Error(`${label}.kind is invalid`);
+  exact(observation, ["kind", "flow"], label);
+  const flow = record(observation.flow, `${label}.flow`);
+  exact(flow, [
+    "instance_id", "definition_id", "definition_digest", "definition_name",
+    "current_state", "current_state_terminal", "status",
+  ], `${label}.flow`);
+  const status = string(flow.status, `${label}.flow.status`);
+  if (status !== "active" && status !== "completed" && status !== "cancelled") {
+    throw new Error(`${label}.flow.status is invalid`);
+  }
+  return {
+    kind: "observed",
+    flow: {
+      instance_id: string(flow.instance_id, `${label}.flow.instance_id`),
+      definition_id: string(flow.definition_id, `${label}.flow.definition_id`),
+      definition_digest: string(flow.definition_digest, `${label}.flow.definition_digest`),
+      definition_name: string(flow.definition_name, `${label}.flow.definition_name`),
+      current_state: string(flow.current_state, `${label}.flow.current_state`),
+      current_state_terminal: boolean(flow.current_state_terminal, `${label}.flow.current_state_terminal`),
+      status,
+    },
+  };
+}
+
 function workerStateSnapshot(
   value: unknown,
   label: string,
@@ -275,9 +312,10 @@ function workerStateSnapshot(
   const snapshot = record(value, label);
   exact(
     snapshot,
-    ["state_sequence", "last_command_id", "last_finished_submission_request_id", "state"],
+    ["state_sequence", "last_command_id", "last_finished_submission_request_id", "state", "flow"],
     label,
   );
+  const flow = workerFlowObservation(snapshot.flow, `${label}.flow`);
   const lastFinishedSubmissionRequestId = optional(
     snapshot.last_finished_submission_request_id,
     `${label}.last_finished_submission_request_id`,
@@ -294,6 +332,7 @@ function workerStateSnapshot(
         `${label}.last_command_id`,
       ),
       last_finished_submission_request_id: lastFinishedSubmissionRequestId,
+      flow,
       state: { kind: "idle" },
     };
   }
@@ -315,6 +354,7 @@ function workerStateSnapshot(
         `${label}.last_command_id`,
       ),
       last_finished_submission_request_id: lastFinishedSubmissionRequestId,
+      flow,
       state: {
         kind: "busy",
         state: busyKind === "run"

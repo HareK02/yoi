@@ -722,6 +722,12 @@ async fn connected_browser_sender_rechecks_revoked_credentials_or_membership_bef
             handle.connect_protocol(&context).await,
             Err(Error::WorkspacePermissionDenied(_))
         ));
+        assert!(matches!(
+            handle
+                .connect_event_subscription(&context, Some("selected-child"))
+                .await,
+            Err(Error::WorkspacePermissionDenied(_))
+        ));
         for method in browser_operation_methods() {
             assert!(matches!(
                 connection.sender.send(&context, method).await,
@@ -929,6 +935,7 @@ fn uncertain_unary_input_preserves_typed_disposition_without_claiming_acceptance
         reason: protocol::WorkerCommandObservationFailure::TimedOut,
     };
     let result = worker_input_result_to_api(WorkerInputResult {
+        submission: None,
         command: Some(evidence.clone()),
         state: InternalWorkerOperationState::Rejected,
         disposition: WorkerInputDisposition::Unknown,
@@ -1021,6 +1028,12 @@ async fn browser_protocol_connection_and_cleanup_reject_cookie_origin_mismatch()
         unreachable!()
     };
     headers.insert(ORIGIN, "https://untrusted.example".parse().unwrap());
+    assert!(matches!(
+        handle
+            .connect_event_subscription(&context, Some("selected-child"))
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     assert!(matches!(
         handle.connect_protocol(&context).await,
         Err(Error::WorkspacePermissionDenied(_))
@@ -1980,4 +1993,67 @@ async fn browser_worker_operations_and_connections_recheck_exact_multiple_origin
         context.authorize_workspace(&api).await.is_err(),
         "existing connection must not retain a removed origin"
     );
+}
+
+#[tokio::test]
+async fn selected_internal_session_requires_root_observe_grant_before_runtime_access() {
+    let workspace = tempfile::tempdir().unwrap();
+    let api = test_api(workspace.path()).await;
+    let controller = operation_controller(&api).await;
+    let subject = RuntimeWorkerRef::new("offline-runtime", "selected-root");
+    seed_worker_source_member(&api, &subject.runtime_id, &subject.worker_id);
+    // This real grant permits removal, not observation. The offline Runtime must
+    // not be consulted in place of checking the root's observation authority.
+    seed_worker_control_grant(&api, &controller, &subject, "selected-without-observe");
+    let handle = WorkspaceWorker::resolve(&api, &subject.runtime_id, &subject.worker_id).unwrap();
+    match handle
+        .connect_event_subscription(
+            &WorkerOperationContext::WorkerControl { controller },
+            Some("saved-child-session"),
+        )
+        .await
+    {
+        Err(Error::InvalidInput(message)) => {
+            assert_eq!(message, "worker control permission observe was not granted");
+        }
+        Err(error) => {
+            panic!("expected the target grant denial before Runtime access, got {error:?}")
+        }
+        Ok(_) => panic!("selected Session observation bypassed the root's grant"),
+    }
+}
+
+#[test]
+fn public_submit_result_preserves_receipt_without_exposing_internal_run_identity() {
+    for outcome in [
+        protocol::SubmissionOutcome::Accepted,
+        protocol::SubmissionOutcome::InputCommitted,
+        protocol::SubmissionOutcome::FailedBeforeCommit {
+            reason: protocol::SubmissionFailureReason::ActiveFlow,
+        },
+        protocol::SubmissionOutcome::FailedBeforeCommit {
+            reason: protocol::SubmissionFailureReason::InputValidation,
+        },
+    ] {
+        let receipt = runtime_api::WorkerSubmissionAck {
+            submission_request_id: "original-request".into(),
+            submission_id: "original-submission".into(),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome,
+        };
+        let result = worker_input_result_to_api(WorkerInputResult {
+            submission: Some(receipt.clone()),
+            command: None,
+            state: InternalWorkerOperationState::Accepted,
+            disposition: WorkerInputDisposition::Accepted,
+            worker: RuntimeWorkerRef::new("runtime", "worker"),
+            runtime_run_id: Some("internal-run-must-not-leak".into()),
+            diagnostics: Vec::new(),
+        });
+        let wire = serde_json::to_value(&result).unwrap();
+        assert!(wire.get("runtime_run_id").is_none());
+        assert!(!wire.to_string().contains("internal-run-must-not-leak"));
+        let decoded: server_api::RuntimeWorkerInputResult = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.submission, Some(receipt));
+    }
 }

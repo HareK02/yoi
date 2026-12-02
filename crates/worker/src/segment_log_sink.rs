@@ -88,6 +88,7 @@ fn latest_alert_position(entries: &[LogEntry]) -> Option<AlertPosition> {
             | SessionSnapshotEntryData::RunStats { .. }
             | SessionSnapshotEntryData::RunYielded { .. }
             | SessionSnapshotEntryData::RunResumed { .. }
+            | SessionSnapshotEntryData::RunCompleted { .. }
             | SessionSnapshotEntryData::RunCancelled => None,
             _ => Some(AlertPosition::AfterEntry {
                 entry_id: entry.entry_id,
@@ -369,6 +370,13 @@ mod tests {
             entry: crate::session_history::test_logged_history_entry(agen::Item::tool_result(
                 "call-1", "done",
             )),
+        });
+        sink.publish(LogEntry::RunCompleted {
+            ts: 6,
+            entry_id: Some(session_store::LoggedSessionHistoryEntryId::new()),
+            result: agen::EngineResult::Finished,
+            interrupted: false,
+            active_run_turn_count: Some(1),
         });
         assert_eq!(sink.alert_position(), newer);
         sink.replace_silent(vec![session_start(), user.clone(), tool]);

@@ -676,12 +676,16 @@ mod sub_worker_runtime_recovery_tests {
                 };
                 let expected = healthy
                     .session
+                    .as_ref()
+                    .unwrap()
                     .entries
                     .iter()
                     .filter(conversation)
                     .collect::<Vec<_>>();
                 let actual = sibling
                     .session
+                    .as_ref()
+                    .unwrap()
                     .entries
                     .iter()
                     .filter(conversation)
@@ -893,8 +897,8 @@ mod sub_worker_runtime_recovery_tests {
                 .iter()
                 .find(|child| child.worker == old.worker)
                 .unwrap();
-            for entry in &old.session.entries {
-                assert!(current.session.entries.contains(entry));
+            for entry in &old.session.as_ref().unwrap().entries {
+                assert!(current.session.as_ref().unwrap().entries.contains(entry));
             }
         }
         assert_eq!(reservation(&namespace, "unused"), original);
@@ -1118,6 +1122,8 @@ mod sub_worker_runtime_recovery_tests {
         let conversation = |child: &protocol::InternalWorkerSnapshot| {
             child
                 .session
+                .as_ref()
+                .unwrap()
                 .entries
                 .iter()
                 .filter(|entry| {

@@ -89,6 +89,7 @@ pub enum ReferenceKind {
     System,
     Tool,
     RunError,
+    RunCompleted,
 }
 
 impl ReferenceKind {
@@ -99,6 +100,7 @@ impl ReferenceKind {
             Self::System => "system",
             Self::Tool => "tool",
             Self::RunError => "run_error",
+            Self::RunCompleted => "run_completed",
         }
     }
 
@@ -109,6 +111,7 @@ impl ReferenceKind {
             "system" => Some(Self::System),
             "tool" => Some(Self::Tool),
             "run_error" => Some(Self::RunError),
+            "run_completed" => Some(Self::RunCompleted),
             _ => None,
         }
     }
@@ -300,6 +303,10 @@ impl SessionCapture {
                 };
                 let explicit = entry.use_policy.is_some();
                 let body = match entry.data {
+                    SessionSnapshotEntryData::RunCompleted { result } => {
+                        policy.memory_evidence = false;
+                        CaptureBody::RunCompleted { result }
+                    }
                     SessionSnapshotEntryData::RunError { message, failure } => {
                         policy.memory_evidence = false;
                         CaptureBody::RunError { message, failure }
@@ -497,29 +504,40 @@ impl SessionCapture {
         let mut index = Vec::new();
 
         for entry in &entries {
-            if let CaptureBody::RunError { message, .. } = &entry.dto.body {
+            let outcome = match &entry.dto.body {
+                CaptureBody::RunError { message, .. } => {
+                    Some((ReferenceKind::RunError, "run error", message.clone()))
+                }
+                CaptureBody::RunCompleted { result } => Some((
+                    ReferenceKind::RunCompleted,
+                    "run completed",
+                    format!("{result:?}"),
+                )),
+                _ => None,
+            };
+            if let Some((kind, label, text)) = outcome {
                 let id = SessionEntryRef::from_history_entry_id(&entry.entry_id);
-                let summary = truncate_chars(message, 240);
-                let label = "run error".to_string();
+                let summary = truncate_chars(&text, 240);
+                let label = label.to_string();
                 index.push(ReferenceEntry {
                     use_policy: entry.use_policy,
                     attachment_count: 0,
                     id: id.clone(),
                     origin: entry.origin.clone(),
                     entry_range: [entry.dto.order; 2],
-                    kind: ReferenceKind::RunError,
+                    kind,
                     tool_part: None,
                     tool_name: None,
                     label: label.clone(),
                     summary: summary.clone(),
-                    search_text: message.clone(),
+                    search_text: text,
                 });
                 if entry.dto.policy.observation_readable {
                     overview.push(OverviewItem {
                         id,
                         origin: entry.origin.clone(),
                         entry_range: [entry.dto.order; 2],
-                        kind: ReferenceKind::RunError,
+                        kind,
                         label,
                         text: summary,
                         intervening_entries: 0,
@@ -633,8 +651,10 @@ impl SessionCapture {
                 .into_iter()
                 .enumerate()
                 .filter_map(|(index, entry)| {
-                    (entry.kind == ReferenceKind::RunError
-                        || index == 0
+                    (matches!(
+                        entry.kind,
+                        ReferenceKind::RunError | ReferenceKind::RunCompleted
+                    ) || index == 0
                         || index == last
                         || index % OVERVIEW_ANCHOR_STRIDE == 0)
                         .then_some(entry)
@@ -809,6 +829,9 @@ impl SessionCapture {
                 break;
             }
             let rendered = match &captured.dto.body {
+                CaptureBody::RunCompleted { result } => {
+                    format!("[{} RunCompleted]\nresult: {result:?}", entry.id)
+                }
                 CaptureBody::RunError { message, failure } => {
                     format!("[{} RunError]\nfailure: {failure:?}\n{message}", entry.id)
                 }

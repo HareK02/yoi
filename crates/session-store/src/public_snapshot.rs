@@ -1707,10 +1707,10 @@ pub(crate) fn project_session_snapshot_for_segment(
             }
             LogEntry::RunCompleted {
                 ts,
+                entry_id,
                 interrupted,
                 result,
                 active_run_turn_count: persisted_count,
-                ..
             } => {
                 if *interrupted && matches!(result, agen::EngineResult::Yielded) {
                     let count = (*persisted_count)
@@ -1732,6 +1732,24 @@ pub(crate) fn project_session_snapshot_for_segment(
                     active_run_turn_count = (*persisted_count).or(active_run_turn_count);
                 } else {
                     active_run_turn_count = None;
+                }
+                // A saved engine return is not necessarily a successful terminal.
+                // Legacy yields keep their nonterminal projection above.
+                let result = match result {
+                    agen::EngineResult::Finished => Some(protocol::RunResult::Finished),
+                    agen::EngineResult::Paused => Some(protocol::RunResult::Paused),
+                    agen::EngineResult::LimitReached => Some(protocol::RunResult::LimitReached),
+                    agen::EngineResult::Yielded => None,
+                };
+                if let Some(result) = result {
+                    entries.push(run_transition_entry(
+                        entry_id.as_ref(),
+                        &session_key,
+                        segment_id.as_ref(),
+                        log_index,
+                        *ts,
+                        SessionSnapshotEntryData::RunCompleted { result },
+                    ));
                 }
             }
             LogEntry::ActiveRunCheckpoint {
@@ -3844,6 +3862,159 @@ mod tests {
             snapshot.entries[0].provenance,
             SessionEntryProvenance::ModelOutput
         );
+    }
+
+    #[test]
+    fn saved_run_completion_reference_is_readable_after_capture_and_append() {
+        use crate::capture::{
+            CaptureLimits, CapturePurpose, ReadDetail, ReadOptions, ReadSelector, SearchOptions,
+            SessionCapture, SessionEntryRef,
+        };
+
+        // Exercise the committed store -> public snapshot -> observation capture path;
+        // no Worker authorization or live provider is substituted by this fixture.
+        let worker_name = "worker-completion-reference";
+        let session_id = crate::new_session_id();
+        let segment_id = crate::new_segment_id();
+        let mut initial = vec![segment_start(session_id, Vec::new(), None, None)];
+        append_turn(&mut initial, 1);
+        let (_root, aggregate_root) = persist_history_fixture(
+            worker_name,
+            session_id,
+            segment_id,
+            vec![(segment_id, initial)],
+        );
+        let store = WorkerSessionStore::new(aggregate_root.join("session")).unwrap();
+        crate::segment::append_entry(&store, session_id, segment_id, complete(18)).unwrap();
+        let stored = store.read_all(session_id, segment_id).unwrap();
+        let LogEntry::RunCompleted {
+            entry_id: Some(entry_id),
+            ..
+        } = stored.last().unwrap()
+        else {
+            panic!("completion must have a committed identity");
+        };
+        let reference = SessionEntryRef::from_history_entry_id(entry_id);
+        let live = project_current_session_snapshot(&stored);
+        let retained = read_retained_session_snapshot(
+            &aggregate_root,
+            worker_name,
+            DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES,
+        )
+        .unwrap();
+
+        let page = read_retained_session_history_page(
+            &aggregate_root,
+            worker_name,
+            None,
+            Some(1),
+            RetainedHistoryReadLimits::default(),
+        )
+        .unwrap();
+        let paged = SessionSnapshot {
+            entries: page
+                .turns
+                .into_iter()
+                .flat_map(|turn| turn.entries)
+                .collect(),
+            pending_submissions: Default::default(),
+        };
+        let mut later = Vec::new();
+        append_turn(&mut later, 2);
+        for entry in later {
+            crate::segment::append_entry(&store, session_id, segment_id, entry).unwrap();
+        }
+        let appended = read_retained_session_snapshot(
+            &aggregate_root,
+            worker_name,
+            DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES,
+        )
+        .unwrap();
+        for snapshot in [live, retained.snapshot, paged, appended.snapshot] {
+            let capture = SessionCapture::from_session_snapshot(
+                session_id.to_string(),
+                segment_id.to_string(),
+                snapshot,
+            );
+            let capture = SessionCapture::decode(
+                &capture.encode(CaptureLimits::default()).unwrap(),
+                CaptureLimits::default(),
+            )
+            .unwrap();
+            for detail in [ReadDetail::Compact, ReadDetail::Full] {
+                let read = capture.read(
+                    ReadSelector::Id(reference.as_str()),
+                    ReadOptions {
+                        detail,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(read.entries.len(), 1, "saved completion must be readable");
+                assert_eq!(read.entries[0].id, reference);
+                assert!(!read.truncated);
+                assert!(read.entries[0].text.to_lowercase().contains("finished"));
+            }
+            assert!(
+                capture
+                    .search(&SearchOptions::default())
+                    .iter()
+                    .any(|hit| hit.id == reference)
+            );
+            let scoped = capture.scoped_ref(&reference).unwrap();
+            assert!(
+                capture
+                    .resolve_ref(&scoped, CapturePurpose::Observation)
+                    .is_ok()
+            );
+            for purpose in [CapturePurpose::Recording, CapturePurpose::MemoryEvidence] {
+                assert!(capture.resolve_ref(&scoped, purpose).is_err());
+            }
+            assert!(capture.evidence_for(reference.as_str()).is_none());
+        }
+    }
+
+    #[test]
+    fn saved_run_completion_preserves_outcome_without_promoting_legacy_yields() {
+        for (saved, interrupted, expected) in [
+            ("finished", false, Some(protocol::RunResult::Finished)),
+            ("paused", true, Some(protocol::RunResult::Paused)),
+            (
+                "limit_reached",
+                false,
+                Some(protocol::RunResult::LimitReached),
+            ),
+            ("yielded", true, None),
+            ("yielded", false, None),
+        ] {
+            let record: LogEntry = serde_json::from_value(serde_json::json!({
+                "kind": "run_completed",
+                "entry_id": "saved-outcome",
+                "ts": 30,
+                "interrupted": interrupted,
+                "result": saved,
+                "active_run_turn_count": 4
+            }))
+            .unwrap();
+            let snapshot = project_current_session_snapshot(&[record]);
+            let completions: Vec<_> = snapshot
+                .entries
+                .iter()
+                .filter_map(|entry| match entry.data {
+                    SessionSnapshotEntryData::RunCompleted { result } => {
+                        Some((entry.entry_id.as_str(), result))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                completions,
+                expected
+                    .map(|result| ("saved-outcome", result))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "saved result {saved}, interrupted {interrupted}"
+            );
+        }
     }
 
     #[test]

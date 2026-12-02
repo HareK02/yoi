@@ -2187,20 +2187,40 @@ impl Runtime {
             // Read and sync without adopting canonical memory or an owner.
             consistent = store.reconcile_worker_record(&worker.persisted_record())?.1;
         }
+        let logical_matches = worker.logical_workdir_attachments == attachments;
+        let generation = worker.workdir_attachments_guard.generation.clone();
+        let lifecycle_pending = worker.has_pending_lifecycle_operation();
+        let backend = state.execution_backend.clone();
+        drop(state);
+        let desired = attachments
+            .iter()
+            .map(|attachment| {
+                (
+                    attachment.alias.clone(),
+                    attachment.working_directory_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let live_matches = if lifecycle_pending {
+            Err("Worker lifecycle operation is pending".to_owned())
+        } else if let Some(backend) = backend {
+            backend.workdir_attachments_conform_to(worker_ref, &desired)
+        } else {
+            Ok(true)
+        };
         Ok(runtime_api::WorkerWorkdirAttachmentsObservation {
             worker_ref: runtime_api::WorkerRef {
                 worker_id: worker_ref.worker_id,
             },
             request,
-            result: if !consistent {
+            result: if !consistent || live_matches.is_err() {
                 Observation::Unconfirmed
-            } else if worker.logical_workdir_attachments == attachments {
+            } else if logical_matches && live_matches == Ok(true) {
                 Observation::Matching
             } else {
                 Observation::Different
             },
-            current_generation: consistent
-                .then(|| worker.workdir_attachments_guard.generation.clone()),
+            current_generation: (consistent && live_matches.is_ok()).then_some(generation),
         })
     }
 
@@ -4242,6 +4262,31 @@ impl Runtime {
         worker_ref: &WorkerRef,
     ) -> Result<crate::execution::WorkerProtocolTransport, RuntimeError> {
         self.attach_worker_protocol_with_scope(worker_ref, Some(scope))
+    }
+
+    /// Select a visible saved child Session within the authorized parent endpoint.
+    /// The returned transport has no control dispatcher and filters each live
+    /// event on the same paired stream used to capture its initial snapshot.
+    #[cfg(feature = "ws-server")]
+    pub fn attach_internal_worker_protocol_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        internal_session_id: &str,
+    ) -> Result<crate::execution::InternalWorkerProtocolTransport, RuntimeError> {
+        EventSubscriptionSelector::WorkerProtocol {
+            worker_id: protocol::subscription::SubscriptionWorkerId::new(
+                worker_ref.worker_id.to_string(),
+            )
+            .map_err(subscription_validation_error)?,
+            runtime_id: None,
+            internal_session_id: Some(internal_session_id.to_owned()),
+        }
+        .validate()
+        .map_err(subscription_validation_error)?;
+        let transport = self.attach_worker_protocol_with_scope(worker_ref, Some(scope))?;
+        crate::execution::InternalWorkerProtocolTransport::select(transport, internal_session_id)
+            .map_err(RuntimeError::InvalidRequest)
     }
 
     #[cfg(feature = "ws-server")]
@@ -10885,10 +10930,10 @@ mod tests {
             status,
             state: Some(status.into()),
             greeting: None,
-            session: protocol::SessionSnapshot {
+            session: Some(protocol::SessionSnapshot {
                 pending_submissions: protocol::PendingSubmissionsSnapshot::default(),
                 entries: Vec::new(),
-            },
+            }),
             in_flight: protocol::InFlightSnapshot::default(),
             error: None,
             internal_workers,
@@ -11954,6 +11999,24 @@ mod tests {
     }
 
     impl WorkerExecutionBackend for TestExecutionBackend {
+        // This fixture has no live Controllers. Real route/notice coverage is in
+        // worker_backend and Controller connection tests.
+        fn revoke_workdir_attachments(
+            &self,
+            _: &WorkerRef,
+            _: &str,
+            _: &[(workdir::WorkdirAttachmentAlias, String)],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn workdir_attachments_conform_to(
+            &self,
+            _: &WorkerRef,
+            _: &[(workdir::WorkdirAttachmentAlias, String)],
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+
         fn preflight_subject_delete_worker(
             &self,
             _request: &runtime_api::SubjectDeleteWorkerRequest,
@@ -17934,6 +17997,7 @@ mod tests {
             )),
             last_command_id: 2,
             last_finished_submission_request_id: Some("request-old".to_string()),
+            ..protocol::WorkerStateSnapshot::initial()
         };
         {
             let mut state = runtime.lock().unwrap();
@@ -17963,6 +18027,7 @@ mod tests {
             state: protocol::WorkerState::Idle,
             last_command_id: 2,
             last_finished_submission_request_id: None,
+            ..protocol::WorkerStateSnapshot::initial()
         };
         {
             let mut state = runtime.lock().unwrap();
@@ -19934,6 +19999,7 @@ mod tests {
                 // id, so this intentionally remains zero.
                 last_command_id: 0,
                 last_finished_submission_request_id: Some("job-attempt-request".to_string()),
+                ..protocol::WorkerStateSnapshot::initial()
             }),
         );
         let mut input = WorkerInput::user("run durable Backend Job attempt");

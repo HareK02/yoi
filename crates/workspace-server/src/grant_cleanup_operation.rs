@@ -1,7 +1,7 @@
-//! Grant cleanup owns one frozen child request before any external release.
-//! Retained failure attachments are diagnostics, not dispatch or settlement
-//! authority. An admitted child without a confirmed receipt remains uncertain;
-//! neither a matching attachment set nor an acknowledgement closes the attempt.
+//! Cleanup tracks resource release separately from a Runtime operation receipt.
+//! A lost operation result stays unknown, but current resource observations can
+//! prove that no cleanup remains. Historical connections never authorize closing
+//! a replacement session.
 use protocol::background_failure::{BackgroundFailure, StoredFailure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -9,13 +9,30 @@ use worker_runtime::{catalog::LogicalWorkdirAttachment, identity::RuntimeWorkerR
 
 use crate::{Error, Result, hosts::RuntimeOperationStatus};
 
+/// Locator captured from the attachment owner at the revocation fence. It is
+/// only a way to query resources after the link is removed, never release proof.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupResourceTarget {
+    pub worker: RuntimeWorkerRef,
+    pub connection_id: String,
+    pub alias: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CleanupResourceSnapshot {
+    target: Option<CleanupResourceTarget>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CleanupRuntimeTarget {
     pub worker: RuntimeWorkerRef,
     pub connection_id: String,
     pub alias: String,
-    pub expected_generation: String,
+    /// None when Runtime explicitly reports the Worker absent.
+    pub expected_generation: Option<String>,
     pub logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
 }
 
@@ -33,10 +50,10 @@ pub struct CleanupRequest {
 
 impl CleanupRequest {
     pub fn runtime_request(&self) -> Option<runtime_api::WorkerWorkdirAttachmentsOperationRequest> {
-        self.target.as_ref().map(
-            |target| runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+        self.target.as_ref().and_then(|target| {
+            Some(runtime_api::WorkerWorkdirAttachmentsOperationRequest {
                 request_id: self.operation_id.clone(),
-                expected_generation: target.expected_generation.clone(),
+                expected_generation: target.expected_generation.clone()?,
                 logical_workdir_attachments: target
                     .logical_workdir_attachments
                     .iter()
@@ -46,8 +63,8 @@ impl CleanupRequest {
                         capabilities: attachment.capabilities,
                     })
                     .collect(),
-            },
-        )
+            })
+        })
     }
 }
 
@@ -71,6 +88,9 @@ pub struct CleanupOperation {
     pub runtime_dispatched: bool,
     pub runtime_status: Option<RuntimeOperationStatus>,
     pub settled: bool,
+    /// Present-state proof, not attribution of success to the saved request.
+    #[serde(default)]
+    pub resources_absent: bool,
     failures: Vec<String>,
 }
 
@@ -118,6 +138,7 @@ pub struct LoadedCleanupIntent {
     provider_instance_id: String,
     grant_generation: u64,
     working_directory_id: String,
+    resource_snapshot: Option<CleanupResourceSnapshot>,
     failures: Vec<String>,
     raw: String,
 }
@@ -130,6 +151,14 @@ impl std::fmt::Debug for LoadedCleanupIntent {
 }
 
 impl LoadedCleanupIntent {
+    pub fn resource_target(&self) -> Option<&CleanupResourceTarget> {
+        self.resource_snapshot
+            .as_ref()
+            .and_then(|s| s.target.as_ref())
+    }
+    pub fn resource_snapshot_known(&self) -> bool {
+        self.resource_snapshot.is_some()
+    }
     pub fn failures(&self) -> Vec<StoredFailure> {
         self.failures
             .iter()
@@ -149,8 +178,34 @@ enum CleanupDocument {
         provider_instance_id: String,
         grant_generation: u64,
         working_directory_id: String,
+        #[serde(default)]
+        resource_snapshot: Option<CleanupResourceSnapshot>,
         failures: Vec<String>,
     },
+}
+
+/// Current ownership outranks the fence-time locator. Empty historical snapshots
+/// are not absence evidence; only the grant's atomic never-attached state is.
+fn current_resource_snapshot(
+    conn: &Connection,
+    workspace: &str,
+    grant: &str,
+    workdir: &str,
+    retained: Option<CleanupResourceSnapshot>,
+) -> Result<Option<CleanupResourceSnapshot>> {
+    if let Some(link) = crate::store::latest_workdir_worker_link_on(conn, workspace, workdir)? {
+        return Ok(Some(CleanupResourceSnapshot {
+            target: Some(CleanupResourceTarget {
+                worker: link.worker,
+                connection_id: link.connection_id,
+                alias: link.alias,
+            }),
+        }));
+    }
+    if let Some(target) = crate::store::external_workdir_owner::read(conn, workspace, grant)? {
+        return Ok(Some(CleanupResourceSnapshot { target }));
+    }
+    Ok(retained.filter(|snapshot| snapshot.target.is_some()))
 }
 
 fn encode_intent(
@@ -159,6 +214,7 @@ fn encode_intent(
     provider: &str,
     generation: u64,
     workdir: &str,
+    resource_snapshot: Option<CleanupResourceSnapshot>,
 ) -> Result<String> {
     serde_json::to_string(&CleanupDocument::ExternalWorkdirCleanupIntentV1 {
         workspace_id: workspace.into(),
@@ -166,6 +222,7 @@ fn encode_intent(
         provider_instance_id: provider.into(),
         grant_generation: generation,
         working_directory_id: workdir.into(),
+        resource_snapshot,
         failures: Vec::new(),
     })
     .map_err(|_| Error::RegistryInconsistency("External cleanup intent encoding failed".into()))
@@ -189,6 +246,7 @@ pub(crate) fn install_fresh_fence_intent(
         &provider,
         u64::try_from(generation).map_err(|_| conflict())?,
         &workdir,
+        current_resource_snapshot(conn, workspace, grant, &workdir, None)?,
     )?;
     if conn.execute("UPDATE external_workdir_grants SET cleanup_error=?3,cleanup_updated_at=?4 WHERE workspace_id=?1 AND grant_id=?2 AND cleanup_state='pending' AND cleanup_error IS NULL",
         params![workspace,grant,raw,now])? != 1 { return Err(conflict()); }
@@ -222,6 +280,7 @@ pub(crate) fn read_intent(
         provider_instance_id,
         grant_generation,
         working_directory_id,
+        resource_snapshot,
         failures,
     } = document
     else {
@@ -238,12 +297,20 @@ pub(crate) fn read_intent(
         grant_generation,
         &working_directory_id,
     )?;
+    let resource_snapshot = current_resource_snapshot(
+        conn,
+        workspace,
+        grant,
+        &working_directory_id,
+        resource_snapshot,
+    )?;
     Ok(Some(LoadedCleanupIntent {
         workspace_id,
         grant_id,
         provider_instance_id,
         grant_generation,
         working_directory_id,
+        resource_snapshot,
         failures,
         raw,
     }))
@@ -270,6 +337,7 @@ pub(crate) fn append_intent_failures(
         provider_instance_id: saved.provider_instance_id.clone(),
         grant_generation: saved.grant_generation,
         working_directory_id: saved.working_directory_id.clone(),
+        resource_snapshot: saved.resource_snapshot.clone(),
         failures: saved.failures.clone(),
     })
     .map_err(|_| Error::RegistryInconsistency("External cleanup intent encoding failed".into()))?;
@@ -310,12 +378,14 @@ fn valid_request(request: &CleanupRequest) -> bool {
     !request.operation_id.is_empty()
         && request.grant_generation > 0
         && request.target.as_ref().is_none_or(|target| {
-            !target.expected_generation.is_empty()
+            target
+                .expected_generation
+                .as_ref()
+                .is_none_or(|g| !g.is_empty())
                 && !target.connection_id.is_empty()
                 && workdir::WorkdirAttachmentAlias::new(target.alias.clone()).is_ok()
                 && target.logical_workdir_attachments.iter().all(|attachment| {
                     attachment.working_directory_id != request.working_directory_id
-                        && attachment.alias.as_str() != target.alias
                 })
         })
 }
@@ -333,7 +403,9 @@ fn parse(raw: &str) -> Result<CleanupOperation> {
         || (operation.runtime_dispatched && !operation.release_confirmed)
         || (operation.runtime_dispatched && operation.request.target.is_none())
         || (operation.settled && !operation.release_confirmed)
+        || (operation.resources_absent && !operation.settled)
         || (operation.settled
+            && !operation.resources_absent
             && operation.request.target.is_some()
             && !operation.runtime_dispatched)
     {
@@ -404,8 +476,7 @@ fn ensure_binding(conn: &Connection, request: &CleanupRequest) -> Result<()> {
         &request.provider_instance_id,
         request.grant_generation,
         &request.working_directory_id,
-    )?;
-    ensure_frozen_target_binding(conn, request)
+    )
 }
 
 fn ensure_grant_binding(
@@ -473,9 +544,9 @@ pub(crate) fn validate_release(conn: &Connection, expected: &LoadedCleanupOperat
     )?;
     let target_matches: bool = if let Some(target) = &request.target {
         conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM worker_workdir_links
-             WHERE workspace_id=?1 AND workdir_id=?2 AND runtime_id=?3 AND worker_id=?4
-               AND alias=?5 AND connection_id=?6 AND unlinked_at IS NULL)",
+            "SELECT NOT EXISTS (SELECT 1 FROM worker_workdir_links
+             WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL
+               AND NOT (runtime_id=?3 AND worker_id=?4 AND alias=?5 AND connection_id=?6))",
             params![
                 request.workspace_id,
                 request.working_directory_id,
@@ -487,12 +558,14 @@ pub(crate) fn validate_release(conn: &Connection, expected: &LoadedCleanupOperat
             |row| row.get(0),
         )?
     } else {
-        conn.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM worker_workdir_links
-             WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL)",
-            params![request.workspace_id, request.working_directory_id],
-            |row| row.get(0),
+        current_resource_snapshot(
+            conn,
+            &request.workspace_id,
+            &request.grant_id,
+            &request.working_directory_id,
+            None,
         )?
+        .is_some_and(|snapshot| snapshot.target.is_none())
     };
     if !current || !target_matches {
         return Err(conflict());
@@ -538,6 +611,7 @@ pub(crate) fn begin(
             provider_instance_id,
             grant_generation,
             working_directory_id,
+            resource_snapshot,
             failures,
         } => {
             if workspace_id != request.workspace_id
@@ -546,6 +620,24 @@ pub(crate) fn begin(
                 || grant_generation != request.grant_generation
                 || working_directory_id != request.working_directory_id
             {
+                return Err(conflict());
+            }
+            if let Some(snapshot) = current_resource_snapshot(
+                &tx,
+                &workspace_id,
+                &grant_id,
+                &working_directory_id,
+                resource_snapshot,
+            )? {
+                let requested = request.target.as_ref().map(|target| CleanupResourceTarget {
+                    worker: target.worker.clone(),
+                    connection_id: target.connection_id.clone(),
+                    alias: target.alias.clone(),
+                });
+                if snapshot.target != requested {
+                    return Err(conflict());
+                }
+            } else {
                 return Err(conflict());
             }
             failures
@@ -557,6 +649,7 @@ pub(crate) fn begin(
         runtime_dispatched: false,
         runtime_status: None,
         settled: false,
+        resources_absent: false,
         failures: retained_failures
             .into_iter()
             .chain(
@@ -653,7 +746,7 @@ pub(crate) fn confirm_release(
     validate_release(&tx, expected)?;
     let request = &expected.operation.request;
     if let Some(target) = &request.target {
-        let unlinked = tx.execute(
+        tx.execute(
             "UPDATE worker_workdir_links SET unlinked_at=?7
              WHERE workspace_id=?1 AND workdir_id=?2 AND runtime_id=?3 AND worker_id=?4
                AND alias=?5 AND connection_id=?6 AND unlinked_at IS NULL",
@@ -667,9 +760,15 @@ pub(crate) fn confirm_release(
                 now
             ],
         )?;
-        if unlinked != 1 {
-            return Err(conflict());
-        }
+        // Zero updated rows alone is not proof: a trigger may ignore the write.
+        // Check the authoritative post-state in the same transaction.
+    }
+    let active: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM worker_workdir_links WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL)",
+        params![request.workspace_id, request.working_directory_id], |row| row.get(0),
+    )?;
+    if active {
+        return Err(conflict());
     }
     let mut operation = expected.operation.clone();
     operation.release_confirmed = true;
@@ -714,7 +813,19 @@ pub(crate) fn settle(
         return Err(conflict());
     }
     match (&operation.request.target, observation) {
-        (None, None) => {}
+        (None, None) => {
+            if !current_resource_snapshot(
+                conn,
+                &operation.request.workspace_id,
+                &operation.request.grant_id,
+                &operation.request.working_directory_id,
+                None,
+            )?
+            .is_some_and(|snapshot| snapshot.target.is_none())
+            {
+                return Err(conflict());
+            }
+        }
         (Some(target), Some(observed)) if operation.runtime_dispatched => {
             let Outcome::Receipt { receipt } = &observed.result else {
                 return Err(conflict());
@@ -725,7 +836,7 @@ pub(crate) fn settle(
                 || receipt.worker_ref != observed.worker_ref
                 || receipt.request != request
                 || receipt.resulting_generation.is_empty()
-                || receipt.resulting_generation == target.expected_generation
+                || Some(&receipt.resulting_generation) == target.expected_generation.as_ref()
                 || observed.current_generation.as_deref()
                     != Some(receipt.resulting_generation.as_str())
             {
@@ -736,6 +847,17 @@ pub(crate) fn settle(
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     ensure_binding(&tx, &operation.request)?;
+    // A deleted historical link is not a remaining resource. If retained, it
+    // still fences replacement; current attachment state is checked below.
+    if crate::store::latest_workdir_worker_link_on(
+        &tx,
+        &operation.request.workspace_id,
+        &operation.request.working_directory_id,
+    )?
+    .is_some()
+    {
+        ensure_frozen_target_binding(&tx, &operation.request)?;
+    }
     if let Some(target) = &operation.request.target {
         let mut current = Vec::new();
         for link in crate::store::list_worker_workdir_links_on(
@@ -765,6 +887,105 @@ pub(crate) fn settle(
         }
     }
     let mut operation = operation.clone();
+    operation.settled = true;
+    let saved = save_in_transaction(&tx, expected, operation, now)?;
+    tx.commit()?;
+    Ok(saved)
+}
+
+/// A never-sent Runtime request can be prepared from a fresh source observation.
+/// Once dispatch may have occurred, its identity and payload remain immutable.
+pub(crate) fn refresh_runtime_request(
+    conn: &Connection,
+    expected: &LoadedCleanupOperation,
+    generation: &str,
+    attachments: &[LogicalWorkdirAttachment],
+    now: &str,
+) -> Result<LoadedCleanupOperation> {
+    if expected.operation.runtime_dispatched
+        || !expected.operation.release_confirmed
+        || expected.operation.settled
+        || generation.is_empty()
+    {
+        return Err(conflict());
+    }
+    let mut refreshed = expected.clone();
+    let target = refreshed
+        .operation
+        .request
+        .target
+        .as_mut()
+        .ok_or_else(conflict)?;
+    target.expected_generation = Some(generation.into());
+    target.logical_workdir_attachments = attachments.to_vec();
+    refreshed.operation.request.operation_id = uuid::Uuid::now_v7().to_string();
+    if !valid_request(&refreshed.operation.request) {
+        return Err(conflict());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let saved = save_in_transaction(&tx, &refreshed, refreshed.operation.clone(), now)?;
+    tx.commit()?;
+    Ok(saved)
+}
+
+/// The caller holds the Worker lock and has confirmed provider-session release
+/// and current Runtime state (matching attachments or an explicitly missing
+/// Worker). This records absence of resources, not success of the old request.
+pub(crate) fn settle_resources(
+    conn: &Connection,
+    expected: &LoadedCleanupOperation,
+    attachments: &[LogicalWorkdirAttachment],
+    now: &str,
+) -> Result<LoadedCleanupOperation> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let request = &expected.operation.request;
+    ensure_binding(&tx, request)?;
+    let active: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM worker_workdir_links WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL)",
+        params![request.workspace_id, request.working_directory_id], |row| row.get(0),
+    )?;
+    if active || !expected.operation.release_confirmed || expected.operation.settled {
+        return Err(conflict());
+    }
+    if let Some(target) = &request.target {
+        let mut current = Vec::new();
+        for link in
+            crate::store::list_worker_workdir_links_on(&tx, &request.workspace_id, &target.worker)?
+        {
+            let kind: String = tx.query_row(
+                "SELECT source_kind FROM workdir_registry WHERE workspace_id=?1 AND workdir_id=?2",
+                params![request.workspace_id, link.workdir_id],
+                |row| row.get(0),
+            )?;
+            if kind != "workspace_config" {
+                current.push(LogicalWorkdirAttachment {
+                    alias: workdir::WorkdirAttachmentAlias::new(link.alias)
+                        .map_err(|_| conflict())?,
+                    working_directory_id: link.workdir_id,
+                    capabilities: link.capabilities,
+                });
+            }
+        }
+        let mut observed = attachments.to_vec();
+        current.sort_by(|a, b| a.alias.as_str().cmp(b.alias.as_str()));
+        observed.sort_by(|a, b| a.alias.as_str().cmp(b.alias.as_str()));
+        if current != observed {
+            return Err(conflict());
+        }
+    } else if !attachments.is_empty()
+        || !current_resource_snapshot(
+            &tx,
+            &request.workspace_id,
+            &request.grant_id,
+            &request.working_directory_id,
+            None,
+        )?
+        .is_some_and(|snapshot| snapshot.target.is_none())
+    {
+        return Err(conflict());
+    }
+    let mut operation = expected.operation.clone();
+    operation.resources_absent = true;
     operation.settled = true;
     let saved = save_in_transaction(&tx, expected, operation, now)?;
     tx.commit()?;

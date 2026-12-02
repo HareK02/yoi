@@ -118,6 +118,9 @@ struct RoutedSessionState {
     session: WorkdirSessionHandle,
     generation: u64,
     detached: AtomicBool,
+    // Authoritative revocation is irreversible, even if an in-flight ordinary
+    // detach later calls cancel_detach or fails provider close.
+    revoked: AtomicBool,
     exclusive: AtomicBool,
     active_operations: AtomicUsize,
     active_commands: Mutex<HashSet<CommandHandle>>,
@@ -125,7 +128,7 @@ struct RoutedSessionState {
 
 impl RoutedSessionState {
     fn enter(&self) -> Result<ActiveOperation<'_>, WorkdirError> {
-        if self.detached.load(Ordering::Acquire) {
+        if self.revoked.load(Ordering::Acquire) || self.detached.load(Ordering::Acquire) {
             return Err(WorkdirError::Unavailable(
                 "Workdir attachment is detached".to_string(),
             ));
@@ -142,7 +145,7 @@ impl RoutedSessionState {
                 "Workdir has an exclusive operation".into(),
             ));
         }
-        if self.detached.load(Ordering::Acquire) {
+        if self.revoked.load(Ordering::Acquire) || self.detached.load(Ordering::Acquire) {
             self.active_operations.fetch_sub(1, Ordering::AcqRel);
             return Err(WorkdirError::Unavailable(
                 "Workdir attachment is detaching".to_string(),
@@ -543,6 +546,7 @@ impl WorkdirSessionRouter {
             session,
             generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
             detached: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
             exclusive: AtomicBool::new(false),
             active_operations: AtomicUsize::new(0),
             active_commands: Mutex::new(HashSet::new()),
@@ -624,6 +628,57 @@ impl WorkdirSessionRouter {
         sessions
             .first_key_value()
             .map(|(alias, state)| self.routed(alias, state.clone()) as WorkdirSessionHandle)
+    }
+
+    /// Observe only live routes, not a cached attachment record. Missing routes
+    /// are allowed: attachment creation is owned by the explicit attach path.
+    pub fn conforms_to(&self, desired: &[(WorkdirAttachmentAlias, String)]) -> bool {
+        self.sessions.read().is_ok_and(|sessions| {
+            sessions.iter().all(|(alias, state)| {
+                !state.revoked.load(Ordering::Acquire)
+                    && desired.iter().any(|(wanted_alias, id)| {
+                        alias == wanted_alias && state.session.workdir().id().as_str() == id
+                    })
+            })
+        })
+    }
+
+    /// Apply an authoritative removal after the resource owner has ended the
+    /// provider connections. This is not ordinary detach: active handles are
+    /// permanently fenced, without contacting the now-unavailable provider.
+    /// The caller's generation fence protects the desired set; identity checks
+    /// preserve a replacement Workdir reusing an old alias.
+    /// A failed notice leaves the route fenced and registered for exact retry.
+    pub fn revoke_absent(
+        &self,
+        desired: &[(WorkdirAttachmentAlias, String)],
+        mut notice: impl FnMut(&WorkdirAttachmentAlias) -> Result<(), WorkdirError>,
+    ) -> Result<(), WorkdirError> {
+        let mut sessions = self.sessions.write().map_err(|_| {
+            WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
+        })?;
+        let removed = sessions
+            .iter()
+            .filter_map(|(alias, state)| {
+                (!desired.iter().any(|(wanted_alias, id)| {
+                    alias == wanted_alias && state.session.workdir().id().as_str() == id
+                }))
+                .then(|| alias.clone())
+            })
+            .collect::<Vec<_>>();
+        // Fence all affected routes before any fallible notification persistence.
+        for alias in &removed {
+            sessions[alias].revoked.store(true, Ordering::Release);
+        }
+        for alias in removed {
+            notice(&alias)?;
+            sessions.remove(&alias);
+            self.coordinate_brokers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&alias);
+        }
+        Ok(())
     }
 
     pub fn can_detach(&self, alias: &WorkdirAttachmentAlias) -> Result<(), WorkdirError> {
@@ -821,6 +876,113 @@ mod tests {
             manifest::SharedScope::new(Scope::writable(dir.path()).unwrap()),
             WorkdirSessionCapabilities::ALL,
         ))
+    }
+
+    #[tokio::test]
+    async fn authoritative_removal_fences_busy_handles_and_preserves_reused_alias() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("marker"), "old").unwrap();
+        let router = WorkdirSessionRouter::new();
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let old = router.attach(alias.clone(), session("old", &root)).unwrap();
+        let state = router.sessions.read().unwrap()[&alias].clone();
+        let busy = state.enter().unwrap();
+        assert!(router.begin_detach(&alias).await.is_err());
+        let mut notices = Vec::new();
+        router
+            .revoke_absent(&[], |alias| {
+                notices.push(alias.clone());
+                Ok(())
+            })
+            .unwrap();
+        drop(busy);
+        // A concurrent failed ordinary detach cannot reopen a revoked handle.
+        state.detached.store(false, Ordering::Release);
+        assert!(state.enter().is_err());
+        assert!(
+            old.stat(StatRequest {
+                path: crate::WorkdirPath::new("marker").unwrap()
+            })
+            .await
+            .is_err()
+        );
+        assert!(router.is_empty());
+        router.attach(alias.clone(), session("new", &root)).unwrap();
+        let desired = vec![(alias.clone(), "new".into())];
+        router
+            .revoke_absent(&desired, |_| panic!("replacement must not be notified"))
+            .unwrap();
+        assert!(router.conforms_to(&desired));
+        assert_eq!(notices, vec![alias]);
+        assert_eq!(
+            router.only_session().unwrap().workdir().id().as_str(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn failed_revocation_notice_is_retryable_but_never_reopens_access() {
+        let root = TempDir::new().unwrap();
+        let router = WorkdirSessionRouter::new();
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        router.attach(alias.clone(), session("old", &root)).unwrap();
+        assert!(
+            router
+                .revoke_absent(&[], |_| Err(WorkdirError::Unavailable(
+                    "notice failed".into()
+                )))
+                .is_err()
+        );
+        assert!(!router.conforms_to(&[]));
+        router.cancel_detach(&alias);
+        assert!(router.sessions.read().unwrap()[&alias].enter().is_err());
+        router.revoke_absent(&[], |_| Ok(())).unwrap();
+        assert!(router.conforms_to(&[]));
+        router
+            .revoke_absent(&[], |_| panic!("duplicate notice"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authoritative_removal_fences_delegated_child_handles() {
+        use crate::{
+            WorkdirPath as P, WorkdirToolBrokerRouter, WorkdirToolScope,
+            WorkdirToolScopePermission, WorkdirToolScopeRule,
+        };
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("marker"), "old").unwrap();
+        let router = Arc::new(WorkdirSessionRouter::new());
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        router.attach(alias.clone(), session("old", &root)).unwrap();
+        let child = WorkdirToolBrokerRouter::new(router.clone())
+            .scope(vec![(
+                alias.clone(),
+                WorkdirToolScope {
+                    rules: vec![WorkdirToolScopeRule {
+                        target: P::new(".").unwrap(),
+                        permission: WorkdirToolScopePermission::Read,
+                        recursive: true,
+                        symlink_policy: Default::default(),
+                    }],
+                    cwd: P::new(".").unwrap(),
+                    command: false,
+                },
+            )])
+            .await
+            .unwrap();
+        let handle = child.session_router().resolve(None).unwrap().session;
+        let stat = || StatRequest {
+            path: P::new("marker").unwrap(),
+        };
+        handle.stat(stat()).await.unwrap();
+        router.revoke_absent(&[], |_| Ok(())).unwrap();
+        assert!(handle.stat(stat()).await.is_err());
+        router.attach(alias, session("new", &root)).unwrap();
+        assert!(
+            handle.stat(stat()).await.is_err(),
+            "old child must not follow alias reuse"
+        );
+        router.only_session().unwrap().stat(stat()).await.unwrap();
     }
 
     #[tokio::test]

@@ -52,7 +52,10 @@ pub struct SubmissionReceipt {
     pub submission_request_id: String,
     pub submission_id: String,
     pub disposition: protocol::SubmissionDisposition,
+    pub outcome: protocol::SubmissionOutcome,
 }
+
+type WorkdirDisconnectNotice = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct WorkerHandle {
@@ -71,9 +74,33 @@ pub struct WorkerHandle {
     session_id: session_store::SessionId,
     pending_activations: Arc<std::sync::Mutex<crate::worker::PendingActivationState>>,
     workdir_sessions: Arc<workdir::WorkdirSessionRouter>,
+    workdir_disconnect_notice: WorkdirDisconnectNotice,
 }
 
 impl WorkerHandle {
+    /// Host-only reconciliation after authoritative connection release. No new
+    /// provider session is opened, and existing/descendant handles are fenced by
+    /// the root router even when a tool is currently running.
+    pub fn revoke_workdir_attachments(
+        &self,
+        operation_id: &str,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> Result<(), String> {
+        self.workdir_sessions
+            .revoke_absent(desired, |alias| {
+                (self.workdir_disconnect_notice)(operation_id, alias.as_str())
+                    .map_err(workdir::WorkdirError::Unavailable)
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn workdir_attachments_conform_to(
+        &self,
+        desired: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> bool {
+        self.workdir_sessions.conforms_to(desired)
+    }
+
     /// Install the storage-owned post-sync/pre-rename interruption seam for tests.
     #[cfg(feature = "test-support")]
     pub fn after_sub_worker_registry_temp_sync(
@@ -1039,6 +1066,13 @@ impl WorkerController {
             manifest_toml,
             greeting,
         );
+        let flow_state = shared_state.clone();
+        let flow_events = working_event_tx.clone();
+        worker.attach_flow_observer(Arc::new(move |flow| {
+            if let Some(snapshot) = flow_state.update_flow(flow) {
+                let _ = flow_events.send(Event::WorkerState { snapshot });
+            }
+        }));
         shared_state.set_feature_invocations(worker.feature_invocations());
         if worker.manifest().feature.flow.enabled {
             shared_state.enable_flow_transition();
@@ -1066,6 +1100,30 @@ impl WorkerController {
             .set(release_control)
             .ok()
             .expect("one Controller release authority");
+        let pending_notices = worker.pending_submission_handle();
+        let notice_buffer = worker.notify_buffer_handle();
+        let workdir_disconnect_notice: WorkdirDisconnectNotice =
+            Arc::new(move |operation_id, alias| {
+                let source = protocol::AuthenticatedInputSource::Backend {
+                    operation_id: operation_id.to_owned(),
+                };
+                let (namespace, provenance) = resolved_input_source(&pending_notices, &source);
+                let message = format!(
+                    "Workdir share `{alias}` has ended and was automatically detached. \
+                     Its previous connection is no longer usable. A new share must be \
+                     explicitly attached before using it again; other attachments are unchanged."
+                );
+                pending_notices
+                    .accept_notification_from_source(
+                        format!("workdir-disconnected:{alias}"),
+                        message,
+                        namespace,
+                        provenance,
+                    )
+                    .map_err(|_| "Workdir disconnect notification persistence failed".to_owned())?;
+                stage_pending_notifications(&pending_notices, &notice_buffer);
+                Ok(())
+            });
         let handle = WorkerHandle {
             method_tx,
             working_event_tx: working_event_tx.clone(),
@@ -1079,6 +1137,7 @@ impl WorkerController {
             session_id,
             pending_activations,
             workdir_sessions: worker.workdir_sessions(),
+            workdir_disconnect_notice,
         };
 
         let command_events = fs_for_view
@@ -2120,6 +2179,7 @@ where
                         submission_request_id: acceptance.submission_request_id,
                         submission_id: acceptance.submission_id,
                         disposition: acceptance.disposition,
+                        outcome: acceptance.outcome,
                     });
                 }
                 Err(error) => {
@@ -2151,6 +2211,7 @@ where
                         submission_request_id: acceptance.submission_request_id,
                         submission_id: acceptance.submission_id,
                         disposition: acceptance.disposition,
+                        outcome: acceptance.outcome,
                     });
                 }
                 Err(error) => {
@@ -2601,6 +2662,7 @@ async fn controller_loop<C, St>(
                             submission_request_id: acceptance.submission_request_id.clone(),
                             submission_id: acceptance.submission_id.clone(),
                             disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                         });
                         if let Some(activation) = acceptance.activation {
                             pending = Some(PendingRun::Submit(activation));
@@ -2639,6 +2701,7 @@ async fn controller_loop<C, St>(
                             submission_request_id: acceptance.submission_request_id.clone(),
                             submission_id: acceptance.submission_id.clone(),
                             disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                         });
                         if let Some(activation) = acceptance.activation {
                             pending = Some(PendingRun::Submit(activation));
@@ -3128,6 +3191,9 @@ where
     tokio::pin!(worker_future);
     let mut shutdown_requested = false;
     let mut pause_requested = false;
+    let mut uncommitted_submission = input_commit
+        .as_ref()
+        .map(|(_, submission)| submission.clone());
 
     loop {
         tokio::select! {
@@ -3147,6 +3213,7 @@ where
             }, if input_commit.is_some() => {
                 let submission = input_commit.take().map(|(_, submission)| submission);
                 if committed.is_ok() {
+                    uncommitted_submission = None;
                     if let Some(submission) = submission {
                         pending_submissions.finish_activation(&submission.submission_id);
                         let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
@@ -3159,21 +3226,51 @@ where
                         WorkerStatus::Running,
                     )
                     .await;
-                } else if let Some(submission) = submission {
-                    pending_submissions.abort_activation(submission);
                 }
+                // A closed hook is not a retry instruction. Keep the request
+                // until the future supplies its correlated precommit outcome.
             }
             result = &mut worker_future => {
                 if let Some((mut receiver, submission)) = input_commit.take() {
                     match receiver.try_recv() {
                         Ok(()) => {
+                            uncommitted_submission = None;
                             pending_submissions.finish_activation(&submission.submission_id);
                             let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                                 pending: pending_submissions.snapshot(),
                             });
                         }
-                        Err(_) => pending_submissions.abort_activation(submission),
+                        Err(_) => {}
                     }
+                }
+                if let Some(submission) = uncommitted_submission.take() {
+                    let reason = match &result {
+                        Err(WorkerError::FlowAlreadyActive) => protocol::SubmissionFailureReason::ActiveFlow,
+                        Err(WorkerError::FlowInput(_)) => protocol::SubmissionFailureReason::FlowResolution,
+                        Err(WorkerError::FeatureInvocation(_)) => protocol::SubmissionFailureReason::InputValidation,
+                        Err(WorkerError::Store(_)) => protocol::SubmissionFailureReason::Persistence,
+                        _ => protocol::SubmissionFailureReason::InputPreparation,
+                    };
+                    if let Err(error) = pending_submissions.fail_activation(&submission, reason) {
+                        tracing::error!(error = %error, "failed to save precommit submission outcome");
+                        let _ = working_event_tx.send(Event::Error {
+                            code: ErrorCode::Internal,
+                            message: "Submission did not commit input and its outcome could not be saved; execution requires attention. Do not resubmit with a new request id.".into(),
+                        });
+                        return (WorkerStatus::Running, shutdown_requested, false);
+                    }
+                    let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
+                        pending: pending_submissions.snapshot(),
+                    });
+                    let message = match reason {
+                        protocol::SubmissionFailureReason::ActiveFlow => WorkerError::FlowAlreadyActive.to_string(),
+                        protocol::SubmissionFailureReason::FlowResolution => "New Flow start failed during resolution or validation; no input was committed.".into(),
+                        protocol::SubmissionFailureReason::InputValidation => "Submission input validation failed before input commit.".into(),
+                        protocol::SubmissionFailureReason::Persistence => "Submission input could not be persisted; no input was committed.".into(),
+                        protocol::SubmissionFailureReason::InputPreparation => "Submission preparation failed before input commit.".into(),
+                    };
+                    let _ = working_event_tx.send(Event::Error { code: ErrorCode::Internal, message });
+                    return (WorkerStatus::Idle, shutdown_requested, false);
                 }
                 return match result {
                     Ok(r) => {
@@ -3330,6 +3427,7 @@ where
                                     submission_request_id: acceptance.submission_request_id,
                                     submission_id: acceptance.submission_id,
                                     disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                                 });
                                 let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                                     pending: pending_submissions.snapshot(),
@@ -3366,6 +3464,7 @@ where
                                     submission_request_id: acceptance.submission_request_id,
                                     submission_id: acceptance.submission_id,
                                     disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                                 });
                                 let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                                     pending: pending_submissions.snapshot(),
@@ -4308,6 +4407,7 @@ mod tests {
         include!("controller/self_session_tests.rs");
         include!("controller/native_record_tests.rs");
         include!("controller/internal_notification_tests.rs");
+        include!("controller/workdir_disconnect_tests.rs");
 
         struct LargeOutputTool;
 

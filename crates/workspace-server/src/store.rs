@@ -182,15 +182,19 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 148;
+const LATEST_SCHEMA_VERSION: i64 = 150;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
+#[path = "store/external_workdir_owner.rs"]
+pub(crate) mod external_workdir_owner;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
 #[path = "store/memory_retirement.rs"]
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
 mod objective_retirement;
+#[path = "runtime_enrollment_store.rs"]
+mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
@@ -408,6 +412,16 @@ const MIGRATIONS: &[Migration] = &[
         version: 148,
         name: schema_convergence::MIGRATION_NAME,
         apply: schema_convergence::migrate,
+    },
+    Migration {
+        version: 149,
+        name: external_workdir_owner::MIGRATION_NAME,
+        apply: external_workdir_owner::migrate,
+    },
+    Migration {
+        version: 150,
+        name: runtime_enrollment_store::MIGRATION_NAME,
+        apply: runtime_enrollment_store::migrate,
     },
 ];
 
@@ -2866,6 +2880,19 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         failures: &[protocol::background_failure::BackgroundFailure],
         now: &str,
     ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
+    fn refresh_external_workdir_cleanup_runtime_request(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        generation: &str,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
+    fn settle_external_workdir_cleanup_resources(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
     fn settle_external_workdir_cleanup_operation(
         &self,
         expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
@@ -5034,179 +5061,20 @@ impl SqliteWorkspaceStore {
 
     pub fn put_workspace_runtime_binding_key(
         &self,
-        mut record: WorkspaceRuntimeBinding,
+        record: WorkspaceRuntimeBinding,
         expected_binding_id: Option<&str>,
         actor_account_id: &str,
     ) -> Result<(WorkspaceRuntimeBindingMutation, WorkspaceRuntimeBinding)> {
-        validate_identifier("workspace_id", &record.workspace_id)?;
-        validate_identifier("runtime_id", &record.runtime_id)?;
-        validate_identifier("actor_account_id", actor_account_id)?;
-        validate_non_empty("runtime display_name", &record.display_name)?;
-        validate_runtime_base_url(&record.base_url)?;
-        validate_non_empty("updated_at", &record.updated_at)?;
-        normalize_workspace_runtime_binding_key(&mut record)?;
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing = tx
-                .query_row(
-                    r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
-                              public_key_fingerprint, binding_id, authentication_mode,
-                          created_at, updated_at, revoked_at
-                       FROM workspace_runtime_bindings
-                       WHERE workspace_id = ?1 AND runtime_id = ?2"#,
-                    params![record.workspace_id, record.runtime_id],
-                    read_workspace_runtime_binding,
-                )
-                .optional()?;
-
-            if let Some(existing) = existing {
-                if expected_binding_id.is_some_and(|id| id != existing.binding_id) {
-                    return Err(Error::RuntimeBindingIdConflict {
-                        expected: expected_binding_id.map(str::to_owned),
-                        actual: Some(existing.binding_id.clone()),
-                    });
-                }
-                if existing.revoked_at.is_none()
-                    && existing.display_name == record.display_name
-                    && existing.base_url == record.base_url
-                    && existing.public_key == record.public_key
-                    && existing.public_key_fingerprint == record.public_key_fingerprint
-                    && existing.authentication_mode == record.authentication_mode
-                {
-                    tx.commit()?;
-                    return Ok((WorkspaceRuntimeBindingMutation::Unchanged, existing));
-                }
-                if expected_binding_id != Some(existing.binding_id.as_str()) {
-                    return Err(Error::RuntimeBindingIdConflict {
-                        expected: expected_binding_id.map(str::to_owned),
-                        actual: Some(existing.binding_id.clone()),
-                    });
-                }
-                let fingerprint_owner = tx
-                    .query_row(
-                        r#"SELECT runtime_id FROM workspace_runtime_bindings
-                           WHERE workspace_id = ?1 AND public_key_fingerprint = ?2
-                             AND runtime_id != ?3"#,
-                        params![
-                            record.workspace_id,
-                            record.public_key_fingerprint,
-                            record.runtime_id
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if fingerprint_owner.is_some() {
-                    return Err(Error::RuntimeBindingFingerprintConflict {
-                        fingerprint: record.public_key_fingerprint,
-                    });
-                }
-                let action = if existing.revoked_at.is_some() {
-                    WorkspaceRuntimeBindingMutation::Reactivated
-                } else {
-                    WorkspaceRuntimeBindingMutation::Replaced
-                };
-                let action_name = match action {
-                    WorkspaceRuntimeBindingMutation::Reactivated => "reactivated",
-                    WorkspaceRuntimeBindingMutation::Replaced => "replaced",
-                    _ => unreachable!("action is selected above"),
-                };
-                let next_binding_id = new_runtime_binding_id();
-                tx.execute(
-                    r#"UPDATE workspace_runtime_bindings
-                       SET display_name = ?3, base_url = ?4,
-                           public_key = ?5, public_key_fingerprint = ?6,
-                           authentication_mode = ?7, binding_id = ?8,
-                           updated_at = ?9, revoked_at = NULL
-                       WHERE workspace_id = ?1 AND runtime_id = ?2"#,
-                    params![
-                        record.workspace_id,
-                        record.runtime_id,
-                        record.display_name,
-                        record.base_url,
-                        record.public_key,
-                        record.public_key_fingerprint,
-                        record.authentication_mode.as_str(),
-                        &next_binding_id,
-                        record.updated_at
-                    ],
-                )?;
-                insert_workspace_runtime_binding_audit(
-                    &tx,
-                    &record.workspace_id,
-                    &record.runtime_id,
-                    actor_account_id,
-                    action_name,
-                    Some(&existing.public_key_fingerprint),
-                    Some(&record.public_key_fingerprint),
-                    &next_binding_id,
-                    &record.updated_at,
-                )?;
-                let updated = tx.query_row(
-                    r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
-                              public_key_fingerprint, binding_id, authentication_mode,
-                          created_at, updated_at, revoked_at
-                       FROM workspace_runtime_bindings
-                       WHERE workspace_id = ?1 AND runtime_id = ?2"#,
-                    params![record.workspace_id, record.runtime_id],
-                    read_workspace_runtime_binding,
-                )?;
-                tx.commit()?;
-                return Ok((action, updated));
-            }
-
-            if expected_binding_id.is_some() {
-                return Err(Error::RuntimeBindingIdConflict {
-                    expected: expected_binding_id.map(str::to_owned),
-                    actual: None,
-                });
-            }
-            let fingerprint_owner = tx
-                .query_row(
-                    r#"SELECT runtime_id FROM workspace_runtime_bindings
-                       WHERE workspace_id = ?1 AND public_key_fingerprint = ?2"#,
-                    params![record.workspace_id, record.public_key_fingerprint],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if fingerprint_owner.is_some() {
-                return Err(Error::RuntimeBindingFingerprintConflict {
-                    fingerprint: record.public_key_fingerprint,
-                });
-            }
-            record.binding_id = new_runtime_binding_id();
-            record.revoked_at = None;
-            tx.execute(
-                r#"INSERT INTO workspace_runtime_bindings (
-                       workspace_id, runtime_id, display_name, base_url, public_key,
-                       public_key_fingerprint, binding_id, authentication_mode,
-                       created_at, updated_at, revoked_at
-                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)"#,
-                params![
-                    record.workspace_id,
-                    record.runtime_id,
-                    record.display_name,
-                    record.base_url,
-                    record.public_key,
-                    record.public_key_fingerprint,
-                    record.binding_id,
-                    record.authentication_mode.as_str(),
-                    record.created_at,
-                    record.updated_at
-                ],
-            )?;
-            insert_workspace_runtime_binding_audit(
+            let result = put_workspace_runtime_binding_key_on_conn(
                 &tx,
-                &record.workspace_id,
-                &record.runtime_id,
+                record,
+                expected_binding_id,
                 actor_account_id,
-                "created",
-                None,
-                Some(&record.public_key_fingerprint),
-                &record.binding_id,
-                &record.updated_at,
             )?;
             tx.commit()?;
-            Ok((WorkspaceRuntimeBindingMutation::Created, record))
+            Ok(result)
         })
     }
 
@@ -5381,8 +5249,182 @@ impl SqliteWorkspaceStore {
     }
 }
 
+// The caller owns the transaction so enrollment approval and binding/audit
+// mutation commit atomically through the same conflict algorithm.
+fn put_workspace_runtime_binding_key_on_conn(
+    tx: &Connection,
+    mut record: WorkspaceRuntimeBinding,
+    expected_binding_id: Option<&str>,
+    actor_account_id: &str,
+) -> Result<(WorkspaceRuntimeBindingMutation, WorkspaceRuntimeBinding)> {
+    validate_identifier("workspace_id", &record.workspace_id)?;
+    validate_identifier("runtime_id", &record.runtime_id)?;
+    validate_identifier("actor_account_id", actor_account_id)?;
+    validate_non_empty("runtime display_name", &record.display_name)?;
+    validate_runtime_base_url(&record.base_url)?;
+    validate_non_empty("updated_at", &record.updated_at)?;
+    normalize_workspace_runtime_binding_key(&mut record)?;
+    let existing = tx
+        .query_row(
+            r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
+                      public_key_fingerprint, binding_id, authentication_mode,
+                  created_at, updated_at, revoked_at
+               FROM workspace_runtime_bindings
+               WHERE workspace_id = ?1 AND runtime_id = ?2"#,
+            params![record.workspace_id, record.runtime_id],
+            read_workspace_runtime_binding,
+        )
+        .optional()?;
+
+    if let Some(existing) = existing {
+        if expected_binding_id.is_some_and(|id| id != existing.binding_id) {
+            return Err(Error::RuntimeBindingIdConflict {
+                expected: expected_binding_id.map(str::to_owned),
+                actual: Some(existing.binding_id.clone()),
+            });
+        }
+        if existing.revoked_at.is_none()
+            && existing.display_name == record.display_name
+            && existing.base_url == record.base_url
+            && existing.public_key == record.public_key
+            && existing.public_key_fingerprint == record.public_key_fingerprint
+            && existing.authentication_mode == record.authentication_mode
+        {
+            return Ok((WorkspaceRuntimeBindingMutation::Unchanged, existing));
+        }
+        if expected_binding_id != Some(existing.binding_id.as_str()) {
+            return Err(Error::RuntimeBindingIdConflict {
+                expected: expected_binding_id.map(str::to_owned),
+                actual: Some(existing.binding_id.clone()),
+            });
+        }
+        let fingerprint_owner = tx
+            .query_row(
+                r#"SELECT runtime_id FROM workspace_runtime_bindings
+                   WHERE workspace_id = ?1 AND public_key_fingerprint = ?2
+                     AND runtime_id != ?3"#,
+                params![
+                    record.workspace_id,
+                    record.public_key_fingerprint,
+                    record.runtime_id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if fingerprint_owner.is_some() {
+            return Err(Error::RuntimeBindingFingerprintConflict {
+                fingerprint: record.public_key_fingerprint,
+            });
+        }
+        let action = if existing.revoked_at.is_some() {
+            WorkspaceRuntimeBindingMutation::Reactivated
+        } else {
+            WorkspaceRuntimeBindingMutation::Replaced
+        };
+        let action_name = match action {
+            WorkspaceRuntimeBindingMutation::Reactivated => "reactivated",
+            WorkspaceRuntimeBindingMutation::Replaced => "replaced",
+            _ => unreachable!("action is selected above"),
+        };
+        let next_binding_id = new_runtime_binding_id();
+        tx.execute(
+            r#"UPDATE workspace_runtime_bindings
+               SET display_name = ?3, base_url = ?4,
+                   public_key = ?5, public_key_fingerprint = ?6,
+                   authentication_mode = ?7, binding_id = ?8,
+                   updated_at = ?9, revoked_at = NULL
+               WHERE workspace_id = ?1 AND runtime_id = ?2"#,
+            params![
+                record.workspace_id,
+                record.runtime_id,
+                record.display_name,
+                record.base_url,
+                record.public_key,
+                record.public_key_fingerprint,
+                record.authentication_mode.as_str(),
+                &next_binding_id,
+                record.updated_at
+            ],
+        )?;
+        insert_workspace_runtime_binding_audit(
+            tx,
+            &record.workspace_id,
+            &record.runtime_id,
+            actor_account_id,
+            action_name,
+            Some(&existing.public_key_fingerprint),
+            Some(&record.public_key_fingerprint),
+            &next_binding_id,
+            &record.updated_at,
+        )?;
+        let updated = tx.query_row(
+            r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
+                      public_key_fingerprint, binding_id, authentication_mode,
+                  created_at, updated_at, revoked_at
+               FROM workspace_runtime_bindings
+               WHERE workspace_id = ?1 AND runtime_id = ?2"#,
+            params![record.workspace_id, record.runtime_id],
+            read_workspace_runtime_binding,
+        )?;
+        return Ok((action, updated));
+    }
+
+    if expected_binding_id.is_some() {
+        return Err(Error::RuntimeBindingIdConflict {
+            expected: expected_binding_id.map(str::to_owned),
+            actual: None,
+        });
+    }
+    let fingerprint_owner = tx
+        .query_row(
+            r#"SELECT runtime_id FROM workspace_runtime_bindings
+               WHERE workspace_id = ?1 AND public_key_fingerprint = ?2"#,
+            params![record.workspace_id, record.public_key_fingerprint],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if fingerprint_owner.is_some() {
+        return Err(Error::RuntimeBindingFingerprintConflict {
+            fingerprint: record.public_key_fingerprint,
+        });
+    }
+    record.binding_id = new_runtime_binding_id();
+    record.revoked_at = None;
+    tx.execute(
+        r#"INSERT INTO workspace_runtime_bindings (
+               workspace_id, runtime_id, display_name, base_url, public_key,
+               public_key_fingerprint, binding_id, authentication_mode,
+               created_at, updated_at, revoked_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)"#,
+        params![
+            record.workspace_id,
+            record.runtime_id,
+            record.display_name,
+            record.base_url,
+            record.public_key,
+            record.public_key_fingerprint,
+            record.binding_id,
+            record.authentication_mode.as_str(),
+            record.created_at,
+            record.updated_at
+        ],
+    )?;
+    insert_workspace_runtime_binding_audit(
+        tx,
+        &record.workspace_id,
+        &record.runtime_id,
+        actor_account_id,
+        "created",
+        None,
+        Some(&record.public_key_fingerprint),
+        &record.binding_id,
+        &record.updated_at,
+    )?;
+    Ok((WorkspaceRuntimeBindingMutation::Created, record))
+}
+
 fn insert_workspace_runtime_binding_audit(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
     runtime_id: &str,
     actor_account_id: &str,
@@ -11209,8 +11251,8 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 r#"INSERT INTO external_workdir_grants (
                     grant_id, workspace_id, workdir_id, provider_instance_id, display_name,
                     permissions, created_by, created_at, expires_at, generation, status, updated_at,
-                    session_credential_digest, reconnect_deadline_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
+                    session_credential_digest, reconnect_deadline_at, resource_owner
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"#,
                 params![
                     grant.grant_id,
                     grant.workspace_id,
@@ -11226,6 +11268,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     grant.updated_at,
                     grant.session_credential_digest,
                     grant.reconnect_deadline_at,
+                    external_workdir_owner::NEVER_ATTACHED,
                 ],
             )?;
             tx.execute(
@@ -11442,6 +11485,33 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn refresh_external_workdir_cleanup_runtime_request(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        generation: &str,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::refresh_runtime_request(
+                conn,
+                expected,
+                generation,
+                attachments,
+                now,
+            )
+        })
+    }
+    fn settle_external_workdir_cleanup_resources(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        attachments: &[worker_runtime::catalog::LogicalWorkdirAttachment],
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::settle_resources(conn, expected, attachments, now)
+        })
+    }
     fn settle_external_workdir_cleanup_operation(
         &self,
         expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
@@ -11914,6 +11984,12 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let terminal: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM external_workdir_grants WHERE workspace_id=?1 AND workdir_id=?2 AND status IN ('revoked','expired'))",
+                params![record.workspace_id, record.workdir_id], |row| row.get(0))?;
+            if terminal {
+                return Err(Error::WorkdirAttachmentConflict("External Workdir grant is terminal".into()));
+            }
             let registered: bool = tx.query_row(
                 r#"SELECT EXISTS(
                     SELECT 1 FROM workdir_registry
@@ -15035,6 +15111,7 @@ fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
     create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
     create_workspace_schema_extensions(conn)?;
     conn.execute_batch(objective_retirement::SCHEMA)?;
+    conn.execute_batch(external_workdir_owner::SCHEMA)?;
     Ok(())
 }
 
@@ -16595,6 +16672,8 @@ mod tests {
         );
     }
 
+    include!("store/external_workdir_owner_tests.rs");
+
     // Store component coverage: real schema, grant fencing, link lifetimes and
     // transactions. SQL only seeds identity and injects competing writes/faults;
     // these tests do not claim Runtime or session-close integration coverage.
@@ -16697,7 +16776,7 @@ mod tests {
                     worker: link.worker.clone(),
                     connection_id: link.connection_id.clone(),
                     alias: link.alias.clone(),
-                    expected_generation: "runtime-generation-before".into(),
+                    expected_generation: Some("runtime-generation-before".into()),
                     logical_workdir_attachments: Vec::new(),
                 }),
             };
@@ -17343,14 +17422,10 @@ mod tests {
     }
 
     #[test]
-    fn external_workdir_cleanup_release_rejects_detached_alias_and_connection_aba() {
+    fn external_workdir_cleanup_release_accepts_absence_without_touching_reused_alias() {
         for change in ["detached", "reused_alias", "reconnected"] {
             let fixture = CleanupStoreFixture::new();
             let owner = fixture.admit();
-            fixture
-                .store
-                .validate_external_workdir_cleanup_release(&owner)
-                .unwrap();
             fixture.detach();
             if change != "detached" {
                 let mut replacement = fixture.link.clone();
@@ -17358,33 +17433,29 @@ mod tests {
                 if change == "reused_alias" {
                     replacement.workdir_id = "external-b".into();
                 }
-                let replacement = fixture.store.attach_worker_workdir(&replacement).unwrap();
-                assert_ne!(replacement.connection_id, fixture.link.connection_id);
+                let result = fixture.store.attach_worker_workdir(&replacement);
+                if change == "reconnected" {
+                    assert!(
+                        matches!(result, Err(Error::WorkdirAttachmentConflict(_))),
+                        "terminal grants cannot acquire a replacement connection"
+                    );
+                } else {
+                    assert_ne!(result.unwrap().connection_id, fixture.link.connection_id);
+                }
             }
-            let snapshot = fixture.snapshot();
             let links = fixture
                 .store
                 .list_worker_workdir_links("cleanup-ws", &fixture.link.worker)
                 .unwrap();
-            assert!(
-                matches!(
-                    fixture
-                        .store
-                        .validate_external_workdir_cleanup_release(&owner),
-                    Err(Error::WorkdirAttachmentConflict(_))
-                ),
-                "{change}"
-            );
-            assert!(
-                matches!(
-                    fixture
-                        .store
-                        .confirm_external_workdir_cleanup_release(&owner, "7"),
-                    Err(Error::WorkdirAttachmentConflict(_))
-                ),
-                "{change}"
-            );
-            assert_eq!(fixture.snapshot(), snapshot);
+            fixture
+                .store
+                .validate_external_workdir_cleanup_release(&owner)
+                .unwrap();
+            let released = fixture
+                .store
+                .confirm_external_workdir_cleanup_release(&owner, "7")
+                .unwrap();
+            assert!(released.operation().release_confirmed);
             assert_eq!(
                 fixture
                     .store
@@ -18017,6 +18088,8 @@ mod tests {
                 (146, worker_management::MIGRATION_NAME),
                 (147, objective_retirement::MIGRATION_NAME),
                 (148, schema_convergence::MIGRATION_NAME),
+                (149, external_workdir_owner::MIGRATION_NAME),
+                (150, runtime_enrollment_store::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18404,8 +18477,14 @@ mod tests {
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
             .unwrap();
-        if version == 147 {
+        if version >= 147 {
             objective_retirement::migrate(&conn).unwrap();
+        }
+        if version >= 148 {
+            schema_convergence::migrate(&conn).unwrap();
+        }
+        if version >= 149 {
+            external_workdir_owner::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

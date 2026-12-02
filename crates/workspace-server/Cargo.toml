@@ -17,6 +17,7 @@ test-support = []
 [dependencies]
 api-macros = { workspace = true, features = ["axum"] }
 async-trait.workspace = true
+base64.workspace = true
 axum = { workspace = true, features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures.workspace = true
@@ -73,6 +74,7 @@ webauthn-rs = { workspace = true, features = ["conditional-ui"] }
 webauthn-rs-proto = "0.5.5"
 
 [dev-dependencies]
+client.workspace = true
 worker-runtime = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true, features = ["hooks"] }
 feature-storage = { workspace = true, features = ["test-support"] }

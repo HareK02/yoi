@@ -36,6 +36,7 @@ fn assert_lost_ack_elapsed(
             request_id,
             submission_id,
             disposition,
+            outcome,
             at,
             deadline,
         },
@@ -60,6 +61,7 @@ fn assert_lost_ack_elapsed(
         submission_request_id: request_id.clone(),
         submission_id: submission_id.clone(),
         disposition: *disposition,
+        outcome: *outcome,
     }
 }
 
@@ -72,7 +74,13 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
     let socket_base = PathBuf::from(temp.path().file_name().unwrap()).join("c");
     let options = crate::fs_store::FsRuntimeStoreOptions::new(root.join("catalog"))
         .with_runtime_id("lost-submit-ack");
-    let client = MockClient::new(simple_text_events());
+    let model_started = Arc::new(tokio::sync::Notify::new());
+    let model_release = Arc::new(tokio::sync::Notify::new());
+    let client = MockClient::sequential(vec![MockResponse::Gated {
+        started: model_started.clone(),
+        release: model_release.clone(),
+        events: simple_text_events(),
+    }]);
     let calls = client.call_count.clone();
     let new_backend = || {
         Arc::new(
@@ -131,7 +139,17 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
             .unwrap()
             .is_empty()
     );
+    // ACK timeout is not an input-commit/model-start clock. Observe actual
+    // model entry separately; its response stays gated until that observation.
+    backend
+        .run_on_adapter_runtime(async move {
+            tokio::time::timeout(Duration::from_secs(5), model_started.notified())
+                .await
+                .map_err(|_| "original model did not start after accepted Submit".to_string())
+        })
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    model_release.notify_one();
     let (segments, source) = runtime_submission_payload(&input, "original-lost-ack");
     let durable = original_execution
         .handle
@@ -164,7 +182,20 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
     assert_eq!(ack.submission_request_id, "original-lost-ack");
     assert_eq!(ack.submission_id, durable.submission_id);
     assert_eq!(ack.disposition, durable.disposition);
-    assert_eq!(observed_original_ack, ack);
+    // The dropped initial ACK proves admission; exact lookup now also observes
+    // input commit. Identity is immutable, while the saved outcome can progress.
+    assert_eq!(
+        observed_original_ack.outcome,
+        protocol::SubmissionOutcome::Accepted
+    );
+    assert_eq!(durable.outcome, protocol::SubmissionOutcome::InputCommitted);
+    assert_eq!(
+        crate::execution::WorkerSubmissionAck {
+            outcome: durable.outcome,
+            ..observed_original_ack
+        },
+        ack
+    );
     assert_eq!(
         backend
             .reconcile_submission(&worker.worker_ref, input.clone())
@@ -232,11 +263,22 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
         .unwrap()
         .unwrap();
     let late_ack = crate::execution::WorkerSubmissionAck {
+        outcome: late_receipt.outcome,
         submission_request_id: late_receipt.submission_request_id,
         submission_id: late_receipt.submission_id,
         disposition: late_receipt.disposition,
     };
-    assert_eq!(observed_late_ack, late_ack);
+    assert_eq!(
+        observed_late_ack.outcome,
+        protocol::SubmissionOutcome::Accepted
+    );
+    assert_eq!(
+        crate::execution::WorkerSubmissionAck {
+            outcome: late_ack.outcome,
+            ..observed_late_ack
+        },
+        late_ack
+    );
     original_execution
         .tasks
         .retain_submission_acceptance(&late_ack, &late_fingerprint)

@@ -946,7 +946,7 @@ async fn remote_native_bash_retains_streams_quota_and_replays_lost_terminal_thro
 }
 
 #[tokio::test]
-async fn waiting_remote_command_paces_empty_responses_and_keeps_cursor_until_output() {
+async fn waiting_remote_command_returns_bounded_empty_page_and_keeps_cursor_until_output() {
     watchdog(async {
         let f = HttpFixture::new(WorkdirSessionCapabilities::ALL).await;
         let remote = f.open(TOKEN).await.unwrap();
@@ -986,33 +986,22 @@ async fn waiting_remote_command_paces_empty_responses_and_keeps_cursor_until_out
         f.state.operations.lock().unwrap().clear();
 
         request.wait = true;
-        // Repeated immediate empty responses remain pending, are paced rather
-        // than spun, and can still be stopped by the caller's deadline.
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(350),
-                remote.command_output(request.clone()),
-            )
-            .await
-            .is_err()
-        );
+        // A waiting provider read is still bounded. The HTTP client returns its
+        // empty observation; the caller (such as Bash) owns pacing and deadlines.
+        let page = tokio::time::timeout(
+            Duration::from_secs(1),
+            remote.command_output(request.clone()),
+        )
+        .await
+        .expect("empty provider observation must return")
+        .unwrap();
+        assert!(page.chunks.is_empty());
+        assert!(page.terminal.is_none());
+        assert_eq!(page.next_cursor, 0);
         let operations = f.state.operations.lock().unwrap().clone();
-        assert!(
-            (1..=4).contains(&operations.len()),
-            "empty polls were not paced: {}",
-            operations.len()
-        );
-        for operation in &operations {
-            let WorkdirSessionOperation::CommandOutput(output) = operation else {
-                panic!("unexpected operation: {operation:?}");
-            };
-            assert_eq!(output, &request);
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
-            f.state.operations.lock().unwrap().len(),
-            operations.len(),
-            "dropped waiting read kept polling"
+            operations,
+            vec![WorkdirSessionOperation::CommandOutput(request.clone())]
         );
 
         // After the empty replies stop, the exact same cursor still retrieves

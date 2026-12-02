@@ -36,6 +36,8 @@ use worker_runtime::workspace_issuer::{
 use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
 use worker_runtime::{Runtime, RuntimeOptions};
 
+mod connect;
+
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments.first().map(String::as_str) == Some("__repository-ssh") {
@@ -99,7 +101,7 @@ fn run() -> Result<(), ProcessError> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("identity" | "trust-workspace")
+        Some("identity" | "trust-workspace" | "connect")
     ) {
         return run_auth_command(args);
     }
@@ -1120,11 +1122,13 @@ fn parse_auth_storage_flags(args: &mut VecDeque<String>) -> Result<ProcessConfig
 }
 
 fn run_auth_command(args: Vec<String>) -> Result<(), ProcessError> {
+    let _guard = connect::lock_auth_commands(&args)?;
     let mut args = VecDeque::from(args);
     let command = args.pop_front().unwrap_or_default();
     match command.as_str() {
         "identity" => run_identity_command(args),
         "trust-workspace" => run_trust_workspace_command(args),
+        "connect" => connect::run(args),
         _ => Err(ProcessError::usage(format!(
             "unknown auth command `{command}`"
         ))),
@@ -1281,7 +1285,17 @@ Auth commands:
   trust-workspace list [--offset N] [--limit N] [--fs-root PATH] [--fs-runtime-dir PATH]
   trust-workspace show --workspace-id ID [--fs-root PATH] [--fs-runtime-dir PATH]
   trust-workspace replace --bundle PATH [--fs-root PATH] [--fs-runtime-dir PATH]
-  trust-workspace revoke --workspace-id ID [--fs-root PATH] [--fs-runtime-dir PATH]"#
+  trust-workspace revoke --workspace-id ID [--fs-root PATH] [--fs-runtime-dir PATH]
+  connect request [--server-url URL] [--workspace-id ID] [--endpoint URL] [--display-name NAME]
+                  [--fs-root PATH] [--fs-runtime-dir PATH]
+  connect status --workspace-id ID [--server-url URL] [--fs-root PATH] [--fs-runtime-dir PATH]
+
+Connect prompts for omitted Server URL, Workspace ID and reachable Runtime endpoint.
+Compare the Workspace fingerprint through an independent trusted channel before confirming trust.
+HTTPS authenticates the origin; first-contact TOFU is not authenticated Workspace key exchange.
+Existing identity and trust are retained. Key changes/revocation require explicit manual resolution.
+Approval, current binding and the connection test are separate observations, not request authority.
+A running Runtime uses its startup trust snapshot; connect never restarts it."#
 }
 
 #[cfg(test)]

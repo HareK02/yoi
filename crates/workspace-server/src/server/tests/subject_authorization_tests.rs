@@ -6443,3 +6443,6 @@ async fn memory_native_effect_rechecks_prepared_authority_and_preserves_no_write
             .unwrap();
     }
 }
+
+#[path = "submission_connected_tests.rs"]
+mod submission_connected;

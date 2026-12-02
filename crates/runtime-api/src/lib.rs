@@ -880,11 +880,14 @@ pub struct WorkerLifecycleResponse {
     pub ack: WorkerLifecycleAck,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerSubmissionAck {
     pub submission_request_id: String,
     pub submission_id: String,
     pub disposition: protocol::SubmissionDisposition,
+    /// Outcome at observation time, not an immutable completion claim.
+    pub outcome: protocol::SubmissionOutcome,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3104,6 +3107,26 @@ mod tests {
                 .iter()
                 .all(|operation| operation.path.starts_with(RUNTIME_API_BASE_PATH))
         );
+    }
+
+    #[test]
+    fn remote_submission_receipt_preserves_correlation_and_closed_outcome() {
+        for outcome in [
+            serde_json::json!({"stage":"accepted"}),
+            serde_json::json!({"stage":"input_committed"}),
+            serde_json::json!({"stage":"failed_before_commit","reason":"active_flow"}),
+            serde_json::json!({"stage":"failed_before_commit","reason":"input_validation"}),
+        ] {
+            let wire = serde_json::json!({"submission_request_id":"original-request", "submission_id":"original-submission", "disposition":"started", "outcome":outcome});
+            let receipt: WorkerSubmissionAck = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(receipt).unwrap(), wire);
+        }
+        for outcome in [
+            serde_json::json!({"stage":"completed"}),
+            serde_json::json!({"stage":"failed_before_commit","reason":"secret provider text"}),
+        ] {
+            assert!(serde_json::from_value::<WorkerSubmissionAck>(serde_json::json!({"submission_request_id":"original-request", "submission_id":"original-submission", "disposition":"started", "outcome":outcome})).is_err());
+        }
     }
 
     #[test]

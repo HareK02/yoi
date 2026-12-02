@@ -83,6 +83,7 @@ impl WorkerControlService for TestServices {
         _: String,
         _: WorkerControlInputKind,
         _: Option<Vec<protocol::Segment>>,
+        _: Option<String>,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         unreachable!("not a consumer operation")
     }

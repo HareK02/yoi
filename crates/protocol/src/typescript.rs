@@ -26,8 +26,7 @@ use crate::{
     WorkerStateSnapshot, WorkerStatus,
     subscription::{
         EventSubscriptionSelector, MAX_CORRELATION_ID_BYTES, MAX_REJECTION_MESSAGE_BYTES,
-        MAX_RESOURCE_ID_BYTES, MAX_SUBSCRIPTION_COLLECTION_ITEMS,
-        MAX_SUBSCRIPTION_FRAME_JSON_BYTES, MAX_SUBSCRIPTION_STRING_BYTES,
+        MAX_RESOURCE_ID_BYTES, MAX_SUBSCRIPTION_COLLECTION_ITEMS, MAX_SUBSCRIPTION_STRING_BYTES,
         MAX_SUBSCRIPTION_VALUE_DEPTH, MAX_SUBSCRIPTION_VALUE_NODES, MAX_WORKER_IDS_PER_SELECTOR,
         SUBSCRIPTION_PROTOCOL_VERSION, SubscriptionEvent, SubscriptionEventPayload,
         SubscriptionFrame, SubscriptionFramePayload, SubscriptionId, SubscriptionRejectionCode,
@@ -120,6 +119,9 @@ pub fn generated_protocol_types() -> String {
     push_decl::<WorkerMaintenanceState>(&cfg, &mut output);
     push_decl::<WorkerBusyState>(&cfg, &mut output);
     push_decl::<WorkerState>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowStatus>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowState>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowObservation>(&cfg, &mut output);
     push_decl::<WorkerStateSnapshot>(&cfg, &mut output);
     push_decl::<TurnResult>(&cfg, &mut output);
     push_decl::<InvokeKind>(&cfg, &mut output);
@@ -162,6 +164,9 @@ pub fn generated_protocol_types() -> String {
     push_decl::<PendingSubmissionSummary>(&cfg, &mut output);
     push_decl::<PendingSubmissionsSnapshot>(&cfg, &mut output);
     push_decl::<SubmissionDisposition>(&cfg, &mut output);
+    push_decl::<crate::SubmissionFailureReason>(&cfg, &mut output);
+    push_decl::<crate::SubmissionOutcome>(&cfg, &mut output);
+    push_decl::<crate::SubmissionOutcomeSummary>(&cfg, &mut output);
     push_decl::<SessionSnapshot>(&cfg, &mut output);
     push_decl::<ReasoningConfig>(&cfg, &mut output);
     push_decl::<ContextTokenSource>(&cfg, &mut output);
@@ -264,10 +269,6 @@ pub fn generated_protocol_validator() -> String {
         .replace(
             "__PROTOCOL_VERSION__",
             &SUBSCRIPTION_PROTOCOL_VERSION.to_string(),
-        )
-        .replace(
-            "__MAX_FRAME_BYTES__",
-            &MAX_SUBSCRIPTION_FRAME_JSON_BYTES.to_string(),
         )
         .replace(
             "__MAX_STRING_BYTES__",
@@ -397,10 +398,7 @@ fn rust_serialized_subscription_frame_fixtures() -> Vec<SubscriptionFrame> {
                             parent_session_id: Some("fixture-parent-session".into()),
                             kind: InternalWorkerKind::SubWorker,
                         },
-                        session: SessionSnapshot {
-                            pending_submissions: PendingSubmissionsSnapshot::default(),
-                            entries: Vec::new(),
-                        },
+                        session: None,
                         greeting: Some(greeting),
                         state: Some(WorkerStateSnapshot::initial()),
                         status: WorkerStatus::Idle,
@@ -706,7 +704,8 @@ mod tests {
     fn generated_protocol_validator_is_current_and_strict() {
         let expected = generated_protocol_validator();
         assert!(expected.contains("\"additionalProperties\":false"));
-        assert!(expected.contains("MAX_SUBSCRIPTION_FRAME_JSON_BYTES = 16777216"));
+        assert!(!expected.contains("MAX_SUBSCRIPTION_FRAME_JSON_BYTES"));
+        assert!(!expected.contains("frame_too_large"));
         let path = generated_runtime_validator_path();
         let actual = std::fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
