@@ -74,7 +74,13 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
     let socket_base = PathBuf::from(temp.path().file_name().unwrap()).join("c");
     let options = crate::fs_store::FsRuntimeStoreOptions::new(root.join("catalog"))
         .with_runtime_id("lost-submit-ack");
-    let client = MockClient::new(simple_text_events());
+    let model_started = Arc::new(tokio::sync::Notify::new());
+    let model_release = Arc::new(tokio::sync::Notify::new());
+    let client = MockClient::sequential(vec![MockResponse::Gated {
+        started: model_started.clone(),
+        release: model_release.clone(),
+        events: simple_text_events(),
+    }]);
     let calls = client.call_count.clone();
     let new_backend = || {
         Arc::new(
@@ -133,7 +139,17 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
             .unwrap()
             .is_empty()
     );
+    // ACK timeout is not an input-commit/model-start clock. Observe actual
+    // model entry separately; its response stays gated until that observation.
+    backend
+        .run_on_adapter_runtime(async move {
+            tokio::time::timeout(Duration::from_secs(5), model_started.notified())
+                .await
+                .map_err(|_| "original model did not start after accepted Submit".to_string())
+        })
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    model_release.notify_one();
     let (segments, source) = runtime_submission_payload(&input, "original-lost-ack");
     let durable = original_execution
         .handle
