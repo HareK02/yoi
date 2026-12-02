@@ -776,7 +776,7 @@ async fn connected_chat_delegation(scenario: Scenario) {
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dropped_response = dropped.clone();
     let observed = context.clone();
-    let h = ConnectedWorkerHarness::start_with_layer(model, move |router| {
+    let app_layer = move |router: Router| {
         router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let dropped = dropped_response.clone();
@@ -818,8 +818,19 @@ async fn connected_chat_delegation(scenario: Scenario) {
                 }
             },
         ))
-    })
-    .await;
+    };
+    // Chat authorization/publication owns no wall-clock batching assertion.
+    // Controller tests retain the coalescing, duplicate-receipt and FIFO oracles.
+    let h = if ticket_mode {
+        ConnectedWorkerHarness::start_with_layer_and_notification_delay(
+            model,
+            app_layer,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+    } else {
+        ConnectedWorkerHarness::start_with_layer(model, app_layer).await
+    };
     publish_profiles(&h.api, &h.owner).await;
     let mut child_permissions = vec![
         operation("worker.messaging", false),

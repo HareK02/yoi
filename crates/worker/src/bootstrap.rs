@@ -250,6 +250,13 @@ where
         &mut self.worker
     }
 
+    /// Keep fixture timing policy outside product builds while retaining startup.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_notification_coalesce_delay(mut self, delay: std::time::Duration) -> Self {
+        self.worker = self.worker.with_notification_coalesce_delay(delay);
+        self
+    }
+
     pub async fn start(self) -> Result<BootstrappedWorker, WorkerBootstrapError> {
         start_worker_controller(self.worker, self.layout).await
     }
