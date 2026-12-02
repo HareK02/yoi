@@ -12234,7 +12234,10 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         actor: RequestActor,
         workspace_id: String,
-    ) -> std::result::Result<server_api::RuntimeEnrollmentListResponse, server_api::RepositoryApiError> {
+    ) -> std::result::Result<
+        server_api::RuntimeEnrollmentListResponse,
+        server_api::RepositoryApiError,
+    > {
         runtime_enrollment::list(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12254,7 +12257,10 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
         runtime_enrollment::decide(
             State(self.workspace_api()?.clone()),
-            AxumPath(runtime_enrollment::DecisionPath { workspace_id, enrollment_id }),
+            AxumPath(runtime_enrollment::DecisionPath {
+                workspace_id,
+                enrollment_id,
+            }),
             Extension(actor),
             Json(request),
         )

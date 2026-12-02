@@ -7,7 +7,8 @@
   let { workspaceId, onDecision }: { workspaceId: string; onDecision: () => void } = $props();
   let rows = $state<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
   let loading = $state(true);
-  let busyId = $state<string | null>(null);
+  let activeDecision = $state.raw<{ enrollmentId: string } | null>(null);
+  let busyId = $derived(activeDecision?.enrollmentId ?? null);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let needsRefresh = $state(false);
@@ -26,7 +27,7 @@
       rows = [];
       notice = null;
       unconfirmedEnrollment = null;
-      busyId = null;
+      activeDecision = null;
       void refresh(id);
     });
   });
@@ -62,7 +63,8 @@
     if (loading || busyId || needsRefresh) return;
     const request = generation;
     const id = workspaceId;
-    busyId = enrollment.enrollment_id;
+    const operation = { enrollmentId: enrollment.enrollment_id };
+    activeDecision = operation;
     error = null;
     notice = null;
     try {
@@ -90,7 +92,9 @@
         error = `${cause instanceof Error ? cause.message : 'Decision outcome is unknown.'} Refresh enrollments before another decision. A failed response does not prove the decision was not saved.`;
       }
     } finally {
-      if (id === workspaceId) busyId = null;
+      // Successful refresh advances generation; cleanup still belongs only to
+      // this decision, never a later decision after Workspace A→B→A.
+      if (activeDecision === operation) activeDecision = null;
       if (request === generation && needsRefresh) {
         await tick();
         if (request === generation) refreshButton?.focus();
