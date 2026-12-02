@@ -3371,7 +3371,7 @@ Deno.test("Internal Worker snapshot output continues without entering the parent
   );
 });
 
-Deno.test("console Worker views expose only direct Internal Workers", () => {
+Deno.test("console Worker views expose discovered descendants by saved Session with ancestry and duplicate-name disambiguation", () => {
   const projector = createConsoleProjector();
   projector.append([{
     eventId: "nested",
@@ -3430,13 +3430,15 @@ Deno.test("console Worker views expose only direct Internal Workers", () => {
   assertEquals(views.map((view) => view.sessionId), [
     null,
     "child-session",
+    "grandchild-session",
     "peer-other",
   ]);
   assertEquals(views[1].label, "research · ession");
-  assertEquals(views[2].label, "research · -other");
+  assertEquals(views[2].label, "research / nested");
+  assertEquals(views[3].label, "research · -other");
   assertEquals(
     resolveConsoleWorkerView(projection, "grandchild-session").sessionId,
-    null,
+    "grandchild-session",
   );
 });
 
@@ -4731,4 +4733,34 @@ Deno.test("nested None stays authoritative independently of a newer parent child
     recovered.internalWorkers[0].console.internalWorkers[0].console.workerState,
     done,
   );
+});
+
+Deno.test("discovery metadata preserves selected body, inflight and descendant placement across reloads", () => {
+  const projector = createConsoleProjector();
+  const nested = orderedChildSnapshot("nested", null);
+  nested.session = null;
+  nested.worker.parent_session_id = "child";
+  const discovery = orderedChildSnapshot("child", null, [nested]);
+  discovery.session = null;
+  projector.append([{ eventId: "root", event: parentWithChildren([discovery]) }]);
+  const selected = { ...discovery, session: canonicalSession([]), internal_workers: [] };
+  projector.append([{ eventId: "selected", internalSessionId: "child",
+    event: { event: "internal_worker_snapshot", data: { snapshot: selected } } }]);
+  projector.append([{ eventId: "live", internalSessionId: "child",
+    event: { event: "text_delta", data: { text: "inflight body" } } }]);
+  const before = projector.snapshot().internalWorkers[0].console.lines;
+  const refreshed = projector.append([{ eventId: "discovery-refresh",
+    event: { event: "internal_worker_snapshot", data: { snapshot: discovery } } }]);
+  assertEquals(refreshed.internalWorkers[0].console.lines, before);
+  assertEquals(consoleWorkerViews(refreshed).map(view => view.sessionId), [null, "child", "nested"]);
+  projector.append([{ eventId: "nested-live-discovery", event: {
+    event: "internal_worker_snapshot", data: { snapshot: { ...nested, worker: { ...nested.worker, name: "renamed" } } },
+  } }]);
+  assertEquals(projector.snapshot().internalWorkers.length, 1);
+  assertEquals(consoleWorkerViews(projector.snapshot())[2].label, "child / renamed");
+  const reloaded = projector.append([{ eventId: "selected-reload", internalSessionId: "child",
+    event: { event: "internal_worker_snapshot", data: { snapshot: selected } } }]);
+  assertEquals(reloaded.internalWorkers[0].console.lines, []);
+  assertEquals(consoleWorkerViews(reloaded).map(view => view.sessionId), [null, "child", "nested"]);
+  assertEquals(reloaded.internalWorkers[0].console.workerState, null);
 });

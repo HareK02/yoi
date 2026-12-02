@@ -946,7 +946,10 @@ pub struct SubWorkerRestoreDiagnostic {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct InternalWorkerSnapshot {
     pub worker: InternalWorkerRef,
-    pub session: SessionSnapshot,
+    /// Present only in a selected conversation snapshot. Discovery never embeds
+    /// retained history, and unavailable sessions remain explicit metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionSnapshot>,
     /// Public execution metadata for this child. Older snapshots and service
     /// workers may omit it; clients must never substitute the parent's values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1537,6 +1540,11 @@ pub enum Event {
     InternalWorker {
         worker: InternalWorkerRef,
         event: Box<Event>,
+    },
+    /// Discovery has no session body; an explicitly selected subscription carries
+    /// the body here while preserving unknown retained execution metadata.
+    InternalWorkerSnapshot {
+        snapshot: InternalWorkerSnapshot,
     },
     /// The parent-owned forwarding stream can no longer attest this session or
     /// its descendants. Retain identity/history, but reject queued live state
@@ -3737,7 +3745,7 @@ mod tests {
             serde_json::from_value(serde_json::to_value(child).unwrap()).unwrap();
         assert_eq!(decoded.sub_worker_restore_diagnostics, vec![diagnostic]);
         assert!(decoded.internal_workers.is_empty());
-        assert!(decoded.session.entries.is_empty());
+        assert!(decoded.session.unwrap().entries.is_empty());
     }
 
     #[test]

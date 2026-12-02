@@ -226,6 +226,10 @@ mod schema_convergence_contract {
                 version: 149,
                 name: external_workdir_owner::MIGRATION_NAME.into(),
             });
+            expected.push(WorkspaceSchemaMigrationStep {
+                version: 150,
+                name: runtime_enrollment_store::MIGRATION_NAME.into(),
+            });
             assert_eq!(plan.migrations, expected);
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");
             // Check this migration's row/table preservation at its own boundary;
@@ -282,6 +286,10 @@ mod schema_convergence_contract {
                 );
             }
             external_workdir_owner::migrate(&conn).unwrap();
+            runtime_enrollment_store::migrate(&conn).unwrap();
+            // Open owns storage-identity adoption, which is not a domain migration.
+            // Compare fully opened stores, then verify that the next open is inert.
+            drop(SqliteWorkspaceStore::open_for_test(&path).unwrap());
             let after = snapshot(&conn);
             let fresh_dir = tempfile::tempdir().unwrap();
             let fresh =

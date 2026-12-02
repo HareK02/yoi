@@ -6,6 +6,10 @@
 //! has no upload API, so it retains typed drafts and reports the unsupported operation
 //! rather than falling back to sending raw paths.
 
+mod internal_worker;
+
+use internal_worker::{Delivery as InternalWorkerDelivery, SelectedWorkerSubscription};
+
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -146,6 +150,8 @@ struct ConsoleConnection<T> {
     staged_uploads: HashMap<String, StagedUpload>,
     typed_submissions: HashMap<String, Method>,
     active_uploads: usize,
+    internal_worker: Option<SelectedWorkerSubscription>,
+    poll_internal_worker_first: bool,
 }
 
 async fn upload_client_path(
@@ -229,6 +235,8 @@ impl<T: Socket> ConsoleConnection<T> {
             staged_uploads: HashMap::new(),
             typed_submissions: HashMap::new(),
             active_uploads: 0,
+            internal_worker: None,
+            poll_internal_worker_first: false,
         }
     }
 
@@ -240,15 +248,85 @@ impl<T: Socket> ConsoleConnection<T> {
             staged_uploads: HashMap::new(),
             typed_submissions: HashMap::new(),
             active_uploads: 0,
+            internal_worker: None,
+            poll_internal_worker_first: false,
         }
     }
 
-    fn try_next_event(&mut self) -> Result<Option<Event>, Box<dyn std::error::Error>> {
-        Ok(self.client.try_next_event()?)
+    fn sync_internal_worker(&mut self, app: &mut App) {
+        app.reconcile_internal_worker_selection();
+        let selected = app.selected_internal_worker_session_id().map(str::to_owned);
+        if self
+            .internal_worker
+            .as_ref()
+            .map(|stream| stream.session_id.as_str())
+            == selected.as_deref()
+        {
+            return;
+        }
+        // Drop before opening the replacement: stale buffered events cannot
+        // cross the selection boundary, including child A -> B -> A.
+        if let Some(old) = self.internal_worker.take() {
+            app.end_internal_worker_subscription(&old.session_id);
+        }
+        let Some(session_id) = selected else {
+            return;
+        };
+        app.begin_internal_worker_subscription(&session_id);
+        self.internal_worker = Some(if let Some(host) = &self.standalone_host {
+            let client = host.connect_internal_worker(&session_id);
+            SelectedWorkerSubscription::connect(session_id, async move { client })
+        } else if let Some(target) = self.backend_target.clone() {
+            let selected_id = session_id.clone();
+            SelectedWorkerSubscription::connect(session_id, async move {
+                client::connect_backend_internal_worker(target, &selected_id)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        } else {
+            app.fail_internal_worker_subscription(
+                &session_id,
+                "no child subscription transport".into(),
+            );
+            return;
+        });
     }
 
-    async fn next_event(&mut self) -> Result<Option<Event>, Box<dyn std::error::Error>> {
-        Ok(self.client.next_event().await?)
+    fn try_next_console_event(
+        &mut self,
+    ) -> Result<Option<ConsoleEvent>, Box<dyn std::error::Error>> {
+        // Alternate preference so a noisy child cannot starve parent discovery,
+        // receipts or control state (and a busy parent cannot starve the child).
+        self.poll_internal_worker_first = !self.poll_internal_worker_first;
+        if !self.poll_internal_worker_first {
+            if let Some(event) = self.client.try_next_event()? {
+                return Ok(Some(ConsoleEvent::Parent(Some(event))));
+            }
+        }
+        if let Some(stream) = &mut self.internal_worker {
+            if let Some(delivery) = stream.try_next() {
+                return Ok(Some(ConsoleEvent::InternalWorker {
+                    session_id: stream.session_id.clone(),
+                    delivery,
+                }));
+            }
+        }
+        Ok(self
+            .client
+            .try_next_event()?
+            .map(|event| ConsoleEvent::Parent(Some(event))))
+    }
+
+    async fn next_console_event(&mut self) -> Result<ConsoleEvent, Box<dyn std::error::Error>> {
+        tokio::select! {
+            event = self.client.next_event() => Ok(ConsoleEvent::Parent(event?)),
+            delivery = async {
+                match &mut self.internal_worker {
+                    Some(stream) => (stream.session_id.clone(), stream.next().await),
+                    None => std::future::pending().await,
+                }
+            } => Ok(ConsoleEvent::InternalWorker { session_id: delivery.0, delivery: delivery.1 }),
+        }
     }
 
     async fn send(&mut self, method: &Method) -> Result<(), Box<dyn std::error::Error>> {
@@ -437,6 +515,7 @@ impl<T: Socket> ConsoleConnection<T> {
         }
     }
     async fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.internal_worker = None;
         let ids =
             self.staged_uploads
                 .iter()
@@ -975,21 +1054,74 @@ async fn drain_terminal_events<T: Socket>(
     Ok(handled)
 }
 
+enum ConsoleEvent {
+    Parent(Option<Event>),
+    InternalWorker {
+        session_id: String,
+        delivery: InternalWorkerDelivery,
+    },
+}
+
+async fn handle_console_event<T: Socket>(
+    app: &mut App,
+    client: &mut ConsoleConnection<T>,
+    event: ConsoleEvent,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match event {
+        ConsoleEvent::Parent(Some(event)) => {
+            if matches!(event, Event::Snapshot { .. }) {
+                // Reconnect rebuilds the selected body from its own snapshot,
+                // never from the parent's discovery-only metadata.
+                if let Some(old) = client.internal_worker.take() {
+                    app.end_internal_worker_subscription(&old.session_id);
+                }
+            }
+            if client.observe_worker_event(&event) {
+                app.clear_actionbar_notice();
+            }
+            if let Some(method) = app.handle_worker_event(event) {
+                send_console_method(app, client, &method).await?;
+            }
+            client.sync_internal_worker(app);
+        }
+        ConsoleEvent::Parent(None) => {
+            if let Some(old) = client.internal_worker.take() {
+                app.end_internal_worker_subscription(&old.session_id);
+            }
+            app.cancel_completion();
+            app.connected = false;
+            app.mark_orphan_compacts_incomplete();
+            app.push_error("Connection lost");
+        }
+        ConsoleEvent::InternalWorker {
+            session_id,
+            delivery,
+        } => {
+            if app.selected_internal_worker_session_id() == Some(session_id.as_str()) {
+                match delivery {
+                    InternalWorkerDelivery::Event(event) => {
+                        app.handle_internal_worker_subscription_event(&session_id, event)
+                    }
+                    InternalWorkerDelivery::Unavailable(error) => {
+                        app.fail_internal_worker_subscription(&session_id, error)
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn drain_worker_events<T: Socket>(
     app: &mut App,
     client: &mut ConsoleConnection<T>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let mut handled = false;
     for _ in 0..POD_EVENT_DRAIN_LIMIT {
-        match client.try_next_event()? {
-            Some(ev) => {
+        match client.try_next_console_event()? {
+            Some(event) => {
                 handled = true;
-                if client.observe_worker_event(&ev) {
-                    app.clear_actionbar_notice();
-                }
-                if let Some(method) = app.handle_worker_event(ev) {
-                    send_console_method(app, client, &method).await?;
-                }
+                handle_console_event(app, client, event).await?;
             }
             None => break,
         }
@@ -1019,6 +1151,7 @@ async fn run_loop<T: Socket>(
         if app.quit {
             break;
         }
+        client.sync_internal_worker(app);
         let handled_worker_event = drain_worker_events(app, client).await?;
         if handled_term_event || handled_worker_event {
             terminal.draw(|f| ui::draw(f, app))?;
@@ -1029,8 +1162,8 @@ async fn run_loop<T: Socket>(
             &mut term_rx,
             &mut upload_rx,
             app.connected,
-            client.next_event(),
-            app.running,
+            client.next_console_event(),
+            app.running || app.selected_worker_view().running,
             animation_tick.tick(),
         )
         .await
@@ -1039,22 +1172,7 @@ async fn run_loop<T: Socket>(
                 handle_terminal_event(app, client, &upload_tx, term_event?).await?;
             }
             LoopInput::Upload(result) => client.finish_upload(app, result).await,
-            LoopInput::Worker(event) => match event? {
-                Some(ev) => {
-                    if client.observe_worker_event(&ev) {
-                        app.clear_actionbar_notice();
-                    }
-                    if let Some(method) = app.handle_worker_event(ev) {
-                        send_console_method(app, client, &method).await?;
-                    }
-                }
-                None => {
-                    app.cancel_completion();
-                    app.connected = false;
-                    app.mark_orphan_compacts_incomplete();
-                    app.push_error("Connection lost");
-                }
-            },
+            LoopInput::Worker(event) => handle_console_event(app, client, event?).await?,
             LoopInput::Tick => {}
         }
 
@@ -1798,6 +1916,8 @@ mod tests {
             staged_uploads: HashMap::new(),
             typed_submissions: HashMap::new(),
             active_uploads: 0,
+            internal_worker: None,
+            poll_internal_worker_first: false,
         }
     }
 
@@ -2187,6 +2307,8 @@ mod tests {
                 staged_uploads: HashMap::new(),
                 typed_submissions: HashMap::new(),
                 active_uploads: 0,
+                internal_worker: None,
+                poll_internal_worker_first: false,
             };
             let mut app = App::new("test".into());
             app.connected = true;
@@ -2261,6 +2383,8 @@ mod tests {
             staged_uploads: HashMap::new(),
             typed_submissions: HashMap::new(),
             active_uploads: 0,
+            internal_worker: None,
+            poll_internal_worker_first: false,
         };
 
         let mut app = App::new("worker".into());
@@ -2348,6 +2472,8 @@ mod tests {
             staged_uploads: HashMap::new(),
             typed_submissions: HashMap::new(),
             active_uploads: 0,
+            internal_worker: None,
+            poll_internal_worker_first: false,
         };
         let mut app = App::new("worker".into());
         app.set_worker_status(WorkerStatus::Running);

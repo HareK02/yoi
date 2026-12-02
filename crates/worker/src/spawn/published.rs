@@ -63,7 +63,7 @@ impl PublishedProtocol {
         Self {
             snapshot: Mutex::new(PublishedSnapshot::new(InternalWorkerSnapshot {
                 worker,
-                session: initial.session,
+                session: Some(initial.session),
                 greeting: initial.greeting,
                 status: initial.status,
                 state: initial.state,
@@ -110,27 +110,38 @@ fn merge_children(
                 .map(ObservationHistory::new)
                 .unwrap_or_default()
         });
-        let mut merged = next.clone();
-        if let Some(old) = old {
-            let mut children = old.internal_workers.clone();
-            merge_children(&mut children, &next.internal_workers, &mut child_history);
-            match &next.state {
-                Some(state) if state.state_sequence < child_history.sequence => merged = old,
-                Some(state) => child_history.sequence = state.state_sequence,
-                None => {}
-            }
-            merged.internal_workers = children;
-        } else {
-            child_history = ObservationHistory::new(next);
-        }
-        // Explicit absence is not an older state. It closes the whole subtree
-        // without discarding the high-water marks needed by a later recovery.
-        if merged.state.is_none() {
-            invalidate_node(&mut merged);
-        }
+        let merged = merge_snapshot(old, next, &mut child_history);
         history.children.insert(id.clone(), child_history);
         current.push(merged);
     }
+}
+
+fn merge_snapshot(
+    previous: Option<InternalWorkerSnapshot>,
+    next: &InternalWorkerSnapshot,
+    history: &mut ObservationHistory,
+) -> InternalWorkerSnapshot {
+    let mut merged = next.clone();
+    if let Some(old) = previous {
+        let mut children = old.internal_workers.clone();
+        merge_children(&mut children, &next.internal_workers, history);
+        if merged.session.is_none() {
+            merged.session = old.session.clone();
+        }
+        match &next.state {
+            Some(state) if state.state_sequence < history.sequence => merged = old,
+            Some(state) => history.sequence = state.state_sequence,
+            None => {}
+        }
+        merged.internal_workers = children;
+    } else {
+        *history = ObservationHistory::new(next);
+    }
+    // Absence closes the subtree without discarding source high-water marks.
+    if merged.state.is_none() {
+        invalidate_node(&mut merged);
+    }
+    merged
 }
 
 pub(super) fn apply(
@@ -157,7 +168,10 @@ fn apply_event(
     if snapshot.state.is_none()
         && matches!(
             event,
-            Event::Snapshot { .. } | Event::WorkerState { .. } | Event::InternalWorker { .. }
+            Event::Snapshot { .. }
+                | Event::InternalWorkerSnapshot { .. }
+                | Event::WorkerState { .. }
+                | Event::InternalWorker { .. }
         )
     {
         return;
@@ -179,7 +193,7 @@ fn apply_event(
             merge_children(&mut snapshot.internal_workers, internal_workers, history);
             if state.state_sequence >= history.sequence {
                 history.sequence = state.state_sequence;
-                snapshot.session = session.clone();
+                snapshot.session = Some(session.clone());
                 snapshot.sub_worker_restore_diagnostics = sub_worker_restore_diagnostics.clone();
                 snapshot.greeting = Some(greeting.clone());
                 snapshot.status = state.catalog_status();
@@ -210,10 +224,12 @@ fn apply_event(
             }
         }
         Event::PendingSubmissionsChanged { pending } => {
-            snapshot.session.pending_submissions = pending.clone()
+            if let Some(session) = &mut snapshot.session {
+                session.pending_submissions = pending.clone();
+            }
         }
         Event::SegmentRotated { session } => {
-            snapshot.session = session.clone();
+            snapshot.session = Some(session.clone());
             snapshot.in_flight = Default::default();
         }
         Event::SessionEntryCommitted { entry } => {
@@ -240,15 +256,17 @@ fn apply_event(
                 }
                 _ => {}
             }
-            if let Some(existing) = snapshot
-                .session
+            let Some(session) = &mut snapshot.session else {
+                return;
+            };
+            if let Some(existing) = session
                 .entries
                 .iter_mut()
                 .find(|old| old.entry_id == entry.entry_id)
             {
                 *existing = entry.clone();
             } else {
-                snapshot.session.entries.push(entry.clone());
+                session.entries.push(entry.clone());
             }
         }
         Event::UserMessage {
@@ -259,17 +277,15 @@ fn apply_event(
         } => {
             // Resolve only this committed identity. Reading the entire current
             // source projection here would admit future/buffered history.
-            if !snapshot
-                .session
-                .entries
-                .iter()
-                .any(|entry| &entry.entry_id == id)
-            {
+            let Some(session) = &mut snapshot.session else {
+                return;
+            };
+            if !session.entries.iter().any(|entry| &entry.entry_id == id) {
                 if let Some(entry) = committed_entries(source, &snapshot.worker.session_id)
                     .into_iter()
                     .find(|entry| &entry.entry_id == id)
                 {
-                    snapshot.session.entries.push(entry);
+                    session.entries.push(entry);
                 }
             }
         }
@@ -281,12 +297,14 @@ fn apply_event(
             timestamp_ms: Some(ts),
             ..
         } => {
+            let Some(session) = &mut snapshot.session else {
+                return;
+            };
             if let Some(entry) = committed_entries(source, &snapshot.worker.session_id)
                 .into_iter()
                 .find(|entry| {
                     entry.timestamp == *ts
-                        && !snapshot
-                            .session
+                        && !session
                             .entries
                             .iter()
                             .any(|old| old.entry_id == entry.entry_id)
@@ -315,7 +333,7 @@ fn apply_event(
                         }
                 })
             {
-                snapshot.session.entries.push(entry);
+                session.entries.push(entry);
             }
         }
         Event::TextDelta { text } => match snapshot.in_flight.blocks.last_mut() {
@@ -403,6 +421,28 @@ fn apply_event(
             snapshot.in_flight.compaction = compaction.clone()
         }
         Event::Command { event } => apply_command(&mut snapshot.in_flight.commands, event),
+        Event::InternalWorkerSnapshot { snapshot: incoming } => {
+            let id = &incoming.worker.session_id;
+            if history.removed.contains(id) {
+                return;
+            }
+            if id == &snapshot.worker.session_id {
+                *snapshot = merge_snapshot(Some(snapshot.clone()), incoming, history);
+            } else {
+                let existing = snapshot
+                    .internal_workers
+                    .iter()
+                    .position(|child| &child.worker.session_id == id);
+                let previous = existing.map(|index| snapshot.internal_workers.remove(index));
+                let child_history = history.children.entry(id.clone()).or_default();
+                let merged = merge_snapshot(previous, incoming, child_history);
+                if let Some(index) = existing {
+                    snapshot.internal_workers.insert(index, merged);
+                } else {
+                    snapshot.internal_workers.push(merged);
+                }
+            }
+        }
         Event::InternalWorker { worker, event } => {
             if history.removed.contains(&worker.session_id) {
                 return;
@@ -417,6 +457,10 @@ fn apply_event(
                     .entry(worker.session_id.clone())
                     .or_insert_with(|| ObservationHistory::new(child));
                 apply_event(child, child_history, event, source);
+            } else if let Event::InternalWorkerSnapshot { snapshot: incoming } = event.as_ref() {
+                if incoming.worker.session_id == worker.session_id {
+                    apply_event(snapshot, history, event, source);
+                }
             } else if let Event::Snapshot {
                 session,
                 greeting,
@@ -428,7 +472,7 @@ fn apply_event(
             {
                 let child = InternalWorkerSnapshot {
                     worker: worker.clone(),
-                    session: session.clone(),
+                    session: Some(session.clone()),
                     greeting: Some(greeting.clone()),
                     status: state.catalog_status(),
                     state: Some(state.clone()),
@@ -477,7 +521,10 @@ fn committed_entries(
     ) -> Option<Vec<protocol::SessionSnapshotEntry>> {
         for child in children {
             if child.worker.session_id == id {
-                return Some(child.session.entries.clone());
+                return child
+                    .session
+                    .as_ref()
+                    .map(|session| session.entries.clone());
             }
             if let Some(entries) = find(&child.internal_workers, id) {
                 return Some(entries);

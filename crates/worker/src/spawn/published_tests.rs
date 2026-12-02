@@ -17,10 +17,10 @@ fn worker(id: &str, sequence: u64, status: WorkerStatus) -> InternalWorkerSnapsh
             parent_session_id: None,
             kind: InternalWorkerKind::SubWorker,
         },
-        session: protocol::SessionSnapshot {
+        session: Some(protocol::SessionSnapshot {
             pending_submissions: Default::default(),
             entries: vec![],
-        },
+        }),
         greeting: Some(Greeting {
             worker_name: id.into(),
             cwd: "/fixture".into(),
@@ -44,7 +44,7 @@ fn worker(id: &str, sequence: u64, status: WorkerStatus) -> InternalWorkerSnapsh
 
 fn snapshot_event(snapshot: &InternalWorkerSnapshot) -> Event {
     Event::Snapshot {
-        session: snapshot.session.clone(),
+        session: snapshot.session.clone().unwrap(),
         greeting: snapshot.greeting.clone().unwrap(),
         state: snapshot.state.clone().unwrap(),
         in_flight: snapshot.in_flight.clone(),
@@ -293,4 +293,59 @@ async fn root_invalidation_blocks_queued_snapshot_and_nested_state_recovery() {
         assert!(published.snapshot.state.is_none());
         assert!(published.snapshot.internal_workers[0].state.is_none());
     }
+}
+
+#[tokio::test]
+async fn discovery_snapshot_preserves_loaded_body_and_sibling_membership_with_source_order() {
+    let (source, _tx) = test_internal_worker_session(InternalWorkerVisibility::ParentClient);
+    let child = worker("child", 9, WorkerStatus::Running);
+    let sibling = worker("sibling", 2, WorkerStatus::Idle);
+    let mut parent = worker("parent", 4, WorkerStatus::Idle);
+    parent.internal_workers = vec![child.clone(), sibling];
+    let mut published = PublishedSnapshot::new(parent);
+    let mut discovery = child.clone();
+    discovery.session = None;
+    discovery.state = Some(finished(10, "child-finished"));
+    discovery.status = WorkerStatus::Idle;
+    apply(
+        &mut published,
+        &Event::InternalWorkerSnapshot {
+            snapshot: discovery.clone(),
+        },
+        &source,
+    );
+    assert_eq!(published.snapshot.internal_workers.len(), 2);
+    assert_finished(
+        &published.snapshot.internal_workers[0],
+        10,
+        "child-finished",
+    );
+    assert_eq!(
+        published.snapshot.internal_workers[0].session,
+        child.session
+    );
+    assert_eq!(
+        published.snapshot.internal_workers[1].worker.session_id,
+        "sibling"
+    );
+
+    // A metadata-only stale snapshot cannot erase completion or retained body.
+    discovery.state = child.state;
+    discovery.status = WorkerStatus::Running;
+    apply(
+        &mut published,
+        &Event::InternalWorkerSnapshot {
+            snapshot: discovery,
+        },
+        &source,
+    );
+    assert_finished(
+        &published.snapshot.internal_workers[0],
+        10,
+        "child-finished",
+    );
+    assert_eq!(
+        published.snapshot.internal_workers[0].session,
+        child.session
+    );
 }

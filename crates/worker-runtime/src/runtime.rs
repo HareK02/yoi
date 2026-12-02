@@ -4264,6 +4264,31 @@ impl Runtime {
         self.attach_worker_protocol_with_scope(worker_ref, Some(scope))
     }
 
+    /// Select a visible saved child Session within the authorized parent endpoint.
+    /// The returned transport has no control dispatcher and filters each live
+    /// event on the same paired stream used to capture its initial snapshot.
+    #[cfg(feature = "ws-server")]
+    pub fn attach_internal_worker_protocol_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        internal_session_id: &str,
+    ) -> Result<crate::execution::InternalWorkerProtocolTransport, RuntimeError> {
+        EventSubscriptionSelector::WorkerProtocol {
+            worker_id: protocol::subscription::SubscriptionWorkerId::new(
+                worker_ref.worker_id.to_string(),
+            )
+            .map_err(subscription_validation_error)?,
+            runtime_id: None,
+            internal_session_id: Some(internal_session_id.to_owned()),
+        }
+        .validate()
+        .map_err(subscription_validation_error)?;
+        let transport = self.attach_worker_protocol_with_scope(worker_ref, Some(scope))?;
+        crate::execution::InternalWorkerProtocolTransport::select(transport, internal_session_id)
+            .map_err(RuntimeError::InvalidRequest)
+    }
+
     #[cfg(feature = "ws-server")]
     /// Checks the authorized Worker against the captured execution endpoint before operating.
     ///
@@ -10905,10 +10930,10 @@ mod tests {
             status,
             state: Some(status.into()),
             greeting: None,
-            session: protocol::SessionSnapshot {
+            session: Some(protocol::SessionSnapshot {
                 pending_submissions: protocol::PendingSubmissionsSnapshot::default(),
                 entries: Vec::new(),
-            },
+            }),
             in_flight: protocol::InFlightSnapshot::default(),
             error: None,
             internal_workers,

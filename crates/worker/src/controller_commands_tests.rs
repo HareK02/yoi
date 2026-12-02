@@ -834,3 +834,112 @@ async fn controller_initialization_owns_flow_transition_configuration() {
         shutdown(handle, report, task).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_protocol_pair_contains_each_published_event_in_snapshot_or_live_not_both() {
+    use crate::internal_worker::{InternalWorkerVisibility, test_internal_worker_session};
+    use crate::ipc::protocol_session::{
+        project_worker_protocol_event, project_worker_protocol_snapshot,
+        subscribe_worker_protocol_session,
+    };
+    use crate::spawn::registry::InternalServiceWorkerRecord;
+
+    let temp = TempDir::new().unwrap();
+    let _sandbox =
+        crate::runtime::worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+    let (endpoint, _, _) = initialized(&temp).await;
+    let handle = endpoint.handle.clone();
+    handle.spawned_registry.attach_parent_protocol(
+        handle.working_event_tx.clone(),
+        handle.session_id.to_string(),
+    );
+    let (source, child_tx) = test_internal_worker_session(InternalWorkerVisibility::ParentClient);
+    let id = source.session_id_string();
+    handle
+        .spawned_registry
+        .attach_service(InternalServiceWorkerRecord::new(
+            "visible-test",
+            "same-name",
+            source,
+        ))
+        .unwrap();
+    let (private, _private_tx) =
+        test_internal_worker_session(InternalWorkerVisibility::ServicePrivate);
+    let private_id = private.session_id_string();
+    handle
+        .spawned_registry
+        .attach_service(InternalServiceWorkerRecord::new(
+            "private-test",
+            "same-name",
+            private,
+        ))
+        .unwrap();
+    assert!(project_worker_protocol_snapshot(handle.snapshot_event(), Some(&private_id)).is_err());
+    assert!(project_worker_protocol_snapshot(handle.snapshot_event(), Some("same-name")).is_err());
+
+    // Both actual forwarding and selection compete at the publication guard.
+    // Whichever wins, the text must be in exactly one side of the returned pair.
+    let guard = handle.protocol_snapshot_publish_guard();
+    child_tx
+        .send(Event::TextDelta {
+            text: "boundary text".into(),
+        })
+        .unwrap();
+    let selector = handle.clone();
+    let selected_id = id.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let select = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let _guard = selector.protocol_snapshot_publish_guard();
+        let streams = subscribe_worker_protocol_session(&selector);
+        let snapshot =
+            project_worker_protocol_snapshot(streams.snapshot_event, Some(&selected_id)).unwrap();
+        (snapshot, streams.events)
+    });
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    drop(guard);
+    let (snapshot, mut events) = select.join().unwrap();
+    let Event::InternalWorkerSnapshot { snapshot } = snapshot else {
+        panic!("expected selected published snapshot");
+    };
+    assert!(snapshot.session.is_some());
+    assert!(
+        snapshot.greeting.is_none(),
+        "selection does not manufacture metadata"
+    );
+    let in_snapshot = snapshot.in_flight.blocks.iter().any(|block| {
+        matches!(block, protocol::InFlightBlock::Text { text, .. } if text == "boundary text")
+    });
+    if in_snapshot {
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    } else {
+        let event = bounded(events.recv()).await.unwrap();
+        assert!(
+            matches!(project_worker_protocol_event(event, Some(&id)), Some(Event::TextDelta { text }) if text == "boundary text")
+        );
+    }
+    let Event::Snapshot {
+        internal_workers, ..
+    } = handle.snapshot_event()
+    else {
+        panic!("expected raw full root snapshot");
+    };
+    assert_eq!(
+        internal_workers.len(),
+        1,
+        "ServicePrivate must not enter the published tree"
+    );
+    assert!(
+        internal_workers[0].session.is_some(),
+        "raw cache/restore snapshots retain bodies"
+    );
+    handle.spawned_registry.stop_service(&id).await.unwrap();
+    handle
+        .spawned_registry
+        .stop_service(&private_id)
+        .await
+        .unwrap();
+}

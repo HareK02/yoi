@@ -133,6 +133,7 @@ export type ConsoleLine = {
 
 export type InternalWorkerProjection = {
   worker: InternalWorkerRef;
+  status?: WorkerStatus;
   console: ConsoleProjection;
 };
 
@@ -154,22 +155,30 @@ export type ConsoleWorkerView = {
   sessionId: string | null;
   label: string;
   console: ConsoleProjection;
+  retained?: boolean;
 };
 
 export function consoleWorkerViews(
   projection: ConsoleProjection,
 ): ConsoleWorkerView[] {
-  const children = projection.internalWorkers.filter((worker) =>
-    worker.worker.kind === "sub_worker"
-  );
-  const labels = children.map((worker) => worker.worker.name || "subworker");
+  const children: { worker: InternalWorkerProjection; label: string }[] = [];
+  function visit(console: ConsoleProjection, path: string[]) {
+    for (const worker of console.internalWorkers) {
+      if (worker.worker.kind !== "sub_worker") continue;
+      const names = [...path, worker.worker.name || "subworker"];
+      children.push({ worker, label: names.join(" / ") });
+      visit(worker.console, names);
+    }
+  }
+  visit(projection, []);
+  const labels = children.map((child) => child.label);
   const labelCounts = new Map<string, number>();
   for (const label of labels) {
     labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
   }
   return [
     { sessionId: null, label: "main", console: projection },
-    ...children.map((worker, index) => {
+    ...children.map(({ worker }, index) => {
       const label = labels[index] ?? "subworker";
       return {
         sessionId: worker.worker.session_id,
@@ -177,6 +186,7 @@ export function consoleWorkerViews(
           ? label
           : `${label} · ${worker.worker.session_id.slice(-6)}`,
         console: worker.console,
+        retained: worker.status === "stopped",
       };
     }),
   ];
@@ -229,6 +239,8 @@ export type ConsoleEventInput = {
   eventId: string;
   event: ProtocolEvent;
   observedAtMs?: number;
+  /** Session selected on an independent subscription, never a Runtime Worker. */
+  internalSessionId?: string;
 };
 
 export function isConsoleProjectionEvent(event: ProtocolEvent): boolean {
@@ -995,7 +1007,8 @@ function appendSubWorkerRestoreDiagnostics(
       id: `${eventId}:sub-worker-restore:${index}`,
       kind: "error",
       title: "SubWorker restore unavailable",
-      body: `${diagnostic.name} (${diagnostic.child_id}) — Not runnable; Session history and controls unavailable.\n${diagnostic.error}`,
+      body:
+        `${diagnostic.name} (${diagnostic.child_id}) — Not runnable; Session history and controls unavailable.\n${diagnostic.error}`,
       eventId,
       source: "event",
       error: true,
@@ -1009,11 +1022,15 @@ function projectInternalWorkerSnapshot(
   cwd: string | null,
   previous?: ConsoleProjection,
 ): InternalWorkerProjection {
-  let console = snapshotProjectionFromSession(
-    `${eventId}:internal:${snapshot.worker.session_id}:snapshot`,
-    snapshot.session,
-    cwd,
-  );
+  // Discovery snapshots do not replace a separately subscribed Session's body.
+  const cached = previous ?? emptyConsoleProjection();
+  let console = snapshot.session == null
+    ? { ...cached, lines: [...cached.lines], tasks: [...cached.tasks] }
+    : snapshotProjectionFromSession(
+      `${eventId}:internal:${snapshot.worker.session_id}:snapshot`,
+      snapshot.session,
+      cwd,
+    );
   // 親のsequenceは子の鮮度を証明しない。同一sessionのhigh-waterだけを使う。
   if (previous) {
     console.workerState = previous.workerState;
@@ -1029,25 +1046,32 @@ function projectInternalWorkerSnapshot(
     console.observationUnavailable = false;
     applyWorkerStateSnapshot(console, snapshot.state);
   }
-  console.runActivity = restoredRunActivity(snapshot.session.entries);
-  console.workerMetadata = snapshot.greeting
-    ? metadataFromGreeting(snapshot.greeting)
-    : null;
-  appendSnapshotInFlightLines(
-    console,
-    snapshot.in_flight?.blocks ?? [],
-    `${eventId}:internal:${snapshot.worker.session_id}:in-flight`,
-    cwd,
-    snapshot.in_flight?.block_ids,
-  );
-  appendSnapshotCommands(
-    console,
-    snapshot.in_flight?.commands ?? [],
-    `${eventId}:internal:${snapshot.worker.session_id}:command`,
-  );
+  if (snapshot.session != null) {
+    console.runActivity = restoredRunActivity(snapshot.session.entries);
+  }
+  if (snapshot.greeting) {
+    console.workerMetadata = metadataFromGreeting(snapshot.greeting);
+  }
+  if (snapshot.session != null) {
+    appendSnapshotInFlightLines(
+      console,
+      snapshot.in_flight?.blocks ?? [],
+      `${eventId}:internal:${snapshot.worker.session_id}:in-flight`,
+      cwd,
+      snapshot.in_flight?.block_ids,
+    );
+    appendSnapshotCommands(
+      console,
+      snapshot.in_flight?.commands ?? [],
+      `${eventId}:internal:${snapshot.worker.session_id}:command`,
+    );
+  }
+  const snapshotErrorId =
+    `internal:${snapshot.worker.session_id}:snapshot-error`;
+  console.lines = console.lines.filter((line) => line.id !== snapshotErrorId);
   if (snapshot.error) {
     console.lines.push({
-      id: `${eventId}:internal:${snapshot.worker.session_id}:error`,
+      id: snapshotErrorId,
       kind: "error",
       title: "Error",
       body: snapshot.error,
@@ -1056,28 +1080,42 @@ function projectInternalWorkerSnapshot(
       error: true,
     });
   }
+  const diagnosticId = `internal:${snapshot.worker.session_id}:diagnostic`;
+  console.lines = console.lines.filter((line) =>
+    !line.id.startsWith(`${diagnosticId}:sub-worker-restore:`)
+  );
   appendSubWorkerRestoreDiagnostics(
     console,
     snapshot.sub_worker_restore_diagnostics ?? [],
-    `${eventId}:internal:${snapshot.worker.session_id}`,
+    diagnosticId,
   );
-  console.internalWorkers = (snapshot.internal_workers ?? []).map((child) =>
-    projectInternalWorkerSnapshot(
-      child,
-      eventId,
-      cwd,
-      previous?.internalWorkers.find((known) =>
-        known.worker.session_id === child.worker.session_id
-      )?.console,
-    )
-  );
-  if (snapshot.in_flight?.compaction) {
+  const children = snapshot.internal_workers ?? [];
+  const retainedChildren =
+    previous?.internalWorkers.filter((known) =>
+      !children.some((child) =>
+        child.worker.session_id === known.worker.session_id
+      )
+    ) ?? [];
+  console.internalWorkers = [
+    ...children.map((child) =>
+      projectInternalWorkerSnapshot(
+        child,
+        eventId,
+        cwd,
+        previous?.internalWorkers.find((known) =>
+          known.worker.session_id === child.worker.session_id
+        )?.console,
+      )
+    ),
+    ...retainedChildren,
+  ];
+  if (snapshot.session != null && snapshot.in_flight?.compaction) {
     console = applyInFlightCompaction(console, snapshot.in_flight.compaction);
   }
   if (!snapshot.state || console.observationUnavailable) {
     invalidateObservation(console);
   }
-  return { worker: snapshot.worker, console };
+  return { worker: snapshot.worker, status: snapshot.status, console };
 }
 
 const RUNTIME_COMPACTION_LINE_ID = "compaction-runtime";
@@ -1222,6 +1260,29 @@ export function applyProtocolEvent(
   projection: ConsoleProjection,
   envelope: ConsoleEventInput,
 ): ConsoleProjection {
+  const { internalSessionId, ...localEnvelope } = envelope;
+  if (internalSessionId !== undefined) {
+    return {
+      ...projection,
+      internalWorkers: projection.internalWorkers.map((child) => ({
+        ...child,
+        ...(child.worker.session_id === internalSessionId &&
+            envelope.event.event === "internal_worker_snapshot" &&
+            envelope.event.data.snapshot.worker.session_id === internalSessionId
+          ? projectInternalWorkerSnapshot(
+            envelope.event.data.snapshot,
+            envelope.eventId,
+            projection.cwd,
+            child.console,
+          )
+          : {
+            console: child.worker.session_id === internalSessionId
+              ? applyProtocolEvent(child.console, localEnvelope)
+              : applyProtocolEvent(child.console, envelope),
+          }),
+      })),
+    };
+  }
   const event = envelope.event;
   if (
     projection.observationUnavailable &&
@@ -1450,6 +1511,75 @@ export function applyProtocolEvent(
       applyWorkerStateSnapshot(next, event.data.state);
       break;
     }
+    case "internal_worker_snapshot": {
+      const snapshot = event.data.snapshot;
+      if (
+        Object.hasOwn(next.removedInternalWorkers, snapshot.worker.session_id)
+      ) break;
+      let merged = false;
+      function update(
+        children: InternalWorkerProjection[],
+      ): InternalWorkerProjection[] {
+        return children.map((child) => {
+          if (child.worker.session_id === snapshot.worker.session_id) {
+            merged = true;
+            return projectInternalWorkerSnapshot(
+              snapshot,
+              envelope.eventId,
+              next.cwd,
+              child.console,
+            );
+          }
+          return {
+            ...child,
+            console: {
+              ...child.console,
+              internalWorkers: update(child.console.internalWorkers),
+            },
+          };
+        });
+      }
+      next.internalWorkers = update(next.internalWorkers);
+      if (!merged) {
+        function insert(
+          children: InternalWorkerProjection[],
+        ): InternalWorkerProjection[] {
+          return children.map((child) => {
+            if (child.worker.session_id === snapshot.worker.parent_session_id) {
+              merged = true;
+              return {
+                ...child,
+                console: {
+                  ...child.console,
+                  internalWorkers: [
+                    ...child.console.internalWorkers,
+                    projectInternalWorkerSnapshot(
+                      snapshot,
+                      envelope.eventId,
+                      next.cwd,
+                    ),
+                  ],
+                },
+              };
+            }
+            return {
+              ...child,
+              console: {
+                ...child.console,
+                internalWorkers: insert(child.console.internalWorkers),
+              },
+            };
+          });
+        }
+        next.internalWorkers = insert(next.internalWorkers);
+        if (!merged) {
+          next.internalWorkers.push(
+            projectInternalWorkerSnapshot(snapshot, envelope.eventId, next.cwd),
+          );
+        }
+      }
+      return refreshCompactionActivity(next, snapshot.worker);
+    }
     case "internal_worker": {
       if (
         Object.hasOwn(
@@ -1467,6 +1597,7 @@ export function applyProtocolEvent(
           console: emptyConsoleProjection(),
         };
       const updated: InternalWorkerProjection = {
+        ...existing,
         worker: event.data.worker,
         console: applyProtocolEvent(existing.console, {
           eventId:

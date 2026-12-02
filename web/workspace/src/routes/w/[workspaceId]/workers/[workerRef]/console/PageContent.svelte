@@ -65,6 +65,7 @@
         type ConsoleDisplayState,
     } from "#lib/workspace/console/console-display-state.ts";
     import { workspaceApiPath } from "#lib/workspace/api/http.ts";
+    import { subscribeInternalConsole } from "#lib/workspace/console/internal-subscription.ts";
     import { workspaceMultiplexer, type WorkspaceMultiplexerSubscription } from "#lib/workspace/multiplexer.ts";
     import {
         isCurrentWorkerSessionRequest,
@@ -224,6 +225,8 @@
     let workerDetailsOpen = $state(false);
     let taskPaneOpen = $state(false);
     let selectedWorkerViewSessionId = $state<string | null>(null);
+    let internalDisplayState = $state<ConsoleDisplayState>({ kind: "loading", stage: "snapshot" });
+    let internalReload = $state(0);
     let workerViewSelectionGeneration = 0;
     let consoleViewMode = $state<ConsoleViewMode>("overview");
     let consoleBodyElement = $state<HTMLElement | null>(null);
@@ -273,6 +276,15 @@
         ),
     );
     const selectedConsoleProjection = $derived(selectedWorkerView.console);
+    const selectedDisplayState = $derived(selectedWorkerViewSessionId === null
+        ? consoleDisplayState
+        : internalDisplayState.kind === "ready" && selectedWorkerView.retained
+        ? { kind: "ready" as const, source: "retained" as const }
+        : internalDisplayState);
+    function retrySelectedConsole() {
+        if (selectedWorkerViewSessionId === null) retryConsoleLoad();
+        else internalReload += 1;
+    }
     const selectedHistoryKey = $derived(
         `${workspaceId}:${runtimeId ?? ""}:${workerId ?? ""}:${selectedWorkerViewSessionId ?? "main"}`,
     );
@@ -720,19 +732,19 @@
                 ? "shutdown"
                 : workerStateFromSnapshot(consoleProjection.workerState);
             if (
-                eventBatch.some((event) => event.event.event === "rewind_applied")
+                eventBatch.some((event) => !event.internalSessionId && event.event.event === "rewind_applied")
             ) {
                 fenceCurrentHistoryForRewind();
             }
             if (
-                eventBatch.some((event) =>
+                eventBatch.some((event) => !event.internalSessionId && (
                     event.event.event === "snapshot" ||
                     event.event.event === "segment_rotated" ||
                     event.event.event === "rewind_applied" ||
                     event.event.event === "user_message" ||
                     event.event.event === "run_end" ||
                     event.event.event === "session_entry_committed"
-                )
+                ))
             ) {
                 refreshCurrentHistory();
             }
@@ -1904,6 +1916,27 @@
 
     $effect(() => {
         const target = consoleTarget;
+        const sessionId = selectedWorkerViewSessionId;
+        const token = reloadToken;
+        internalReload;
+        if (!target || sessionId === null) return;
+        return subscribeInternalConsole(workspaceMultiplexer(target.workspaceId), {
+            runtime_id: target.runtimeId,
+            worker_id: target.workerId,
+        }, sessionId, {
+            onEvents(events) {
+                if (token !== reloadToken) return;
+                pendingObservationEvents.push(...events);
+                scheduleObservationFlush();
+            },
+            onState(state) {
+                if (token === reloadToken) internalDisplayState = state;
+            },
+        });
+    });
+
+    $effect(() => {
+        const target = consoleTarget;
         const targetWorker = worker;
         const token = reloadToken;
         if (!target) return;
@@ -1965,13 +1998,13 @@
                 {/if}
 
                 <ConsoleDisplayStateView
-                    state={consoleDisplayState}
+                    state={selectedDisplayState}
                     hasContent={lines.length > 0}
                     hasUnfilteredContent={selectedConsoleProjection.lines.length > 0}
-                    onRetry={retryConsoleLoad}
+                    onRetry={retrySelectedConsole}
                 />
 
-                {#if (consoleDisplayState.kind === "ready" || consoleDisplayState.kind === "stale") && lines.length > 0}
+                {#if (selectedDisplayState.kind === "ready" || selectedDisplayState.kind === "stale") && lines.length > 0}
                     <ol class="console-log" use:observeConsoleContent>
                         {#each lines as item (item.id)}
                             <ConsoleLineItem {item} viewMode={consoleViewMode} {attachmentUrl} rewindSelected={rewindEntryId !== null && item.entryId === rewindEntryId} />
@@ -1994,7 +2027,7 @@
                 historyAvailable={selectedWorkerViewSessionId === null}
                 bind:element={turnNavigationElement}
             />
-            {#if !autoFollowConsole && lines.length > 0 && (consoleDisplayState.kind === "ready" || consoleDisplayState.kind === "stale")}
+            {#if !autoFollowConsole && lines.length > 0 && (selectedDisplayState.kind === "ready" || selectedDisplayState.kind === "stale")}
                 <JumpToLatest onclick={jumpToLatest} />
             {/if}
         </section>

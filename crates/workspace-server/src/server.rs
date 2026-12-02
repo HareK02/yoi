@@ -4002,6 +4002,10 @@ async fn authorize_scoped_workspace_request(
     request: &mut Request,
 ) -> std::result::Result<(), Response> {
     let request_path = request.uri().path().to_owned();
+    if runtime_enrollment::public_request(request.method(), &request_path, workspace_id) {
+        return require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path)
+            .await;
+    }
     let bound_check = request_path.ends_with("/authorization/bound-check");
     let auth_started = std::time::Instant::now();
     if bound_check {
@@ -4163,6 +4167,9 @@ async fn require_active_scoped_workspace(
     }
 }
 
+#[path = "server_runtime_enrollment.rs"]
+mod runtime_enrollment;
+
 async fn authorize_workspace_api_request(
     State(api): State<WorkspaceApi>,
     mut request: Request,
@@ -4174,6 +4181,17 @@ async fn authorize_workspace_api_request(
         return next.run(request).await;
     }
     let request_path = request.uri().path().to_owned();
+    // Narrow first-contact exception; handlers authenticate the signed Runtime intent.
+    // Existing binding proof and owner/settings authentication stay unchanged.
+    if runtime_enrollment::public_request(request.method(), &request_path, api.workspace_id()) {
+        if let Err(response) =
+            require_active_scoped_workspace(api.store.as_ref(), api.workspace_id(), &request_path)
+                .await
+        {
+            return response;
+        }
+        return next.run(request).await;
+    }
     let bound_check = request_path.ends_with("/authorization/bound-check");
     let auth_started = std::time::Instant::now();
     if bound_check {
@@ -8815,6 +8833,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::workspace_worker_remove(
             service.clone(),
         ))
+        .merge(runtime_enrollment::routes(service.clone()))
         .merge(server_api::server_api_axum::runtime_list_alias(
             service.clone(),
         ))
@@ -12166,6 +12185,88 @@ impl server_api::ServerApi for ServerApiContractService {
             request,
         )
         .await
+    }
+
+    async fn runtime_enrollment_identity(
+        &self,
+        workspace_id: String,
+    ) -> std::result::Result<WorkspacePublicIdentityBundle, server_api::RepositoryApiError> {
+        runtime_enrollment::identity(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_submit(
+        &self,
+        workspace_id: String,
+        request: server_api::SignedRuntimeEnrollmentRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::submit(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_status(
+        &self,
+        workspace_id: String,
+        request: server_api::SignedRuntimeEnrollmentRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::status(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_list(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+    ) -> std::result::Result<
+        server_api::RuntimeEnrollmentListResponse,
+        server_api::RepositoryApiError,
+    > {
+        runtime_enrollment::list(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Extension(actor),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_decide(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        enrollment_id: String,
+        request: server_api::RuntimeEnrollmentDecisionRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::decide(
+            State(self.workspace_api()?.clone()),
+            AxumPath(runtime_enrollment::DecisionPath {
+                workspace_id,
+                enrollment_id,
+            }),
+            Extension(actor),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn runtime_list_alias(
@@ -33755,6 +33856,7 @@ async fn scoped_worker_protocol_ws(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath(path): AxumPath<ScopedRuntimeWorkerPath>,
+    Query(query): Query<WorkerProtocolQuery>,
 ) -> Response {
     if let Err(err) = validate_workspace_scope(&api, &path.workspace_id) {
         return err.into_response();
@@ -33763,6 +33865,7 @@ async fn scoped_worker_protocol_ws(
         State(api),
         Extension(actor),
         AxumPath((path.worker.runtime_id, path.worker.worker_id)),
+        Query(query),
         headers,
         ws,
     )
@@ -35756,6 +35859,15 @@ async fn test_runtime_connection(
         .filter(|binding| binding.revoked_at.is_none())
         .ok_or_else(|| Error::UnknownRuntime(runtime_id.clone()))?;
 
+    test_runtime_connection_binding(&api, binding).await
+}
+
+async fn test_runtime_connection_binding(
+    api: &WorkspaceApi,
+    binding: WorkspaceRuntimeBinding,
+) -> ApiResult<Json<RuntimeConnectionTestResponse>> {
+    let binding = require_current_runtime_test_binding(api, binding).await?;
+    let runtime_id = binding.runtime_id.clone();
     let checked_at = Utc::now().to_rfc3339();
     let runtime = api.runtime.clone();
     let ping_runtime_id = runtime_id.clone();
@@ -37624,10 +37736,16 @@ pub(crate) fn authorize_browser_worker_method(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct WorkerProtocolQuery {
+    internal_session_id: Option<String>,
+}
+
 async fn worker_protocol_ws(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath((runtime_id, worker_id)): AxumPath<(String, String)>,
+    Query(query): Query<WorkerProtocolQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -37640,6 +37758,31 @@ async fn worker_protocol_ws(
         source: authenticated_browser_input_source(&actor),
     };
     ws.on_upgrade(move |mut socket| async move {
+        if let Some(session_id) = query.internal_session_id {
+            match worker
+                .connect_event_subscription(&context, Some(&session_id))
+                .await
+            {
+                Ok(connection) => {
+                    worker_protocol::workspace_internal_worker_protocol_session(
+                        connection, socket, context, api,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let _ = tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, async {
+                        let _ = send_protocol_event(
+                            &mut socket,
+                            &protocol_error_event(error.to_string()),
+                        )
+                        .await;
+                        let _ = socket.send(WsMessage::Close(None)).await;
+                    })
+                    .await;
+                }
+            }
+            return;
+        }
         match worker.connect_protocol(&context).await {
             Ok(connection) => workspace_worker_protocol_session(connection, socket, context).await,
             Err(error) => {
@@ -37670,6 +37813,58 @@ pub(crate) async fn connect_workspace_worker_protocol(
             let scope =
                 worker_runtime::RuntimeWorkspaceScope::new(api.workspace_id(), "embedded-backend");
             connect_embedded_worker_protocol(source, scope, api.host_executors.host()?).await
+        }
+    }
+}
+
+async fn connect_workspace_internal_worker_protocol(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    input_source: Option<&protocol::AuthenticatedInputSource>,
+    internal_session_id: &str,
+) -> Result<WorkspaceWorkerProtocolConnection> {
+    match workspace_worker_protocol_source(api, worker).await? {
+        RuntimeObservationSource::RemoteWs(config) => {
+            connect_remote_worker_protocol_selected(config, input_source, Some(internal_session_id))
+                .await
+        }
+        RuntimeObservationSource::Embedded(source) => {
+            let scope =
+                worker_runtime::RuntimeWorkspaceScope::new(api.workspace_id(), "embedded-backend");
+            let capture_source = source.clone();
+            let internal_session_id = internal_session_id.to_owned();
+            let mut transport = api
+                .host_executors
+                .host()?
+                .run(move || {
+                    capture_source
+                        .runtime
+                        .attach_internal_worker_protocol_scoped(
+                            &scope,
+                            &capture_source.worker_ref,
+                            &internal_session_id,
+                        )
+                        .map_err(|error| Error::RuntimeOperationFailed {
+                            runtime_id: capture_source.worker.runtime_id.clone(),
+                            code: "embedded_internal_worker_protocol_connect_failed".into(),
+                            message: error.to_string(),
+                        })
+                })
+                .await?;
+            Ok(spawn_worker_protocol_pump(
+                move |_methods, events| async move {
+                    if let Err(reason) = enqueue_worker_protocol_event(&events, transport.snapshot)
+                    {
+                        return reason;
+                    }
+                    while let Some(event) = transport.events.recv().await {
+                        if let Err(reason) = enqueue_worker_protocol_event(&events, event) {
+                            return reason;
+                        }
+                    }
+                    WorkerProtocolEnd::Disconnected
+                },
+            ))
         }
     }
 }
@@ -37730,9 +37925,27 @@ async fn connect_remote_worker_protocol(
     config: RuntimeObservationSourceConfig,
     input_source: Option<&protocol::AuthenticatedInputSource>,
 ) -> Result<WorkspaceWorkerProtocolConnection> {
-    let mut request = config
-        .endpoint
-        .clone()
+    connect_remote_worker_protocol_selected(config, input_source, None).await
+}
+
+async fn connect_remote_worker_protocol_selected(
+    config: RuntimeObservationSourceConfig,
+    input_source: Option<&protocol::AuthenticatedInputSource>,
+    internal_session_id: Option<&str>,
+) -> Result<WorkspaceWorkerProtocolConnection> {
+    let endpoint = match internal_session_id {
+        Some(internal_session_id) => {
+            let mut endpoint = url::Url::parse(&config.endpoint).map_err(|error| {
+                Error::Config(format!("invalid Runtime protocol endpoint: {error}"))
+            })?;
+            endpoint
+                .query_pairs_mut()
+                .append_pair("internal_session_id", internal_session_id);
+            endpoint.to_string()
+        }
+        None => config.endpoint.clone(),
+    };
+    let mut request = endpoint
         .into_client_request()
         .map_err(|error| Error::Config(format!("invalid Runtime protocol endpoint: {error}")))?;
     if let Some(token) = &config.bearer_token {
@@ -37749,7 +37962,7 @@ async fn connect_remote_worker_protocol(
         tokio_tungstenite::connect_async_with_config(
             request,
             Some(
-                // Snapshots include retained child conversations; no aggregate byte ceiling.
+                // One retained conversation can itself exceed the default frame ceiling.
                 tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
                     .max_frame_size(None)
                     .max_message_size(None),
@@ -37769,7 +37982,11 @@ async fn connect_remote_worker_protocol(
         message: error.to_string(),
     })?;
     let (sink, stream) = socket.split();
-    Ok(remote_worker_protocol_bridge(sink, stream))
+    Ok(if internal_session_id.is_some() {
+        remote_worker_protocol_bridge_with_access(sink, stream, true)
+    } else {
+        remote_worker_protocol_bridge(sink, stream)
+    })
 }
 
 async fn connect_embedded_worker_protocol(
@@ -37794,10 +38011,18 @@ async fn connect_embedded_worker_protocol(
                 })
         })
         .await?;
+    let snapshot = worker::ipc::protocol_session::project_worker_protocol_snapshot(
+        transport.snapshot.clone(),
+        None,
+    )
+    .map_err(|message| Error::RuntimeOperationFailed {
+        runtime_id: source.worker.runtime_id.clone(),
+        code: "embedded_worker_protocol_invalid_snapshot".into(),
+        message,
+    })?;
     Ok(spawn_worker_protocol_pump(
         move |mut methods, events| async move {
-            if let Err(reason) = enqueue_worker_protocol_event(&events, transport.snapshot.clone())
-            {
+            if let Err(reason) = enqueue_worker_protocol_event(&events, snapshot) {
                 return reason;
             }
             loop {
@@ -37827,6 +38052,7 @@ async fn connect_embedded_worker_protocol(
                         match result {
                             Ok(direct_events) => {
                                 for event in direct_events {
+                                    let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                                     let terminal = matches!(event, protocol::Event::Shutdown);
                                     if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
                                     if terminal { return WorkerProtocolEnd::Disconnected; }
@@ -37841,6 +38067,7 @@ async fn connect_embedded_worker_protocol(
                     }
                     event = transport.events.recv() => match event {
                         Some(event) => {
+                            let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                             let terminal = matches!(event, protocol::Event::Shutdown);
                             if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
                             if terminal { return WorkerProtocolEnd::Disconnected; }
@@ -38060,7 +38287,17 @@ async fn embedded_worker_protocol_ws_session(
             return;
         }
     };
-    if !send_protocol_event(&mut socket, &transport.snapshot).await {
+    let snapshot = match worker::ipc::protocol_session::project_worker_protocol_snapshot(
+        transport.snapshot.clone(),
+        None,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = send_protocol_event(&mut socket, &protocol_error_event(error)).await;
+            return;
+        }
+    };
+    if !send_protocol_event(&mut socket, &snapshot).await {
         return;
     }
 
@@ -38083,6 +38320,7 @@ async fn embedded_worker_protocol_ws_session(
                                 ) {
                                     Ok(events) => {
                                         for event in events {
+                                            let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                                             let terminal = matches!(event, protocol::Event::Shutdown);
                                             if !send_protocol_event(&mut socket, &event).await {
                                                 return;
@@ -38143,6 +38381,7 @@ async fn embedded_worker_protocol_ws_session(
             upstream_event = transport.events.recv() => {
                 match upstream_event {
                     Some(event) => {
+                        let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                         let terminal = matches!(event, protocol::Event::Shutdown);
                         if !send_protocol_event(&mut socket, &event).await {
                             return;
@@ -41709,6 +41948,10 @@ mod db_execution_tests;
 
 #[cfg(test)]
 mod tests {
+    mod runtime_enrollment_tests {
+        include!("server_runtime_enrollment_tests.rs");
+    }
+
     include!("server/core_worker_creation_tests.rs");
     include!("server/subject_permission_policy_tests.rs");
 
@@ -42150,6 +42393,7 @@ mod tests {
         }
     }
     mod external_grant_failure_tests;
+    mod selected_session_subscription_tests;
     mod subject_spawn_tests;
     mod subjektiv_jobs_tests;
     mod subjektiv_journal_tests;
@@ -53977,6 +54221,7 @@ mod tests {
         method_tx: tokio::sync::mpsc::Sender<protocol::Method>,
         method_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<protocol::Method>>>,
         events: tokio::sync::broadcast::Sender<protocol::Event>,
+        internal_workers: Mutex<Vec<protocol::InternalWorkerSnapshot>>,
         protocol_methods:
             Arc<std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, protocol::Method)>>>,
     }
@@ -54000,6 +54245,7 @@ mod tests {
                 method_tx,
                 method_rx: std::sync::Mutex::new(Some(method_rx)),
                 events,
+                internal_workers: Mutex::new(vec![]),
                 protocol_methods,
             }
         }
@@ -54104,7 +54350,7 @@ mod tests {
                     commands: Vec::new(),
                     compaction: None,
                 },
-                internal_workers: Vec::new(),
+                internal_workers: self.internal_workers.lock().unwrap().clone(),
                 sub_worker_restore_diagnostics: Vec::new(),
             }
         }
@@ -74089,6 +74335,7 @@ mod tests {
                         )
                         .unwrap(),
                         runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
+                        internal_session_id: None,
                     },
                 },
             ),
@@ -74134,6 +74381,7 @@ mod tests {
                         )
                         .unwrap(),
                         runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
+                        internal_session_id: None,
                     },
                 },
             ),

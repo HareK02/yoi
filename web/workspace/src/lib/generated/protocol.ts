@@ -370,7 +370,12 @@ export type InternalWorkerRef = { session_id: string, name: string, parent_sessi
 
 export type SubWorkerRestoreDiagnostic = { child_id: string, name: string, error: string, };
 
-export type InternalWorkerSnapshot = { worker: InternalWorkerRef, session: SessionSnapshot,
+export type InternalWorkerSnapshot = { worker: InternalWorkerRef,
+/**
+ * Present only in a selected conversation snapshot. Discovery never embeds
+ * retained history, and unavailable sessions remain explicit metadata.
+ */
+session?: SessionSnapshot | null,
 /**
  * Public execution metadata for this child. Older snapshots and service
  * workers may omit it; clients must never substitute the parent's values.
@@ -447,7 +452,12 @@ export type SubscriptionWorkerState = "idle" | "running" | "paused" | "stopped";
 
 export type SubscriptionWorkerAvailability = "observed" | "unavailable";
 
-export type EventSubscriptionSelector = { "topic": "runtime_workers" } | { "topic": "worker_lifecycle", worker_ids: SubscriptionWorkerIds, } | { "topic": "worker_protocol", worker_id: SubscriptionWorkerId, runtime_id?: string | null, } | { "topic": "workspace_workers" } | { "topic": "workspace_workdirs" };
+export type EventSubscriptionSelector = { "topic": "runtime_workers" } | { "topic": "worker_lifecycle", worker_ids: SubscriptionWorkerIds, } | { "topic": "worker_protocol", worker_id: SubscriptionWorkerId, runtime_id?: string | null,
+/**
+ * Saved internal Session identity, resolved within the selected parent.
+ * This selects a read-only conversation, not another Runtime Worker.
+ */
+internal_session_id?: string | null, } | { "topic": "workspace_workers" } | { "topic": "workspace_workdirs" };
 
 export type SubscriptionWorkerWorkdirAttachment = {
 /**
@@ -576,4 +586,4 @@ internal_workers?: Array<InternalWorkerSnapshot>,
  * Unrestorable children remain diagnostics on their accessible parent;
  * they do not create Session identities or control targets.
  */
-sub_worker_restore_diagnostics?: Array<SubWorkerRestoreDiagnostic>, } } | { "event": "internal_worker", "data": { worker: InternalWorkerRef, event: Event, } } | { "event": "internal_worker_observation_unavailable", "data": { worker: InternalWorkerRef, } } | { "event": "internal_worker_removed", "data": { worker: InternalWorkerRef, } } | { "event": "segment_rotated", "data": { session: SessionSnapshot, } } | { "event": "worker_state", "data": { snapshot: WorkerStateSnapshot, } } | { "event": "command_acknowledged", "data": { acknowledgement: WorkerCommandAcknowledgement, } } | { "event": "command", "data": { event: CommandEvent, } } | { "event": "completions", "data": { kind: CompletionKind, prefix: string, request_id?: string | null, context?: CompletionContext | null, entries: Array<CompletionEntry>, } } | { "event": "rewind_applied", "data": { session: SessionSnapshot, input: Array<Segment>, summary: RewindSummary, } } | { "event": "workers_listed", "data": { workers: unknown, } } | { "event": "worker_restored", "data": { result: unknown, } } | { "event": "peer_registered", "data": { result: unknown, } } | { "event": "alert", "data": Alert } | { "event": "memory_worker", "data": MemoryWorkerEvent } | { "event": "compaction_progress", "data": { compaction: InFlightCompaction | null, } } | { "event": "compact_start", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_done", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_failed", "data": { lifecycle: CompactionLifecycle, } } | { "event": "shutdown" };
+sub_worker_restore_diagnostics?: Array<SubWorkerRestoreDiagnostic>, } } | { "event": "internal_worker", "data": { worker: InternalWorkerRef, event: Event, } } | { "event": "internal_worker_snapshot", "data": { snapshot: InternalWorkerSnapshot, } } | { "event": "internal_worker_observation_unavailable", "data": { worker: InternalWorkerRef, } } | { "event": "internal_worker_removed", "data": { worker: InternalWorkerRef, } } | { "event": "segment_rotated", "data": { session: SessionSnapshot, } } | { "event": "worker_state", "data": { snapshot: WorkerStateSnapshot, } } | { "event": "command_acknowledged", "data": { acknowledgement: WorkerCommandAcknowledgement, } } | { "event": "command", "data": { event: CommandEvent, } } | { "event": "completions", "data": { kind: CompletionKind, prefix: string, request_id?: string | null, context?: CompletionContext | null, entries: Array<CompletionEntry>, } } | { "event": "rewind_applied", "data": { session: SessionSnapshot, input: Array<Segment>, summary: RewindSummary, } } | { "event": "workers_listed", "data": { workers: unknown, } } | { "event": "worker_restored", "data": { result: unknown, } } | { "event": "peer_registered", "data": { result: unknown, } } | { "event": "alert", "data": Alert } | { "event": "memory_worker", "data": MemoryWorkerEvent } | { "event": "compaction_progress", "data": { compaction: InFlightCompaction | null, } } | { "event": "compact_start", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_done", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_failed", "data": { lifecycle: CompactionLifecycle, } } | { "event": "shutdown" };

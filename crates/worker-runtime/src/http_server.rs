@@ -623,6 +623,7 @@ pub struct RuntimeHttpErrorDetail {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct RuntimeWorkerEventsWsQuery {
     cursor: Option<String>,
+    internal_session_id: Option<String>,
 }
 
 type RestResult<T> = Result<Json<T>, RuntimeHttpRestError>;
@@ -1564,6 +1565,30 @@ async fn worker_protocol_ws(
     let worker_ref = worker_ref_for(&state.runtime, worker_id)?;
     let scope = auth_workspace_scope(&state, auth.as_ref())?;
     let input_source = authenticated_protocol_input_source(&headers)?;
+    if let Some(session_id) = &query.internal_session_id {
+        protocol::subscription::EventSubscriptionSelector::WorkerProtocol {
+            worker_id: protocol::subscription::SubscriptionWorkerId::new(
+                worker_ref.worker_id.to_string(),
+            )
+            .map_err(|error| {
+                RuntimeHttpRestError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_selector",
+                    error.to_string(),
+                )
+            })?,
+            runtime_id: None,
+            internal_session_id: Some(session_id.clone()),
+        }
+        .validate()
+        .map_err(|error| {
+            RuntimeHttpRestError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_selector",
+                error.to_string(),
+            )
+        })?;
+    }
     match scope.as_ref() {
         Some(scope) => state
             .runtime
@@ -1700,7 +1725,19 @@ async fn worker_protocol_ws_session(
             return;
         }
     };
-    if !send_protocol_event(&mut socket, &transport.snapshot).await {
+    let selected_session = query.internal_session_id.as_deref();
+    let (mut projection, snapshot) =
+        match worker::ipc::protocol_session::WorkerProtocolProjection::new(
+            transport.snapshot.clone(),
+            selected_session,
+        ) {
+            Ok(pair) => pair,
+            Err(message) => {
+                let _ = send_protocol_event(&mut socket, &protocol_error_event(message)).await;
+                return;
+            }
+        };
+    if !send_protocol_event(&mut socket, &snapshot).await {
         return;
     }
 
@@ -1710,6 +1747,12 @@ async fn worker_protocol_ws_session(
                 match inbound {
                     Some(Ok(WsMessage::Text(text))) => match decode_method(&text) {
                         Ok(method) => {
+                            if selected_session.is_some() {
+                                let _ = send_protocol_event(&mut socket, &protocol_error_event(
+                                    "selected internal conversation subscriptions are read-only",
+                                )).await;
+                                return;
+                            }
                             let method =
                                 authorize_runtime_protocol_method(method, input_source.as_ref());
                             let result = match scope.as_ref() {
@@ -1768,6 +1811,9 @@ async fn worker_protocol_ws_session(
             event = transport.events.recv() => {
                 match event {
                     Some(event) => {
+                        let Some(event) = projection.project_event(event) else {
+                            continue;
+                        };
                         let terminal = matches!(event, protocol::Event::Shutdown);
                         if !send_protocol_event(&mut socket, &event).await {
                             return;
@@ -6561,6 +6607,7 @@ mod ws_tests {
     }
 
     include!("http_server/controller_ws_tests.rs");
+    include!("http_server/internal_subscription_ws_tests.rs");
 
     #[tokio::test]
     async fn protocol_ws_cursor_resume_is_duplicate_safe_and_filters_workers() {
