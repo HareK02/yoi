@@ -750,6 +750,7 @@ fn normalization_preserves_original_shutdown_submissions_and_bound_subject_diges
         execution_id: uuid::Uuid::now_v7(),
         shutdown_command_id: Some(31),
         submissions: vec![WorkerSubmissionAck {
+            outcome: protocol::SubmissionOutcome::Accepted,
             submission_request_id: "accepted-before-stop".into(),
             submission_id: "original-submission".into(),
             disposition: protocol::SubmissionDisposition::Queued,

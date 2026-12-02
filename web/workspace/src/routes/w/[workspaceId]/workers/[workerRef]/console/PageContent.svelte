@@ -1514,11 +1514,11 @@
                             context_window: 0,
                             context_tokens: 0,
                         },
-                        state: { state_sequence: 0, last_command_id: 0, state: { kind: "idle" } },
-                        in_flight: { responses: [], commands: [] },
+                        state: { flow: { kind: "unavailable" }, state_sequence: 0, last_command_id: 0, state: { kind: "idle" } },
+                        in_flight: { blocks: [], commands: [] },
                         internal_workers: [],
                     },
-                } as ProtocolEvent, { token, source: "retained" });
+                }, { token, source: "retained" });
                 protocolState = "closed";
                 streamDiagnostics = [
                     ...streamDiagnostics,

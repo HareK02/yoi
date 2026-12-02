@@ -72,6 +72,8 @@ pub struct WorkerSubmissionAck {
     pub submission_request_id: String,
     pub submission_id: String,
     pub disposition: protocol::SubmissionDisposition,
+    #[serde(default)]
+    pub outcome: protocol::SubmissionOutcome,
 }
 
 /// Evidence that a notification request reached the durable Worker session boundary.
@@ -255,6 +257,7 @@ impl WorkerExecutionResult {
                 submission_request_id: submission_request_id.into(),
                 submission_id: submission_id.into(),
                 disposition,
+                outcome: protocol::SubmissionOutcome::Accepted,
             }),
             notification: None,
             termination: None,

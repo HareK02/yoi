@@ -10,6 +10,8 @@ export type WorkerConsoleInputKind =
 export type WorkerConsoleInputRequest = {
   kind: WorkerConsoleInputKind;
   content: string;
+  // Flow segmentは同名でも新規インスタンスの開始要求。既存の固定された
+  // active Flowを継続するときは、Flow segmentなしの通常テキストを送る。
   segments?: Segment[];
 };
 
@@ -248,7 +250,7 @@ function helpCommand(argv: string[]): ComposerCommandResult {
     .join(", ");
   return {
     ok: true,
-    notice: `available commands: ${list}`,
+    notice: `available commands: ${list}. A Flow segment requests a new Flow instance, even for the same name. An active Flow rejects new starts without changing the existing instance. To continue the pinned active Flow, send normal text without a Flow segment.`,
   };
 }
 

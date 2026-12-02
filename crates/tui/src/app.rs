@@ -3619,6 +3619,7 @@ fn submit_and_accept(app: &mut App) -> Vec<Segment> {
         panic!("expected Submit");
     };
     app.handle_worker_event(Event::SubmissionAccepted {
+        outcome: protocol::SubmissionOutcome::Accepted,
         submission_id: "accepted-submission".into(),
         submission_request_id,
         disposition: protocol::SubmissionDisposition::Queued,
@@ -3647,6 +3648,7 @@ mod composer_admission_tests {
                 },
                 true,
             ) => Event::SubmissionAccepted {
+                outcome: protocol::SubmissionOutcome::Accepted,
                 submission_request_id: submission_request_id.clone(),
                 submission_id: "submission".into(),
                 disposition: protocol::SubmissionDisposition::Queued,
@@ -3708,6 +3710,7 @@ mod composer_admission_tests {
                 notification_request_id: "other".into(),
             });
             app.handle_worker_event(Event::SubmissionAccepted {
+                outcome: protocol::SubmissionOutcome::Accepted,
                 submission_request_id: "other".into(),
                 submission_id: "other".into(),
                 disposition: protocol::SubmissionDisposition::Queued,
@@ -4460,6 +4463,7 @@ mod completion_flow_tests {
         let mut app = App::new("test".into());
         app.handle_worker_event(Event::PendingSubmissionsChanged {
             pending: protocol::PendingSubmissionsSnapshot {
+                outcomes: vec![],
                 notification_count: 0,
                 notification_previews: vec![],
                 head_id: Some("submission-1".into()),
@@ -4580,6 +4584,7 @@ mod completion_flow_tests {
         assert_eq!(app.worker_status, WorkerStatus::Idle);
 
         let running = WorkerStateSnapshot {
+            flow: protocol::WorkerFlowObservation::Unavailable,
             state_sequence: 0,
             state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
                 protocol::WorkerRunState::Running,
@@ -4616,6 +4621,7 @@ mod completion_flow_tests {
                 command,
                 disposition: protocol::WorkerCommandDisposition::Accepted,
                 state: WorkerStateSnapshot {
+                    flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     state: historical,
                     last_command_id: 20,

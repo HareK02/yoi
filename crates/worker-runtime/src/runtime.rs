@@ -17972,6 +17972,7 @@ mod tests {
             )),
             last_command_id: 2,
             last_finished_submission_request_id: Some("request-old".to_string()),
+            ..protocol::WorkerStateSnapshot::initial()
         };
         {
             let mut state = runtime.lock().unwrap();
@@ -18001,6 +18002,7 @@ mod tests {
             state: protocol::WorkerState::Idle,
             last_command_id: 2,
             last_finished_submission_request_id: None,
+            ..protocol::WorkerStateSnapshot::initial()
         };
         {
             let mut state = runtime.lock().unwrap();
@@ -19972,6 +19974,7 @@ mod tests {
                 // id, so this intentionally remains zero.
                 last_command_id: 0,
                 last_finished_submission_request_id: Some("job-attempt-request".to_string()),
+                ..protocol::WorkerStateSnapshot::initial()
             }),
         );
         let mut input = WorkerInput::user("run durable Backend Job attempt");

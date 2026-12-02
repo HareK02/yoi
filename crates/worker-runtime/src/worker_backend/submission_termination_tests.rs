@@ -175,6 +175,7 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
         .unwrap()
         .unwrap();
     let late_ack = crate::execution::WorkerSubmissionAck {
+        outcome: protocol::SubmissionOutcome::Accepted,
         submission_request_id: late_receipt.submission_request_id,
         submission_id: late_receipt.submission_id,
         disposition: late_receipt.disposition,

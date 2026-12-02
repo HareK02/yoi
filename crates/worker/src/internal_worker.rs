@@ -1312,6 +1312,7 @@ where
             submission_request_id: receipt.submission_request_id,
             submission_id: receipt.submission_id,
             disposition: receipt.disposition,
+            outcome: receipt.outcome,
         })
     });
     let (event_tx, _event_rx) = broadcast::channel(256);
@@ -1532,9 +1533,17 @@ where
                         if let Some(submission) = prepared_submission
                             && input_commit_rx.try_recv().is_err()
                         {
-                            // Pre-commit failures leave the original durable
-                            // queued acceptance available for explicit recovery.
-                            pending_submissions.abort_activation(submission);
+                            // A precommit failure is terminal for the accepted identity,
+                            // not permission to silently activate the same input again.
+                            if let Err(error) = pending_submissions.fail_activation(
+                                &submission,
+                                protocol::SubmissionFailureReason::InputPreparation,
+                            ) {
+                                *last_error.lock().unwrap() = Some(format!("Submission outcome persistence failed: {error}"));
+                                stop_reason = "submission_outcome_persistence_failed";
+                                break;
+                            }
+                            let _ = event_tx.send(Event::PendingSubmissionsChanged { pending: pending_submissions.snapshot() });
                         }
                         publish_internal_context_usage(
                             &actor_greeting,

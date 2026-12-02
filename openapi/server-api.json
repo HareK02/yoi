@@ -14741,7 +14741,7 @@
             "type": "object"
           },
           {
-            "description": "Source-qualified request for the host to start a Flow before committing\nthis user input. Runtime resolves it through Workspace authority and\nreplaces it with the entered state's instructions before Worker-side\ninput resolution.",
+            "description": "Source-qualified request for the host to start a Flow before committing\nthis user input. Runtime resolves it through Workspace authority and\nreplaces it with the entered state's instructions before Worker-side\ninput resolution.\nRequest a new Flow instance. Continue a pinned active Flow with ordinary\ntext and no Flow segment; even the same selector never means continuation.",
             "properties": {
               "kind": {
                 "const": "flow",
@@ -22216,6 +22216,95 @@
         ],
         "type": "object"
       },
+      "WorkerFlowObservation": {
+        "description": "Missing source observation is not evidence that a Worker has no Flow.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "none",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "flow": {
+                "$ref": "#/components/schemas/WorkerFlowState"
+              },
+              "kind": {
+                "const": "observed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "flow"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkerFlowState": {
+        "description": "Safe metadata only: no state instructions, verifier reasons, or input bodies.",
+        "properties": {
+          "current_state": {
+            "type": "string"
+          },
+          "current_state_terminal": {
+            "type": "boolean"
+          },
+          "definition_digest": {
+            "type": "string"
+          },
+          "definition_id": {
+            "type": "string"
+          },
+          "definition_name": {
+            "type": "string"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkerFlowStatus"
+          }
+        },
+        "required": [
+          "instance_id",
+          "definition_id",
+          "definition_digest",
+          "definition_name",
+          "current_state",
+          "current_state_terminal",
+          "status"
+        ],
+        "type": "object"
+      },
+      "WorkerFlowStatus": {
+        "enum": [
+          "active",
+          "completed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
       "WorkerImplementationSummary": {
         "properties": {
           "display_hint": {
@@ -22780,6 +22869,10 @@
       },
       "WorkerStateSnapshot": {
         "properties": {
+          "flow": {
+            "$ref": "#/components/schemas/WorkerFlowObservation",
+            "description": "Read-only projection of committed pinned Flow state. An omitted field from\na source without Flow observation support means unavailable, never no Flow.\nCurrent responses always emit this field; the schema describes that output\neven though deserialization accepts older observations without it."
+          },
           "last_command_id": {
             "description": "Highest lifecycle command id observed by this controller instance.",
             "format": "uint64",
@@ -22808,7 +22901,8 @@
         "required": [
           "state_sequence",
           "last_command_id",
-          "state"
+          "state",
+          "flow"
         ],
         "type": "object"
       },
@@ -25364,7 +25458,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:21228d47ed0eef2050a0324889e5fa29fee867a5267bd367613ad61a5d10ebb2"
+    "x-yoi-source-digest": "sha256:999862ffac5e7decd53b0d2206b6bfceb5fa60487ed802f7294ad8e8fed4baa9"
   },
   "openapi": "3.1.0",
   "paths": {

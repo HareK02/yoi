@@ -1333,7 +1333,7 @@ fn chip_span_for(seg: &Segment, fallback: Style) -> (Style, String) {
         ),
         Segment::Flow { selector } => (
             Style::default().fg(Color::Yellow),
-            format!("[Flow: {selector}]"),
+            format!("[Start Flow: {selector}]"),
         ),
         Segment::Unknown => (fallback, "[unknown segment]".to_owned()),
     }
@@ -1366,7 +1366,7 @@ fn segment_display_text(seg: &Segment) -> String {
         ),
         Segment::FileRef { path } => format!("@{path}"),
         Segment::FeatureInvoke { invocation } => invocation.display_input(),
-        Segment::Flow { selector } => format!("[Flow: {selector}]"),
+        Segment::Flow { selector } => format!("[Start Flow: {selector}]"),
         Segment::Unknown => "[unknown segment]".to_owned(),
     }
 }
@@ -2170,6 +2170,7 @@ mod tests {
     fn set_pending_submission(app: &mut App, id: &str) {
         app.handle_worker_event(Event::PendingSubmissionsChanged {
             pending: protocol::PendingSubmissionsSnapshot {
+                outcomes: vec![],
                 notification_count: 0,
                 notification_previews: vec![],
                 head_id: Some(id.into()),

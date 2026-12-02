@@ -405,6 +405,126 @@ mod observation_sync_tests {
     }
 
     #[test]
+    fn flow_observation_reaches_worker_detail_and_rejects_stale_source_state() {
+        use protocol::{WorkerFlowObservation, WorkerFlowState, WorkerFlowStatus};
+
+        let (runtime, backend) = runtime_and_backend();
+        let created = runtime
+            .create_worker(task_request("Flow observation"))
+            .unwrap();
+        let owner = context(&backend, &created.worker_ref);
+        let observed = |status, terminal| WorkerFlowObservation::Observed {
+            flow: WorkerFlowState {
+                instance_id: "instance-1".into(),
+                definition_id: "definition-1".into(),
+                definition_digest: "pinned-digest".into(),
+                definition_name: "example".into(),
+                current_state: if terminal { "done" } else { "complete" }.into(),
+                current_state_terminal: terminal,
+                status,
+            },
+        };
+        let observations = [
+            WorkerFlowObservation::None,
+            observed(WorkerFlowStatus::Active, false),
+            observed(WorkerFlowStatus::Completed, true),
+            observed(WorkerFlowStatus::Cancelled, true),
+            WorkerFlowObservation::Unavailable,
+        ];
+        for (index, flow) in observations.into_iter().enumerate() {
+            let latest = protocol::WorkerStateSnapshot {
+                state_sequence: index as u64 + 1,
+                flow: flow.clone(),
+                ..protocol::WorkerStateSnapshot::initial()
+            };
+            let event = protocol::Event::WorkerState {
+                snapshot: latest.clone(),
+            };
+            owner.publish_protocol_event(event.clone()).unwrap();
+            // WorkerDetail refreshes using the same backend snapshot path as a
+            // production Worker, not a second Flow store in the Runtime.
+            backend
+                .snapshots
+                .lock()
+                .unwrap()
+                .insert(created.worker_id, event);
+            let detail = runtime.worker_detail(&created.worker_ref).unwrap();
+            let wire = serde_json::to_value(&detail).unwrap();
+            let state = detail.worker_state.unwrap();
+            assert_eq!(state, latest);
+            assert_eq!(state.catalog_status(), protocol::WorkerStatus::Idle);
+            assert_eq!(
+                wire["worker_state"]["flow"],
+                serde_json::to_value(flow).unwrap()
+            );
+            owner
+                .publish_protocol_event(protocol::Event::WorkerState {
+                    snapshot: protocol::WorkerStateSnapshot::initial(),
+                })
+                .unwrap();
+            assert_eq!(snapshot(&runtime, &created.worker_ref), Some(latest));
+        }
+        runtime.stop_worker(&created.worker_ref, None).unwrap();
+        assert!(
+            runtime
+                .worker_detail(&created.worker_ref)
+                .unwrap()
+                .worker_state
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn flow_observation_restore_uses_restored_pinned_metadata_not_old_execution() {
+        let (runtime, backend) = runtime_and_backend();
+        let created = runtime
+            .create_worker(task_request("Flow restore observation"))
+            .unwrap();
+        let old_owner = context(&backend, &created.worker_ref);
+        runtime.stop_worker(&created.worker_ref, None).unwrap();
+        let restored_state = protocol::WorkerStateSnapshot {
+            state_sequence: 2,
+            flow: protocol::WorkerFlowObservation::Observed {
+                flow: protocol::WorkerFlowState {
+                    instance_id: "restored-instance".into(),
+                    definition_id: "pinned-definition".into(),
+                    definition_digest: "old-catalog-digest".into(),
+                    definition_name: "example".into(),
+                    current_state: "complete".into(),
+                    current_state_terminal: false,
+                    status: protocol::WorkerFlowStatus::Active,
+                },
+            },
+            ..protocol::WorkerStateSnapshot::initial()
+        };
+        *backend.restore_event.lock().unwrap() = Some(protocol::Event::WorkerState {
+            snapshot: restored_state.clone(),
+        });
+        let restored = runtime
+            .restore_worker(
+                &created.worker_ref,
+                runtime.test_restore_request(&created.worker_ref),
+            )
+            .unwrap();
+        assert_eq!(restored.worker_state, Some(restored_state.clone()));
+        assert!(
+            old_owner
+                .publish_protocol_event(protocol::Event::WorkerState {
+                    snapshot: protocol::WorkerStateSnapshot {
+                        state_sequence: 999,
+                        flow: protocol::WorkerFlowObservation::None,
+                        ..protocol::WorkerStateSnapshot::initial()
+                    },
+                })
+                .is_err()
+        );
+        assert_eq!(
+            snapshot(&runtime, &created.worker_ref),
+            Some(restored_state)
+        );
+    }
+
+    #[test]
     fn observation_restore_flush_and_late_response_cannot_undo_finished_submission() {
         let (runtime, backend) = runtime_and_backend();
         let created = runtime

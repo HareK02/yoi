@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[path = "worker_submission_observation_tests.rs"]
+mod submission_observation_tests;
+
+#[cfg(test)]
 #[path = "image_recovery_tests.rs"]
 mod image_recovery_tests;
 
@@ -89,7 +93,8 @@ const MAX_PENDING_SUBMISSIONS: usize = 32;
 const MAX_PENDING_SUBMISSION_BYTES: u64 = 1024 * 1024;
 const MAX_PENDING_ARTIFACT_REFS: usize = 64;
 const MAX_ACTIVATION_REQUEST_ID_BYTES: usize = 128;
-const MAX_SUBMISSION_RECEIPTS: usize = 128;
+const MAX_SUBMISSION_RECEIPTS: usize = 1024;
+const MAX_NOTIFICATION_RECEIPTS: usize = 128;
 const MAX_INVOCATION_RECEIPTS: usize = 1024;
 const MAX_INVOCATION_IDENTITY_BYTES: usize = 256;
 
@@ -210,6 +215,8 @@ struct SubmissionReceipt {
     submission_id: String,
     payload_digest: String,
     disposition: protocol::SubmissionDisposition,
+    #[serde(default)]
+    outcome: protocol::SubmissionOutcome,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -292,19 +299,11 @@ impl PendingActivationState {
         if receipt.payload_digest != submission_payload_digest(input) {
             return Err(PendingSubmissionError::IdempotencyConflict.to_string());
         }
-        // Immediate admission is only durable after UserInput and its clearing
-        // checkpoint commit. Queued admission already persisted its receipt.
-        if receipt.disposition == protocol::SubmissionDisposition::Started
-            && self.activating.as_ref().is_some_and(|pending| {
-                pending.submission_id == receipt.submission_id && !pending.was_queued
-            })
-        {
-            return Ok(None);
-        }
         Ok(Some(crate::controller::SubmissionReceipt {
             submission_request_id: receipt.submission_request_id.clone(),
             submission_id: receipt.submission_id.clone(),
             disposition: receipt.disposition,
+            outcome: receipt.outcome,
         }))
     }
 
@@ -333,6 +332,15 @@ impl PendingActivationState {
             (None, None) => None,
         };
         protocol::PendingSubmissionsSnapshot {
+            outcomes: self
+                .receipts
+                .iter()
+                .map(|receipt| protocol::SubmissionOutcomeSummary {
+                    submission_request_id: receipt.submission_request_id.clone(),
+                    submission_id: receipt.submission_id.clone(),
+                    outcome: receipt.outcome,
+                })
+                .collect(),
             notification_count: u32::try_from(self.pending_notifications.len()).unwrap_or(u32::MAX),
             notification_previews: self
                 .pending_notifications
@@ -364,16 +372,15 @@ impl PendingActivationState {
 
     fn remember_notification_receipt(&mut self, receipt: NotificationReceipt) {
         self.notification_receipts.push_back(receipt);
-        while self.notification_receipts.len() > MAX_SUBMISSION_RECEIPTS {
+        while self.notification_receipts.len() > MAX_NOTIFICATION_RECEIPTS {
             self.notification_receipts.pop_front();
         }
     }
 
     fn remember_receipt(&mut self, receipt: SubmissionReceipt) {
         self.receipts.push_back(receipt);
-        while self.receipts.len() > MAX_SUBMISSION_RECEIPTS {
-            self.receipts.pop_front();
-        }
+        // Never evict a Submit identity: that would make an exact retry executable.
+        // New admissions fail closed at the bounded receipt capacity instead.
     }
 }
 
@@ -2615,6 +2622,7 @@ pub(crate) struct SubmissionAcceptance {
     pub(crate) submission_request_id: String,
     pub(crate) submission_id: String,
     pub(crate) disposition: protocol::SubmissionDisposition,
+    pub(crate) outcome: protocol::SubmissionOutcome,
     pub(crate) activation: Option<PendingSubmission>,
 }
 
@@ -2630,6 +2638,10 @@ pub(crate) enum PendingSubmissionError {
     InvalidInvocation(String),
     #[error("submission request id was already used with a different payload")]
     IdempotencyConflict,
+    #[error(
+        "session Submit receipt capacity reached (maximum {MAX_SUBMISSION_RECEIPTS}); use an explicitly new Session for new work"
+    )]
+    ReceiptLimit,
     #[error("pending submission queue is full (maximum {MAX_PENDING_SUBMISSIONS})")]
     CountLimit,
     #[error("pending submission bytes exceed {MAX_PENDING_SUBMISSION_BYTES}")]
@@ -2808,10 +2820,14 @@ where
                 submission_request_id,
                 submission_id: receipt.submission_id.clone(),
                 disposition: receipt.disposition,
+                outcome: receipt.outcome,
                 activation: None,
             });
         }
 
+        if current.receipts.len() >= MAX_SUBMISSION_RECEIPTS {
+            return Err(PendingSubmissionError::ReceiptLimit);
+        }
         let submission_id = uuid::Uuid::now_v7().to_string();
         let pending = PendingSubmission {
             submission_request_id: submission_request_id.clone(),
@@ -2836,6 +2852,7 @@ where
             submission_id: submission_id.clone(),
             payload_digest,
             disposition,
+            outcome: protocol::SubmissionOutcome::Accepted,
         });
 
         if activate_now {
@@ -2879,21 +2896,22 @@ where
             }
             current.pending.push_back(pending.clone());
         }
-        if !activate_now {
-            if let Err(error) = self.pin_submission_files(&pending) {
-                *current = original;
-                return Err(error);
-            }
-            if let Err(error) = self.persist_locked(&current) {
-                let _ = self.release_submission_files(&pending);
-                *current = original;
-                return Err(error);
-            }
+        // Acceptance, including immediate activation, must survive a lost ack or
+        // failure before UserInput commits. Pin until commit or terminal rejection.
+        if let Err(error) = self.pin_submission_files(&pending) {
+            *current = original;
+            return Err(error);
+        }
+        if let Err(error) = self.persist_locked(&current) {
+            let _ = self.release_submission_files(&pending);
+            *current = original;
+            return Err(error);
         }
         Ok(SubmissionAcceptance {
             submission_request_id,
             submission_id,
             disposition,
+            outcome: protocol::SubmissionOutcome::Accepted,
             activation: activate_now.then_some(pending),
         })
     }
@@ -3064,6 +3082,7 @@ where
         Ok(Some(PendingActivation::Submission(pending)))
     }
 
+    #[cfg(test)]
     pub(crate) fn abort_activation(&self, pending: PendingSubmission) {
         let _append_guard = self
             .writer
@@ -3092,6 +3111,50 @@ where
         }
     }
 
+    /// Preserve the accepted request and a safe terminal outcome without making
+    /// rejected input into a conversation turn or putting it back in the FIFO.
+    pub(crate) fn fail_activation(
+        &self,
+        pending: &PendingSubmission,
+        reason: protocol::SubmissionFailureReason,
+    ) -> Result<(), PendingSubmissionError> {
+        let _append_guard = self
+            .writer
+            .state
+            .append_lock
+            .lock()
+            .expect("segment append lock poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .expect("pending activation state poisoned");
+        if state.activating.as_ref().map(|item| &item.submission_id) != Some(&pending.submission_id)
+        {
+            return Ok(());
+        }
+        let mut failed = state.clone();
+        if let Some(receipt) = failed
+            .receipts
+            .iter_mut()
+            .find(|receipt| receipt.submission_id == pending.submission_id)
+        {
+            receipt.outcome = protocol::SubmissionOutcome::FailedBeforeCommit { reason };
+        }
+        failed.activating = None;
+        if let Err(error) = self.persist_locked(&failed) {
+            self.writer.state.fail_closed_activation();
+            return Err(error);
+        }
+        *state = failed;
+        drop(state);
+        // The durable outcome is authoritative even if releasing an artifact pin
+        // needs reconciliation. Never restore executable input after this fence.
+        if let Err(error) = self.release_submission_files(pending) {
+            tracing::warn!(error = %error, "failed to release rejected submission pins");
+        }
+        Ok(())
+    }
+
     pub(crate) fn activation_extension(&self) -> SessionExtension {
         let state = self
             .state
@@ -3104,7 +3167,7 @@ where
                 .iter_mut()
                 .find(|receipt| receipt.submission_id == activating.submission_id)
         {
-            receipt.disposition = protocol::SubmissionDisposition::Started;
+            receipt.outcome = protocol::SubmissionOutcome::InputCommitted;
         }
         committed.activating = None;
         pending_activation_extension(&committed)
@@ -3126,7 +3189,7 @@ where
                 .iter_mut()
                 .find(|receipt| receipt.submission_id == submission_id)
             {
-                receipt.disposition = protocol::SubmissionDisposition::Started;
+                receipt.outcome = protocol::SubmissionOutcome::InputCommitted;
             }
             state.activating = None;
         }
@@ -3471,7 +3534,35 @@ where
     }
 }
 
+type FlowObservationPublisher =
+    Arc<std::sync::OnceLock<Arc<dyn Fn(protocol::WorkerFlowObservation) + Send + Sync>>>;
+
+fn flow_observation(state: Option<&flow::FlowRuntimeState>) -> protocol::WorkerFlowObservation {
+    let Some(state) = state else {
+        return protocol::WorkerFlowObservation::None;
+    };
+    let Ok(observed) = state.observation() else {
+        return protocol::WorkerFlowObservation::Unavailable;
+    };
+    protocol::WorkerFlowObservation::Observed {
+        flow: protocol::WorkerFlowState {
+            instance_id: observed.instance_id.into(),
+            definition_id: observed.definition_id.into(),
+            definition_digest: observed.definition_digest.into(),
+            definition_name: observed.definition_name.into(),
+            current_state: observed.current_state.into(),
+            current_state_terminal: observed.current_state_terminal,
+            status: match observed.status {
+                flow::FlowInstanceStatus::Active => protocol::WorkerFlowStatus::Active,
+                flow::FlowInstanceStatus::Completed => protocol::WorkerFlowStatus::Completed,
+                flow::FlowInstanceStatus::Cancelled => protocol::WorkerFlowStatus::Cancelled,
+            },
+        },
+    }
+}
+
 struct SessionFlowRuntimeStateCommitter<St: Store + Clone> {
+    publisher: FlowObservationPublisher,
     writer: LogWriterHandle<St>,
 }
 
@@ -3489,7 +3580,11 @@ where
                 domain: FLOW_RUNTIME_EXTENSION_DOMAIN.to_string(),
                 payload,
             })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(publish) = self.publisher.get() {
+            publish(flow_observation(Some(state)));
+        }
+        Ok(())
     }
 }
 
@@ -4572,6 +4667,7 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// Runtime-owned durable Flow state reconstructed from Worker session
     /// extensions on restore.
     flow_runtime_state: Arc<Mutex<Option<flow::FlowRuntimeState>>>,
+    flow_observation_publisher: FlowObservationPublisher,
     flow_feature_enabled: bool,
     /// Shared, atomically-swappable view of the Worker's resolved scope.
     /// Cloned into local WorkdirSession providers used by builtin tools, fs_view,
@@ -5025,6 +5121,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             workdir_sessions,
             workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(None)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -5582,6 +5679,25 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         report
     }
 
+    pub(crate) fn attach_flow_observer(
+        &self,
+        publish: Arc<dyn Fn(protocol::WorkerFlowObservation) + Send + Sync>,
+    ) {
+        let _ = self.flow_observation_publisher.set(publish);
+        self.publish_flow_observation();
+    }
+
+    fn publish_flow_observation(&self) {
+        if let Some(publish) = self.flow_observation_publisher.get() {
+            publish(flow_observation(
+                self.flow_runtime_state
+                    .lock()
+                    .expect("flow runtime state poisoned")
+                    .as_ref(),
+            ));
+        }
+    }
+
     /// Install the Flow transition feature against this Worker's Runtime-owned
     /// durable Flow state. Workspace authority is used only when resolving a
     /// new immutable source snapshot during Submit.
@@ -5602,7 +5718,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let coordinator = Arc::new(
             crate::feature::builtin::flow_transition::RuntimeFlowCoordinatorClient::new(
                 self.flow_runtime_state.clone(),
-                Arc::new(SessionFlowRuntimeStateCommitter { writer }),
+                Arc::new(SessionFlowRuntimeStateCommitter {
+                    writer,
+                    publisher: self.flow_observation_publisher.clone(),
+                }),
             ),
         );
         Ok(self.install_flow_transition_feature(coordinator))
@@ -6633,6 +6752,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .flow_runtime_state
             .lock()
             .expect("flow_runtime_state poisoned") = snapshot.flow_runtime_state;
+        self.publish_flow_observation();
         self.user_segments.truncate(snapshot.user_segments_len);
         *self
             .pending_attachments
@@ -6691,9 +6811,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .as_ref()
             .is_some_and(|state| state.instance.status == flow::FlowInstanceStatus::Active)
         {
-            return Err(WorkerError::FlowInput(
-                "Worker already has an active Flow instance".to_string(),
-            ));
+            return Err(WorkerError::FlowAlreadyActive);
         }
 
         let selector = flow_segments[0]
@@ -6889,6 +7007,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .lock()
                 .expect("flow_runtime_state poisoned") = Some(state);
         }
+        self.publish_flow_observation();
         self.user_segments.push(input.clone());
         on_input_committed();
 
@@ -9751,6 +9870,7 @@ where
             workdir_sessions,
             workspace_context: common.workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(None)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -9862,6 +9982,7 @@ where
             workdir_sessions,
             workspace_context: common.workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(None)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -10328,6 +10449,7 @@ where
             workdir_sessions,
             workspace_context: common.workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(flow_runtime_state)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -11347,6 +11469,11 @@ pub enum WorkerError {
 
     #[error("Feature invocation rejected: {0}")]
     FeatureInvocation(String),
+
+    #[error(
+        "Cannot start a new Flow: Worker already has an active Flow instance. The existing Flow is unchanged; continue it with an ordinary text message without a Flow segment."
+    )]
+    FlowAlreadyActive,
 
     #[error("Flow input rejected: {0}")]
     FlowInput(String),
@@ -16183,9 +16310,7 @@ status: 200,
         let duplicate = worker.prepare_flow_input(vec![Segment::Flow {
             selector: "builtin:coder-review".to_string(),
         }]);
-        assert!(
-            matches!(duplicate, Err(WorkerError::FlowInput(message)) if message.contains("active Flow"))
-        );
+        assert!(matches!(duplicate, Err(WorkerError::FlowAlreadyActive)));
 
         let mut detached = Worker::new(
             minimal_manifest(),
@@ -17898,7 +18023,7 @@ permission = "write"
     }
 
     #[test]
-    fn submission_receipt_reconciliation_never_confirms_uncommitted_start() {
+    fn submission_receipt_reconciliation_distinguishes_acceptance_from_input_commit() {
         let temp = tempfile::tempdir().unwrap();
         let handle = PendingSubmissionHandle::for_test(temp.path());
         let input = vec![Segment::text("not committed yet")];
@@ -17912,9 +18037,14 @@ permission = "write"
                 .unwrap()
                 .reconcile_submission("job-start", &input, &handle.direct_client_namespace())
                 .unwrap()
-                .is_none()
+                .is_some_and(|receipt| receipt.outcome == protocol::SubmissionOutcome::Accepted)
         );
-        handle.abort_activation(accepted.activation.unwrap());
+        handle
+            .fail_activation(
+                &accepted.activation.unwrap(),
+                protocol::SubmissionFailureReason::InputPreparation,
+            )
+            .unwrap();
         assert!(
             handle
                 .state
@@ -17922,7 +18052,10 @@ permission = "write"
                 .unwrap()
                 .reconcile_submission("job-start", &input, &handle.direct_client_namespace())
                 .unwrap()
-                .is_none()
+                .is_some_and(|receipt| matches!(
+                    receipt.outcome,
+                    protocol::SubmissionOutcome::FailedBeforeCommit { .. }
+                ))
         );
     }
 
@@ -19657,6 +19790,7 @@ permission = "write"
                     .unwrap();
                     let calls = Arc::new(AtomicUsize::new(0));
                     install_recovery_invocation(&mut original, calls.clone());
+                    original.ensure_segment_head().await.unwrap();
                     let input = vec![recovery_invocation(scenario)];
                     if scenario == "corrupt" {
                         let _ = original.run(vec![Segment::text("rewind target")]).await;

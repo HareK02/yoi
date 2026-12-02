@@ -1938,12 +1938,14 @@ mod tests {
         assert_eq!(connection.typed_submissions.len(), 1);
         assert!(
             !connection.observe_worker_event(&Event::SubmissionAccepted {
+                outcome: protocol::SubmissionOutcome::Accepted,
                 submission_request_id: "other".into(),
                 submission_id: "other-submission".into(),
                 disposition: protocol::SubmissionDisposition::Queued
             })
         );
         assert!(connection.observe_worker_event(&Event::SubmissionAccepted {
+            outcome: protocol::SubmissionOutcome::Accepted,
             submission_request_id: "request".into(),
             submission_id: "submission".into(),
             disposition: protocol::SubmissionDisposition::Queued
@@ -2215,6 +2217,7 @@ mod tests {
                     submission_request_id,
                     ..
                 } => Event::SubmissionAccepted {
+                    outcome: protocol::SubmissionOutcome::Accepted,
                     submission_request_id,
                     submission_id: "accepted".into(),
                     disposition: if status == WorkerStatus::Idle {
@@ -2307,6 +2310,7 @@ mod tests {
             unreachable!()
         };
         let accepted = Event::SubmissionAccepted {
+            outcome: protocol::SubmissionOutcome::Accepted,
             submission_request_id,
             submission_id: "accepted".into(),
             disposition: protocol::SubmissionDisposition::Started,
@@ -2388,6 +2392,7 @@ mod tests {
                 unreachable!()
             };
             app.handle_worker_event(Event::SubmissionAccepted {
+                outcome: protocol::SubmissionOutcome::Accepted,
                 submission_request_id,
                 submission_id: "durable".into(),
                 disposition: protocol::SubmissionDisposition::Queued,
@@ -2816,6 +2821,7 @@ mod tests {
         let mut app = App::new("test".into());
         app.handle_worker_event(Event::PendingSubmissionsChanged {
             pending: protocol::PendingSubmissionsSnapshot {
+                outcomes: vec![],
                 notification_count: 0,
                 notification_previews: vec![],
                 head_id: Some("submission-1".into()),
@@ -2870,6 +2876,7 @@ mod tests {
         let mut app = App::new("test".into());
         app.handle_worker_event(Event::PendingSubmissionsChanged {
             pending: protocol::PendingSubmissionsSnapshot {
+                outcomes: vec![],
                 notification_count: 0,
                 notification_previews: vec![],
                 head_id: Some("submission-1".into()),
@@ -3800,6 +3807,7 @@ mod tests {
             panic!("Ctrl+Enter should submit idle input");
         };
         app.handle_worker_event(Event::SubmissionAccepted {
+            outcome: protocol::SubmissionOutcome::Accepted,
             submission_request_id,
             submission_id: "history-input".into(),
             disposition: protocol::SubmissionDisposition::Started,

@@ -131,6 +131,12 @@ export type WorkerBusyState = { "kind": "run", "state": WorkerRunState } | { "ki
 
 export type WorkerState = { "kind": "idle" } | { "kind": "busy", "state": WorkerBusyState };
 
+export type WorkerFlowStatus = "active" | "completed" | "cancelled";
+
+export type WorkerFlowState = { instance_id: string, definition_id: string, definition_digest: string, definition_name: string, current_state: string, current_state_terminal: boolean, status: WorkerFlowStatus, };
+
+export type WorkerFlowObservation = { "kind": "unavailable" } | { "kind": "none" } | { "kind": "observed", flow: WorkerFlowState, };
+
 export type WorkerStateSnapshot = {
 /**
  * Source-authored ordering within one Worker execution. Snapshot and live
@@ -147,7 +153,14 @@ last_command_id: number,
  * post-Run state transition has been published. This is a teardown fence,
  * not a successful-result claim; cancelled and failed Runs may also finish.
  */
-last_finished_submission_request_id?: string | null, state: WorkerState, };
+last_finished_submission_request_id?: string | null, state: WorkerState,
+/**
+ * Read-only projection of committed pinned Flow state. An omitted field from
+ * a source without Flow observation support means unavailable, never no Flow.
+ * Current responses always emit this field; the schema describes that output
+ * even though deserialization accepts older observations without it.
+ */
+flow: WorkerFlowObservation, };
 
 export type TurnResult = "finished" | "paused";
 
@@ -304,7 +317,11 @@ export type PendingSubmissionSummary = { submission_id: string,
  */
 preview?: string | null, accepted_at_ms: number, segment_count: number, byte_len: number, };
 
-export type PendingSubmissionsSnapshot = { notification_count: number,
+export type PendingSubmissionsSnapshot = {
+/**
+ * Retained request outcomes, including failures with no user turn.
+ */
+outcomes?: Array<SubmissionOutcomeSummary>, notification_count: number,
 /**
  * Ordered display-only previews of waiting notifications, each bounded like
  * PendingSubmissionSummary::preview. Older runtimes omit this field.
@@ -312,6 +329,12 @@ export type PendingSubmissionsSnapshot = { notification_count: number,
 notification_previews?: Array<string>, head_id: string | null, submissions: Array<PendingSubmissionSummary>, };
 
 export type SubmissionDisposition = "started" | "queued";
+
+export type SubmissionFailureReason = "active_flow" | "flow_resolution" | "input_validation" | "input_preparation" | "persistence";
+
+export type SubmissionOutcome = { "stage": "accepted" } | { "stage": "input_committed" } | { "stage": "failed_before_commit", reason: SubmissionFailureReason, };
+
+export type SubmissionOutcomeSummary = { submission_request_id: string, submission_id: string, outcome: SubmissionOutcome, };
 
 export type SessionSnapshot = { pending_submissions: PendingSubmissionsSnapshot, entries: Array<SessionSnapshotEntry>, };
 
@@ -503,7 +526,7 @@ export type Method = { "method": "submit", "params": { submission_request_id: st
  */
 request_id?: string | null, context?: CompletionContext | null, } } | { "method": "list_workers" } | { "method": "restore_worker", "params": { name: string, } } | { "method": "register_peer", "params": { name: string, } };
 
-export type Event = { "event": "submission_accepted", "data": { submission_request_id: string, submission_id: string, disposition: SubmissionDisposition, } } | { "event": "submission_rejected", "data": { submission_request_id: string, message: string, } } | { "event": "notification_accepted", "data": { notification_request_id: string, } } | { "event": "notification_rejected", "data": { notification_request_id: string, message: string, } } | { "event": "pending_submissions_changed", "data": { pending: PendingSubmissionsSnapshot, } } | { "event": "user_message", "data": {
+export type Event = { "event": "submission_accepted", "data": { submission_request_id: string, submission_id: string, disposition: SubmissionDisposition, outcome: SubmissionOutcome, } } | { "event": "submission_rejected", "data": { submission_request_id: string, message: string, } } | { "event": "notification_accepted", "data": { notification_request_id: string, } } | { "event": "notification_rejected", "data": { notification_request_id: string, message: string, } } | { "event": "pending_submissions_changed", "data": { pending: PendingSubmissionsSnapshot, } } | { "event": "user_message", "data": {
 /**
  * Stable durable history identity. Older mixed-version producers omit it.
  */

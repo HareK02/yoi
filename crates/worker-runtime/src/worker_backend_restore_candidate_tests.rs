@@ -160,6 +160,22 @@ mod restore_candidate {
             .expect("real Controller must have committed its pending activation checkpoint")
     }
 
+    fn recorded_outcomes(entries: &[LogEntry]) -> Vec<protocol::SubmissionOutcomeSummary> {
+        queue_checkpoint(entries)["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|receipt| {
+                serde_json::from_value(serde_json::json!({
+                    "submission_request_id": receipt["submission_request_id"],
+                    "submission_id": receipt["submission_id"],
+                    "outcome": receipt["outcome"],
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
     struct Fixture {
         backend: Arc<WorkerRuntimeExecutionBackend>,
         request: WorkerExecutionRestoreRequest,
@@ -495,6 +511,15 @@ mod restore_candidate {
             self.session
                 .read_all(self.session_id, self.segment_id)
                 .unwrap()
+        }
+
+        fn current_entries(&self) -> Vec<LogEntry> {
+            let aggregate = self.backend.factory.worker_aggregate_dir(&self.request.worker_ref).unwrap();
+            let name = ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(&self.request.worker_ref);
+            let saved = WorkerAggregateStore::new(&aggregate, &name).unwrap()
+                .read_by_name(&name).unwrap().unwrap();
+            let active = saved.active.unwrap();
+            self.session.read_all(active.session_id, active.segment_id.unwrap()).unwrap()
         }
 
         fn canonical_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -1179,6 +1204,22 @@ mod restore_candidate {
         assert_eq!(pending.submissions.len(), 1);
         assert_eq!(pending.head_id.as_deref(), Some(submission_id.as_str()));
         assert_eq!(pending.submissions[0].submission_id, submission_id);
+        assert_eq!(
+            pending
+                .outcomes
+                .iter()
+                .map(|summary| (summary.submission_request_id.as_str(), summary.outcome))
+                .collect::<Vec<_>>(),
+            vec![
+                (S1, protocol::SubmissionOutcome::InputCommitted),
+                (S2, protocol::SubmissionOutcome::Accepted),
+            ]
+        );
+        let after_cancel = protocol::PendingSubmissionsSnapshot {
+            head_id: None,
+            submissions: Vec::new(),
+            ..pending.clone()
+        };
 
         let before_retry = fixture.canonical_files();
         transport.dispatch(Method::submit_text(S2, S2)).unwrap();
@@ -1243,12 +1284,16 @@ mod restore_candidate {
             transport,
             "empty pending list after cancel",
             true,
-            |event| {
-                matches!(event, Event::PendingSubmissionsChanged { pending }
-                if pending == &protocol::PendingSubmissionsSnapshot::default())
+            {
+                let expected = after_cancel.clone();
+                move |event| {
+                    matches!(event, Event::PendingSubmissionsChanged { pending }
+                    if pending == &expected)
+                }
             },
         );
         let entries = fixture.entries();
+        assert_eq!(recorded_outcomes(&entries), after_cancel.outcomes);
         assert!(
             queue_checkpoint(&entries)["pending"]
                 .as_array()
@@ -1574,9 +1619,9 @@ mod restore_candidate {
                 }
                 let committed = serde_json::to_value(handle.committed_entries()).unwrap();
                 for (id, mut expected) in [FIRST, SECOND].into_iter().zip(receipts) {
-                    // Activation advances the durable receipt from Queued to Started;
-                    // replay must preserve its original submission identity.
-                    expected["data"]["disposition"] = serde_json::json!("started");
+                    // Replay retains the original admission identity/disposition;
+                    // only the correlated input outcome advances after activation.
+                    expected["data"]["outcome"] = serde_json::json!({"stage": "input_committed"});
                     assert_eq!(
                         serde_json::to_value(submit(&handle, id).await).unwrap(),
                         expected
@@ -1592,7 +1637,25 @@ mod restore_candidate {
                 Ok(())
             })
             .unwrap();
-        let history = session_store::collect_state(&fixture.entries()).annotated_history;
+        let persisted = fixture.current_entries();
+        let outcomes = recorded_outcomes(&persisted);
+        let mut expected_outcomes = recorded_outcomes(&fixture.entries());
+        for original in &fixture.receipts {
+            assert_eq!(original["data"]["outcome"], serde_json::json!({"stage": "accepted"}));
+            let expected = expected_outcomes.iter_mut().find(|summary|
+                summary.submission_request_id == original["data"]["submission_request_id"].as_str().unwrap()
+            ).unwrap();
+            assert_eq!(expected.submission_id, original["data"]["submission_id"].as_str().unwrap());
+            assert_eq!(expected.outcome, protocol::SubmissionOutcome::Accepted);
+            expected.outcome = protocol::SubmissionOutcome::InputCommitted;
+            let checkpoint = queue_checkpoint(&persisted);
+            let stored = checkpoint["receipts"].as_array().unwrap().iter().find(|receipt|
+                receipt["submission_request_id"] == original["data"]["submission_request_id"]
+            ).unwrap();
+            assert_eq!(stored["disposition"], original["data"]["disposition"]);
+        }
+        assert_eq!(outcomes, expected_outcomes);
+        let history = session_store::collect_state(&persisted).annotated_history;
         assert!(
             history.iter().any(|entry| matches!(
                 &entry.item,

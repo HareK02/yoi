@@ -496,7 +496,7 @@
     if (segment.kind === "uploaded_file") return `Attached ${segment.file.file_name}`;
     if (segment.kind === "file_ref") return `@${segment.path}`;
     if (segment.kind === "paste_artifact") return "Restored paste";
-    if (segment.kind === "flow") return `Flow ${segment.selector}`;
+    if (segment.kind === "flow") return `Start Flow ${segment.selector}`;
     return "Structured input";
   }
 

@@ -54,7 +54,7 @@ Deno.test("restored run stats replace live estimates in both Console modes", () 
 
 function workerState(status: WorkerStatus): WorkerStateSnapshot {
   return {
-    state_sequence: 0, last_command_id: 0,
+    flow: { kind: "none" }, state_sequence: 0, last_command_id: 0,
     state: status === "idle" ? { kind: "idle" } : {
       kind: "busy",
       state: {
@@ -394,15 +394,15 @@ Deno.test("console routing projects live errors but not completion replies", () 
 Deno.test("Worker state events replace state while acknowledgement replay does not", () => {
   const projector = createConsoleProjector();
   const running: WorkerStateSnapshot = {
-    state_sequence: 0, last_command_id: 2,
+    flow: { kind: "none" }, state_sequence: 0, last_command_id: 2,
     state: { kind: "busy", state: { kind: "run", state: "running" } },
   };
   const freshIdle: WorkerStateSnapshot = {
-    state_sequence: 0, last_command_id: 0,
+    flow: { kind: "none" }, state_sequence: 0, last_command_id: 0,
     state: { kind: "idle" },
   };
   const paused: WorkerStateSnapshot = {
-    state_sequence: 0, last_command_id: 3,
+    flow: { kind: "none" }, state_sequence: 0, last_command_id: 3,
     state: { kind: "busy", state: { kind: "run", state: "paused" } },
   };
   let projection = projector.append([
@@ -4293,6 +4293,7 @@ Deno.test("internal observation loss fences queued states until a paired parent 
       kind: "sub_worker",
     } as const;
     const state: WorkerStateSnapshot = {
+      flow: { kind: "none" },
       state_sequence: 4,
       last_command_id: 0,
       state: { kind: "busy", state: { kind: "run", state: "running" } },

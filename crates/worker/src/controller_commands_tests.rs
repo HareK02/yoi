@@ -714,7 +714,14 @@ async fn protocol_snapshot_and_live_submit_completion_share_source_sequence() {
     let Event::Snapshot { state: initial, .. } = streams.snapshot_event else {
         panic!("expected protocol snapshot");
     };
-    assert_eq!(initial, protocol::WorkerStateSnapshot::initial());
+    assert_eq!(
+        initial,
+        protocol::WorkerStateSnapshot {
+            state_sequence: 1,
+            flow: protocol::WorkerFlowObservation::None,
+            ..protocol::WorkerStateSnapshot::initial()
+        }
+    );
     let request_id = "sequence-submit";
     handle
         .send(Method::submit_text(request_id, "held run"))
@@ -781,7 +788,7 @@ async fn command_only_snapshot_mutation_is_published_before_effects_and_retries_
     let Event::WorkerState { snapshot: admitted } = events.try_recv().unwrap() else {
         panic!("command admission must publish its snapshot mutation");
     };
-    assert_eq!(admitted.state_sequence, 1);
+    assert_eq!(admitted.state_sequence, 2);
     assert_eq!(admitted.last_command_id, 80);
     assert_eq!(admitted.state, WorkerState::Idle);
     assert!(matches!(handle.snapshot_event(), Event::Snapshot { state, .. } if state == admitted));

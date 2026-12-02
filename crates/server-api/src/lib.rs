@@ -12497,6 +12497,26 @@ pub fn worker_launch_api_typescript() -> String {
 #[cfg(test)]
 mod worker_launch_typescript_tests {
     #[test]
+    fn canonical_worker_flow_observation_reaches_the_required_typescript_closure() {
+        let input = super::canonical_openapi_document()
+            .expect("canonical OpenAPI contract must build")
+            .to_json()
+            .expect("canonical OpenAPI contract must serialize");
+        let document: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let required = document["components"]["schemas"]["WorkerStateSnapshot"]["required"]
+            .as_array()
+            .expect("Worker snapshot required fields");
+        assert!(required.iter().any(|field| field == "flow"));
+
+        let generated = crate::repository_openapi_typescript::generate_worker_typescript(&input)
+            .expect("generate Worker API TypeScript from the canonical producer");
+        assert!(generated.contains("flow: WorkerFlowObservation;"));
+        assert!(generated.contains("export type WorkerFlowObservation = "));
+        assert!(generated.contains("export type WorkerFlowStatus = "));
+        assert!(generated.contains("current_state_terminal: boolean;"));
+    }
+
+    #[test]
     fn generated_worker_launch_api_contract_is_current() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let input =

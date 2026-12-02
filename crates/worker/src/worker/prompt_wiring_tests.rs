@@ -135,9 +135,12 @@ async fn builtin_coder_flow_records_resolved_instructions_and_digest() {
         }])
         .unwrap();
     assert!(unchanged.is_none());
-    assert!(matches!(worker.prepare_flow_input(vec![Segment::Flow {
-        selector: "builtin:coder-review".into(),
-    }]), Err(WorkerError::FlowInput(message)) if message.contains("active Flow")));
+    assert!(matches!(
+        worker.prepare_flow_input(vec![Segment::Flow {
+            selector: "builtin:coder-review".into(),
+        }]),
+        Err(WorkerError::FlowAlreadyActive)
+    ));
     assert_eq!(
         *worker.flow_runtime_state.lock().unwrap(),
         Some(restored.clone())

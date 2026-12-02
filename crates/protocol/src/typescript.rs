@@ -119,6 +119,9 @@ pub fn generated_protocol_types() -> String {
     push_decl::<WorkerMaintenanceState>(&cfg, &mut output);
     push_decl::<WorkerBusyState>(&cfg, &mut output);
     push_decl::<WorkerState>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowStatus>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowState>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowObservation>(&cfg, &mut output);
     push_decl::<WorkerStateSnapshot>(&cfg, &mut output);
     push_decl::<TurnResult>(&cfg, &mut output);
     push_decl::<InvokeKind>(&cfg, &mut output);
@@ -161,6 +164,9 @@ pub fn generated_protocol_types() -> String {
     push_decl::<PendingSubmissionSummary>(&cfg, &mut output);
     push_decl::<PendingSubmissionsSnapshot>(&cfg, &mut output);
     push_decl::<SubmissionDisposition>(&cfg, &mut output);
+    push_decl::<crate::SubmissionFailureReason>(&cfg, &mut output);
+    push_decl::<crate::SubmissionOutcome>(&cfg, &mut output);
+    push_decl::<crate::SubmissionOutcomeSummary>(&cfg, &mut output);
     push_decl::<SessionSnapshot>(&cfg, &mut output);
     push_decl::<ReasoningConfig>(&cfg, &mut output);
     push_decl::<ContextTokenSource>(&cfg, &mut output);

@@ -54992,6 +54992,7 @@ mod tests {
                     protocol::SubmissionDisposition::Started,
                 )
                 .with_worker_state(protocol::WorkerStateSnapshot {
+                    flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
                     last_finished_submission_request_id: Some(submission_request_id),

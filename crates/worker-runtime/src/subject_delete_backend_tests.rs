@@ -992,6 +992,7 @@ fn subject_delete_cold_settled_state_rejects_replacement_without_rechecking_stop
                 "whole-receipt" => wrong
                     .submissions
                     .push(crate::execution::WorkerSubmissionAck {
+                        outcome: protocol::SubmissionOutcome::Accepted,
                         submission_request_id: "other".into(),
                         submission_id: "other".into(),
                         disposition: protocol::SubmissionDisposition::Started,

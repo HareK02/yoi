@@ -3,12 +3,14 @@
 pub mod background_failure;
 pub mod control_failure;
 pub mod feature_initialization;
+pub mod flow_observation;
 pub mod identity;
 pub mod invocation;
 pub mod session_failure;
 pub mod startup_failure;
 #[cfg(feature = "stream")]
 pub mod stream;
+pub mod submission_outcome;
 pub mod subscription;
 #[cfg(feature = "typescript")]
 pub mod typescript;
@@ -17,6 +19,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use flow_observation::{WorkerFlowObservation, WorkerFlowState, WorkerFlowStatus};
 pub use identity::{WorkerId, WorkerIdParseError};
 pub use invocation::{
     FeatureInvocation, FeatureInvocationDescriptor, FeatureInvocationIdentity,
@@ -25,6 +28,9 @@ pub use invocation::{
     InvocationClientAdapter, InvocationCompletion, InvocationValidationError, InvocationValue,
     ParsedFeatureInvocation, parse_feature_invocation, quote_invocation_string,
     validate_feature_invocation,
+};
+pub use submission_outcome::{
+    SubmissionFailureReason, SubmissionOutcome, SubmissionOutcomeSummary,
 };
 
 /// Allocate an opaque idempotency key for one client Submit request.
@@ -305,6 +311,13 @@ pub struct WorkerStateSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_finished_submission_request_id: Option<String>,
     pub state: WorkerState,
+    /// Read-only projection of committed pinned Flow state. An omitted field from
+    /// a source without Flow observation support means unavailable, never no Flow.
+    /// Current responses always emit this field; the schema describes that output
+    /// even though deserialization accepts older observations without it.
+    #[serde(default)]
+    #[cfg_attr(feature = "json-schema", schemars(!default))]
+    pub flow: WorkerFlowObservation,
 }
 
 /// Handles current controller state; input admission is not inferred from past history.
@@ -317,6 +330,7 @@ impl WorkerStateSnapshot {
             state_sequence: 0,
             last_command_id: 0,
             last_finished_submission_request_id: None,
+            flow: WorkerFlowObservation::Unavailable,
             state: WorkerState::Idle,
         }
     }
@@ -346,6 +360,7 @@ impl From<WorkerStatus> for WorkerStateSnapshot {
             state_sequence: 0,
             last_command_id: 0,
             last_finished_submission_request_id: None,
+            flow: WorkerFlowObservation::Unavailable,
             state,
         }
     }
@@ -751,6 +766,8 @@ pub enum Segment {
     /// this user input. Runtime resolves it through Workspace authority and
     /// replaces it with the entered state's instructions before Worker-side
     /// input resolution.
+    /// Request a new Flow instance. Continue a pinned active Flow with ordinary
+    /// text and no Flow segment; even the same selector never means continuation.
     Flow { selector: String },
     /// Unknown variant from a newer client. Worker treats this as an
     /// unresolved input — surfaces an alert and inserts a placeholder.
@@ -995,6 +1012,9 @@ pub struct PendingSubmissionSummary {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct PendingSubmissionsSnapshot {
+    /// Retained request outcomes, including failures with no user turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<SubmissionOutcomeSummary>,
     #[serde(default)]
     pub notification_count: u32,
     /// Ordered display-only previews of waiting notifications, each bounded like
@@ -1261,6 +1281,8 @@ pub enum Event {
         submission_request_id: String,
         submission_id: String,
         disposition: SubmissionDisposition,
+        #[serde(default)]
+        outcome: SubmissionOutcome,
     },
     /// Correlated rejection before durable acceptance.
     SubmissionRejected {
@@ -2189,6 +2211,7 @@ mod tests {
             state_sequence: 12,
             last_command_id: 7,
             last_finished_submission_request_id: Some("request-7".to_string()),
+            flow: WorkerFlowObservation::Unavailable,
             state: WorkerState::Busy(WorkerBusyState::Run(WorkerRunState::Running)),
         };
         let value = serde_json::to_value(&snapshot).unwrap();
@@ -2202,6 +2225,7 @@ mod tests {
                 "state_sequence": 12,
                 "last_command_id": 7,
                 "last_finished_submission_request_id": "request-7",
+                "flow": { "kind": "unavailable" },
                 "state": {
                     "kind": "busy",
                     "state": { "kind": "run", "state": "running" }
@@ -3071,6 +3095,7 @@ mod tests {
                 state_sequence: 15,
                 last_command_id: 9,
                 last_finished_submission_request_id: None,
+                flow: WorkerFlowObservation::Unavailable,
                 state: WorkerState::Busy(WorkerBusyState::Run(WorkerRunState::Running)),
             },
         };
@@ -3084,6 +3109,7 @@ mod tests {
                     "snapshot": {
                         "state_sequence": 15,
                         "last_command_id": 9,
+                        "flow": { "kind": "unavailable" },
                         "state": {
                             "kind": "busy",
                             "state": { "kind": "run", "state": "running" }
@@ -3587,6 +3613,7 @@ mod tests {
             state_sequence: 19,
             last_command_id: 0,
             last_finished_submission_request_id: None,
+            flow: WorkerFlowObservation::Unavailable,
             state: WorkerState::Idle,
         };
         let worker = InternalWorkerRef {
