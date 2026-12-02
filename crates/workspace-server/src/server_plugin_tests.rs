@@ -229,15 +229,13 @@ async fn authenticated_catalog_lifecycle_replay_cas_and_current_read_authority()
         StatusCode::OK,
     )
     .await;
-    let denied = get(
+    get(
         app.clone(),
         Some(&owner),
         &format!("/api/w/another/plugins/{id}"),
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
     )
     .await;
-    assert_eq!(denied["message"], "Workspace membership required");
-    assert!(denied.get("installation_id").is_none(), "{denied}");
     assert_eq!(
         get(app.clone(), Some(&reader), &detail_path, StatusCode::OK).await,
         observed

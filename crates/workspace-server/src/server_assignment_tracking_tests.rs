@@ -1632,7 +1632,11 @@ async fn public_assignment_pages_and_diagnostics_require_scoped_read_and_reject_
                 StatusCode::FORBIDDEN,
             )
             .await;
-            assert_eq!(denied["message"], "Workspace membership required");
+            if prefix.starts_with("/api/") {
+                assert_eq!(denied["message"], "Workspace membership required");
+            } else {
+                assert!(denied.is_null(), "{denied}");
+            }
             for field in ["items", "assignment_id", "payload_json"] {
                 assert!(denied.get(field).is_none(), "{denied}");
             }
