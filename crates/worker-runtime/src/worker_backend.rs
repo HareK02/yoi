@@ -20,6 +20,7 @@ use command_admission::{command_execution_result, controller_command_identity, o
 
 mod deferred_workdir;
 mod restore_recovery;
+mod submission_acceptance;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -4360,7 +4361,7 @@ pub struct WorkerRuntimeExecutionBackend<F = ProfileRuntimeWorkerFactory> {
     #[cfg(test)]
     bridge_fault: Mutex<Option<crate::execution::RestoreTestGate<WorkerHandle>>>,
     #[cfg(test)]
-    lost_submission_ack: Mutex<Option<String>>,
+    lost_submission_ack: Mutex<Option<submission_acceptance::LostSubmissionAck>>,
     backend_id: String,
     factory: Arc<F>,
     working_directory_materializer: Option<Arc<dyn WorkingDirectoryMaterializer>>,
@@ -5253,55 +5254,13 @@ where
                 .await
                 .map_err(|err| format!("failed to send Worker method: {err}"))?;
 
-            tokio::time::timeout(USER_INPUT_COMMIT_TIMEOUT, async move {
-                loop {
-                    match events.recv().await {
-                        Ok(Event::SubmissionAccepted {
-                            submission_request_id,
-                            submission_id,
-                            disposition,
-                        }) if submission_request_id == request_id => {
-                            #[cfg(test)]
-                            if lost_ack.as_deref() == Some(request_id.as_str()) {
-                                // Lose only the caller's delivery after the real
-                                // Controller emitted its durable acceptance.
-                                continue;
-                            }
-                            return Ok((submission_id, disposition));
-                        }
-                        Ok(Event::SubmissionRejected {
-                            submission_request_id,
-                            message,
-                        }) if submission_request_id == request_id => {
-                            return Err(format!("worker rejected Submit: {message}"));
-                        }
-                        Ok(Event::Error { message, .. }) => {
-                            return Err(format!(
-                                "worker rejected Submit before durable acceptance: {message}"
-                            ));
-                        }
-                        Ok(Event::Shutdown) => {
-                            return Err(
-                                "worker shut down before Submit was durably accepted".to_string()
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            return Err(format!(
-                                "worker Submit acknowledgement lagged by {skipped} protocol event(s)"
-                            ));
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Err(
-                                "worker event stream closed before Submit was durably accepted"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-            })
+            submission_acceptance::wait_for_acceptance(
+                &mut events,
+                &request_id,
+                #[cfg(test)]
+                lost_ack,
+            )
             .await
-            .map_err(|_| "timed out waiting for durable Worker Submit acceptance".to_string())?
         })
         .map(|(submission_id, disposition)| {
             WorkerExecutionResult::accepted_submission(

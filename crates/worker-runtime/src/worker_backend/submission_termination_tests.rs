@@ -25,6 +25,45 @@ impl RuntimeWorkerFactory for SavedSourceMockFactory {
 }
 
 #[cfg(feature = "fs-store")]
+fn assert_lost_ack_elapsed(
+    probe: &submission_acceptance::LostSubmissionAck,
+    expected_request_id: &str,
+) -> crate::execution::WorkerSubmissionAck {
+    use submission_acceptance::LostAckObservation;
+    let evidence = probe.evidence.lock().unwrap();
+    let [
+        LostAckObservation::Dropped {
+            request_id,
+            submission_id,
+            disposition,
+            at,
+            deadline,
+        },
+        LostAckObservation::Elapsed {
+            at: elapsed_at,
+            deadline: elapsed_deadline,
+        },
+    ] = evidence.as_slice()
+    else {
+        panic!("matching acceptance loss then actual timer expiry required: {evidence:?}");
+    };
+    assert_eq!(request_id, expected_request_id);
+    assert_eq!(deadline, elapsed_deadline);
+    assert!(*deadline > *at);
+    assert!(*deadline <= *at + Duration::from_millis(10));
+    assert!(*elapsed_at >= *deadline);
+    eprintln!(
+        "lost ACK evidence: {evidence:?}; post-drop elapsed={:?}",
+        *elapsed_at - *at
+    );
+    crate::execution::WorkerSubmissionAck {
+        submission_request_id: request_id.clone(),
+        submission_id: submission_id.clone(),
+        disposition: *disposition,
+    }
+}
+
+#[cfg(feature = "fs-store")]
 #[test]
 #[serial_test::serial(worker_allocation)]
 fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_timeout() {
@@ -59,11 +98,16 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
     let mut input = WorkerInput::user("  original immutable input  ");
     input.kind = WorkerInputKind::UserIfIdle;
     input.submission_request_id = Some("original-lost-ack".into());
-    *backend.lost_submission_ack.lock().unwrap() = input.submission_request_id.clone();
+    let original_loss = submission_acceptance::LostSubmissionAck::new(
+        "original-lost-ack",
+        Duration::from_millis(10),
+    );
+    *backend.lost_submission_ack.lock().unwrap() = Some(original_loss.clone());
 
-    // The real Controller accepts and persists; only this caller's matching ACK
-    // is lost. The production acceptance timer, not a sleep, ends the wait.
+    // Keep real Controller/IO time. Only after its matching durable ACK is lost
+    // does this dispatch shorten its timer; both loss and actual expiry are proved.
     let lost = backend.dispatch_input(&worker.worker_ref, input.clone());
+    let observed_original_ack = assert_lost_ack_elapsed(&original_loss, "original-lost-ack");
     assert_eq!(
         lost.outcome,
         crate::execution::WorkerExecutionOutcome::Errored
@@ -120,6 +164,7 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
     assert_eq!(ack.submission_request_id, "original-lost-ack");
     assert_eq!(ack.submission_id, durable.submission_id);
     assert_eq!(ack.disposition, durable.disposition);
+    assert_eq!(observed_original_ack, ack);
     assert_eq!(
         backend
             .reconcile_submission(&worker.worker_ref, input.clone())
@@ -145,8 +190,20 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
     // shutdown. It must not amend an already-issued original termination.
     let mut late_input = WorkerInput::user("late receipt lookup");
     late_input.submission_request_id = Some("late-lost-ack".into());
-    *backend.lost_submission_ack.lock().unwrap() = late_input.submission_request_id.clone();
+    let late_loss =
+        submission_acceptance::LostSubmissionAck::new("late-lost-ack", Duration::from_millis(10));
+    *backend.lost_submission_ack.lock().unwrap() = Some(late_loss.clone());
     let late_lost = backend.dispatch_input(&worker.worker_ref, late_input.clone());
+    let observed_late_ack = assert_lost_ack_elapsed(&late_loss, "late-lost-ack");
+    assert_eq!(
+        late_lost.outcome,
+        crate::execution::WorkerExecutionOutcome::Errored
+    );
+    assert!(late_lost.submission.is_none());
+    assert_eq!(
+        late_lost.execution_id,
+        Some(original_execution.tasks.execution_id)
+    );
     assert!(
         late_lost
             .message
@@ -179,6 +236,7 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
         submission_id: late_receipt.submission_id,
         disposition: late_receipt.disposition,
     };
+    assert_eq!(observed_late_ack, late_ack);
     original_execution
         .tasks
         .retain_submission_acceptance(&late_ack, &late_fingerprint)
