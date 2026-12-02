@@ -29,6 +29,17 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use workdir::WorkdirSessionHandle;
 
+/// In-process Host admission for one route change. The source must already be
+/// authorized for this Worker, with inherited/provider restrictions intact.
+/// This is intentionally not a wire DTO or a provider-opening request.
+#[derive(Clone)]
+pub struct WorkerWorkdirRouteChange {
+    pub request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    pub alias: workdir::WorkdirAttachmentAlias,
+    pub expected_route_generation: Option<u64>,
+    pub source: Option<(WorkdirSessionHandle, workdir::WorkdirPath)>,
+}
+
 /// Execution operation that produced a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1269,6 +1280,41 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         ))
     }
 
+    /// Observe the running connection lifetime for reservation CAS.
+    fn workdir_route_generation(
+        &self,
+        _worker_ref: &WorkerRef,
+        _alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<Option<u64>, String> {
+        Err("execution backend cannot observe live Workdir generations".into())
+    }
+
+    /// Reserve the running Controller, never just a Runtime projection.
+    fn reserve_workdir_change(
+        &self,
+        _worker_ref: &WorkerRef,
+        _change: &WorkerWorkdirRouteChange,
+    ) -> Result<(), String> {
+        Err("execution backend cannot reserve live Workdir changes".into())
+    }
+
+    fn apply_reserved_workdir_change(
+        &self,
+        _worker_ref: &WorkerRef,
+        _request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<(), String> {
+        Err("execution backend cannot apply reserved Workdir changes".into())
+    }
+
+    fn settle_reserved_workdir_change(
+        &self,
+        _worker_ref: &WorkerRef,
+        _request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        _applied: bool,
+    ) -> Result<(), String> {
+        Err("execution backend cannot settle reserved Workdir changes".into())
+    }
+
     /// Remove obsolete live routes after authoritative provider release. Must
     /// fence issued handles and durably notify the model before acknowledging.
     fn revoke_workdir_attachments(
@@ -1478,6 +1524,41 @@ pub(crate) struct WorkerExecutionBackendRef {
 }
 
 impl WorkerExecutionBackendRef {
+    pub(crate) fn workdir_route_generation(
+        &self,
+        worker_ref: &WorkerRef,
+        alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<Option<u64>, String> {
+        self.backend.workdir_route_generation(worker_ref, alias)
+    }
+
+    pub(crate) fn reserve_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        change: &WorkerWorkdirRouteChange,
+    ) -> Result<(), String> {
+        self.backend.reserve_workdir_change(worker_ref, change)
+    }
+
+    pub(crate) fn apply_reserved_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<(), String> {
+        self.backend
+            .apply_reserved_workdir_change(worker_ref, request)
+    }
+
+    pub(crate) fn settle_reserved_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        applied: bool,
+    ) -> Result<(), String> {
+        self.backend
+            .settle_reserved_workdir_change(worker_ref, request, applied)
+    }
+
     pub(crate) fn revoke_workdir_attachments(
         &self,
         worker_ref: &WorkerRef,

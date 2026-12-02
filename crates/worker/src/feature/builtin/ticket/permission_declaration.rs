@@ -147,6 +147,21 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
             sets: &["implementer", "companion"],
         },
         BuiltinPermissionOperation {
+            key: "ticket.related_worker.read",
+            description: "Read retained Worker involvement records without querying Runtime state.",
+            sets: &[
+                "implementer",
+                "companion",
+                "work-coordination",
+                "work-execution",
+            ],
+        },
+        BuiltinPermissionOperation {
+            key: "ticket.related_worker.add",
+            description: "Append Worker involvement evidence; does not start, rebind, control or grant authority to a Worker.",
+            sets: &["implementer", "companion", "work-coordination"],
+        },
+        BuiltinPermissionOperation {
             key: "ticket.assignment.assign",
             description: "Assign to an authorized Subject; current body, Ticket targets and execution grants are checked separately. Assignment does not start a Worker.",
             sets: &["implementer", "companion", "work-coordination"],

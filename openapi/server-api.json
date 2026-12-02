@@ -18079,32 +18079,6 @@
         ],
         "type": "object"
       },
-      "TicketAssignmentSummary": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "runtime_id": {
-            "type": "string"
-          },
-          "worker_id": {
-            "type": "string"
-          },
-          "worker_resource_key": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "assignment_id",
-          "runtime_id",
-          "worker_id"
-        ],
-        "type": "object"
-      },
       "TicketAssignmentTracking": {
         "additionalProperties": false,
         "properties": {
@@ -18939,16 +18913,6 @@
               }
             ]
           },
-          "current_worker": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentSummary"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "event_count": {
             "format": "uint",
             "maximum": 9007199254740991,
@@ -19044,6 +19008,9 @@
           "record_source": {
             "type": "string"
           },
+          "related_workers": {
+            "$ref": "#/components/schemas/TicketRelatedWorkersResponse"
+          },
           "relations": {
             "$ref": "#/components/schemas/TicketDetailRelationView"
           },
@@ -19110,6 +19077,7 @@
           "implementation_reports",
           "assignments",
           "assignment_tracking",
+          "related_workers",
           "assignment_diagnostics",
           "action_eligibility",
           "merge_requests",
@@ -20555,16 +20523,6 @@
               }
             ]
           },
-          "current_worker": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentSummary"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "evidence": {
             "$ref": "#/components/schemas/TicketEvidenceSummary"
           },
@@ -20952,6 +20910,164 @@
         "required": [
           "kind",
           "target"
+        ],
+        "type": "object"
+      },
+      "TicketRelatedWorkerAddRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_key": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runtime_id",
+          "worker_id",
+          "operation_key"
+        ],
+        "type": "object"
+      },
+      "TicketRelatedWorkerProvenance": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "added",
+                "type": "string"
+              },
+              "operation_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "operation_key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Historical role is evidence only, never a current responsibility/review grant.",
+            "properties": {
+              "assignment_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "legacy_assignment",
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "assignment_id",
+              "role"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TicketRelatedWorkerResponse": {
+        "description": "Historical identity metadata, not a Runtime availability observation.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TicketRelatedWorkerProvenance"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "ticket_id": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          },
+          "worker_resource_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "ticket_id",
+          "record_id",
+          "runtime_id",
+          "worker_id",
+          "actor",
+          "at",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "TicketRelatedWorkersQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint",
+            "maximum": 100,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TicketRelatedWorkersResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TicketRelatedWorkerResponse"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket_id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "ticket_id",
+          "items"
         ],
         "type": "object"
       },
@@ -25716,7 +25832,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:757cef773b85e3ec2b184b16b16c987d277a81f093dd7e6c335a09615d6925a7"
+    "x-yoi-source-digest": "sha256:8cea2e7897717c70f224b537643356ca4755a42047be5aeadb3eca817cabd9ff"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -52709,6 +52825,240 @@
             "description": "Error response"
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/tickets/{id}/related-workers": {
+      "post": {
+        "operationId": "ticket_related_worker_add",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketRelatedWorkerAddRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketRelatedWorkerResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/tickets/{id}/related-workers/query": {
+      "post": {
+        "operationId": "ticket_related_workers_query",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketRelatedWorkersQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketRelatedWorkersResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {

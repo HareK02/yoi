@@ -36,10 +36,16 @@ pub use worker_assignment_history::{
 pub mod config;
 mod content_changes;
 mod parent_links;
+mod related_workers;
 mod retire_orchestration_plans;
 pub use parent_links::{
     TicketChildrenPage, TicketChildrenRequest, TicketLinkSummary, TicketParentFilter,
     TicketParentLink, TicketParentObservation, TicketParentSetRequest,
+};
+pub use related_workers::{
+    TicketRelatedWorkerAddRequest, TicketRelatedWorkerProvenance, TicketRelatedWorkerRecord,
+    TicketRelatedWorkersPage, TicketRelatedWorkersQuery,
+    sqlite_ticket_add_related_worker_in_transaction, sqlite_ticket_related_workers,
 };
 pub mod service_outbox;
 mod sqlite_schema;

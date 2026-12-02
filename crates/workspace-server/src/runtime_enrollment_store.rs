@@ -970,7 +970,7 @@ mod tests {
             migrated
                 .with_conn(|conn| {
                     assert_eq!(schema(conn), expected, "schema mismatch from {version}");
-                    assert_eq!(current_schema_version(conn)?, 150);
+                    assert_eq!(current_schema_version(conn)?, LATEST_SCHEMA_VERSION);
                     Ok(())
                 })
                 .unwrap();

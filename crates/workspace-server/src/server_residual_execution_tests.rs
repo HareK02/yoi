@@ -108,7 +108,10 @@ async fn cancelled_ticket_implementation_keeps_assignment_commit_owned() {
             .is_some()
     );
     let detail = browser_ticket_detail(&fixture.api, &ticket).unwrap().0;
-    assert!(detail.current_worker.is_none());
+    assert!(
+        !detail.related_workers.items.is_empty(),
+        "Cancel releases execution, not participation evidence"
+    );
     assert_eq!(detail.state.as_str(), TicketState::Open.as_str());
 }
 

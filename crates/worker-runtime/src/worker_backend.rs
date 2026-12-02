@@ -9214,6 +9214,114 @@ where
         )
     }
 
+    fn workdir_route_generation(
+        &self,
+        worker_ref: &WorkerRef,
+        alias: &WorkdirAttachmentAlias,
+    ) -> Result<Option<u64>, String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        let execution = workers
+            .get(worker_ref)
+            .ok_or("live Controller unavailable")?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+        {
+            return Err("live Controller is closing".into());
+        }
+        Ok(execution.handle.workdir_route_generation(alias))
+    }
+
+    fn reserve_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        change: &crate::execution::WorkerWorkdirRouteChange,
+    ) -> Result<(), String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let execution = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?
+            .get(worker_ref)
+            .cloned()
+            .ok_or("live Controller unavailable for Workdir reservation")?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+        {
+            return Err("live Controller is closing".into());
+        }
+        let exact = serde_json::to_string(&change.request).map_err(|error| error.to_string())?;
+        let change = change.clone();
+        self.run_joined_on_adapter_runtime(async move {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                execution.handle.reserve_workdir_change(
+                    &exact,
+                    change.alias,
+                    change.expected_route_generation,
+                    change.source,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                "Workdir reservation observation timed out; reconcile the exact request".to_string()
+            })?
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    fn apply_reserved_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<(), String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        let execution = workers
+            .get(worker_ref)
+            .ok_or("reserved Controller is unavailable")?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+        {
+            return Err("reserved Controller is closing".into());
+        }
+        let exact = serde_json::to_string(request).map_err(|error| error.to_string())?;
+        execution
+            .handle
+            .apply_reserved_workdir_change(&exact)
+            .map(|_| ())
+    }
+
+    fn settle_reserved_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        applied: bool,
+    ) -> Result<(), String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        let execution = workers
+            .get(worker_ref)
+            .ok_or("reserved Controller is unavailable")?;
+        let exact = serde_json::to_string(request).map_err(|error| error.to_string())?;
+        execution
+            .handle
+            .settle_reserved_workdir_change(&exact, applied)
+    }
+
     fn revoke_workdir_attachments(
         &self,
         worker_ref: &WorkerRef,

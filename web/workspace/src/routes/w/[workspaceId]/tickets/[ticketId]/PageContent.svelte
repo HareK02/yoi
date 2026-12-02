@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import TicketPost from "#lib/workspace/tickets/TicketPost.svelte";
   import TicketTags from "#lib/workspace/tickets/TicketTags.svelte";
-  import TicketWorkerObservation from "#lib/workspace/tickets/TicketWorkerObservation.svelte";
+  import TicketRelatedWorkers from "#lib/workspace/tickets/TicketRelatedWorkers.svelte";
   import TicketHandling from "#lib/workspace/tickets/TicketHandling.svelte";
   import TicketHierarchy from "#lib/workspace/tickets/TicketHierarchy.svelte";
   import { observeOperation, type ObservedOperation } from "#lib/workspace/api/ticket-operations.ts";
@@ -18,15 +18,12 @@
     parseTicketSummary,
     parseTicketDetail,
     parseTicketEvent,
-    parseTicketRoleAssignmentMutationResponse,
   } from "#lib/workspace/api/ticket-browser.ts";
   import { ticketCaseRequest } from "#lib/workspace/api/ticket-case.ts";
   import { mergeRequestPagePath } from "#lib/workspace/api/merge-requests.ts";
   import { currentRequirementApprovalStatus, summarySourceReviewStatus } from "#lib/workspace/merge-request-status.ts";
   import {
     relationLabel,
-    assignmentPrincipalLabel,
-    ticketWorkerLaunchHref,
   } from "#lib/workspace/tickets/ticket-panel.ts";
   import type {
     TicketCaseAction,
@@ -92,15 +89,8 @@
   let caseSaved = $state(false);
   let caseComment = $state<string | null>(null);
   let commentError = $state<string | null>(null);
-  let manualRuntimeId = $state("");
-  let manualWorkerId = $state("");
-  let manualBindings = $state<{ alias: string; working_directory_id: string; connection_id: string }[]>([]);
-  let cancellationReason = $state("");
   let routeTicketSnapshot = JSON.stringify([initialData.workspaceId, initialData.ticketId, loadedTicket]);
   let routeGeneration = 0;
-  const workerAssignment = $derived(
-    ticket.assignments.find((assignment) => assignment.role === "worker") ?? null,
-  );
   function repositoryFor(repositoryKey: string): RepositorySummary | null {
     return (loadedRepositories?.items ?? []).find((repository: RepositorySummary) =>
       repository.repository_key === repositoryKey
@@ -127,10 +117,6 @@
     }
     return true;
   });
-  const implementationStartEligible = $derived(
-    ticket.action_eligibility.can_start_manual_worker,
-  );
-
   const ticketPath = $derived(
     workspaceApiPath(
       data.workspaceId,
@@ -157,10 +143,6 @@
     errorMessage = null;
     caseOperation = null;
     caseSaved = false;
-    manualRuntimeId = "";
-    manualWorkerId = "";
-    manualBindings = [];
-    cancellationReason = "";
   }
 
   $effect(() => {
@@ -235,70 +217,6 @@
     const updated = await workspaceApiJson(ticketPath, parseTicketDetail, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
     if (generation !== routeGeneration) return;
     applyTicket(updated);
-  }
-
-  async function mutateAssignment(
-    action: string,
-    role: "orchestrator" | "worker",
-    principal: Record<string, string>,
-  ): Promise<void> {
-    if (busy) return;
-    const generation = routeGeneration;
-    const path = ticketPath;
-    busy = action;
-    errorMessage = null;
-    try {
-      await workspaceApiJsonWithBody(
-        `${path}/assignments/${role}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            operation_id: crypto.randomUUID(),
-            principal,
-            expected_assignment_id: ticket.assignments.find((row) => row.role === role)?.assignment_id ?? null,
-            ...(role === "worker" ? { workdir_bindings: manualBindings } : {}),
-          }),
-        },
-        parseTicketRoleAssignmentMutationResponse,
-        TICKET_BROWSER_API_MAX_RESPONSE_BYTES,
-      );
-      if (generation !== routeGeneration) return;
-      const updatedTicket = await workspaceApiJson(
-        path,
-        parseTicketDetail,
-        TICKET_BROWSER_API_MAX_RESPONSE_BYTES,
-      );
-      if (generation !== routeGeneration) return;
-      applyTicket(updatedTicket);
-    } catch (error) {
-      if (generation === routeGeneration) {
-        errorMessage = ticketMutationError(error);
-      }
-    } finally {
-      if (generation === routeGeneration) busy = null;
-    }
-  }
-
-  async function assignExistingWorker(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    if (!manualRuntimeId.trim() || !manualWorkerId.trim()) return;
-    await mutateAssignment("start-manual", "worker", {
-      kind: "worker",
-      runtime_id: manualRuntimeId.trim(),
-      worker_id: manualWorkerId.trim(),
-    });
-  }
-
-  async function cancelImplementation(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    if (!workerAssignment || !cancellationReason.trim()) return;
-    if (
-      await mutate("cancel-implementation", "/implementation-cancellations", {
-        operation_id: crypto.randomUUID(),
-        assignment_id: workerAssignment.assignment_id,
-        reason: cancellationReason.trim(),
-      })
-    ) cancellationReason = "";
   }
 
   async function saveEdit(event: SubmitEvent) {
@@ -693,74 +611,8 @@
 
       <BevelLine decorative />
       {#key JSON.stringify([data.workspaceId, ticket.id])}
-        <TicketWorkerObservation workspaceId={data.workspaceId} {ticket} />
+        <TicketRelatedWorkers workspaceId={data.workspaceId} {ticket} />
       {/key}
-      <BevelLine decorative />
-      <details class="ticket-control-card ticket-worker-card">
-        <summary>Role assignments and manual Workers</summary>
-        <p class="workspace-empty-copy">Assignments are retained independently of Worker state.</p>
-        {#if ticket.assignments.length > 0}
-          <ul class="ticket-assignment-list">
-            {#each ticket.assignments as assignment}
-              <li>
-                <strong>{assignment.role}</strong>
-                <span>{assignmentPrincipalLabel(assignment.principal)}</span>
-              </li>
-            {/each}
-          </ul>
-        {:else}
-          <p class="workspace-empty-copy">No role responsibility recorded.</p>
-        {/if}
-        {#if implementationStartEligible}
-          <a class="workspace-secondary-button" href={ticketWorkerLaunchHref(data.workspaceId, ticket)}>Start a Ticket Worker</a>
-          <details><summary>Assign an existing Worker</summary>
-          <form class="ticket-control-form" onsubmit={assignExistingWorker}>
-            <label>Runtime ID<input bind:value={manualRuntimeId} required /></label>
-            <label>Worker ID<input bind:value={manualWorkerId} required /></label>
-            <p class="workspace-empty-copy">Only selected Workdirs are bound. Rebinding requires authorized connection IDs.</p>
-            {#each manualBindings as binding, index}
-              <fieldset class="ticket-target-row"><legend>Resource binding {index + 1}</legend>
-                <label>Alias<input bind:value={binding.alias} required /></label>
-                <label>Workdir ID<input bind:value={binding.working_directory_id} required /></label>
-                <label>Connection ID<input bind:value={binding.connection_id} required /></label>
-                <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={() => manualBindings.splice(index, 1)}>Remove binding</button>
-              </fieldset>
-            {/each}
-            <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={() => manualBindings.push({ alias: "", working_directory_id: "", connection_id: "" })}>Add resource binding</button>
-            <button
-              class="workspace-secondary-button"
-              type="submit"
-              disabled={busy !== null || !manualRuntimeId.trim() || !manualWorkerId.trim()}
-            >
-              {busy === "start-manual" ? "Assigning…" : "Assign Worker"}
-            </button>
-          </form></details>
-        {/if}
-        {#if workerAssignment}
-          <details class="ticket-cancel-implementation">
-            <summary>Cancel implementation</summary>
-            <form class="ticket-control-form" onsubmit={cancelImplementation}>
-              <p class="workspace-empty-copy">
-                Cancel the assigned Worker’s unfinished work without changing the case state. Responsibility is retained. This does not delete the Worker or Workdir.
-              </p>
-              <label>Reason<textarea bind:value={cancellationReason} rows="3" required></textarea></label>
-              <button
-                class="workspace-danger-button"
-                type="submit"
-                disabled={busy !== null || !cancellationReason.trim()}
-              >
-                {busy === "cancel-implementation" ? "Cancelling…" : "Cancel unfinished work"}
-              </button>
-            </form>
-          </details>
-        {/if}
-        {#if ticket.assignment_diagnostics.length > 0}
-          {#each ticket.assignment_diagnostics as diagnostic}
-            <p class="workspace-callout">{diagnostic}</p>
-          {/each}
-        {/if}
-      </details>
-
       <BevelLine decorative />
       <section class="ticket-control-card ticket-metadata" aria-label="Ticket metadata">
         <dl>

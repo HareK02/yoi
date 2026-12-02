@@ -786,6 +786,14 @@ pub struct WorkspaceWorkerDiscoveryRequest {
 
 #[derive(Debug, Clone)]
 pub enum WorkspaceServerOperation {
+    TicketRelatedWorkerAdd {
+        ticket_id: String,
+        request: server_api::TicketRelatedWorkerAddRequest,
+    },
+    TicketRelatedWorkersQuery {
+        ticket_id: String,
+        request: server_api::TicketRelatedWorkersQuery,
+    },
     TicketAssignmentSet {
         ticket_id: String,
         role: server_api::TicketAssignmentRole,
@@ -930,6 +938,24 @@ fn workspace_server_operation_request(
     let workspace_id = encode_workspace_path_segment(workspace_id);
     let base = format!("/api/w/{workspace_id}");
     match operation {
+        WorkspaceServerOperation::TicketRelatedWorkerAdd { ticket_id, request } => {
+            workspace_server_json_request(
+                format!(
+                    "{base}/tickets/{}/related-workers",
+                    encode_workspace_path_segment(&ticket_id)
+                ),
+                &request,
+            )
+        }
+        WorkspaceServerOperation::TicketRelatedWorkersQuery { ticket_id, request } => {
+            workspace_server_json_request(
+                format!(
+                    "{base}/tickets/{}/related-workers/query",
+                    encode_workspace_path_segment(&ticket_id)
+                ),
+                &request,
+            )
+        }
         WorkspaceServerOperation::TicketAssignmentSet {
             ticket_id,
             role,

@@ -165,7 +165,7 @@ mod schema_convergence_contract {
             }
         }
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        ticket::verify_sqlite_ticket_schema(conn).unwrap();
+        ticket_worker_separation::verify_ticket_boundary(conn, false).unwrap();
     }
 
     fn populate(conn: &Connection) {
@@ -230,14 +230,20 @@ mod schema_convergence_contract {
                 version: 150,
                 name: runtime_enrollment_store::MIGRATION_NAME.into(),
             });
+            expected.push(WorkspaceSchemaMigrationStep {
+                version: 151,
+                name: ticket_worker_separation::MIGRATION_NAME.into(),
+            });
             assert_eq!(plan.migrations, expected);
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");
             // Check this migration's row/table preservation at its own boundary;
             // later schema changes have separate conversion contracts.
-            if version == 146 { objective_retirement::migrate(&conn).unwrap(); }
+            if version == 146 {
+                objective_retirement::migrate(&conn).unwrap();
+            }
             schema_convergence::migrate(&conn).unwrap();
             storage_formats::verify_history(&conn, 148).unwrap();
-            ticket::verify_sqlite_ticket_schema(&conn).unwrap();
+            ticket_worker_separation::verify_ticket_boundary(&conn, false).unwrap();
             let after = snapshot(&conn);
             for (table, saved) in &before {
                 if table == "!schema" || table == "__yoi_schema_migrations" {

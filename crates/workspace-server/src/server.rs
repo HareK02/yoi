@@ -39,12 +39,15 @@ mod external_receive_test;
 mod feature_initialization;
 mod grant_cleanup;
 mod launch_policy_registry;
+mod managed_workdirs;
+mod mr_open;
 mod mr_publication;
 mod service_authority;
 mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
+mod ticket_related_workers;
 mod worker_lifecycle_notifications;
 mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
@@ -7715,31 +7718,9 @@ fn ticket_workdir_access(
         }
         return Ok(TicketWorkdirAccess::Granted(source_capabilities));
     }
-    let Some(assignment) = api
-        .store
-        .get_active_ticket_role_assignment_for_worker(&api.config.workspace_id, worker)?
-        .filter(|assignment| assignment.role == TicketAssignmentRole::Worker)
-    else {
-        return Ok(TicketWorkdirAccess::Granted(source_capabilities));
-    };
-    let WorkdirRegistrySource::Repository { repository_id, .. } = &workdir.source else {
-        return Ok(TicketWorkdirAccess::Granted(source_capabilities));
-    };
-    let targets = validated_ticket_resource_targets(api, &assignment.ticket_id)
-        .map_err(|error| error.error)?;
-    let Some(target) = targets
-        .into_iter()
-        .find(|target| target.repository_id == *repository_id)
-    else {
-        return Ok(TicketWorkdirAccess::Denied {
-            ticket_id: assignment.ticket_id,
-            mismatch: TicketWorkdirTargetMismatch::RepositoryUndeclared,
-        });
-    };
-    // Creation selectors are provenance, not current Workdir access authority.
-    Ok(TicketWorkdirAccess::Granted(
-        target.capabilities.intersection(source_capabilities),
-    ))
+    // Participation is historical evidence, not a resource grant or a ceiling.
+    // Worker/core delegation and provider permissions are checked independently.
+    Ok(TicketWorkdirAccess::Granted(source_capabilities))
 }
 
 fn effective_worker_workdir_capabilities(
@@ -8708,6 +8689,12 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_parent_set(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_related_workers_query(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_related_worker_add(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_children_query(
@@ -14695,6 +14682,42 @@ impl server_api::ServerApi for ServerApiContractService {
         Ok(value)
     }
 
+    async fn ticket_related_workers_query(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+        request: server_api::TicketRelatedWorkersQuery,
+    ) -> std::result::Result<server_api::TicketRelatedWorkersResponse, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.store
+            .db_executor()
+            .run(move || {
+                ticket_related_workers::query(&api, &context, &workspace_id, &id, request.0)
+                    .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
+    async fn ticket_related_worker_add(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+        request: server_api::TicketRelatedWorkerAddRequest,
+    ) -> std::result::Result<server_api::TicketRelatedWorkerResponse, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.store
+            .db_executor()
+            .run(move || {
+                ticket_related_workers::add(&api, &context, &workspace_id, &id, request.0)
+                    .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
     async fn ticket_assignment_list(
         &self,
         workspace_id: String,
@@ -18412,7 +18435,10 @@ fn authorize_ticket_assignment_operation(
         if granted.is_none()
             && matches!(
                 operation,
-                "ticket.assignment.assign" | "ticket.assignment.clear" | "ticket.assignment.answer"
+                "ticket.assignment.assign"
+                    | "ticket.assignment.clear"
+                    | "ticket.assignment.answer"
+                    | "ticket.related_worker.add"
             )
         {
             return Err(Error::WorkspacePermissionDenied("Assignment authoring requires an explicit operation grant; a legacy role or authenticated Worker alone is not authority".into()).into());
@@ -20098,16 +20124,49 @@ fn require_workspace_access(workspace_id: &str, api: &WorkspaceApi) -> ApiResult
 
 #[derive(Clone)]
 struct MergeRequestAssignmentSource {
-    store: Arc<dyn ControlPlaneStore>,
+    api: WorkspaceApi,
 }
 
 impl merge_request::AssignmentSource for MergeRequestAssignmentSource {
+    fn authorize_open(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+        repository_id: &str,
+        worker: &merge_request::WorkerIdentity,
+    ) -> std::result::Result<bool, String> {
+        if workspace_id != self.api.workspace_id() {
+            return Ok(false);
+        }
+        let target = self
+            .api
+            .store
+            .get_repository(workspace_id, repository_id)
+            .map_err(|error| error.to_string())?;
+        if target.is_none() {
+            return Ok(false);
+        }
+        subject_authorization::authorize_scope(
+            &self.api,
+            &RuntimeWorkerRef::new(&worker.runtime_id, &worker.worker_id),
+            &server_api::authorization::OperationAuthorizationRequest {
+                operation: "merge_request.open".into(),
+                resource: server_api::authorization::PermissionResource::Ticket {
+                    workspace_id: workspace_id.into(),
+                    ticket_id: ticket_id.into(),
+                },
+            },
+        )
+        .map(|grant| grant.is_some())
+        .map_err(|error| error.to_string())
+    }
     fn current_assignment(
         &self,
         workspace_id: &str,
         ticket_id: &str,
     ) -> std::result::Result<Option<merge_request::CurrentAssignment>, String> {
-        self.store
+        self.api
+            .store
             .get_current_ticket_worker_assignment(workspace_id, ticket_id)
             .map(|value| {
                 value.map(|assignment| merge_request::CurrentAssignment {
@@ -20188,9 +20247,7 @@ fn merge_request_store(
     require_workspace_access(workspace_id, api)?;
     merge_request::MergeRequestStore::open(
         api.config.database_path.clone(),
-        Arc::new(MergeRequestAssignmentSource {
-            store: api.store.clone(),
-        }),
+        Arc::new(MergeRequestAssignmentSource { api: api.clone() }),
         Arc::new(MergeRequestRepositorySource {
             workspace_id: workspace_id.to_string(),
             reader: api.repository_reader(),
@@ -21432,80 +21489,12 @@ async fn scoped_open_merge_request(
             let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
             require_workspace_access(&workspace_id, &api)?;
             let source = authenticate_worker_mutation_source(&api, &workspace_id, &headers)?;
-            let assignment = api
-                .store
-                .get_current_ticket_worker_assignment(&workspace_id, &ticket_id)?
-                .ok_or_else(|| {
-                    Error::TicketAssignmentConflict(
-                        "Ticket has no current implementation assignment".into(),
-                    )
-                })?;
-            if assignment.worker.runtime_id != source.runtime_id
-                || assignment.worker.worker_id != source.worker_id
-            {
-                return Err(Error::TicketAssignmentConflict(
-                    "authenticated Worker is not current assignee".into(),
-                )
-                .into());
-            }
-            let repository =
-                api.require_configured_workspace_repository_by_key(&input.repository_key)?;
-            let repository_id = repository.id;
-            require_ticket_read_write_target(&api, &ticket_id, &repository_id, &input.selector_to)?;
-            let source_observation = observe_published_source_ref(
+            Ok(Json(mr_open::open_merge_request(
                 &api,
                 &workspace_id,
-                &assignment.worker.runtime_id,
-                &repository_id,
-                &input.selector_from,
-            )?;
-            require_assigned_workdir_source(
-                &api,
-                &assignment,
-                &repository_id,
-                &input.selector_from,
-                &source_observation.resolved_ref,
-            )?;
-            observe_published_merge_ref(
-                &api,
-                &workspace_id,
-                &assignment.worker.runtime_id,
-                &repository_id,
-                &input.selector_to,
-            )?;
-            let merge_request_id = Uuid::now_v7().to_string();
-            let merge_request = merge_request_store(&api, &workspace_id)?.open_merge_request_with_evidence(
-                merge_request::OpenMergeRequest {
-                    merge_request_id: merge_request_id.clone(),
-                    ticket_id,
-                    repository_id: repository_id.clone(),
-                    selector_from: input.selector_from,
-                    selector_to: input.selector_to,
-                    summary: input.summary,
-                    auth: merge_request::MergeRequestAuth {
-                        workspace_id: workspace_id.clone(),
-                        repository_id,
-                        runtime_id: source.runtime_id,
-                        worker_id: source.worker_id,
-                        assignment_id: assignment.assignment_id,
-                    },
-                    now: Utc::now(),
-                },
-                |tx| {
-                    // The provider read preceded MR creation, so the general
-                    // recorder could not yet see this MR. Retain that exact read
-                    // before commit; a later first read must not erase this baseline.
-                    tx.execute(
-                        "INSERT INTO merge_request_source_observations(workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at) VALUES(?1,?2,?3,NULL,?4)",
-                        rusqlite::params![workspace_id, merge_request_id, source_observation.resolved_ref, Utc::now().to_rfc3339()],
-                    )?;
-                    Ok(())
-                },
-            )?;
-            Ok(Json(public_merge_request(
-                &api,
-                &workspace_id,
-                merge_request,
+                &ticket_id,
+                &source,
+                input,
             )?))
         })
         .await
@@ -32882,10 +32871,6 @@ fn build_runtime_cleanup_plan(
         let links = api
             .store
             .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
-        let active_assignment = api.store.get_active_ticket_role_assignment_for_worker(
-            &api.config.workspace_id,
-            &record.worker,
-        )?;
         let is_running = live_running_worker_ids.contains(&record.worker);
         let pinned = record.retention_state == "pinned";
         let pending_claim = api
@@ -32898,12 +32883,6 @@ fn build_runtime_cleanup_plan(
             Some(format!(
                 "worker has pending claim {} for Ticket {}",
                 claim.operation_id, claim.ticket_id
-            ))
-        } else if let Some(assignment) = active_assignment {
-            Some(format!(
-                "worker has unfinished work for Ticket `{}` (`{}`)",
-                assignment.ticket_id,
-                assignment.role.as_str()
             ))
         } else if pinned {
             Some("worker is pinned".to_string())
@@ -33108,24 +33087,16 @@ async fn execute_runtime_cleanup_with_context(
         );
         let authority_api = api.clone();
         let target = worker.clone();
-        let (claim, assignment) = api
+        let claim = api
             .store
             .db_executor()
-            .run(move || -> Result<_> {
-                Ok((
-                    authority_api
-                        .store
-                        .get_pending_ticket_assignment_operation_for_worker(
-                            &authority_api.config.workspace_id,
-                            &target,
-                        )?,
-                    authority_api
-                        .store
-                        .get_active_ticket_role_assignment_for_worker(
-                            &authority_api.config.workspace_id,
-                            &target,
-                        )?,
-                ))
+            .run(move || {
+                authority_api
+                    .store
+                    .get_pending_ticket_assignment_operation_for_worker(
+                        &authority_api.config.workspace_id,
+                        &target,
+                    )
             })
             .await?;
         if let Some(claim) = claim {
@@ -33133,17 +33104,6 @@ async fn execute_runtime_cleanup_with_context(
                 runtime_id,
                 "workspace_cleanup_worker_claim_pending",
                 &format!("Worker has pending Ticket claim {}", claim.operation_id),
-            ));
-        }
-        if let Some(assignment) = assignment {
-            return Err(cleanup_api_error(
-                runtime_id,
-                "workspace_cleanup_worker_assigned",
-                &format!(
-                    "Worker has unfinished work for Ticket `{}` as `{}` and cannot be deleted",
-                    assignment.ticket_id,
-                    assignment.role.as_str()
-                ),
             ));
         }
         if let Some(reason) = &candidate.blocking_reason {
@@ -41981,6 +41941,9 @@ mod db_execution_tests;
 
 #[cfg(test)]
 mod tests {
+    mod ticket_related_workers_tests {
+        include!("server/ticket_related_workers_tests.rs");
+    }
     mod runtime_enrollment_tests {
         include!("server_runtime_enrollment_tests.rs");
     }
@@ -61129,7 +61092,9 @@ mod tests {
             };
             let Json(detail) = scoped_get_ticket(State(api.clone()), path()).await.unwrap();
             assert_eq!(detail.state.as_str(), state);
-            assert_eq!(detail.current_worker.unwrap().assignment_id, "old-coder");
+            assert!(detail.related_workers.items.iter().any(|related|
+                matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == "old-coder")
+            ));
             assert!(
                 detail
                     .assignments
@@ -61285,7 +61250,9 @@ mod tests {
         .await
         .unwrap();
         assert!(detail.action_eligibility.can_queue);
-        assert_eq!(detail.current_worker.unwrap().assignment_id, "old-coder");
+        assert!(detail.related_workers.items.iter().any(|related|
+                matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == "old-coder")
+            ));
         let _ = scoped_queue_ticket_record(
             State(api.clone()),
             AxumPath((TEST_WORKSPACE_ID.to_string(), ticket.id.clone())),
@@ -62134,7 +62101,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(cancelled.state.as_str(), TicketState::Open.as_str());
-        assert!(cancelled.current_worker.is_none());
+        assert!(
+            !cancelled.related_workers.items.is_empty(),
+            "Cancel retains involvement evidence"
+        );
         assert!(
             !cancelled
                 .assignments
@@ -69328,9 +69298,7 @@ mod tests {
         let worker_id = seed_cleanup_worker(&api, 3, "normal");
         let ticket_id = "terminal-mr-responsibility";
         seed_cleanup_worker_assignment(&api, &worker_id, ticket_id);
-        let source = MergeRequestAssignmentSource {
-            store: api.store.clone(),
-        };
+        let source = MergeRequestAssignmentSource { api: api.clone() };
         assert!(
             merge_request::AssignmentSource::current_assignment(
                 &source,

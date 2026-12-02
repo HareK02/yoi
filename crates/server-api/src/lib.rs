@@ -35,6 +35,7 @@ pub use subject_policy::*;
 mod drive;
 mod workdir_error;
 pub mod workdir_management_error;
+pub mod worker_workdirs;
 pub use workdir_error::{WorkdirHttpApiError, WorkdirHttpBoundary};
 pub use workdir_management_error::WorkdirManagementApiError;
 mod drive_error;
@@ -696,6 +697,10 @@ impl_openapi_schema!(
     TicketParentResponse,
     TicketChildrenQuery,
     TicketChildrenResponse,
+    TicketRelatedWorkerAddRequest,
+    TicketRelatedWorkerResponse,
+    TicketRelatedWorkersQuery,
+    TicketRelatedWorkersResponse,
     WorkspaceTicketTagList,
     WorkspaceTicketTag,
     RuntimeManagementApiError,
@@ -4318,6 +4323,24 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketShowRequest,
     ) -> Result<TicketDetail, RepositoryApiError>;
+
+    #[post("/api/w/{workspace_id}/tickets/{id}/related-workers/query", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_related_workers_query(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketRelatedWorkersQuery,
+    ) -> Result<TicketRelatedWorkersResponse, RepositoryApiError>;
+
+    #[post("/api/w/{workspace_id}/tickets/{id}/related-workers", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_related_worker_add(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketRelatedWorkerAddRequest,
+    ) -> Result<TicketRelatedWorkerResponse, RepositoryApiError>;
 
     #[get("/api/w/{workspace_id}/tickets/{id}/assignments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_assignment_list(
@@ -8863,7 +8886,6 @@ pub struct TicketQueryItem {
     pub evidence: TicketEvidenceSummary,
     pub merge_requests: Vec<TicketMergeRequestSummary>,
     pub merge_request: Option<TicketMergeRequestSummary>,
-    pub current_worker: Option<TicketAssignmentSummary>,
     /// Last closure/correction key, retained across reopening for ABA-safe CAS.
     pub closure_operation_key: Option<String>,
     #[cfg_attr(feature = "typescript", ts(type = "TicketClosureJudgment | null"))]
@@ -8963,7 +8985,8 @@ pub struct TicketDetail {
         ts(type = "Array<TicketAssignmentTrackingProjection>")
     )]
     pub assignment_tracking: Vec<ticket::TicketAssignmentTrackingProjection>,
-    pub current_worker: Option<TicketAssignmentSummary>,
+    #[cfg_attr(feature = "typescript", ts(type = "TicketRelatedWorkersResponse"))]
+    pub related_workers: TicketRelatedWorkersResponse,
     pub assignment_diagnostics: Vec<String>,
     pub action_eligibility: TicketActionEligibility,
     pub merge_requests: Vec<TicketMergeRequestSummary>,
@@ -9181,6 +9204,25 @@ transparent_ticket_dto!(TicketParentRequest, ticket::TicketParentSetRequest);
 transparent_ticket_dto!(TicketParentResponse, ticket::TicketParentLink);
 transparent_ticket_dto!(TicketChildrenQuery, ticket::TicketChildrenRequest);
 transparent_ticket_dto!(TicketChildrenResponse, ticket::TicketChildrenPage);
+transparent_ticket_dto!(
+    TicketRelatedWorkerAddRequest,
+    ticket::TicketRelatedWorkerAddRequest
+);
+/// Historical identity metadata, not a Runtime availability observation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct TicketRelatedWorkerResponse {
+    #[serde(flatten)]
+    pub record: ticket::TicketRelatedWorkerRecord,
+    pub worker_resource_key: Option<String>,
+}
+transparent_ticket_dto!(TicketRelatedWorkersQuery, ticket::TicketRelatedWorkersQuery);
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct TicketRelatedWorkersResponse {
+    pub workspace_id: String,
+    pub ticket_id: String,
+    pub items: Vec<TicketRelatedWorkerResponse>,
+    pub next_cursor: Option<String>,
+}
 transparent_ticket_dto!(WorkspaceTicketTagList, Vec<ticket::WorkspaceTag>);
 transparent_ticket_dto!(WorkspaceTicketTag, ticket::WorkspaceTag);
 transparent_ticket_dto!(TicketRecordRef, ticket::TicketRef);
@@ -13237,9 +13279,16 @@ mod tests {
         ] {
             let schema = serde_json::to_value(schema).unwrap();
             let properties = schema["properties"].as_object().unwrap();
-            assert!(properties.contains_key("current_worker"));
+            assert!(!properties.contains_key("current_worker"));
             assert!(!properties.contains_key("current_coder"));
         }
+        let detail = serde_json::to_value(schemars::schema_for!(TicketDetail)).unwrap();
+        assert!(
+            detail["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("related_workers")
+        );
     }
 
     #[test]

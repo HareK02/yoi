@@ -182,13 +182,15 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 150;
+const LATEST_SCHEMA_VERSION: i64 = 151;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
 pub(crate) mod external_workdir_owner;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
+#[path = "store/managed_workdirs.rs"]
+pub(crate) mod managed_workdirs;
 #[path = "store/memory_retirement.rs"]
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
@@ -197,6 +199,8 @@ mod objective_retirement;
 mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
+#[path = "store/ticket_worker_separation.rs"]
+mod ticket_worker_separation;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
 #[path = "store/core_worker_launch.rs"]
 mod core_worker_launch;
@@ -422,6 +426,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 150,
         name: runtime_enrollment_store::MIGRATION_NAME,
         apply: runtime_enrollment_store::migrate,
+    },
+    Migration {
+        version: 151,
+        name: ticket_worker_separation::MIGRATION_NAME,
+        apply: ticket_worker_separation::migrate,
     },
 ];
 
@@ -15108,14 +15117,26 @@ fn external_workdir_reconnect_deadline(now: &str) -> Result<String> {
 }
 
 fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
-    create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
-    create_workspace_schema_extensions(conn)?;
+    create_workspace_schema_for_ticket(conn, true)
+}
+
+fn create_workspace_schema_for_ticket(conn: &Connection, current_ticket: bool) -> Result<()> {
+    create_workspace_schema_prefix(
+        conn,
+        include_str!("latest_schema.sql"),
+        true,
+        current_ticket,
+    )?;
+    create_workspace_schema_extensions(conn, current_ticket)?;
+    if current_ticket {
+        managed_workdirs::migrate_managed_workdir_operations(conn)?;
+    }
     conn.execute_batch(objective_retirement::SCHEMA)?;
     conn.execute_batch(external_workdir_owner::SCHEMA)?;
     Ok(())
 }
 
-fn create_workspace_schema_extensions(conn: &Connection) -> Result<()> {
+fn create_workspace_schema_extensions(conn: &Connection, current_ticket: bool) -> Result<()> {
     conn.execute_batch(content_history_store::SCHEMA)?;
     conn.execute_batch(crate::config_adoption::SCHEMA)?;
     conn.execute_batch(crate::subject_policy::SCHEMA)?;
@@ -15138,21 +15159,23 @@ fn create_workspace_schema_extensions(conn: &Connection) -> Result<()> {
     install_external_workdir_session_columns(conn)?;
     conn.execute_batch(include_str!("passkey_addition_code_schema.sql"))?;
     conn.execute_batch(include_str!("workspace_members_schema.sql"))?;
-    ticket::verify_sqlite_ticket_schema(conn).map_err(|error| {
-        Error::Store(format!("fresh Ticket schema verification failed: {error}"))
-    })?;
+    ticket_worker_separation::verify_ticket_boundary(conn, current_ticket)?;
     Ok(())
 }
 
-// Historical builders must retain Ticket16 and its old Plan table. Do not
-// redirect this prefix to the evolving fresh baseline.
+// Historical builders explicitly retain Ticket17. Do not redirect their
+// component boundary to the evolving fresh baseline.
 
 fn create_workspace_schema_prefix(
     conn: &Connection,
     schema_sql: &str,
     current_jobs: bool,
+    current_ticket: bool,
 ) -> Result<()> {
     create_workspace_schema_structure(conn, schema_sql, current_jobs)?;
+    if !current_ticket {
+        conn.execute_batch(ticket_worker_separation::legacy_worker_veto_schema()?)?;
+    }
     assignment_delivery::install(conn)?;
     assignment_delivery::install_post_inputs(conn)?;
     notification_routing::install(conn)?;
@@ -15160,13 +15183,9 @@ fn create_workspace_schema_prefix(
     notification_routing::install_business_events(conn)?;
     notification_routing::upgrade_result_reports(conn)?;
     subject_deletion_store::install_notification_erasure(conn, current_jobs)?;
-    subject_assignment_migration::install(conn)?;
+    subject_assignment_migration::install(conn, current_ticket)?;
     notification_routing::install_subject_recipients(conn)?;
-    ticket::verify_sqlite_ticket_schema(conn).map_err(|error| {
-        Error::Store(format!(
-            "Workspace Ticket schema boundary verification failed: {error}"
-        ))
-    })
+    ticket_worker_separation::verify_ticket_boundary(conn, current_ticket)
 }
 
 // Fresh composition uses the posts contract. Retained fixtures pass frozen host
@@ -15343,8 +15362,6 @@ fn verify_workspace_resource_constraints(conn: &Connection) -> Result<()> {
             ("trigger", "ticket_active_worker_role_update"),
             ("trigger", "ticket_active_worker_principal_insert"),
             ("trigger", "ticket_active_worker_principal_update"),
-            ("trigger", "ticket_unfinished_work_blocks_worker_delete"),
-            ("trigger", "ticket_unfinished_work_blocks_worker_move"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
@@ -18090,6 +18107,7 @@ mod tests {
                 (148, schema_convergence::MIGRATION_NAME),
                 (149, external_workdir_owner::MIGRATION_NAME),
                 (150, runtime_enrollment_store::MIGRATION_NAME),
+                (151, ticket_worker_separation::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18463,16 +18481,29 @@ mod tests {
         }
         let conn = Connection::open(path).unwrap();
         configure_sqlite(&conn).unwrap();
-        ticket::migrate_sqlite_ticket_schema(&conn).unwrap();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
+                &tx,
+                ticket::HistoricalTicketSchemaTarget::PlanRetired17,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
         merge_request::migrate(&conn).unwrap();
         // Freeze the supported management generation without retaining its
         // retired upgrade. Unchanged components share production composition.
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
             .unwrap();
         let tx = conn.unchecked_transaction().unwrap();
-        create_workspace_schema_prefix(&tx, include_str!("fixtures/retained_server146.sql"), true)
-            .unwrap();
-        create_workspace_schema_extensions(&tx).unwrap();
+        create_workspace_schema_prefix(
+            &tx,
+            include_str!("fixtures/retained_server146.sql"),
+            true,
+            false,
+        )
+        .unwrap();
+        create_workspace_schema_extensions(&tx, false).unwrap();
         tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(146,?1,'retained-baseline-time')", [SCHEMA_BASELINE_NAME]).unwrap();
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
@@ -18485,6 +18516,9 @@ mod tests {
         }
         if version >= 149 {
             external_workdir_owner::migrate(&conn).unwrap();
+        }
+        if version >= 150 {
+            runtime_enrollment_store::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

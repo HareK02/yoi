@@ -18,7 +18,6 @@ export type DashboardRow = {
   href: string;
   status: string;
   detail?: string;
-  workerKey?: string;
   attention?: boolean;
   updatedAt?: string | null;
 };
@@ -188,11 +187,7 @@ export function loadDashboard(
                 ? (blockedKeys.length === blockers.length
                   ? `Blocked by ${blockedKeys.join(", ")}`
                   : `${blockers.length} unresolved dependencies`)
-                : current.current_worker
-                ? undefined
-                : "No Worker assigned",
-              workerKey: current.current_worker?.worker_resource_key ??
-                undefined,
+                : undefined,
             },
           };
         }),

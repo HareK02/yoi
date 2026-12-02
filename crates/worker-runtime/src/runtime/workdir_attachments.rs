@@ -132,12 +132,180 @@ impl RuntimeState {
 }
 
 impl Runtime {
+    pub fn worker_workdir_route_generation_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<Option<u64>, RuntimeError> {
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        let backend = state.execution_backend.clone().ok_or_else(|| {
+            RuntimeError::ExecutionBackendUnavailable {
+                message: "live Controller backend unavailable".into(),
+            }
+        })?;
+        drop(state);
+        backend
+            .workdir_route_generation(worker_ref, alias)
+            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })
+    }
+
+    /// In-process Host seam only. The Host must retain its canonical link writer
+    /// lock, authorize the supplied session (including scope/cwd/provider limits),
+    /// and keep that same source handle for exact retries. Remote Hosts have no
+    /// equivalent RPC until their authenticated session-opening adapter is wired.
+    pub fn reserve_worker_workdir_change_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        change: crate::execution::WorkerWorkdirRouteChange,
+    ) -> Result<(), RuntimeError> {
+        let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
+        let _operation_guard = operation_lock
+            .lock()
+            .map_err(|_| RuntimeError::StatePoisoned)?;
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        state.refresh_uncertain_worker_write(worker_ref)?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        state.ensure_running()?;
+        let attachments = validate_request(&change.request)?;
+        for attachment in &attachments {
+            state.ensure_workdir_not_removing(&attachment.working_directory_id)?;
+        }
+        let worker = state.worker(worker_ref)?;
+        if !matches!(
+            worker.workdir_attachments_guard.outcome(
+                worker_ref,
+                &worker.workspace_id,
+                &change.request
+            ),
+            Outcome::Absent
+        ) {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: worker_ref.worker_id,
+            });
+        }
+        if worker.workdir_attachments_guard.generation != change.request.expected_generation {
+            return Err(RuntimeError::WorkdirAttachmentsGenerationStale {
+                worker_id: worker_ref.worker_id,
+            });
+        }
+        if worker.has_pending_lifecycle_operation() {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: worker_ref.worker_id,
+            });
+        }
+        let without_alias = |set: &[LogicalWorkdirAttachment]| {
+            set.iter()
+                .filter(|item| item.alias != change.alias)
+                .map(|item| {
+                    (
+                        item.alias.clone(),
+                        (item.working_directory_id.clone(), item.capabilities),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        if without_alias(&worker.logical_workdir_attachments) != without_alias(&attachments) {
+            return Err(RuntimeError::InvalidRequest(
+                "a live route reservation changes exactly one alias".into(),
+            ));
+        }
+        let desired = attachments.iter().find(|item| item.alias == change.alias);
+        match (desired, &change.source) {
+            (None, None) => {}
+            (Some(desired), Some((source, _)))
+                if source.workdir().id().as_str() == desired.working_directory_id
+                    && source.capabilities() == desired.capabilities => {}
+            _ => {
+                return Err(RuntimeError::InvalidRequest(
+                    "authorized live source does not match the desired attachment".into(),
+                ));
+            }
+        }
+        worker
+            .clone()
+            .apply_logical_workdir_attachments(attachments)?;
+        let backend = state.execution_backend.clone().ok_or_else(|| {
+            RuntimeError::ExecutionBackendUnavailable {
+                message: "live Workdir reservation requires a Controller backend".into(),
+            }
+        })?;
+        drop(state);
+        backend
+            .reserve_workdir_change(worker_ref, &change)
+            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })
+    }
+
+    /// Apply only a previously reserved live change. Route publication precedes
+    /// the canonical receipt but stays fenced through an uncertain save and the
+    /// Host's subsequent canonical link commit. Exact retry never replaces the
+    /// admitted source or drops the fence.
+    pub fn apply_reserved_worker_workdir_change_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        request: Request,
+    ) -> Result<Receipt, RuntimeError> {
+        self.apply_worker_workdir_attachments_operation_with_scope(
+            worker_ref,
+            request,
+            Some(scope),
+            true,
+        )
+    }
+
+    /// Call after canonical link commit for success, or after an exact known
+    /// pre-effect rejection. Absent receipt alone does not authorize releasing
+    /// an already-published route. Unconfirmed observations retain the fence.
+    pub fn settle_worker_workdir_change_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        request: Request,
+    ) -> Result<(), RuntimeError> {
+        let observation = self.observe_worker_workdir_attachments_operation_scoped(
+            scope,
+            worker_ref,
+            request.clone(),
+        )?;
+        let applied = match observation.result {
+            Outcome::Receipt { receipt } if receipt.request == request => true,
+            Outcome::Absent
+                if observation.current_generation.as_deref()
+                    == Some(request.expected_generation.as_str()) =>
+            {
+                false
+            }
+            _ => {
+                return Err(RuntimeError::ExecutionBackendUnavailable {
+                    message:
+                        "exact Workdir change outcome is unconfirmed; reservation remains held"
+                            .into(),
+                });
+            }
+        };
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        let backend = state.execution_backend.clone().ok_or_else(|| {
+            RuntimeError::ExecutionBackendUnavailable {
+                message: "reserved Controller backend unavailable".into(),
+            }
+        })?;
+        drop(state);
+        backend
+            .settle_reserved_workdir_change(worker_ref, &request, applied)
+            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })
+    }
+
     pub fn apply_worker_workdir_attachments_operation(
         &self,
         worker_ref: &WorkerRef,
         request: Request,
     ) -> Result<Receipt, RuntimeError> {
-        self.apply_worker_workdir_attachments_operation_with_scope(worker_ref, request, None)
+        self.apply_worker_workdir_attachments_operation_with_scope(worker_ref, request, None, false)
     }
 
     pub fn apply_worker_workdir_attachments_operation_scoped(
@@ -146,7 +314,12 @@ impl Runtime {
         worker_ref: &WorkerRef,
         request: Request,
     ) -> Result<Receipt, RuntimeError> {
-        self.apply_worker_workdir_attachments_operation_with_scope(worker_ref, request, Some(scope))
+        self.apply_worker_workdir_attachments_operation_with_scope(
+            worker_ref,
+            request,
+            Some(scope),
+            false,
+        )
     }
 
     fn apply_worker_workdir_attachments_operation_with_scope(
@@ -154,6 +327,7 @@ impl Runtime {
         worker_ref: &WorkerRef,
         request: Request,
         scope: Option<&RuntimeWorkspaceScope>,
+        reserved_live_change: bool,
     ) -> Result<Receipt, RuntimeError> {
         let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
         let _operation_guard = operation_lock
@@ -169,7 +343,22 @@ impl Runtime {
             .workdir_attachments_guard
             .outcome(worker_ref, &worker.workspace_id, &request)
         {
-            Outcome::Receipt { receipt } => return Ok(receipt),
+            Outcome::Receipt { receipt } => {
+                if reserved_live_change {
+                    let backend = state.execution_backend.clone().ok_or_else(|| {
+                        RuntimeError::ExecutionBackendUnavailable {
+                            message: "reserved live apply evidence requires its Controller".into(),
+                        }
+                    })?;
+                    drop(state);
+                    // A receipt created by the older projection-only path is
+                    // not proof that this Controller applied a reserved route.
+                    backend
+                        .apply_reserved_workdir_change(worker_ref, &request)
+                        .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
+                }
+                return Ok(receipt);
+            }
             Outcome::Conflict => {
                 return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
                     worker_id: worker_ref.worker_id,
@@ -205,7 +394,15 @@ impl Runtime {
         // Do this before the receipt: a failed notice or live cleanup remains
         // retryable under this exact request, never a successful projection-only
         // operation. Keep the Worker operation lock, but not the Runtime lock.
-        if let Some(backend) = backend {
+        if reserved_live_change {
+            backend
+                .as_ref()
+                .ok_or_else(|| RuntimeError::ExecutionBackendUnavailable {
+                    message: "reserved live Workdir change requires a Controller backend".into(),
+                })?
+                .apply_reserved_workdir_change(worker_ref, &request)
+                .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
+        } else if let Some(backend) = backend {
             let desired = attachments
                 .iter()
                 .map(|attachment| {

@@ -428,6 +428,33 @@ pub struct WorkdirSessionRouter {
     sessions: RwLock<BTreeMap<WorkdirAttachmentAlias, Arc<RoutedSessionState>>>,
     next_generation: AtomicU64,
     coordinate_brokers: RwLock<BTreeMap<WorkdirAttachmentAlias, (u64, crate::WorkdirToolBroker)>>,
+    // Owned by the live router, not a request future: dropping a transport must
+    // not reopen routes whose external operation outcome is still unknown.
+    reserved_change: Mutex<Option<ReservedRouteChange>>,
+    // Last local release acknowledgement only; Runtime owns durable receipts.
+    settled_change: Mutex<Option<SettledRouteChange>>,
+}
+
+#[derive(Debug)]
+struct SettledRouteChange {
+    request: String,
+    applied: bool,
+    generation: Option<u64>,
+}
+
+#[derive(Debug)]
+struct ReservedRouteChange {
+    request: String,
+    alias: WorkdirAttachmentAlias,
+    expected_generation: Option<u64>,
+    source: Option<(WorkdirSessionHandle, crate::WorkdirPath)>,
+    old: Option<Arc<RoutedSessionState>>,
+    _old_exclusive: Option<ExclusiveWorkdirOperation>,
+    replacement: Option<(Arc<RoutedSessionState>, crate::WorkdirToolBroker)>,
+    _replacement_exclusive: Option<ExclusiveWorkdirOperation>,
+    admitted: bool,
+    applied: bool,
+    observation: Arc<()>,
 }
 
 impl WorkdirSessionRouter {
@@ -520,6 +547,255 @@ impl WorkdirSessionRouter {
         })
     }
 
+    /// Reserve one exact live connection change without closing provider sessions.
+    /// `None` expects a vacant alias. The caller supplies an authorized root-view
+    /// session and its explicit tool cwd; this method creates no provider authority.
+    /// Exact retries must retain the same source handle. Cancellation leaves a
+    /// diagnostic fence that only exact settlement can release.
+    pub async fn reserve_change(
+        &self,
+        request: &str,
+        alias: WorkdirAttachmentAlias,
+        expected_generation: Option<u64>,
+        source: Option<(WorkdirSessionHandle, crate::WorkdirPath)>,
+    ) -> Result<(), WorkdirError> {
+        if request.is_empty() {
+            return Err(WorkdirError::InvalidArgument(
+                "missing route change request".into(),
+            ));
+        }
+        let (old, observation) = {
+            let sessions = self.sessions.write().map_err(|_| {
+                WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
+            })?;
+            let mut reserved = self.reserved_change.lock().map_err(|_| {
+                WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
+            })?;
+            if let Some(change) = reserved.as_ref() {
+                let same_source = match (&change.source, &source) {
+                    (None, None) => true,
+                    (Some((left, left_cwd)), Some((right, right_cwd))) => {
+                        Arc::ptr_eq(left, right) && left_cwd == right_cwd
+                    }
+                    _ => false,
+                };
+                if change.request != request
+                    || change.alias != alias
+                    || change.expected_generation != expected_generation
+                    || !same_source
+                {
+                    return Err(WorkdirError::Conflict(
+                        "another exact Workdir change is reserved".into(),
+                    ));
+                }
+                if change.admitted {
+                    return Ok(());
+                }
+                (change.old.clone(), change.observation.clone())
+            } else {
+                let old = sessions.get(&alias).cloned();
+                if old.as_ref().map(|state| state.generation) != expected_generation {
+                    return Err(WorkdirError::Conflict(
+                        "Workdir connection generation changed".into(),
+                    ));
+                }
+                let old_exclusive = if let Some(state) = &old {
+                    if state.revoked.load(Ordering::Acquire)
+                        || state.detached.load(Ordering::Acquire)
+                        || state
+                            .exclusive
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        return Err(WorkdirError::Conflict(
+                            "Workdir connection is unavailable or reserved".into(),
+                        ));
+                    }
+                    Some(ExclusiveWorkdirOperation(state.clone()))
+                } else {
+                    None
+                };
+                let replacement = if let Some((session, cwd)) = &source {
+                    let state = Arc::new(RoutedSessionState {
+                        session: session.clone(),
+                        generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
+                        detached: AtomicBool::new(false),
+                        revoked: AtomicBool::new(false),
+                        exclusive: AtomicBool::new(true),
+                        active_operations: AtomicUsize::new(0),
+                        active_commands: Mutex::new(HashSet::new()),
+                    });
+                    let routed = Arc::new(RoutedWorkdirSession {
+                        state: state.clone(),
+                        view: None,
+                    });
+                    let broker = crate::WorkdirToolBroker::at_cwd(routed, cwd.clone())?;
+                    Some((state, broker))
+                } else {
+                    None
+                };
+                let replacement_exclusive = replacement
+                    .as_ref()
+                    .map(|(state, _)| ExclusiveWorkdirOperation(state.clone()));
+                let observation = Arc::new(());
+                *reserved = Some(ReservedRouteChange {
+                    observation: observation.clone(),
+                    request: request.to_owned(),
+                    alias,
+                    expected_generation,
+                    source,
+                    old: old.clone(),
+                    _old_exclusive: old_exclusive,
+                    replacement,
+                    _replacement_exclusive: replacement_exclusive,
+                    admitted: false,
+                    applied: false,
+                });
+                (old, observation)
+            }
+        };
+        // No synchronous mutex spans provider I/O. An interrupted observation
+        // leaves ownership in the router, and an exact retry observes it again.
+        let busy = match old {
+            Some(state) => state.is_busy_for_detach().await,
+            None => false,
+        };
+        let mut reserved = self.reserved_change.lock().map_err(|_| {
+            WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
+        })?;
+        let change = reserved
+            .as_mut()
+            .filter(|change| {
+                change.request == request && Arc::ptr_eq(&change.observation, &observation)
+            })
+            .ok_or_else(|| WorkdirError::Conflict("Workdir change reservation changed".into()))?;
+        if change.admitted {
+            return Ok(());
+        }
+        if busy {
+            *reserved = None;
+            return Err(WorkdirError::Conflict(
+                "Workdir has active operations or commands".into(),
+            ));
+        }
+        change.admitted = true;
+        Ok(())
+    }
+
+    /// Publish a previously reserved route while keeping both old and new handles
+    /// fenced. The Host releases only after the exact external result is known.
+    pub fn apply_reserved_change(&self, request: &str) -> Result<Option<u64>, WorkdirError> {
+        let mut sessions = self.sessions.write().map_err(|_| {
+            WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
+        })?;
+        let mut reserved = self.reserved_change.lock().map_err(|_| {
+            WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
+        })?;
+        if reserved.is_none() {
+            let settled = self.settled_change.lock().map_err(|_| {
+                WorkdirError::Unavailable("Workdir settlement acknowledgement is poisoned".into())
+            })?;
+            return settled
+                .as_ref()
+                .filter(|ack| ack.request == request && ack.applied)
+                .map(|ack| ack.generation)
+                .ok_or_else(|| {
+                    WorkdirError::Conflict(
+                        "exact live Workdir apply evidence is unavailable".into(),
+                    )
+                });
+        }
+        let change = reserved
+            .as_mut()
+            .filter(|change| change.request == request && change.admitted)
+            .ok_or_else(|| {
+                WorkdirError::Conflict("exact admitted Workdir change is unavailable".into())
+            })?;
+        if !change.applied {
+            let same = match (sessions.get(&change.alias), &change.old) {
+                (None, None) => true,
+                (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+                _ => false,
+            };
+            if !same {
+                return Err(WorkdirError::Conflict(
+                    "reserved Workdir connection changed".into(),
+                ));
+            }
+            let mut brokers = self.coordinate_brokers.write().map_err(|_| {
+                WorkdirError::Unavailable("Workdir coordinate broker map is poisoned".into())
+            })?;
+            if let Some(old) = &change.old {
+                old.revoked.store(true, Ordering::Release);
+            }
+            sessions.remove(&change.alias);
+            brokers.remove(&change.alias);
+            if let Some((state, broker)) = &change.replacement {
+                sessions.insert(change.alias.clone(), state.clone());
+                brokers.insert(change.alias.clone(), (state.generation, broker.clone()));
+            }
+            change.applied = true;
+        }
+        Ok(change
+            .replacement
+            .as_ref()
+            .map(|(state, _)| state.generation))
+    }
+
+    /// Settle only this exact owner and known apply/reject result. There is no
+    /// timeout release: an unknown external outcome must retain the reservation.
+    pub fn settle_reserved_change(&self, request: &str, applied: bool) -> Result<(), WorkdirError> {
+        let mut reserved = self.reserved_change.lock().map_err(|_| {
+            WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
+        })?;
+        let mut settled = self.settled_change.lock().map_err(|_| {
+            WorkdirError::Unavailable("Workdir settlement acknowledgement is poisoned".into())
+        })?;
+        let Some(change) = reserved.as_ref() else {
+            return if settled
+                .as_ref()
+                .is_some_and(|ack| ack.request == request && ack.applied == applied)
+            {
+                Ok(())
+            } else {
+                Err(WorkdirError::Conflict(
+                    "exact Workdir change is not reserved".into(),
+                ))
+            };
+        };
+        if change.request != request || !change.admitted || change.applied != applied {
+            return Err(WorkdirError::Conflict(
+                "Workdir change result is not reconciled".into(),
+            ));
+        }
+        *settled = Some(SettledRouteChange {
+            request: request.to_owned(),
+            applied,
+            generation: change
+                .replacement
+                .as_ref()
+                .map(|(state, _)| state.generation),
+        });
+        *reserved = None;
+        Ok(())
+    }
+
+    fn ensure_no_reserved_change(&self) -> Result<(), WorkdirError> {
+        if self
+            .reserved_change
+            .lock()
+            .map_err(|_| {
+                WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
+            })?
+            .is_some()
+        {
+            return Err(WorkdirError::Conflict(
+                "an exact Workdir change remains reserved; reconcile its outcome".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn attach(
         &self,
         alias: WorkdirAttachmentAlias,
@@ -537,6 +813,7 @@ impl WorkdirSessionRouter {
         let mut sessions = self.sessions.write().map_err(|_| {
             WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
         })?;
+        self.ensure_no_reserved_change()?;
         if sessions.contains_key(&alias) {
             return Err(WorkdirError::Conflict(format!(
                 "Workdir attachment alias \u{0060}{alias}\u{0060} already exists"
@@ -657,6 +934,7 @@ impl WorkdirSessionRouter {
         let mut sessions = self.sessions.write().map_err(|_| {
             WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
         })?;
+        self.ensure_no_reserved_change()?;
         let removed = sessions
             .iter()
             .filter_map(|(alias, state)| {
@@ -879,6 +1157,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reserved_change_preserves_exact_owner_cwd_and_issued_handle_fences() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        let router = WorkdirSessionRouter::new();
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let old = router.attach(alias.clone(), session("old", &root)).unwrap();
+        let generation = router.resolve(Some("source")).unwrap().generation;
+        let source = Some((
+            session("new", &root),
+            crate::WorkdirPath::new("nested").unwrap(),
+        ));
+        router
+            .reserve_change("exact", alias.clone(), Some(generation), source.clone())
+            .await
+            .unwrap();
+        router
+            .reserve_change("exact", alias.clone(), Some(generation), source.clone())
+            .await
+            .unwrap();
+        assert!(
+            router
+                .reserve_change("new-owner", alias.clone(), Some(generation), source.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            router
+                .revoke_absent(&[], |_| panic!("reserved route cannot be revoked"))
+                .is_err()
+        );
+        assert!(router.settle_reserved_change("wrong-owner", false).is_err());
+        let write = || WriteRequest {
+            path: crate::WorkdirPath::new("marker").unwrap(),
+            content: b"new".to_vec(),
+            expected_hash: None,
+        };
+        assert!(old.write(write()).await.is_err());
+        let new_generation = router.apply_reserved_change("exact").unwrap().unwrap();
+        assert_ne!(new_generation, generation);
+        assert_eq!(
+            router.apply_reserved_change("exact").unwrap(),
+            Some(new_generation)
+        );
+        let current = router.resolve(Some("source")).unwrap().session;
+        assert_eq!(current.environment().cwd.as_str(), "nested");
+        assert!(
+            current.write(write()).await.is_err(),
+            "unknown outcome remains fenced"
+        );
+        assert!(router.settle_reserved_change("exact", false).is_err());
+        router.settle_reserved_change("exact", true).unwrap();
+        router.settle_reserved_change("exact", true).unwrap();
+        assert!(
+            old.write(write()).await.is_err(),
+            "issued old handles never follow a replacement"
+        );
+        current.write(write()).await.unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("nested/marker")).unwrap(),
+            b"new"
+        );
+        assert!(!root.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn reserved_change_busy_and_stale_rejections_do_not_close_or_reopen_routes() {
+        let root = TempDir::new().unwrap();
+        let router = WorkdirSessionRouter::new();
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let old = router.attach(alias.clone(), session("old", &root)).unwrap();
+        let state = router.sessions.read().unwrap()[&alias].clone();
+        assert!(
+            router
+                .reserve_change("stale", alias.clone(), Some(state.generation + 1), None)
+                .await
+                .is_err()
+        );
+        let active = state.enter().unwrap();
+        assert!(
+            router
+                .reserve_change("busy", alias.clone(), Some(state.generation), None)
+                .await
+                .is_err()
+        );
+        drop(active);
+        assert!(
+            state.enter().is_ok(),
+            "busy rejection must restore normal admission"
+        );
+        router
+            .reserve_change("reject", alias.clone(), Some(state.generation), None)
+            .await
+            .unwrap();
+        router.settle_reserved_change("reject", false).unwrap();
+        assert!(state.enter().is_ok());
+        router
+            .reserve_change("remove", alias.clone(), Some(state.generation), None)
+            .await
+            .unwrap();
+        router.apply_reserved_change("remove").unwrap();
+        router.settle_reserved_change("remove", true).unwrap();
+        assert!(router.is_empty());
+        assert!(
+            old.stat(StatRequest {
+                path: crate::WorkdirPath::root()
+            })
+            .await
+            .is_err()
+        );
+        router
+            .reserve_change(
+                "add",
+                alias.clone(),
+                None,
+                Some((session("new", &root), crate::WorkdirPath::root())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            router
+                .attach(alias.clone(), session("intruder", &root))
+                .is_err()
+        );
+        router.apply_reserved_change("add").unwrap();
+        router.settle_reserved_change("add", true).unwrap();
+        assert_eq!(
+            router
+                .resolve(Some("source"))
+                .unwrap()
+                .session
+                .workdir()
+                .id()
+                .as_str(),
+            "new"
+        );
+    }
+
+    #[tokio::test]
     async fn authoritative_removal_fences_busy_handles_and_preserves_reused_alias() {
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join("marker"), "old").unwrap();
@@ -941,6 +1357,62 @@ mod tests {
         router
             .revoke_absent(&[], |_| panic!("duplicate notice"))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_change_fences_delegated_child_handles_without_retargeting_them() {
+        use crate::{
+            WorkdirPath as P, WorkdirToolBrokerRouter, WorkdirToolScope,
+            WorkdirToolScopePermission, WorkdirToolScopeRule,
+        };
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("marker"), "old").unwrap();
+        let router = Arc::new(WorkdirSessionRouter::new());
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        router.attach(alias.clone(), session("old", &root)).unwrap();
+        let child = WorkdirToolBrokerRouter::new(router.clone())
+            .scope(vec![(
+                alias.clone(),
+                WorkdirToolScope {
+                    rules: vec![WorkdirToolScopeRule {
+                        target: P::root(),
+                        permission: WorkdirToolScopePermission::Read,
+                        recursive: true,
+                        symlink_policy: Default::default(),
+                    }],
+                    cwd: P::root(),
+                    command: false,
+                },
+            )])
+            .await
+            .unwrap();
+        let handle = child.session_router().resolve(None).unwrap().session;
+        let stat = || StatRequest {
+            path: P::new("marker").unwrap(),
+        };
+        handle.stat(stat()).await.unwrap();
+        let generation = router.resolve(Some("source")).unwrap().generation;
+        router
+            .reserve_change(
+                "replace",
+                alias,
+                Some(generation),
+                Some((session("new", &root), P::root())),
+            )
+            .await
+            .unwrap();
+        assert!(handle.stat(stat()).await.is_err());
+        router.apply_reserved_change("replace").unwrap();
+        router.settle_reserved_change("replace", true).unwrap();
+        assert!(handle.stat(stat()).await.is_err());
+        router
+            .resolve(Some("source"))
+            .unwrap()
+            .session
+            .stat(stat())
+            .await
+            .unwrap();
+        child.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -1347,6 +1819,18 @@ mod tests {
             router.detach(&alias).await,
             Err(WorkdirError::Conflict(_))
         ));
+        let generation = router.resolve(Some(alias.as_str())).unwrap().generation;
+        assert!(matches!(
+            router
+                .reserve_change("busy-command", alias.clone(), Some(generation), None)
+                .await,
+            Err(WorkdirError::Conflict(_))
+        ));
+        assert_eq!(
+            routed.command_status(handle.clone()).await.unwrap(),
+            CommandStatus::Running,
+            "management admission must not cancel an active command"
+        );
         routed.cancel_command(handle).await.unwrap();
         router.detach(&alias).await.unwrap();
         assert!(router.is_empty());

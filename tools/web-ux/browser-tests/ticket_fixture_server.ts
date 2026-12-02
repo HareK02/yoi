@@ -81,7 +81,6 @@ function queryItem(t: TicketDetail): TicketQueryItem {
     ...browseItem(t),
     priority: t.priority,
     closure_operation_key: t.closure_operation_key,
-    current_worker: t.current_worker,
     content_digest: t.content_digest,
     created_at: t.created_at,
     legacy_handoff: t.legacy_handoff,
@@ -206,19 +205,25 @@ function ticket(key: string) {
       value.tags.push(structuredClone(tags[1]));
     }
     if (key === "T-3") {
-      value.current_worker = {
-        assignment_id: "worker-assignment-3",
-        runtime_id: "embedded",
-        worker_id: "running-worker",
-        worker_resource_key: "W-3",
+      value.related_workers = {
+        workspace_id: value.related_workers.workspace_id, ticket_id: value.id,
+        items: [{
+          workspace_id: value.related_workers.workspace_id, ticket_id: value.id,
+          record_id: "participation-3", runtime_id: "embedded", worker_id: "fixture-worker-3",
+          worker_resource_key: "W-3", actor: "fixture-subject", at: "2026-01-01T00:00:00Z",
+          provenance: { kind: "legacy_assignment", assignment_id: "worker-assignment-3", role: "worker" },
+        }], next_cursor: null,
       };
     }
     if (key === "T-2") {
-      value.current_worker = {
-        assignment_id: "worker-assignment-2",
-        runtime_id: "embedded",
-        worker_id: "stopped-worker",
-        worker_resource_key: "W-2",
+      value.related_workers = {
+        workspace_id: value.related_workers.workspace_id, ticket_id: value.id,
+        items: [{
+          workspace_id: value.related_workers.workspace_id, ticket_id: value.id,
+          record_id: "participation-2", runtime_id: "embedded", worker_id: "fixture-worker-2",
+          worker_resource_key: "W-2", actor: "fixture-subject", at: "2026-01-01T00:00:00Z",
+          provenance: { kind: "legacy_assignment", assignment_id: "worker-assignment-2", role: "worker" },
+        }], next_cursor: null,
       };
     }
     if (key === "T-4") {
@@ -340,8 +345,8 @@ function ticket(key: string) {
   const value = structuredClone(stored);
   if (legacy) {
     const wire = value as unknown as Record<string, unknown>;
-    wire.current_coder = wire.current_worker;
-    delete wire.current_worker;
+    wire.current_coder = { worker_resource_key: "W-3" };
+    delete wire.related_workers;
     const actions = wire.action_eligibility as Record<string, unknown>;
     actions.can_start_manual_coder = actions.can_start_manual_worker;
     delete actions.can_start_manual_worker;

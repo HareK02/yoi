@@ -433,6 +433,20 @@ pub(super) fn contract(op: &str) -> Contract {
             "Read dependency diagnostics; do not start dependencies or infer execution permission.",
             vec![],
         ),
+        "related_worker_add" => (
+            "related_worker_add",
+            "Append retained Worker participation only; no assignment, execution, resource or control side effect. Exact retries retain the full input and operation key.",
+            vec![
+                p("runtime_id", true, Shape::String),
+                p("worker_id", true, Shape::String),
+                p("operation_key", true, Shape::String),
+            ],
+        ),
+        "related_workers_query" => (
+            "related_workers_query",
+            "Read retained involvement records, not Worker liveness or execution authority.",
+            vec![page("cursor", "limit")],
+        ),
         "worker_assign" => (
             "worker_assign",
             "Assign an existing idle Worker; generation, assignment, and input acceptance are separate. Exact retries retain the current Subject observation and every live Workdir connection.",

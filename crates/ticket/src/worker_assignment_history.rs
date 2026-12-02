@@ -1,7 +1,8 @@
 //! Retained Worker participation from assignment evidence, not execution authority.
 //! This reader deliberately does not join current assignments, operational releases,
 //! the Worker registry, or Runtime. Repeated assignments remain distinct evidence;
-//! they must not be migrated as new related-worker additions or live execution claims.
+//! they retain their original identities/roles when migrated as legacy provenance in
+//! the related-worker store, never as new additions or live execution claims.
 //! The Host authorizes the addressed Ticket before exposing this history.
 
 use super::*;

@@ -62,7 +62,7 @@ export function assignmentPrincipalLabel(
     return `Workspace agent: ${principal.agent_key}`;
   }
   if (principal.kind === "user") return `User account: ${principal.account_id}`;
-  return `Worker: ${principal.runtime_id}/${principal.worker_id}`;
+  return "Worker (legacy identity retained)";
 }
 export function handlingSummary(
   row: TicketAssignmentTrackingProjection | null,

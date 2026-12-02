@@ -674,6 +674,20 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                     .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
                 runtime.block_on(async move {
                     match operation {
+                        WorkspaceServerOperation::TicketRelatedWorkerAdd { ticket_id, request } => {
+                            generated_workspace_response(
+                                client
+                                    .ticket_related_worker_add(workspace_id, ticket_id, request)
+                                    .await,
+                            )
+                        }
+                        WorkspaceServerOperation::TicketRelatedWorkersQuery { ticket_id, request } => {
+                            generated_workspace_response(
+                                client
+                                    .ticket_related_workers_query(workspace_id, ticket_id, request)
+                                    .await,
+                            )
+                        }
                         WorkspaceServerOperation::TicketAssignmentSet {
                             ticket_id,
                             role,

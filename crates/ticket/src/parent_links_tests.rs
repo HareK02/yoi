@@ -356,17 +356,17 @@ fn parent_wire_contract_requires_explicit_nullable_observation_and_desired_paren
     }
 }
 
-fn outbox_schema_preimage() -> Connection {
+fn parent_schema_preimage() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    conn.execute_batch(include_str!("../tests/fixtures/schema15.sql"))
+    conn.execute_batch(include_str!("../tests/fixtures/schema16.sql"))
         .unwrap();
     conn
 }
 
 #[test]
-fn parent_migration_preserves_existing_relations_and_receipts_and_defaults_to_no_parent() {
-    let conn = outbox_schema_preimage();
+fn upgrade_preserves_existing_parent_storage_relations_and_receipts() {
+    let conn = parent_schema_preimage();
     conn.execute_batch(
         "INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES ('ws','a','a','A','open','task','P2','open',1), ('ws','b','b','B','open','task','P2','open',1);
@@ -374,7 +374,7 @@ fn parent_migration_preserves_existing_relations_and_receipts_and_defaults_to_no
     ).unwrap();
     let old_receipt: (String, String) = conn
         .query_row(
-            "SELECT name,applied_at FROM ticket_schema_migrations WHERE version=15",
+            "SELECT name,applied_at FROM ticket_schema_migrations WHERE version=16",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -384,7 +384,7 @@ fn parent_migration_preserves_existing_relations_and_receipts_and_defaults_to_no
     verify_sqlite_ticket_schema(&conn).unwrap();
     let receipt: (String, String) = conn
         .query_row(
-            "SELECT name,applied_at FROM ticket_schema_migrations WHERE version=15",
+            "SELECT name,applied_at FROM ticket_schema_migrations WHERE version=16",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -418,31 +418,6 @@ fn parent_migration_preserves_existing_relations_and_receipts_and_defaults_to_no
         .unwrap()
     };
     assert_eq!(shape(&conn), shape(&fresh));
-}
-
-#[test]
-fn parent_migration_failure_rolls_back_ddl_and_retains_original_schema_receipt() {
-    let conn = outbox_schema_preimage();
-    conn.execute_batch("CREATE TABLE typed_ticket_parent_operations (unexpected TEXT)")
-        .unwrap();
-    assert!(migrate_sqlite_ticket_schema(&conn).is_err());
-    let parent_tables: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name='typed_ticket_parent_links'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(parent_tables, 0);
-    let version: i64 = conn
-        .query_row(
-            "SELECT MAX(version) FROM ticket_schema_migrations",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(version, 15);
-    verify_historical_sqlite_ticket_schema(&conn, HistoricalTicketSchemaTarget::Outbox15).unwrap();
 }
 
 #[test]

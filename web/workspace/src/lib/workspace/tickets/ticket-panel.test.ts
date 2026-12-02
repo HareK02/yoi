@@ -6,6 +6,7 @@ import {
   readTicketFilters,
   ticketQueryRequest,
   ticketWorkerLaunchHref,
+  assignmentPrincipalLabel,
   ticketWorkerMessage,
 } from "./ticket-panel.ts";
 import type { TicketDetail } from "../../generated/ticket-api.ts";
@@ -216,4 +217,8 @@ Deno.test("Subject identity survives every query page without singleton normaliz
     kind: "workspace_agent",
     agent_key: "workspace-orchestrator",
   });
+});
+
+Deno.test("legacy Worker principal labels do not expose internal Runtime or Worker identities", () => {
+  assertEquals(assignmentPrincipalLabel({ kind: "worker", runtime_id: "hidden-runtime", worker_id: "hidden-worker" }), "Worker (legacy identity retained)");
 });

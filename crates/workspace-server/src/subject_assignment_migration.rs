@@ -1,4 +1,4 @@
-//! Workspace delivery/start guards on the current Ticket Subject schema.
+//! Workspace delivery/start guards at the selected Ticket Subject schema boundary.
 //! Ticket owns its principal tables, domain guards and component ledger.
 //! Historical principal evidence never grants delivery or execution authority.
 use super::*;
@@ -10,27 +10,32 @@ const HOST_GUARDS: [&str; 2] = [
     "ticket_legacy_orchestrator_start_no_insert",
 ];
 
-/// Fresh composition verifies the current Ticket schema and installs host guards.
-pub(super) fn install(conn: &Connection) -> Result<()> {
+/// Composition verifies the selected Ticket boundary and installs host guards.
+pub(super) fn install(conn: &Connection, current_ticket: bool) -> Result<()> {
     if conn.is_autocommit() {
         return Err(Error::Store(
             "Subject assignment migration requires a caller-owned transaction".into(),
         ));
     }
-    ticket::verify_sqlite_ticket_schema(conn).map_err(|error| {
+    ticket_worker_separation::verify_ticket_boundary(conn, current_ticket).map_err(|error| {
         Error::Store(format!(
             "Ticket Subject component composition failed: {error}"
         ))
     })?;
     conn.execute_batch(HOST_GUARDS_SQL)?;
-    verify(conn)
+    verify_boundary(conn, current_ticket)
+}
+
+pub(super) fn verify(conn: &Connection) -> Result<()> {
+    verify_boundary(conn, true)
 }
 
 /// Read-only verification delegates the owning table/domain-guard contract to
-/// Ticket. Workspace verifies only its two complete trigger definitions/targets,
-/// followed by host database integrity and FK validation. No repair is performed.
-pub(super) fn verify(conn: &Connection) -> Result<()> {
-    ticket::verify_sqlite_ticket_schema(conn).map_err(|error| {
+/// Ticket at the selected boundary. Workspace verifies only its two complete
+/// trigger definitions/targets, followed by host database integrity and FK
+/// validation. No repair is performed.
+pub(super) fn verify_boundary(conn: &Connection, current_ticket: bool) -> Result<()> {
+    ticket_worker_separation::verify_ticket_boundary(conn, current_ticket).map_err(|error| {
         Error::Store(format!(
             "Ticket Subject schema verification failed: {error}"
         ))

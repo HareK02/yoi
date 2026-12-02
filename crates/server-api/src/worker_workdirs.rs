@@ -1,0 +1,169 @@
+//! Target-Worker connection management. These observations are not resource grants.
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use workdir::{WorkdirSessionCapabilities, WorkdirSessionEnvironment};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirTarget {
+    pub runtime_id: String,
+    pub worker_id: String,
+}
+
+/// The complete connection observation required by compare-and-replace. A new
+/// lifetime gets a new connection ID even when alias and Workdir are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirConnection {
+    pub connection_id: String,
+    pub working_directory_id: String,
+    pub capabilities: WorkdirSessionCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirDesired {
+    pub working_directory_id: String,
+    pub capabilities: WorkdirSessionCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirInspectRequest {
+    pub target: ManagedWorkerWorkdirTarget,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirInspection {
+    pub workspace_id: String,
+    pub target: ManagedWorkerWorkdirTarget,
+    pub alias: String,
+    pub connection: Option<ManagedWorkerWorkdirConnection>,
+    /// Only an already-open session's observed environment. None means unknown,
+    /// not unrestricted. No provider is opened merely to inspect a connection.
+    pub environment: Option<WorkdirSessionEnvironment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirMutationRequest {
+    pub operation_id: String,
+    pub target: ManagedWorkerWorkdirTarget,
+    pub alias: String,
+    /// Required on the wire, including explicit null for an absent connection.
+    #[serde(deserialize_with = "required_nullable")]
+    #[schemars(
+        required,
+        schema_with = "crate::required_nullable_schema::<ManagedWorkerWorkdirConnection>"
+    )]
+    pub expected_connection: Option<ManagedWorkerWorkdirConnection>,
+    /// Required on the wire; null disconnects. Scope and cwd are deliberately not
+    /// mutable here: provider, issued grant and inherited session ceilings remain
+    /// independently enforced on use and Restore.
+    #[serde(deserialize_with = "required_nullable")]
+    #[schemars(
+        required,
+        schema_with = "crate::required_nullable_schema::<ManagedWorkerWorkdirDesired>"
+    )]
+    pub desired: Option<ManagedWorkerWorkdirDesired>,
+}
+
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+/// Status lookup repeats the full original request. It cannot adopt another
+/// caller's operation ID and never dispatches or retries a Runtime mutation.
+pub type ManagedWorkerWorkdirStatusRequest = ManagedWorkerWorkdirMutationRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManagedWorkerWorkdirOperationState {
+    /// Saved intent, not proof of dispatch or application.
+    Accepted,
+    /// Both the Runtime receipt and canonical connection projection are committed.
+    Applied {
+        connection: Option<ManagedWorkerWorkdirConnection>,
+    },
+    /// Known not applied. Transport errors and missing receipts are not failures.
+    Failed { reason: String },
+    /// May have taken effect. Reconcile the saved child request; do not resend.
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirOperation {
+    pub workspace_id: String,
+    pub request: ManagedWorkerWorkdirMutationRequest,
+    pub state: ManagedWorkerWorkdirOperationState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disconnect() -> serde_json::Value {
+        serde_json::json!({
+            "operation_id": "disconnect-1",
+            "target": {"runtime_id": "runtime", "worker_id": "worker"},
+            "alias": "source", "expected_connection": null, "desired": null
+        })
+    }
+
+    #[test]
+    fn absence_must_be_explicit_and_caller_cannot_supply_authority_or_session_paths() {
+        let wire = disconnect();
+        let request: ManagedWorkerWorkdirMutationRequest =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(request.expected_connection, None);
+        for field in ["expected_connection", "desired"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<ManagedWorkerWorkdirMutationRequest>(missing).is_err()
+            );
+        }
+        for field in ["source", "scope", "cwd", "force"] {
+            let mut extra = wire.clone();
+            extra[field] = "untrusted".into();
+            assert!(serde_json::from_value::<ManagedWorkerWorkdirMutationRequest>(extra).is_err());
+        }
+    }
+
+    #[test]
+    fn schema_requires_the_nullable_connection_and_desired_observations() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(ManagedWorkerWorkdirMutationRequest))
+                .unwrap();
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.iter().any(|field| field == "expected_connection"));
+        assert!(required.iter().any(|field| field == "desired"));
+    }
+
+    #[test]
+    fn unknown_is_not_failed_or_applied_on_the_wire() {
+        for state in [
+            ManagedWorkerWorkdirOperationState::Accepted,
+            ManagedWorkerWorkdirOperationState::Unknown {
+                reason: "response_lost".into(),
+            },
+            ManagedWorkerWorkdirOperationState::Failed {
+                reason: "stale_connection".into(),
+            },
+            ManagedWorkerWorkdirOperationState::Applied { connection: None },
+        ] {
+            let wire = serde_json::to_value(&state).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ManagedWorkerWorkdirOperationState>(wire).unwrap(),
+                state
+            );
+        }
+    }
+}

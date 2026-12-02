@@ -162,6 +162,8 @@ pub enum WorkerRemovalBlocker {
         operation_id: String,
         ticket_id: String,
     },
+    /// Read compatibility for historical persisted removal receipts only.
+    /// Ticket association and unfinished handling no longer emit this blocker.
     UnfinishedWork {
         assignment_id: String,
         ticket_id: String,
@@ -356,7 +358,7 @@ impl SqliteWorkspaceStore {
                 }
             }
             // A Journal intent owns the original removal operation even if registry
-            // observations move. Beginning it still rechecks policy, holds and work.
+            // observations move. Beginning it still rechecks policy, holds and pending claim effects.
             let journal_plan: Option<String> = tx.query_row(
                 "SELECT plan_id FROM worker_removal_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND journal_removal_json IS NOT NULL AND state IN ('planned','executing','failed')",
                 params![req.workspace_id,req.worker.runtime_id,req.worker.worker_id], |row| row.get(0),
@@ -388,14 +390,13 @@ impl SqliteWorkspaceStore {
             }
             let mut blockers=Vec::new();
             if worker.retention_state=="pinned" { blockers.push(WorkerRemovalBlocker::Hold); }
-            if let Some((assignment_id,ticket_id))=tx.query_row("SELECT a.assignment_id,a.ticket_id FROM ticket_active_worker_assignments c JOIN ticket_worker_assignments a ON a.workspace_id=c.workspace_id AND a.ticket_id=c.ticket_id AND a.assignment_id=c.assignment_id WHERE a.workspace_id=?1 AND a.runtime_id=?2 AND a.worker_id=?3",params![req.workspace_id,req.worker.runtime_id,req.worker.worker_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()? {
-                blockers.push(WorkerRemovalBlocker::UnfinishedWork{assignment_id,ticket_id});
-            }
-            if let Some((operation_id,ticket_id))=tx.query_row("SELECT operation_id,ticket_id FROM ticket_assignment_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND claim_state='pending' AND action IN ('assign','reassign')",params![req.workspace_id,req.worker.runtime_id,req.worker.worker_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()? {
-                blockers.push(WorkerRemovalBlocker::PendingTicketClaim{operation_id,ticket_id});
+            // Ticket links and assignment/result history survive Worker deletion.
+            // Only unresolved claim effects on the actual resource block removal.
+            if let Some(blocker)=pending_ticket_claim(&tx,&req.workspace_id,&req.worker)? {
+                blockers.push(blocker);
             }
             // Cleanup may bind its first canonical child only after admission.
-            // A hold/unfinished responsibility is not a child to execute or replace.
+            // A hold/pending resource claim is not a child to execute or replace.
             // Once a row exists the earlier canonical-child check still fences it.
             if first_job_cleanup_child && !blockers.is_empty() {
                 return Err(StoreError::InvalidInput(format!("blocked:{}", serde_json::to_string(&blockers).map_err(|error| StoreError::Store(error.to_string()))?)));
@@ -449,10 +450,9 @@ impl SqliteWorkspaceStore {
                 if !reconciliation && !journal_pinned {mark_stale(&tx,&plan,"hold added")?;}tx.commit()?;
                 return Err(stale_error(&plan,"hold added"));
             }
-            let assigned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ticket_active_worker_assignments c JOIN ticket_worker_assignments a ON a.workspace_id=c.workspace_id AND a.ticket_id=c.ticket_id AND a.assignment_id=c.assignment_id WHERE a.workspace_id=?1 AND a.runtime_id=?2 AND a.worker_id=?3 UNION ALL SELECT 1 FROM ticket_assignment_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND claim_state='pending' AND action IN ('assign','reassign'))",params![workspace_id,plan.worker.runtime_id,plan.worker.worker_id],|r|r.get(0))?;
-            if assigned{
-                if !reconciliation && !journal_pinned {mark_stale(&tx,&plan,"unfinished work added")?;}tx.commit()?;
-                return Err(stale_error(&plan,"unfinished work added"));
+            if let Some(blocker)=pending_ticket_claim(&tx,workspace_id,&plan.worker)? {
+                if !reconciliation && !journal_pinned {mark_stale(&tx,&plan,"pending Ticket claim added")?;}tx.commit()?;
+                return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&vec![blocker]).unwrap())));
             }
             let now=Utc::now().to_rfc3339();
             tx.execute("UPDATE worker_removal_operations SET state='executing',updated_at=?1 WHERE operation_id=?2",params![now,plan.operation_id])?;
@@ -803,8 +803,9 @@ impl SqliteWorkspaceStore {
             // version movement must not discard an already-applied canonical result.
             if !reconciliation && !journal_pinned && worker.updated_at!=plan.worker_updated_at{return Err(StoreError::InvalidInput(format!("stale:{}:Worker updated_at changed",plan.plan_id)));}
             if worker.retention_state=="pinned" { return Err(StoreError::InvalidInput(format!("stale:{}:hold added",plan.plan_id))); }
-            let assigned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM ticket_active_worker_assignments c JOIN ticket_worker_assignments a ON a.workspace_id=c.workspace_id AND a.ticket_id=c.ticket_id AND a.assignment_id=c.assignment_id WHERE a.workspace_id=?1 AND a.runtime_id=?2 AND a.worker_id=?3 UNION ALL SELECT 1 FROM ticket_assignment_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND claim_state='pending' AND action IN ('assign','reassign'))",params![workspace_id,plan.worker.runtime_id,plan.worker.worker_id],|row|row.get(0))?;
-            if assigned { return Err(StoreError::InvalidInput(format!("stale:{}:unfinished work added",plan.plan_id))); }
+            if let Some(blocker)=pending_ticket_claim(&tx,workspace_id,&plan.worker)? {
+                return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&vec![blocker]).unwrap())));
+            }
             let now=Utc::now().to_rfc3339();
             if let Some(a)=&result.archive{
                 if plan.archive_id.as_deref()!=Some(&a.archive_id)||a.workspace_id!=workspace_id||a.source_runtime_id!=plan.worker.runtime_id||a.source_worker_id.to_string()!=plan.worker.worker_id||a.policy_id!=plan.policy_id||a.operation_id!=operation_id||a.input_fingerprint!=fp{return Err(StoreError::InvalidInput("archive manifest mismatch".into()));}
@@ -1129,6 +1130,30 @@ struct WorkerRow {
 fn load_worker(c: &Connection, w: &str, r: &RuntimeWorkerRef) -> crate::Result<Option<WorkerRow>> {
     c.query_row("SELECT display_name,profile,retention_state,created_at,updated_at FROM worker_registry WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3",params![w,r.runtime_id,r.worker_id],|x|Ok(WorkerRow{display_name:x.get(0)?,profile:x.get(1)?,retention_state:x.get(2)?,created_at:x.get(3)?,updated_at:x.get(4)?})).optional().map_err(StoreError::from)
 }
+/// A legacy assignment claim can have unknown Runtime/Workdir effects. Recheck
+/// that concrete operation, not the Ticket's case, handling, or historical links.
+fn pending_ticket_claim(
+    conn: &Connection,
+    workspace_id: &str,
+    worker: &RuntimeWorkerRef,
+) -> crate::Result<Option<WorkerRemovalBlocker>> {
+    conn.query_row(
+        "SELECT operation_id,ticket_id FROM ticket_assignment_operations
+         WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3
+           AND claim_state='pending' AND action IN ('assign','reassign')
+         ORDER BY operation_id LIMIT 1",
+        params![workspace_id, worker.runtime_id, worker.worker_id],
+        |row| {
+            Ok(WorkerRemovalBlocker::PendingTicketClaim {
+                operation_id: row.get(0)?,
+                ticket_id: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
 /// Recording Sessions may contain original text in tool results. A terminal,
 /// Host-bound Journal attempt or a validated source-erasure proof grants this
 /// exception; profile names and serialized deletion input grant nothing.
@@ -2079,7 +2104,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_removal_pins_intent_without_weakening_policy_hold_or_ticket_blockers() {
+    fn journal_removal_pins_intent_without_weakening_policy_hold_or_claim_fences() {
         let temp = tempfile::tempdir().unwrap();
         let store = setup();
         let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
@@ -2166,10 +2191,16 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(
-            install_current_assignment(&store, "journal-blocker").is_err(),
-            "the existing removal admission fence must reject new Ticket responsibility"
-        );
+        seed_pending_claim(&store, "journal-claim");
+        assert!(matches!(
+            store.prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint),
+            Err(WorkerRetentionError::Blocked(blockers))
+                if matches!(&blockers[..], [WorkerRemovalBlocker::PendingTicketClaim { operation_id, ticket_id }]
+                    if operation_id == "journal-claim" && ticket_id == "ticket")
+        ));
+        store
+            .fail_ticket_assignment_operation("w", "journal-claim", "Effects reconciled")
+            .unwrap();
         assert!(
             store
                 .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
@@ -2854,6 +2885,78 @@ mod tests {
         install_current_assignment(s, "assignment").unwrap();
     }
 
+    fn use_purge_policy(store: &SqliteWorkspaceStore) {
+        let policy = store.worker_retention_policy("w").unwrap().unwrap();
+        store
+            .update_worker_retention_policy(
+                "w",
+                &policy.policy_digest,
+                &WorkerRetentionPolicyUpdate {
+                    policy_id: "purge".into(),
+                    session_disposition: SessionDisposition::Purge,
+                    metadata_disposition: MetadataDisposition::Tombstone,
+                    archive_retention: ArchiveRetention::Forever,
+                    diagnostics_disposition: DiagnosticsDisposition::Purge,
+                    diagnostics_retention_seconds: None,
+                },
+            )
+            .unwrap();
+    }
+
+    // Snapshot complete evidence rows, including source identities, immutable
+    // result payloads and assignment receipts, rather than just their counts.
+    fn retained_ticket_evidence(
+        store: &SqliteWorkspaceStore,
+    ) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+        store
+            .with_conn(|conn| {
+                [
+                    "typed_tickets",
+                    "typed_ticket_events",
+                    "ticket_worker_assignments",
+                    "ticket_current_worker_assignments",
+                    "ticket_worker_assignment_events",
+                    "ticket_assignment_operations",
+                    "ticket_assignment_work_releases",
+                    "ticket_implementation_results",
+                    "typed_ticket_related_workers",
+                ]
+                .into_iter()
+                .map(|table| {
+                    let mut statement =
+                        conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
+                    let columns = statement.column_count();
+                    let rows = statement
+                        .query_map([], |row| {
+                            (0..columns)
+                                .map(|column| row.get(column))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows)
+                })
+                .collect::<crate::Result<Vec<_>>>()
+            })
+            .unwrap()
+    }
+
+    // Seed a retained pre-separation claim. Its pending state has no proof that
+    // Runtime/Workdir effects ended, even if there is no recoverable effect data.
+    fn seed_pending_claim(store: &SqliteWorkspaceStore, operation_id: &str) {
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO ticket_assignment_operations(
+                    workspace_id,operation_id,action,ticket_id,runtime_id,worker_id,
+                    created_at,request_fingerprint,claim_state)
+                 VALUES('w',?1,'assign','ticket','r',?2,'t','intent','pending')",
+                    params![operation_id, worker_id().to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
     fn reopened_terminal_assignment_store() -> SqliteWorkspaceStore {
         let store = setup();
         seed_current_assignment(&store);
@@ -2893,24 +2996,20 @@ mod tests {
     fn pending_ticket_claim_blocks_removal_and_is_rechecked_after_planning() {
         let s = setup();
         let old = s.plan_worker_removal(&req(), &inv()).unwrap();
-        s.reserve_ticket_assignment_operation(
-            "w",
-            "claim",
-            "ticket",
-            "r",
-            Some(&worker_id().to_string()),
-            "intent",
-            "t",
-        )
-        .unwrap();
+        seed_pending_claim(&s, "claim");
         let blocked = s.plan_worker_removal(&req(), &inv()).unwrap();
         assert!(
             matches!(&blocked.blockers[..], [WorkerRemovalBlocker::PendingTicketClaim{operation_id,ticket_id}] if operation_id=="claim" && ticket_id=="ticket")
         );
-        assert!(
-            s.begin_worker_removal("w", &old.plan_id, &old.input_fingerprint)
-                .is_err()
-        );
+        assert_eq!(blocked.state, WorkerRemovalPlanState::Blocked);
+        assert!(matches!(
+            s.begin_worker_removal("w", &old.plan_id, &old.input_fingerprint),
+            Err(WorkerRetentionError::Blocked(blockers)) if blockers == blocked.blockers
+        ));
+        assert!(matches!(
+            s.begin_worker_removal("w", &blocked.plan_id, &blocked.input_fingerprint),
+            Err(WorkerRetentionError::Blocked(blockers)) if blockers == blocked.blockers
+        ));
         s.fail_ticket_assignment_operation("w", "claim", "No Runtime effects dispatched")
             .unwrap();
         assert!(
@@ -2922,13 +3021,8 @@ mod tests {
     }
 
     #[test]
-    fn assignment_and_orphan_are_authoritative() {
+    fn orphan_inventory_requires_backend_authority() {
         let s = setup();
-        seed_current_assignment(&s);
-        let p = s.plan_worker_removal(&req(), &inv()).unwrap();
-        assert!(
-            matches!(&p.blockers[..],[WorkerRemovalBlocker::UnfinishedWork{assignment_id,ticket_id}] if assignment_id=="assignment"&&ticket_id=="ticket")
-        );
         let runtime_only = WorkerRetentionInventory {
             workspace_id: "w".into(),
             runtime_id: "r".into(),
@@ -2980,7 +3074,7 @@ mod tests {
         assert_eq!(unchanged, 2);
     }
     #[test]
-    fn unfinished_work_blocker_uses_explicit_wire_kind() {
+    fn historical_unfinished_work_receipt_preserves_wire_kind() {
         let wire = serde_json::json!({
             "kind": "unfinished_work",
             "assignment_id": "assignment",
@@ -2991,18 +3085,22 @@ mod tests {
     }
 
     #[test]
-    fn terminal_retained_assignment_allows_worker_removal_even_after_reopen() {
-        for reopen in [false, true] {
+    // Production retention/SQLite composition; the Runtime result is supplied at
+    // its boundary. This is not proof of Runtime running/command admission.
+    fn related_open_or_closed_ticket_allows_removal_and_preserves_evidence() {
+        for case in ["open", "closed", "reopened"] {
             let store = setup();
             seed_current_assignment(&store);
             store
                 .with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE typed_tickets SET status='closed', workflow_state='closed'
-                             WHERE workspace_id='w' AND ticket_id='ticket'",
-                        [],
-                    )?;
-                    if reopen {
+                    if case != "open" {
+                        conn.execute(
+                            "UPDATE typed_tickets SET status='closed', workflow_state='closed'
+                                 WHERE workspace_id='w' AND ticket_id='ticket'",
+                            [],
+                        )?;
+                    }
+                    if case == "reopened" {
                         conn.execute(
                             "UPDATE typed_tickets SET status='open', workflow_state='open'
                                  WHERE workspace_id='w' AND ticket_id='ticket'",
@@ -3012,26 +3110,55 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            store
-                .update_worker_retention_policy(
-                    "w",
-                    &store
-                        .worker_retention_policy("w")
-                        .unwrap()
-                        .unwrap()
-                        .policy_digest,
-                    &WorkerRetentionPolicyUpdate {
-                        policy_id: "purge".into(),
-                        session_disposition: SessionDisposition::Purge,
-                        metadata_disposition: MetadataDisposition::Tombstone,
-                        archive_retention: ArchiveRetention::Forever,
-                        diagnostics_disposition: DiagnosticsDisposition::Purge,
-                        diagnostics_retention_seconds: None,
+            use_purge_policy(&store);
+            // The open case keeps its current, unreleased legacy assignment.
+            // Related-Worker and result/source evidence are not resource claims.
+            let related = store.with_conn_mut(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let related = ticket::sqlite_ticket_add_related_worker_in_transaction(
+                    &tx, "w", "ticket",
+                    &ticket::TicketRelatedWorkerAddRequest {
+                        runtime_id: "r".into(), worker_id: worker_id().to_string(),
+                        operation_key: "related-worker".into(),
                     },
-                )
+                    &serde_json::json!({"fixture": "retention"}), "test",
+                ).map_err(|error| StoreError::Store(error.to_string()))?;
+                let result_request = server_api::TicketImplementationResultRequest {
+                    operation_key: "result-operation".into(),
+                    kind: server_api::TicketImplementationResultKind::Result,
+                    body: "Retained implementation evidence".into(),
+                    merge_request: None,
+                };
+                tx.execute(
+                    "INSERT INTO ticket_implementation_results(workspace_id,ticket_id,operation_key,result_id,runtime_id,worker_id,request_json,created_at)
+                     VALUES('w','ticket','result-operation','retained-result','r',?1,?2,'t')",
+                    params![worker_id().to_string(), serde_json::to_string(&result_request).unwrap()],
+                )?;
+                tx.commit()?;
+                Ok(related)
+            }).unwrap();
+            if case == "open" {
+                let unfinished: bool = store.with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM ticket_active_worker_assignments
+                         WHERE workspace_id='w' AND ticket_id='ticket' AND assignment_id='assignment')
+                         AND NOT EXISTS(SELECT 1 FROM ticket_assignment_work_releases
+                         WHERE workspace_id='w' AND assignment_id='assignment')",
+                        [], |row| row.get(0),
+                    ).map_err(StoreError::from)
+                }).unwrap();
+                assert!(
+                    unfinished,
+                    "the open Ticket must still have unreleased current evidence"
+                );
+            }
+            let evidence = retained_ticket_evidence(&store);
+            let receipt = store
+                .implementation_result("w", "ticket", "retained-result")
                 .unwrap();
             let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
-            assert!(plan.blockers.is_empty(), "closed case, reopened={reopen}");
+            assert_eq!(plan.state, WorkerRemovalPlanState::Planned, "case={case}");
+            assert!(plan.blockers.is_empty(), "case={case}");
             store
                 .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
                 .unwrap();
@@ -3056,6 +3183,20 @@ mod tests {
                     .is_none()
             );
             assert!(store.worker_tombstone("w", &plan.worker).unwrap().is_some());
+            assert_eq!(retained_ticket_evidence(&store), evidence, "case={case}");
+            assert_eq!(
+                store
+                    .implementation_result("w", "ticket", "retained-result")
+                    .unwrap(),
+                receipt,
+            );
+            let page = store
+                .with_conn(|conn| {
+                    ticket::sqlite_ticket_related_workers(conn, "w", "ticket", Default::default())
+                        .map_err(|error| StoreError::Store(error.to_string()))
+                })
+                .unwrap();
+            assert!(page.items.contains(&related));
             let (retained, historical): (i64, i64) = store
                 .with_conn(|conn| {
                     Ok((
@@ -3083,108 +3224,110 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_work_added_after_planning_blocks_preparation() {
+    fn current_assignment_added_after_planning_does_not_block_preparation() {
         let store = setup();
         let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
         seed_current_assignment(&store);
-        let error = store
-            .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
-            .unwrap_err();
-        assert!(
-            matches!(error, WorkerRetentionError::StalePlan { reason, .. }
-            if reason == "unfinished work added")
-        );
-        assert!(
-            store
-                .get_worker_registry("w", &plan.worker)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn distinct_assignment_after_terminal_end_blocks_preparation() {
-        let store = reopened_terminal_assignment_store();
-        let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
-        assert!(plan.blockers.is_empty());
-        install_current_assignment(&store, "new-assignment").unwrap();
-        let blocked = store.plan_worker_removal(&req(), &inv()).unwrap();
+        let unchanged = store.plan_worker_removal(&req(), &inv()).unwrap();
         assert_eq!(
-            blocked.blockers,
-            vec![WorkerRemovalBlocker::UnfinishedWork {
-                assignment_id: "new-assignment".into(),
-                ticket_id: "ticket".into(),
-            }]
+            unchanged, plan,
+            "assignment evidence is not a retention input"
         );
-        let replay = store.plan_worker_removal(&req(), &inv()).unwrap();
-        assert_eq!(replay.plan_id, blocked.plan_id);
-        assert_eq!(replay.input_fingerprint, blocked.input_fingerprint);
-        assert_ne!(blocked.plan_id, plan.plan_id);
-        let error = store
+        let prepared = store
             .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
-            .unwrap_err();
-        assert!(
-            matches!(error, WorkerRetentionError::StalePlan { reason, .. }
-                if reason == "unfinished work added")
-        );
+            .unwrap();
+        assert_eq!(prepared.plan.state, WorkerRemovalPlanState::Executing);
+    }
+
+    #[test]
+    fn distinct_assignment_after_terminal_end_does_not_block_preparation() {
+        let store = reopened_terminal_assignment_store();
+        let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
+        install_current_assignment(&store, "new-assignment").unwrap();
+        assert_eq!(store.plan_worker_removal(&req(), &inv()).unwrap(), plan);
+        store
+            .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_ticket_claim_added_after_preparation_blocks_commit_until_reconciled() {
+        let store = setup();
+        seed_current_assignment(&store);
+        use_purge_policy(&store);
+        let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
+        store
+            .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
+            .unwrap();
+        // Simulate an old/unknown claim becoming visible after admission. Only
+        // the claim writer is bypassed; commit must independently recheck it.
+        seed_pending_claim(&store, "late-claim");
+        let result = WorkerRetentionExecutionResult {
+            operation_id: plan.operation_id.clone(),
+            input_fingerprint: plan.input_fingerprint.clone(),
+            worker_id: worker_id(),
+            session_disposition: plan.session_disposition,
+            diagnostics_disposition: plan.diagnostics_disposition,
+            archive: None,
+            source_removed: true,
+            diagnostics_retained: false,
+        };
+        let evidence = retained_ticket_evidence(&store);
+        assert!(matches!(
+            store.commit_worker_removal("w", &plan.operation_id, &plan.input_fingerprint, &result),
+            Err(WorkerRetentionError::Blocked(blockers))
+                if blockers == vec![WorkerRemovalBlocker::PendingTicketClaim {
+                    operation_id: "late-claim".into(), ticket_id: "ticket".into(),
+                }]
+        ));
         assert!(
             store
                 .get_worker_registry("w", &plan.worker)
                 .unwrap()
                 .is_some()
         );
-    }
-
-    #[test]
-    fn prepared_removal_fences_distinct_assignment_after_terminal_end() {
-        let store = reopened_terminal_assignment_store();
-        let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
-        store
-            .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
-            .unwrap();
-        let error = install_current_assignment(&store, "new-assignment").unwrap_err();
-        assert!(
-            matches!(error, StoreError::TicketAssignmentConflict(message)
-            if message.contains("being retained or has been removed"))
+        assert!(store.worker_tombstone("w", &plan.worker).unwrap().is_none());
+        assert_eq!(
+            retained_ticket_evidence(&store),
+            evidence,
+            "blocked commit must roll back"
         );
-        let (current, history): (i64, i64) = store
-            .with_conn(|conn| {
-                Ok((
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM ticket_current_worker_assignments
-                         WHERE workspace_id='w' AND ticket_id='ticket'",
-                        [],
-                        |row| row.get(0),
-                    )?,
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM ticket_worker_assignments
-                         WHERE workspace_id='w' AND assignment_id='new-assignment'",
-                        [],
-                        |row| row.get(0),
-                    )?,
-                ))
-            })
+        assert_eq!(
+            store
+                .recover_worker_removal_plan("w", &plan.worker)
+                .unwrap()
+                .unwrap()
+                .state,
+            WorkerRemovalPlanState::Executing,
+            "the result must remain recoverable"
+        );
+        store
+            .fail_ticket_assignment_operation("w", "late-claim", "Effects reconciled")
             .unwrap();
-        assert_eq!(current, 1, "the ended responsibility must remain retained");
-        assert_eq!(history, 0, "the rejected new identity must roll back");
+        let reconciled = retained_ticket_evidence(&store);
+        let committed = store
+            .commit_worker_removal("w", &plan.operation_id, &plan.input_fingerprint, &result)
+            .unwrap();
+        assert_eq!(committed.plan.state, WorkerRemovalPlanState::Succeeded);
+        assert_eq!(retained_ticket_evidence(&store), reconciled);
     }
 
     #[test]
-    fn commit_rechecks_distinct_assignment_independently_of_admission_fence() {
+    fn assignment_added_after_preparation_does_not_block_commit() {
         let store = reopened_terminal_assignment_store();
+        use_purge_policy(&store);
         let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
         store
             .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
             .unwrap();
-        // Fault injection is confined to this in-memory authority fixture: use
-        // direct SQLite writes to bypass the public API removal fence, and drop
-        // both principal admission triggers to prove commit's independent guard.
+        // This fixture models a retained legacy association arriving after begin.
+        // Bypass legacy admission triggers, not retention's concrete safety checks.
         store
             .with_conn_mut(|conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute_batch(
-                    "DROP TRIGGER ticket_active_worker_principal_insert;
-                     DROP TRIGGER ticket_active_worker_principal_update;",
+                    "DROP TRIGGER IF EXISTS ticket_active_worker_principal_insert;
+                     DROP TRIGGER IF EXISTS ticket_active_worker_principal_update;",
                 )?;
                 tx.execute(
                     "INSERT INTO ticket_worker_assignments (
@@ -3223,45 +3366,19 @@ mod tests {
             source_removed: true,
             diagnostics_retained: false,
         };
-        let error = store
+        let evidence = retained_ticket_evidence(&store);
+        let committed = store
             .commit_worker_removal("w", &plan.operation_id, &plan.input_fingerprint, &result)
-            .unwrap_err();
-        assert!(
-            matches!(error, WorkerRetentionError::StalePlan { reason, .. }
-            if reason == "unfinished work added")
-        );
+            .unwrap();
+        assert_eq!(committed.plan.state, WorkerRemovalPlanState::Succeeded);
         assert!(
             store
                 .get_worker_registry("w", &plan.worker)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
-        assert!(store.worker_tombstone("w", &plan.worker).unwrap().is_none());
-        let (state, active): (String, String) = store
-            .with_conn(|conn| {
-                Ok((
-                    conn.query_row(
-                        "SELECT state FROM worker_removal_operations WHERE operation_id=?1",
-                        [&plan.operation_id],
-                        |row| row.get(0),
-                    )?,
-                    conn.query_row(
-                        "SELECT assignment_id FROM ticket_active_worker_assignments
-                         WHERE workspace_id='w' AND ticket_id='ticket'",
-                        [],
-                        |row| row.get(0),
-                    )?,
-                ))
-            })
-            .unwrap();
-        assert_eq!(
-            state, "executing",
-            "rejected commit must remain recoverable"
-        );
-        assert_eq!(
-            active, "new-assignment",
-            "the ended identity must not reactivate"
-        );
+        assert!(store.worker_tombstone("w", &plan.worker).unwrap().is_some());
+        assert_eq!(retained_ticket_evidence(&store), evidence);
     }
 
     #[test]

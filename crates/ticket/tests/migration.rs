@@ -6,13 +6,19 @@ use ticket::*;
 fn preimage(conn: &Connection, version: i64) {
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     match version {
-        15 => conn
-            .execute_batch(include_str!("fixtures/schema15.sql"))
-            .unwrap(),
+        17 => {
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            migrate_historical_sqlite_ticket_schema_in_transaction(
+                conn,
+                HistoricalTicketSchemaTarget::PlanRetired17,
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+        }
         16 => conn
             .execute_batch(include_str!("fixtures/schema16.sql"))
             .unwrap(),
-        17 => migrate_sqlite_ticket_schema(conn).unwrap(),
+        18 => migrate_sqlite_ticket_schema(conn).unwrap(),
         _ => unreachable!(),
     }
 }
@@ -83,7 +89,7 @@ fn seed(conn: &Connection) {
 
 #[test]
 fn retained_upgrades_preserve_rows_constraints_receipts_retry_and_reopen() {
-    for version in [15, 16, 17] {
+    for version in [16, 17, 18] {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("ticket.db");
         let conn = Connection::open(&path).unwrap();
@@ -182,7 +188,7 @@ fn retained_upgrades_preserve_rows_constraints_receipts_retry_and_reopen() {
 
 #[test]
 fn rejected_versions_and_corrupt_histories_leave_schema_and_receipts_unchanged() {
-    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 18, 999] {
+    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 999] {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE ticket_schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL); CREATE TABLE host_data(value TEXT); INSERT INTO host_data VALUES('kept');").unwrap();
         conn.execute(
@@ -203,12 +209,12 @@ fn rejected_versions_and_corrupt_histories_leave_schema_and_receipts_unchanged()
     }
     for corrupt in [
         "UPDATE ticket_schema_migrations SET name='unknown'",
-        "INSERT INTO ticket_schema_migrations VALUES(17,'Retire Ticket orchestration plans into historical comments','gap')",
+        "INSERT INTO ticket_schema_migrations VALUES(18,'Ticket related Worker evidence','gap')",
         "DROP TRIGGER ticket_subject_current_insert; CREATE TRIGGER ticket_subject_current_insert BEFORE INSERT ON ticket_current_worker_assignments BEGIN SELECT 1; END;",
         "DROP INDEX workspace_tags_active_name",
     ] {
         let conn = Connection::open_in_memory().unwrap();
-        preimage(&conn, 15);
+        preimage(&conn, 16);
         conn.execute_batch(corrupt).unwrap();
         let before = schema(&conn);
         let history = rows(&conn, "ticket_schema_migrations");
@@ -221,9 +227,9 @@ fn rejected_versions_and_corrupt_histories_leave_schema_and_receipts_unchanged()
 #[test]
 fn failed_upgrade_rolls_back_both_steps_and_host_transaction_can_retry_or_rollback() {
     let conn = Connection::open_in_memory().unwrap();
-    preimage(&conn, 15);
+    preimage(&conn, 16);
     seed(&conn);
-    conn.execute_batch("CREATE TABLE host_work(value TEXT); CREATE TRIGGER reject_final_receipt BEFORE INSERT ON ticket_schema_migrations WHEN NEW.version=17 BEGIN SELECT RAISE(ABORT,'injected final receipt failure'); END;").unwrap();
+    conn.execute_batch("CREATE TABLE host_work(value TEXT); CREATE TRIGGER reject_final_receipt BEFORE INSERT ON ticket_schema_migrations WHEN NEW.version=18 BEGIN SELECT RAISE(ABORT,'injected final receipt failure'); END;").unwrap();
     let before = schema(&conn);
     let history = rows(&conn, "ticket_schema_migrations");
     conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO host_work VALUES('pending');")
@@ -252,8 +258,8 @@ fn failed_upgrade_rolls_back_both_steps_and_host_transaction_can_retry_or_rollba
 #[test]
 fn historical_boundaries_verify_actual_current_shape_without_downgrade_or_repair() {
     for (target, version) in [
-        (HistoricalTicketSchemaTarget::Outbox15, 15),
         (HistoricalTicketSchemaTarget::ParentLinks16, 16),
+        (HistoricalTicketSchemaTarget::PlanRetired17, 17),
     ] {
         let conn = Connection::open_in_memory().unwrap();
         assert!(migrate_historical_sqlite_ticket_schema_in_transaction(&conn, target).is_err());
@@ -283,9 +289,9 @@ fn historical_boundaries_verify_actual_current_shape_without_downgrade_or_repair
 
 #[test]
 fn supported_stores_with_old_receipt_prefixes_keep_every_original_receipt() {
-    for baseline in 6..=15 {
+    for baseline in 6..=16 {
         let conn = Connection::open_in_memory().unwrap();
-        preimage(&conn, 15);
+        preimage(&conn, 16);
         conn.execute("DELETE FROM ticket_schema_migrations", [])
             .unwrap();
         conn.execute("INSERT INTO ticket_schema_migrations VALUES(?1,'ticket schema baseline','original-baseline')", [baseline]).unwrap();
@@ -297,6 +303,7 @@ fn supported_stores_with_old_receipt_prefixes_keep_every_original_receipt() {
             (13, "Ticket content change facts"),
             (14, "Subject Ticket responsibility"),
             (15, "Ticket Service transactional outbox"),
+            (16, "Ticket work-decomposition parent links"),
         ] {
             if version > baseline && (version != 7 || baseline == 6) {
                 conn.execute(
@@ -321,7 +328,7 @@ fn retained_host_foreign_keys_survive_without_claiming_host_migration_authority(
     conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY); INSERT INTO workspaces VALUES('w'); BEGIN IMMEDIATE;").unwrap();
     migrate_historical_sqlite_ticket_schema_in_transaction(
         &conn,
-        HistoricalTicketSchemaTarget::Outbox15,
+        HistoricalTicketSchemaTarget::ParentLinks16,
     )
     .unwrap();
     conn.execute_batch("COMMIT").unwrap();

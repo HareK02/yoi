@@ -6,6 +6,8 @@ mod integration;
 mod lifecycle;
 #[path = "store/migrations.rs"]
 mod migrations;
+#[path = "store/open.rs"]
+mod open_admission;
 #[path = "store/ownership.rs"]
 mod ownership;
 #[path = "store/publication.rs"]
@@ -20,6 +22,20 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 struct Assignments(Arc<Mutex<CurrentAssignment>>);
 impl AssignmentSource for Assignments {
+    fn authorize_open(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+        repository_id: &str,
+        worker: &WorkerIdentity,
+    ) -> Result<bool, String> {
+        Ok(workspace_id == "W"
+            && matches!(ticket_id, "T" | "T-a" | "T-b")
+            && matches!(repository_id, "R" | "R2")
+            && worker.runtime_id == "runtime"
+            && worker.worker_id == "coder")
+    }
+
     fn current_assignment(&self, _: &str, _: &str) -> Result<Option<CurrentAssignment>, String> {
         Ok(Some(self.0.lock().unwrap().clone()))
     }
@@ -94,18 +110,23 @@ fn fixture() -> (tempfile::TempDir, MergeRequestStore) {
 fn concurrent_open_serializes_the_conflict_snapshot_instead_of_upgrading_read_locks() {
     struct SynchronizedAssignments(Arc<std::sync::Barrier>);
     impl AssignmentSource for SynchronizedAssignments {
+        fn authorize_open(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &WorkerIdentity,
+        ) -> Result<bool, String> {
+            self.0.wait();
+            Ok(true)
+        }
+
         fn current_assignment(
             &self,
             _: &str,
             _: &str,
         ) -> Result<Option<CurrentAssignment>, String> {
-            self.0.wait();
-            Ok(Some(CurrentAssignment {
-                assignment_id: "A".into(),
-                ticket_id: "T".into(),
-                runtime_id: "runtime".into(),
-                worker_id: "coder".into(),
-            }))
+            panic!("OPEN must not consult the Ticket Worker pointer")
         }
     }
     // Independent connections share a file, like MR and Subject history writers.

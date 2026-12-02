@@ -47,6 +47,7 @@ mod assignment_tracking;
 mod native;
 mod notification_diagnostics;
 mod parent_links;
+mod related_workers_public;
 mod results;
 mod tags;
 
@@ -591,6 +592,9 @@ fn workspace_ticket_tool_description(name: &str) -> String {
     match name {
         "TicketCaseUpdate" => TICKET_CASE_UPDATE_DESCRIPTION.into(),
         "NotificationDiagnostics" => notification_diagnostics::DESCRIPTION.into(),
+        name if related_workers_public::TOOL_NAMES.contains(&name) => {
+            related_workers_public::description(name).into()
+        }
         name if assignment_public::TOOL_NAMES.contains(&name) => {
             assignment_public::description(name).into()
         }
@@ -749,6 +753,14 @@ impl TicketFeatureAccess {
                             ) && self.thread)
                     }),
             )
+            .chain(
+                related_workers_public::TOOL_NAMES
+                    .iter()
+                    .copied()
+                    .filter(|name| {
+                        *name == "TicketRelatedWorkersQuery" || self.authoring || self.workflow
+                    }),
+            )
             .chain(std::iter::once(notification_diagnostics::NAME))
             .chain(
                 parent_links::TOOL_NAMES.iter().copied().filter(|name| {
@@ -812,6 +824,8 @@ const WORKSPACE_AUTHORING_TOOL_NAMES: &[&str] = &[
     "TicketTagsSet",
     "TicketAssignmentTrackingQuery",
     "TicketAssignmentTrackingHistory",
+    "TicketRelatedWorkerAdd",
+    "TicketRelatedWorkersQuery",
     "TicketWorkerAssign",
     "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
@@ -842,6 +856,8 @@ const WORKFLOW_TOOL_NAMES: &[&str] = &[
     "TicketAssignmentTrackingQuery",
     "TicketAssignmentTrackingHistory",
     "TicketAssignmentTrackingUpdate",
+    "TicketRelatedWorkerAdd",
+    "TicketRelatedWorkersQuery",
     "TicketWorkerAssign",
     "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
@@ -1885,6 +1901,18 @@ fn native_ticket_operation(tool_name: &str) -> Option<NativeTicketOperation> {
             identity_field: Some("ticket"),
             mutating: true,
         },
+        "TicketRelatedWorkerAdd" => NativeTicketOperation {
+            operation: "related_worker_add",
+            surface: NativeTicketSurface::Item,
+            identity_field: Some("ticket"),
+            mutating: true,
+        },
+        "TicketRelatedWorkersQuery" => NativeTicketOperation {
+            operation: "related_workers_query",
+            surface: NativeTicketSurface::Item,
+            identity_field: Some("ticket"),
+            mutating: false,
+        },
         "TicketWorkerAssign" => NativeTicketOperation {
             operation: "worker_assign",
             surface: NativeTicketSurface::Item,
@@ -2053,6 +2081,14 @@ pub(crate) fn enabled_ticket_definitions(
     ] {
         if allowed.contains(&kind.name()) {
             definitions.push(assignment_public::definition(client.clone(), kind));
+        }
+    }
+    for kind in [
+        related_workers_public::Kind::Add,
+        related_workers_public::Kind::Query,
+    ] {
+        if allowed.contains(&kind.name()) {
+            definitions.push(related_workers_public::definition(client.clone(), kind));
         }
     }
     if allowed.contains(&notification_diagnostics::NAME) {
@@ -2345,6 +2381,16 @@ async fn execute_native_ticket_tool(
     context: WipCallContext,
 ) -> Result<Value, WipOperationError> {
     if let Some(value) = parent_links::execute_value(tool.client.clone(), &tool.name, input.clone())
+    {
+        return value.map_err(map_ticket_tool_error);
+    }
+    if let Some(value) = related_workers_public::execute_native_value(
+        tool.client.clone(),
+        &tool.name,
+        input.clone(),
+        context.execution.clone(),
+    )
+    .await
     {
         return value.map_err(map_ticket_tool_error);
     }

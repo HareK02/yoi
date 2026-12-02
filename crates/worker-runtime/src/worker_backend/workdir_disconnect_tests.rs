@@ -60,6 +60,130 @@ mod workdir_disconnect_tests {
     }
 
     #[test]
+    fn reserved_live_change_reaches_controller_and_retains_fence_until_exact_receipt_settlement() {
+        use workdir::{WorkdirPath, WorkdirSessionCapabilities as Caps};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let session = |caps| -> workdir::WorkdirSessionHandle {
+            Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                workdir::Workdir::new("live-share"),
+                root.path().to_owned(),
+                root.path().to_owned(),
+                manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+                caps,
+            ))
+        };
+        let old = router
+            .attach(alias.clone(), session(Caps::READ_ONLY))
+            .unwrap();
+        let backend = Arc::new(
+            WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                root: root.path().to_owned(),
+                router: router.clone(),
+            })
+            .unwrap(),
+        );
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend).unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let mut create = create_request("managed-live-change");
+        create.workspace_api = Some(WorkspaceApiRef {
+            workspace_id: "managed-workspace".into(),
+            base_url: "http://workspace.invalid".into(),
+        });
+        let scope = crate::runtime::RuntimeWorkspaceScope::new("managed-workspace", "test-server");
+        let detail = runtime.create_worker_scoped(&scope, create).unwrap();
+        runtime
+            .replace_worker_workdir_attachments(
+                &detail.worker_ref,
+                vec![crate::catalog::LogicalWorkdirAttachment {
+                    alias: alias.clone(),
+                    working_directory_id: "live-share".into(),
+                    capabilities: Caps::READ_ONLY,
+                }],
+            )
+            .unwrap();
+        let generation = runtime
+            .observe_worker_workdir_attachments_state(&detail.worker_ref, vec![])
+            .unwrap()
+            .current_generation
+            .unwrap();
+        let route_generation = runtime
+            .worker_workdir_route_generation_scoped(&scope, &detail.worker_ref, &alias)
+            .unwrap();
+        let request = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "widen-live-route".into(),
+            expected_generation: generation,
+            logical_workdir_attachments: vec![runtime_api::LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "live-share".into(),
+                capabilities: Caps::ALL,
+            }],
+        };
+        let change = crate::execution::WorkerWorkdirRouteChange {
+            request: request.clone(),
+            alias: alias.clone(),
+            expected_route_generation: route_generation,
+            source: Some((session(Caps::ALL), WorkdirPath::new("nested").unwrap())),
+        };
+        runtime
+            .reserve_worker_workdir_change_scoped(&scope, &detail.worker_ref, change.clone())
+            .unwrap();
+        runtime
+            .reserve_worker_workdir_change_scoped(&scope, &detail.worker_ref, change.clone())
+            .unwrap();
+        let mut other = change;
+        other.request.request_id = "overwrite-held-owner".into();
+        assert!(
+            runtime
+                .reserve_worker_workdir_change_scoped(&scope, &detail.worker_ref, other)
+                .is_err()
+        );
+        let receipt = runtime
+            .apply_reserved_worker_workdir_change_scoped(
+                &scope,
+                &detail.worker_ref,
+                request.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .apply_reserved_worker_workdir_change_scoped(
+                    &scope,
+                    &detail.worker_ref,
+                    request.clone()
+                )
+                .unwrap(),
+            receipt
+        );
+        let current = router.resolve(Some("source")).unwrap();
+        assert_ne!(Some(current.generation), route_generation);
+        assert_eq!(current.session.capabilities(), Caps::ALL);
+        assert_eq!(current.session.environment().cwd.as_str(), "nested");
+        let write = || workdir::WriteRequest {
+            path: WorkdirPath::new("marker").unwrap(),
+            content: b"changed".to_vec(),
+            expected_hash: None,
+        };
+        assert!(
+            futures::executor::block_on(current.session.write(write())).is_err(),
+            "receipt alone cannot drop the Host fence"
+        );
+        runtime
+            .settle_worker_workdir_change_scoped(&scope, &detail.worker_ref, request)
+            .unwrap();
+        futures::executor::block_on(current.session.write(write())).unwrap();
+        assert!(futures::executor::block_on(old.write(write())).is_err());
+        assert_eq!(
+            std::fs::read(root.path().join("nested/marker")).unwrap(),
+            b"changed"
+        );
+        runtime.stop_worker(&detail.worker_ref, None).unwrap();
+    }
+
+    #[test]
     fn workdir_disconnect_validates_authority_before_live_effects() {
         let root = tempfile::tempdir().unwrap();
         let router = Arc::new(workdir::WorkdirSessionRouter::new());
@@ -167,6 +291,16 @@ mod workdir_disconnect_tests {
         let receipt = runtime
             .apply_worker_workdir_attachments_operation(&detail.worker_ref, operation.clone())
             .unwrap();
+        assert!(
+            runtime
+                .apply_reserved_worker_workdir_change_scoped(
+                    &scope,
+                    &detail.worker_ref,
+                    operation.clone()
+                )
+                .is_err(),
+            "a legacy receipt cannot substitute for actual reserved Controller application"
+        );
         assert!(router.is_empty());
         assert_eq!(
             runtime

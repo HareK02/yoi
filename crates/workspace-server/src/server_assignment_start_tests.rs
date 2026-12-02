@@ -262,7 +262,7 @@ fn assert_start_dependency_diagnostic_only(api: &WorkspaceApi, ticket: &str, dep
     assert_eq!(detail.relations.blockers.len(), 1);
     assert_eq!(detail.relations.blockers[0].blocking_ticket, dependency);
     assert!(!detail.action_eligibility.can_start_manual_worker);
-    assert!(detail.current_worker.is_some());
+    assert!(!detail.related_workers.items.is_empty());
     let Json(prerequisite) = browser_ticket_detail(api, dependency).unwrap();
     assert_eq!(prerequisite.state.as_str(), "open");
     assert!(prerequisite.assignments.is_empty());

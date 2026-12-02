@@ -68,7 +68,8 @@ pub struct MergeRequestAuth {
     pub repository_id: String,
     pub runtime_id: String,
     pub worker_id: String,
-    /// Ticket assignment for open/legacy Complete; MR Worker operation ID for review actions.
+    /// Ticket assignment for legacy Complete; MR Worker operation ID for review actions.
+    /// Ignored by OPEN, which uses Host admission for the authenticated Worker instead.
     pub assignment_id: String,
 }
 
@@ -643,6 +644,22 @@ pub struct CurrentAssignment {
     pub worker_id: String,
 }
 pub trait AssignmentSource: Send + Sync {
+    /// Host admission for OPEN, independent of Ticket participation and MR ownership.
+    /// The Host must bind `worker` to its authenticated caller and check the current
+    /// `merge_request.open` permission for this Ticket and Repository. A related
+    /// Worker record, Profile, or legacy assignment is not an authorization grant.
+    /// Hosts without this admission boundary fail closed, even with an assignment.
+    fn authorize_open(
+        &self,
+        _workspace_id: &str,
+        _ticket_id: &str,
+        _repository_id: &str,
+        _worker: &WorkerIdentity,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Legacy completion/adoption fence only; OPEN must not consult this pointer.
     fn current_assignment(
         &self,
         workspace_id: &str,
@@ -677,8 +694,9 @@ pub enum MergeRequestError {
 }
 
 /// SQLite storage for Workspace/Repository-scoped MR records and thread events.
-/// External authority owns Git operations and source observation; this store checks supplied results,
-/// current assignments, and review evidence. Ticket completion decisions are not this store's responsibility.
+/// External authority owns Git operations and source observation; this store checks Host open
+/// admission, MR ownership, legacy completion assignments, and review evidence.
+/// Ticket completion decisions are not this store's responsibility.
 pub struct MergeRequestStore {
     conn: Arc<Mutex<Connection>>,
     assignments: Arc<dyn AssignmentSource>,
@@ -730,7 +748,7 @@ impl MergeRequestStore {
             ));
         }
         let merge_request_id = i.merge_request_id.clone();
-        self.assigned(&i.auth, &i.ticket_id, &i.repository_id)?;
+        self.authorize_open(&i.auth, &i.ticket_id, &i.repository_id)?;
         let mut c = self.lock()?;
         // Acquire the writer before reading the open-MR conflict snapshot. A
         // deferred read-to-write upgrade can fail immediately with SQLITE_BUSY
@@ -1665,19 +1683,27 @@ impl MergeRequestStore {
             limit.clamp(1, 200),
         )
     }
-    fn assigned(&self, a: &MergeRequestAuth, t: &str, r: &str) -> Result<(), MergeRequestError> {
-        self.repo(a, r)?;
-        let x = self
+    /// Check current Host admission before source/provider reads. This is not a
+    /// retained grant: creation rechecks it before any MR/evidence writes.
+    /// The Host separately validates Ticket targets, observes the published target,
+    /// and checks the actual caller's clean Workdir against the published source.
+    pub fn authorize_open(
+        &self,
+        a: &MergeRequestAuth,
+        ticket_id: &str,
+        repository_id: &str,
+    ) -> Result<(), MergeRequestError> {
+        self.repo(a, repository_id)?;
+        nonempty("ticket_id", ticket_id)?;
+        nonempty("runtime_id", &a.runtime_id)?;
+        nonempty("worker_id", &a.worker_id)?;
+        if !self
             .assignments
-            .current_assignment(&a.workspace_id, t)
+            .authorize_open(&a.workspace_id, ticket_id, repository_id, &a.actor())
             .map_err(MergeRequestError::Operation)?
-            .ok_or_else(|| MergeRequestError::Unauthorized("no assignment".into()))?;
-        if x.assignment_id != a.assignment_id
-            || x.runtime_id != a.runtime_id
-            || x.worker_id != a.worker_id
         {
             return Err(MergeRequestError::Unauthorized(
-                "not current assigned Worker".into(),
+                "Host denied merge_request.open for this Worker, Ticket and Repository".into(),
             ));
         }
         Ok(())

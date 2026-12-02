@@ -9,6 +9,8 @@ import { mergeRequestListFixture as currentMRListFixture, mergeRequestFindingsFi
 import {
   TICKET_BROWSER_API_LOAD_POLICY,
   parseTicketEvent,
+  parseTicketRelatedWorkersResponse,
+  parseTicketQueryResponse,
   parseAssignmentTrackingProjection,
   parseMergeRequestDetailResponse,
   parseMergeRequestListResponse,
@@ -234,25 +236,7 @@ Deno.test("Ticket Browser parser rejects unknown fields and out-of-range limits"
   );
 });
 
-Deno.test("Ticket Browser accepts generic Worker eligibility and assignments", () => {
-  const fixture = ticketDetailFixture();
-  const worker = {
-    assignment_id: "assignment-1",
-    runtime_id: "runtime-1",
-    worker_id: "worker-1",
-    worker_resource_key: "W-1",
-  };
-  const parsed = parseTicketDetail({
-    ...fixture,
-    current_worker: worker,
-    action_eligibility: {
-      ...fixture.action_eligibility,
-      can_start_manual_worker: true,
-    },
-  });
-  assertEquals(parsed.current_worker, worker);
-  assertEquals(parsed.action_eligibility.can_start_manual_worker, true);
-
+Deno.test("Ticket Browser keeps historical assignment responses independently of related Worker records", () => {
   const assignment = {
     assigned_at: "2026-10-06T00:00:00Z",
     assigned_by: "user-1",
@@ -300,7 +284,7 @@ function ticketDetailFixture() {
     initial_post: fixturePost("Body"),
     body: "Body",
     body_truncated: false,
-    current_worker: null,
+    related_workers: { workspace_id: "workspace-a", ticket_id: "ticket-id", items: [], next_cursor: null },
     event_count: 0,
     event_page: { ...page, returned: 0 },
     events: [],
@@ -384,7 +368,7 @@ Deno.test("Ticket Browser keeps self-reported delegation independent of case and
     assertEquals(parsed.assignment_tracking[0]?.tracking?.status, "done");
     assertEquals(parsed.assignment_tracking[0]?.last_event_id, "report-event");
     assertEquals(parsed.state, state);
-    assertEquals(parsed.current_worker, null);
+    assertEquals(parsed.related_workers.items, []);
   }
   assertThrows(
     () =>
@@ -1161,4 +1145,41 @@ Deno.test("MR HTTP review findings retain empty summary bodies, ordered long fin
 Deno.test("MR public responses reject the removed publication receipt surface", () => {
   assertThrows(() => parseMergeRequestDetailResponse({ ...mergeRequestDetailFixture(), publications: [] }), "unknown field");
   assertThrows(() => parseMergeRequestListResponse({ items: [{ ...currentMRListFixture(), publications: [] }], next_cursor: null }), "unknown field");
+});
+
+Deno.test("Ticket related Worker pages retain flattened records, provenance, null keys and cursors without authority", () => {
+  const record = { workspace_id: "workspace-a", ticket_id: "ticket-id", record_id: "record-1", runtime_id: "runtime-retained", worker_id: "worker-retained", actor: "user", at: "2026-01-01T00:00:00Z", provenance: { kind: "added", operation_key: "add-1" }, worker_resource_key: "W-12" };
+  const legacy = { ...record, record_id: "record-2", worker_resource_key: null, provenance: { kind: "legacy_assignment", assignment_id: "old-assignment", role: "retained-role" } };
+  const page = { workspace_id: "workspace-a", ticket_id: "ticket-id", items: [record, legacy], next_cursor: "opaque-cursor" };
+  assertEquals(parseTicketRelatedWorkersResponse(page), page);
+  const detail = parseTicketDetail({ ...ticketDetailFixture(), related_workers: page });
+  assertEquals(detail.related_workers, page);
+  assertEquals("current_worker" in detail, false);
+  assertThrows(() => parseTicketDetail({ ...ticketDetailFixture(), current_worker: null }), "unknown field");
+  const missing: Record<string, unknown> = { ...ticketDetailFixture() }; delete missing.related_workers;
+  assertThrows(() => parseTicketDetail(missing), "must be an object");
+  for (const invalid of [
+    { ...record, worker_resource_key: "raw-worker-id" },
+    { ...record, ticket_id: "different-ticket" },
+    { ...record, workspace_id: "different-workspace" },
+    { ...record, provenance: { kind: "added" } },
+    { ...record, provenance: { kind: "legacy_assignment", role: "worker" } },
+    { ...record, provenance: { kind: "current" } },
+    { ...record, state: "running" },
+    { ...record, worker_resource_key: undefined },
+  ]) {
+    try { parseTicketRelatedWorkersResponse({ ...page, items: [invalid] }); }
+    catch { continue; }
+    throw new Error("Invalid related Worker record was accepted");
+  }
+  assertThrows(() => parseTicketDetail({ ...ticketDetailFixture(), related_workers: { ...page, ticket_id: "other", items: [] } }), "wrong Ticket identity");
+});
+
+Deno.test("Ticket query no longer accepts or returns a single current Worker", () => {
+  const detail = ticketDetailFixture();
+  const { related_workers: _, action_eligibility: _actions, artifacts: _artifacts, artifact_count: _count, assignment_diagnostics: _diagnostics, assignments: _assignments, body: _body, body_truncated: _truncated, closure_history: _history, created_by: _creator, initial_post: _post, event_count: _events, event_page: _page, events: _thread, implementation_reports: _reports, parent_link: _parent, queued_at: _queuedAt, queued_by: _queuedBy, record_source: _source, relations: _relations, resolution: _resolution, risk_flags: _risk, targets: _targets, ...base } = detail;
+  const item = { ...base, blocker_count: 0, unresolved_blocker_count: 0, unresolved_review_count: 0, relation_count: 0, matched_fields: [], snippet: null, workspace_action_priority: "background" };
+  const response = { items: [item], page, record_authority: "sqlite" };
+  assertEquals("current_worker" in parseTicketQueryResponse(response).items[0], false);
+  assertThrows(() => parseTicketQueryResponse({ ...response, items: [{ ...item, current_worker: null }] }), "unknown field");
 });

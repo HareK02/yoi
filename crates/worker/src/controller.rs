@@ -138,6 +138,55 @@ impl WorkerHandle {
         self.workdir_sessions.reserve_exclusive(alias).await
     }
 
+    /// Host-only live route observation. This is a connection lifetime, not the
+    /// Runtime attachment-set generation or Backend connection ID.
+    pub fn workdir_route_generation(&self, alias: &workdir::WorkdirAttachmentAlias) -> Option<u64> {
+        self.workdir_sessions
+            .resolve(Some(alias.as_str()))
+            .ok()
+            .map(|route| route.generation)
+    }
+
+    /// Reserve actual tool/command/descendant routes. Ownership stays in the
+    /// Controller router when the Host call returns or its transport is lost.
+    pub async fn reserve_workdir_change(
+        &self,
+        exact_request: &str,
+        alias: workdir::WorkdirAttachmentAlias,
+        expected_generation: Option<u64>,
+        source: Option<(workdir::WorkdirSessionHandle, workdir::WorkdirPath)>,
+    ) -> Result<(), workdir::WorkdirError> {
+        if self.protocol_is_closed() {
+            return Err(workdir::WorkdirError::Unavailable(
+                "Controller is closed".into(),
+            ));
+        }
+        self.workdir_sessions
+            .reserve_change(exact_request, alias, expected_generation, source)
+            .await
+    }
+
+    pub fn apply_reserved_workdir_change(
+        &self,
+        exact_request: &str,
+    ) -> Result<Option<u64>, String> {
+        self.workdir_sessions
+            .apply_reserved_change(exact_request)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Only the authenticated Host with a reconciled exact apply/reject outcome
+    /// may settle. Unknown outcomes deliberately have no release operation.
+    pub fn settle_reserved_workdir_change(
+        &self,
+        exact_request: &str,
+        applied: bool,
+    ) -> Result<(), String> {
+        self.workdir_sessions
+            .settle_reserved_change(exact_request, applied)
+            .map_err(|error| error.to_string())
+    }
+
     /// Read the existing receipt without resending input or activating a run.
     /// Missing evidence is not proof of rejection and must not authorize replay.
     pub fn reconcile_submission(
