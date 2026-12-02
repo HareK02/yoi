@@ -39,7 +39,9 @@ fn external_workdir_owner_current_locator_supersedes_empty_fence_snapshot() {
 fn external_workdir_owner_migration_preserves_known_and_unknown_ownership_atomically() {
     let fixture = CleanupStoreFixture::new();
     fixture.store.with_conn(|conn| {
-        conn.execute_batch("DROP TRIGGER external_workdir_attach_fence_insert; DROP TRIGGER external_workdir_attach_fence_update; DROP TRIGGER external_workdir_owner_insert; DROP TRIGGER external_workdir_owner_update; ALTER TABLE external_workdir_grants DROP COLUMN resource_owner; UPDATE __yoi_schema_migrations SET version=148 WHERE version=149;")?;
+        // Reconstruct schema 148 and its fresh baseline receipt, not just owner columns.
+        conn.execute_batch("DROP TABLE runtime_enrollments; DROP TABLE runtime_enrollment_clock;")?;
+        conn.execute_batch("DROP TRIGGER external_workdir_attach_fence_insert; DROP TRIGGER external_workdir_attach_fence_update; DROP TRIGGER external_workdir_owner_insert; DROP TRIGGER external_workdir_owner_update; ALTER TABLE external_workdir_grants DROP COLUMN resource_owner; UPDATE __yoi_schema_migrations SET version=148 WHERE version=150;")?;
         storage_formats::verify_history(conn, 148)?;
         conn.execute_batch("CREATE TEMP TRIGGER fail_owner_migration BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=149 BEGIN SELECT RAISE(ABORT,'migration failure'); END;")?;
         assert!(external_workdir_owner::migrate(conn).is_err());
