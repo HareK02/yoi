@@ -13931,6 +13931,17 @@
           "state": {
             "$ref": "#/components/schemas/WorkerOperationState"
           },
+          "submission": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerSubmissionAck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Correlates the original Submit with later authorized Session outcome observations.\nAn accepted outcome here is only this response's observation, not a final result."
+          },
           "worker_id": {
             "type": "string"
           }
@@ -17403,6 +17414,79 @@
             "const": "retired",
             "description": "Saved compatibility only; not a current lifecycle operation.",
             "type": "string"
+          }
+        ]
+      },
+      "SubmissionDisposition": {
+        "description": "Durable acceptance result for one idempotent Submit request.",
+        "oneOf": [
+          {
+            "enum": [
+              "started"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "queued",
+            "description": "Input is durably held in the session FIFO until eligible for activation.",
+            "type": "string"
+          }
+        ]
+      },
+      "SubmissionFailureReason": {
+        "enum": [
+          "active_flow",
+          "flow_resolution",
+          "input_validation",
+          "input_preparation",
+          "persistence"
+        ],
+        "type": "string"
+      },
+      "SubmissionOutcome": {
+        "oneOf": [
+          {
+            "description": "Accepted but no input commit has been observed. Not proof of model start.",
+            "properties": {
+              "stage": {
+                "const": "accepted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The typed user input and its receipt checkpoint committed atomically.\nThis does not claim that the provider started or completed processing.",
+            "properties": {
+              "stage": {
+                "const": "input_committed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Terminal for this request identity. Exact retry must not activate again.",
+            "properties": {
+              "reason": {
+                "$ref": "#/components/schemas/SubmissionFailureReason"
+              },
+              "stage": {
+                "const": "failed_before_commit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "stage",
+              "reason"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -23071,6 +23155,31 @@
         ],
         "type": "object"
       },
+      "WorkerSubmissionAck": {
+        "additionalProperties": false,
+        "properties": {
+          "disposition": {
+            "$ref": "#/components/schemas/SubmissionDisposition"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/SubmissionOutcome",
+            "description": "Outcome at observation time, not an immutable completion claim."
+          },
+          "submission_id": {
+            "type": "string"
+          },
+          "submission_request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission_request_id",
+          "submission_id",
+          "disposition",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "WorkerSummary": {
         "description": "Workspace-authoritative Worker projection.\n\n`resource_key` is required here even though Runtime-internal Worker summaries\ndo not carry one. The Workspace Server must resolve it from Workspace\nauthority before constructing this response.",
         "properties": {
@@ -25607,7 +25716,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:125ffcd5b1d1b0d231ce2a458fcd0423222bc3b9502b828fef1101a62f9096de"
+    "x-yoi-source-digest": "sha256:8e73f79a8b5c47141ae1c4ba610016d65f208d3806828cd00f566a53a8941f1f"
   },
   "openapi": "3.1.0",
   "paths": {

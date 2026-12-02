@@ -875,6 +875,7 @@ fn uncertain_unary_input_preserves_typed_disposition_without_claiming_acceptance
         reason: protocol::WorkerCommandObservationFailure::TimedOut,
     };
     let result = worker_input_result_to_api(WorkerInputResult {
+        submission: None,
         command: Some(evidence.clone()),
         state: InternalWorkerOperationState::Rejected,
         disposition: WorkerInputDisposition::Unknown,
@@ -1959,5 +1960,40 @@ async fn selected_internal_session_requires_root_observe_grant_before_runtime_ac
             panic!("expected the target grant denial before Runtime access, got {error:?}")
         }
         Ok(_) => panic!("selected Session observation bypassed the root's grant"),
+    }
+}
+
+#[test]
+fn public_submit_result_preserves_receipt_without_exposing_internal_run_identity() {
+    for outcome in [
+        protocol::SubmissionOutcome::Accepted,
+        protocol::SubmissionOutcome::InputCommitted,
+        protocol::SubmissionOutcome::FailedBeforeCommit {
+            reason: protocol::SubmissionFailureReason::ActiveFlow,
+        },
+        protocol::SubmissionOutcome::FailedBeforeCommit {
+            reason: protocol::SubmissionFailureReason::InputValidation,
+        },
+    ] {
+        let receipt = runtime_api::WorkerSubmissionAck {
+            submission_request_id: "original-request".into(),
+            submission_id: "original-submission".into(),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome,
+        };
+        let result = worker_input_result_to_api(WorkerInputResult {
+            submission: Some(receipt.clone()),
+            command: None,
+            state: InternalWorkerOperationState::Accepted,
+            disposition: WorkerInputDisposition::Accepted,
+            worker: RuntimeWorkerRef::new("runtime", "worker"),
+            runtime_run_id: Some("internal-run-must-not-leak".into()),
+            diagnostics: Vec::new(),
+        });
+        let wire = serde_json::to_value(&result).unwrap();
+        assert!(wire.get("runtime_run_id").is_none());
+        assert!(!wire.to_string().contains("internal-run-must-not-leak"));
+        let decoded: server_api::RuntimeWorkerInputResult = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.submission, Some(receipt));
     }
 }

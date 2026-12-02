@@ -1817,6 +1817,7 @@ mod tests {
                     }).to_string()
                 } else if is_worker_input {
                     serde_json::to_string(&server_api::RuntimeWorkerInputResult {
+                        submission: None,
                         command: None,
                         control_explanation: None,
                         control: None,
@@ -2081,6 +2082,7 @@ mod tests {
             },
         };
         let input = server_api::RuntimeWorkerInputResult {
+            submission: None,
             command: Some(command.clone()),
             control: Some(C::ExecutionRejected),
             control_explanation: None,
@@ -2223,6 +2225,7 @@ mod tests {
             ),
         ] {
             let input = server_api::RuntimeWorkerInputResult {
+                submission: None,
                 command: None,
                 control_explanation: None,
                 control: None,
@@ -2283,6 +2286,7 @@ mod tests {
         );
 
         let input = server_api::RuntimeWorkerInputResult {
+            submission: None,
             command: None,
             control_explanation: None,
             control: None,
@@ -2644,6 +2648,7 @@ mod tests {
         use tools::failure::ToolFailureBoundary as B;
 
         let rejected = server_api::RuntimeWorkerInputResult {
+            submission: None,
             command: None,
             control_explanation: None,
             control: None,

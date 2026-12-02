@@ -404,7 +404,7 @@ function consoleSnapshot(text: string, children: InternalWorkerSnapshot[] = []):
       },
       greeting: { worker_name: 'worker-a', cwd: '/repo', provider: 'test', model: 'test',
         scope_summary: 'test', tools: [], context_window: 1000, context_tokens: 1 },
-      state: { state_sequence: 0, last_command_id: 0, state: { kind: 'idle' } },
+      state: { state_sequence: 0, last_command_id: 0, state: { kind: 'idle' }, flow: { kind: 'none' } },
       in_flight: { blocks: [], commands: [] }, internal_workers: children,
     },
   };

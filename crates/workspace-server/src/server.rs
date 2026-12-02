@@ -9233,6 +9233,7 @@ fn restore_public_evidence(
 
 fn worker_input_result_to_api(result: WorkerInputResult) -> server_api::RuntimeWorkerInputResult {
     server_api::RuntimeWorkerInputResult {
+        submission: result.submission,
         command: result.command,
         control: retained_control_cause(&result.diagnostics),
         control_explanation: retained_control_explanation(&result.diagnostics),
@@ -41873,6 +41874,7 @@ mod failure_boundary_tests {
             vec![extra.clone(), primary.clone()],
         ] {
             let result = worker_input_result_to_api(WorkerInputResult {
+                submission: None,
                 command: None,
                 runtime_run_id: None,
                 worker: RuntimeWorkerRef::new("runtime", "worker"),
@@ -45262,6 +45264,7 @@ mod tests {
             let idle_only = request.kind == WorkerInputKind::UserIfIdle;
             self.input_requests.lock().unwrap().push(request);
             crate::hosts::WorkerInputResult {
+                submission: None,
                 command: None,
                 state: if idle_only {
                     InternalWorkerOperationState::Rejected

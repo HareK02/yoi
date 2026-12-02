@@ -10152,6 +10152,10 @@ pub enum WorkerInputDisposition {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeWorkerInputResult {
+    /// Correlates the original Submit with later authorized Session outcome observations.
+    /// An accepted outcome here is only this response's observation, not a final result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<runtime_api::WorkerSubmissionAck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<protocol::WorkerCommandResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
