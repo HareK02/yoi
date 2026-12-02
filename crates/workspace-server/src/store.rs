@@ -182,7 +182,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 149;
+const LATEST_SCHEMA_VERSION: i64 = 150;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -193,6 +193,8 @@ mod feature_worker_launch;
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
 mod objective_retirement;
+#[path = "runtime_enrollment_store.rs"]
+mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
@@ -415,6 +417,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 149,
         name: external_workdir_owner::MIGRATION_NAME,
         apply: external_workdir_owner::migrate,
+    },
+    Migration {
+        version: 150,
+        name: runtime_enrollment_store::MIGRATION_NAME,
+        apply: runtime_enrollment_store::migrate,
     },
 ];
 
@@ -5048,179 +5055,20 @@ impl SqliteWorkspaceStore {
 
     pub fn put_workspace_runtime_binding_key(
         &self,
-        mut record: WorkspaceRuntimeBinding,
+        record: WorkspaceRuntimeBinding,
         expected_binding_id: Option<&str>,
         actor_account_id: &str,
     ) -> Result<(WorkspaceRuntimeBindingMutation, WorkspaceRuntimeBinding)> {
-        validate_identifier("workspace_id", &record.workspace_id)?;
-        validate_identifier("runtime_id", &record.runtime_id)?;
-        validate_identifier("actor_account_id", actor_account_id)?;
-        validate_non_empty("runtime display_name", &record.display_name)?;
-        validate_runtime_base_url(&record.base_url)?;
-        validate_non_empty("updated_at", &record.updated_at)?;
-        normalize_workspace_runtime_binding_key(&mut record)?;
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing = tx
-                .query_row(
-                    r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
-                              public_key_fingerprint, binding_id, authentication_mode,
-                          created_at, updated_at, revoked_at
-                       FROM workspace_runtime_bindings
-                       WHERE workspace_id = ?1 AND runtime_id = ?2"#,
-                    params![record.workspace_id, record.runtime_id],
-                    read_workspace_runtime_binding,
-                )
-                .optional()?;
-
-            if let Some(existing) = existing {
-                if expected_binding_id.is_some_and(|id| id != existing.binding_id) {
-                    return Err(Error::RuntimeBindingIdConflict {
-                        expected: expected_binding_id.map(str::to_owned),
-                        actual: Some(existing.binding_id.clone()),
-                    });
-                }
-                if existing.revoked_at.is_none()
-                    && existing.display_name == record.display_name
-                    && existing.base_url == record.base_url
-                    && existing.public_key == record.public_key
-                    && existing.public_key_fingerprint == record.public_key_fingerprint
-                    && existing.authentication_mode == record.authentication_mode
-                {
-                    tx.commit()?;
-                    return Ok((WorkspaceRuntimeBindingMutation::Unchanged, existing));
-                }
-                if expected_binding_id != Some(existing.binding_id.as_str()) {
-                    return Err(Error::RuntimeBindingIdConflict {
-                        expected: expected_binding_id.map(str::to_owned),
-                        actual: Some(existing.binding_id.clone()),
-                    });
-                }
-                let fingerprint_owner = tx
-                    .query_row(
-                        r#"SELECT runtime_id FROM workspace_runtime_bindings
-                           WHERE workspace_id = ?1 AND public_key_fingerprint = ?2
-                             AND runtime_id != ?3"#,
-                        params![
-                            record.workspace_id,
-                            record.public_key_fingerprint,
-                            record.runtime_id
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if fingerprint_owner.is_some() {
-                    return Err(Error::RuntimeBindingFingerprintConflict {
-                        fingerprint: record.public_key_fingerprint,
-                    });
-                }
-                let action = if existing.revoked_at.is_some() {
-                    WorkspaceRuntimeBindingMutation::Reactivated
-                } else {
-                    WorkspaceRuntimeBindingMutation::Replaced
-                };
-                let action_name = match action {
-                    WorkspaceRuntimeBindingMutation::Reactivated => "reactivated",
-                    WorkspaceRuntimeBindingMutation::Replaced => "replaced",
-                    _ => unreachable!("action is selected above"),
-                };
-                let next_binding_id = new_runtime_binding_id();
-                tx.execute(
-                    r#"UPDATE workspace_runtime_bindings
-                       SET display_name = ?3, base_url = ?4,
-                           public_key = ?5, public_key_fingerprint = ?6,
-                           authentication_mode = ?7, binding_id = ?8,
-                           updated_at = ?9, revoked_at = NULL
-                       WHERE workspace_id = ?1 AND runtime_id = ?2"#,
-                    params![
-                        record.workspace_id,
-                        record.runtime_id,
-                        record.display_name,
-                        record.base_url,
-                        record.public_key,
-                        record.public_key_fingerprint,
-                        record.authentication_mode.as_str(),
-                        &next_binding_id,
-                        record.updated_at
-                    ],
-                )?;
-                insert_workspace_runtime_binding_audit(
-                    &tx,
-                    &record.workspace_id,
-                    &record.runtime_id,
-                    actor_account_id,
-                    action_name,
-                    Some(&existing.public_key_fingerprint),
-                    Some(&record.public_key_fingerprint),
-                    &next_binding_id,
-                    &record.updated_at,
-                )?;
-                let updated = tx.query_row(
-                    r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
-                              public_key_fingerprint, binding_id, authentication_mode,
-                          created_at, updated_at, revoked_at
-                       FROM workspace_runtime_bindings
-                       WHERE workspace_id = ?1 AND runtime_id = ?2"#,
-                    params![record.workspace_id, record.runtime_id],
-                    read_workspace_runtime_binding,
-                )?;
-                tx.commit()?;
-                return Ok((action, updated));
-            }
-
-            if expected_binding_id.is_some() {
-                return Err(Error::RuntimeBindingIdConflict {
-                    expected: expected_binding_id.map(str::to_owned),
-                    actual: None,
-                });
-            }
-            let fingerprint_owner = tx
-                .query_row(
-                    r#"SELECT runtime_id FROM workspace_runtime_bindings
-                       WHERE workspace_id = ?1 AND public_key_fingerprint = ?2"#,
-                    params![record.workspace_id, record.public_key_fingerprint],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if fingerprint_owner.is_some() {
-                return Err(Error::RuntimeBindingFingerprintConflict {
-                    fingerprint: record.public_key_fingerprint,
-                });
-            }
-            record.binding_id = new_runtime_binding_id();
-            record.revoked_at = None;
-            tx.execute(
-                r#"INSERT INTO workspace_runtime_bindings (
-                       workspace_id, runtime_id, display_name, base_url, public_key,
-                       public_key_fingerprint, binding_id, authentication_mode,
-                       created_at, updated_at, revoked_at
-                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)"#,
-                params![
-                    record.workspace_id,
-                    record.runtime_id,
-                    record.display_name,
-                    record.base_url,
-                    record.public_key,
-                    record.public_key_fingerprint,
-                    record.binding_id,
-                    record.authentication_mode.as_str(),
-                    record.created_at,
-                    record.updated_at
-                ],
-            )?;
-            insert_workspace_runtime_binding_audit(
+            let result = put_workspace_runtime_binding_key_on_conn(
                 &tx,
-                &record.workspace_id,
-                &record.runtime_id,
+                record,
+                expected_binding_id,
                 actor_account_id,
-                "created",
-                None,
-                Some(&record.public_key_fingerprint),
-                &record.binding_id,
-                &record.updated_at,
             )?;
             tx.commit()?;
-            Ok((WorkspaceRuntimeBindingMutation::Created, record))
+            Ok(result)
         })
     }
 
@@ -5395,8 +5243,182 @@ impl SqliteWorkspaceStore {
     }
 }
 
+// The caller owns the transaction so enrollment approval and binding/audit
+// mutation commit atomically through the same conflict algorithm.
+fn put_workspace_runtime_binding_key_on_conn(
+    tx: &Connection,
+    mut record: WorkspaceRuntimeBinding,
+    expected_binding_id: Option<&str>,
+    actor_account_id: &str,
+) -> Result<(WorkspaceRuntimeBindingMutation, WorkspaceRuntimeBinding)> {
+    validate_identifier("workspace_id", &record.workspace_id)?;
+    validate_identifier("runtime_id", &record.runtime_id)?;
+    validate_identifier("actor_account_id", actor_account_id)?;
+    validate_non_empty("runtime display_name", &record.display_name)?;
+    validate_runtime_base_url(&record.base_url)?;
+    validate_non_empty("updated_at", &record.updated_at)?;
+    normalize_workspace_runtime_binding_key(&mut record)?;
+    let existing = tx
+        .query_row(
+            r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
+                      public_key_fingerprint, binding_id, authentication_mode,
+                  created_at, updated_at, revoked_at
+               FROM workspace_runtime_bindings
+               WHERE workspace_id = ?1 AND runtime_id = ?2"#,
+            params![record.workspace_id, record.runtime_id],
+            read_workspace_runtime_binding,
+        )
+        .optional()?;
+
+    if let Some(existing) = existing {
+        if expected_binding_id.is_some_and(|id| id != existing.binding_id) {
+            return Err(Error::RuntimeBindingIdConflict {
+                expected: expected_binding_id.map(str::to_owned),
+                actual: Some(existing.binding_id.clone()),
+            });
+        }
+        if existing.revoked_at.is_none()
+            && existing.display_name == record.display_name
+            && existing.base_url == record.base_url
+            && existing.public_key == record.public_key
+            && existing.public_key_fingerprint == record.public_key_fingerprint
+            && existing.authentication_mode == record.authentication_mode
+        {
+            return Ok((WorkspaceRuntimeBindingMutation::Unchanged, existing));
+        }
+        if expected_binding_id != Some(existing.binding_id.as_str()) {
+            return Err(Error::RuntimeBindingIdConflict {
+                expected: expected_binding_id.map(str::to_owned),
+                actual: Some(existing.binding_id.clone()),
+            });
+        }
+        let fingerprint_owner = tx
+            .query_row(
+                r#"SELECT runtime_id FROM workspace_runtime_bindings
+                   WHERE workspace_id = ?1 AND public_key_fingerprint = ?2
+                     AND runtime_id != ?3"#,
+                params![
+                    record.workspace_id,
+                    record.public_key_fingerprint,
+                    record.runtime_id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if fingerprint_owner.is_some() {
+            return Err(Error::RuntimeBindingFingerprintConflict {
+                fingerprint: record.public_key_fingerprint,
+            });
+        }
+        let action = if existing.revoked_at.is_some() {
+            WorkspaceRuntimeBindingMutation::Reactivated
+        } else {
+            WorkspaceRuntimeBindingMutation::Replaced
+        };
+        let action_name = match action {
+            WorkspaceRuntimeBindingMutation::Reactivated => "reactivated",
+            WorkspaceRuntimeBindingMutation::Replaced => "replaced",
+            _ => unreachable!("action is selected above"),
+        };
+        let next_binding_id = new_runtime_binding_id();
+        tx.execute(
+            r#"UPDATE workspace_runtime_bindings
+               SET display_name = ?3, base_url = ?4,
+                   public_key = ?5, public_key_fingerprint = ?6,
+                   authentication_mode = ?7, binding_id = ?8,
+                   updated_at = ?9, revoked_at = NULL
+               WHERE workspace_id = ?1 AND runtime_id = ?2"#,
+            params![
+                record.workspace_id,
+                record.runtime_id,
+                record.display_name,
+                record.base_url,
+                record.public_key,
+                record.public_key_fingerprint,
+                record.authentication_mode.as_str(),
+                &next_binding_id,
+                record.updated_at
+            ],
+        )?;
+        insert_workspace_runtime_binding_audit(
+            tx,
+            &record.workspace_id,
+            &record.runtime_id,
+            actor_account_id,
+            action_name,
+            Some(&existing.public_key_fingerprint),
+            Some(&record.public_key_fingerprint),
+            &next_binding_id,
+            &record.updated_at,
+        )?;
+        let updated = tx.query_row(
+            r#"SELECT workspace_id, runtime_id, display_name, base_url, public_key,
+                      public_key_fingerprint, binding_id, authentication_mode,
+                  created_at, updated_at, revoked_at
+               FROM workspace_runtime_bindings
+               WHERE workspace_id = ?1 AND runtime_id = ?2"#,
+            params![record.workspace_id, record.runtime_id],
+            read_workspace_runtime_binding,
+        )?;
+        return Ok((action, updated));
+    }
+
+    if expected_binding_id.is_some() {
+        return Err(Error::RuntimeBindingIdConflict {
+            expected: expected_binding_id.map(str::to_owned),
+            actual: None,
+        });
+    }
+    let fingerprint_owner = tx
+        .query_row(
+            r#"SELECT runtime_id FROM workspace_runtime_bindings
+               WHERE workspace_id = ?1 AND public_key_fingerprint = ?2"#,
+            params![record.workspace_id, record.public_key_fingerprint],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if fingerprint_owner.is_some() {
+        return Err(Error::RuntimeBindingFingerprintConflict {
+            fingerprint: record.public_key_fingerprint,
+        });
+    }
+    record.binding_id = new_runtime_binding_id();
+    record.revoked_at = None;
+    tx.execute(
+        r#"INSERT INTO workspace_runtime_bindings (
+               workspace_id, runtime_id, display_name, base_url, public_key,
+               public_key_fingerprint, binding_id, authentication_mode,
+               created_at, updated_at, revoked_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)"#,
+        params![
+            record.workspace_id,
+            record.runtime_id,
+            record.display_name,
+            record.base_url,
+            record.public_key,
+            record.public_key_fingerprint,
+            record.binding_id,
+            record.authentication_mode.as_str(),
+            record.created_at,
+            record.updated_at
+        ],
+    )?;
+    insert_workspace_runtime_binding_audit(
+        tx,
+        &record.workspace_id,
+        &record.runtime_id,
+        actor_account_id,
+        "created",
+        None,
+        Some(&record.public_key_fingerprint),
+        &record.binding_id,
+        &record.updated_at,
+    )?;
+    Ok((WorkspaceRuntimeBindingMutation::Created, record))
+}
+
 fn insert_workspace_runtime_binding_audit(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
     runtime_id: &str,
     actor_account_id: &str,
@@ -18050,6 +18072,7 @@ mod tests {
                 (147, objective_retirement::MIGRATION_NAME),
                 (148, schema_convergence::MIGRATION_NAME),
                 (149, external_workdir_owner::MIGRATION_NAME),
+                (150, runtime_enrollment_store::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18408,6 +18431,9 @@ mod tests {
         }
         if version >= 148 {
             schema_convergence::migrate(&conn).unwrap();
+        }
+        if version >= 149 {
+            external_workdir_owner::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

@@ -7644,6 +7644,7 @@ dependencies = [
  "api-macros",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "config-source",
  "content-history",

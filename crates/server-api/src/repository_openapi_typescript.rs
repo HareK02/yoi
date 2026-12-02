@@ -966,7 +966,23 @@ fn validate_workdir_operations(
 fn validate_runtime_operations(
     paths: &Map<String, Value>,
 ) -> Result<BTreeSet<String>, GenerationError> {
+    // Browser management owns list/decision. Signed first-contact requests belong to
+    // the Rust CLI contract; their i64 timestamps must not be coerced to JS numbers.
     let operations = [
+        runtime_operation(
+            "/api/w/{workspace_id}/runtime-enrollments",
+            "get",
+            "runtime_enrollment_list",
+            None,
+            &[("200", "RuntimeEnrollmentListResponse")],
+        ),
+        runtime_operation(
+            "/api/w/{workspace_id}/runtime-enrollments/{enrollment_id}/decision",
+            "post",
+            "runtime_enrollment_decide",
+            Some("RuntimeEnrollmentDecisionRequest"),
+            &[("200", "RuntimeEnrollment")],
+        ),
         runtime_operation(
             "/api/runtimes",
             "get",

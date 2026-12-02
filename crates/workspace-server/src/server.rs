@@ -4002,6 +4002,10 @@ async fn authorize_scoped_workspace_request(
     request: &mut Request,
 ) -> std::result::Result<(), Response> {
     let request_path = request.uri().path().to_owned();
+    if runtime_enrollment::public_request(request.method(), &request_path, workspace_id) {
+        return require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path)
+            .await;
+    }
     let bound_check = request_path.ends_with("/authorization/bound-check");
     let auth_started = std::time::Instant::now();
     if bound_check {
@@ -4163,6 +4167,9 @@ async fn require_active_scoped_workspace(
     }
 }
 
+#[path = "server_runtime_enrollment.rs"]
+mod runtime_enrollment;
+
 async fn authorize_workspace_api_request(
     State(api): State<WorkspaceApi>,
     mut request: Request,
@@ -4174,6 +4181,17 @@ async fn authorize_workspace_api_request(
         return next.run(request).await;
     }
     let request_path = request.uri().path().to_owned();
+    // Narrow first-contact exception; handlers authenticate the signed Runtime intent.
+    // Existing binding proof and owner/settings authentication stay unchanged.
+    if runtime_enrollment::public_request(request.method(), &request_path, api.workspace_id()) {
+        if let Err(response) =
+            require_active_scoped_workspace(api.store.as_ref(), api.workspace_id(), &request_path)
+                .await
+        {
+            return response;
+        }
+        return next.run(request).await;
+    }
     let bound_check = request_path.ends_with("/authorization/bound-check");
     let auth_started = std::time::Instant::now();
     if bound_check {
@@ -8815,6 +8833,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::workspace_worker_remove(
             service.clone(),
         ))
+        .merge(runtime_enrollment::routes(service.clone()))
         .merge(server_api::server_api_axum::runtime_list_alias(
             service.clone(),
         ))
@@ -12166,6 +12185,82 @@ impl server_api::ServerApi for ServerApiContractService {
             request,
         )
         .await
+    }
+
+    async fn runtime_enrollment_identity(
+        &self,
+        workspace_id: String,
+    ) -> std::result::Result<WorkspacePublicIdentityBundle, server_api::RepositoryApiError> {
+        runtime_enrollment::identity(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_submit(
+        &self,
+        workspace_id: String,
+        request: server_api::SignedRuntimeEnrollmentRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::submit(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_status(
+        &self,
+        workspace_id: String,
+        request: server_api::SignedRuntimeEnrollmentRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::status(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_list(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+    ) -> std::result::Result<server_api::RuntimeEnrollmentListResponse, server_api::RepositoryApiError> {
+        runtime_enrollment::list(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Extension(actor),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_decide(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        enrollment_id: String,
+        request: server_api::RuntimeEnrollmentDecisionRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::decide(
+            State(self.workspace_api()?.clone()),
+            AxumPath(runtime_enrollment::DecisionPath { workspace_id, enrollment_id }),
+            Extension(actor),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn runtime_list_alias(
@@ -35756,6 +35851,15 @@ async fn test_runtime_connection(
         .filter(|binding| binding.revoked_at.is_none())
         .ok_or_else(|| Error::UnknownRuntime(runtime_id.clone()))?;
 
+    test_runtime_connection_binding(&api, binding).await
+}
+
+async fn test_runtime_connection_binding(
+    api: &WorkspaceApi,
+    binding: WorkspaceRuntimeBinding,
+) -> ApiResult<Json<RuntimeConnectionTestResponse>> {
+    let binding = require_current_runtime_test_binding(api, binding).await?;
+    let runtime_id = binding.runtime_id.clone();
     let checked_at = Utc::now().to_rfc3339();
     let runtime = api.runtime.clone();
     let ping_runtime_id = runtime_id.clone();
@@ -41709,6 +41813,10 @@ mod db_execution_tests;
 
 #[cfg(test)]
 mod tests {
+    mod runtime_enrollment_tests {
+        include!("server_runtime_enrollment_tests.rs");
+    }
+
     include!("server/core_worker_creation_tests.rs");
     include!("server/subject_permission_policy_tests.rs");
 

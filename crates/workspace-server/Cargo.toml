@@ -17,6 +17,7 @@ test-support = []
 [dependencies]
 api-macros = { workspace = true, features = ["axum"] }
 async-trait.workspace = true
+base64.workspace = true
 axum = { workspace = true, features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures.workspace = true

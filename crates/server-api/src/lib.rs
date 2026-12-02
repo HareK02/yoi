@@ -723,6 +723,14 @@ impl_openapi_schema!(
     AttachmentUploadCancelResponse,
     WorkerFileDeleteResponse,
     CreateRemoteRuntimeRequest,
+    WorkspacePublicIdentityBundle,
+    RuntimeEnrollmentIntent,
+    SignedRuntimeEnrollmentRequest,
+    RuntimeEnrollmentState,
+    RuntimeEnrollment,
+    RuntimeEnrollmentListResponse,
+    RuntimeEnrollmentDecision,
+    RuntimeEnrollmentDecisionRequest,
     WorkspaceRuntimeResource,
     WorkspaceRuntimeDetail,
     UpdateRemoteRuntimeRequest,
@@ -2490,6 +2498,80 @@ pub trait ServerApi {
         bearer_auth = true,
         browser_auth = true, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
     async fn runtime_list_alias(&self) -> Result<RuntimeListResponse, RepositoryApiError>;
+
+    /// Limited first-contact discovery, not the owner settings or provisioning API.
+    #[get(
+        "/api/w/{workspace_id}/runtime-enrollment/identity",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [404, 409, 500],
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_enrollment_identity(
+        &self,
+        #[path] workspace_id: String,
+    ) -> Result<WorkspacePublicIdentityBundle, RepositoryApiError>;
+
+    /// Runtime key possession admits only immutable intent, never a binding or control grant.
+    #[post(
+        "/api/w/{workspace_id}/runtime-enrollment",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [404, 409, 413, 500],
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_enrollment_submit(
+        &self,
+        #[path] workspace_id: String,
+        #[body] request: SignedRuntimeEnrollmentRequest,
+    ) -> Result<RuntimeEnrollment, RepositoryApiError>;
+
+    /// Proof-scoped receipt lookup; a connection test is a separate current observation.
+    #[post(
+        "/api/w/{workspace_id}/runtime-enrollment/status",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [404, 409, 413, 500, 502, 503, 504],
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_enrollment_status(
+        &self,
+        #[path] workspace_id: String,
+        #[body] request: SignedRuntimeEnrollmentRequest,
+    ) -> Result<RuntimeEnrollment, RepositoryApiError>;
+
+    #[get(
+        "/api/w/{workspace_id}/runtime-enrollments",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500],
+        bearer_auth = true,
+        browser_auth = true,
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_enrollment_list(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+    ) -> Result<RuntimeEnrollmentListResponse, RepositoryApiError>;
+
+    /// The owner decides the exact stored intent identified by enrollment_id, not a replacement payload.
+    #[post(
+        "/api/w/{workspace_id}/runtime-enrollments/{enrollment_id}/decision",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 413, 500, 502, 503, 504],
+        bearer_auth = true,
+        browser_auth = true,
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_enrollment_decide(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+        #[path] enrollment_id: String,
+        #[body] request: RuntimeEnrollmentDecisionRequest,
+    ) -> Result<RuntimeEnrollment, RepositoryApiError>;
 
     #[get(
         "/api/w/{workspace_id}/runtimes",
@@ -10556,6 +10638,142 @@ pub struct RuntimePublicIdentityBundle {
     pub public_key: String,
 }
 
+/// Typed enrollment intent. Field order and explicit null display names are part of
+/// the canonical signed representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeEnrollmentIntent {
+    /// Immutable canonical UTC request time; fresh proof timestamps do not renew it.
+    pub requested_at: String,
+    pub workspace_id: String,
+    pub workspace_key_id: String,
+    pub public_bundle: RuntimePublicIdentityBundle,
+    pub endpoint: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SignedRuntimeEnrollmentRequest {
+    pub intent: RuntimeEnrollmentIntent,
+    #[serde(
+        deserialize_with = "deserialize_enrollment_timestamp",
+        serialize_with = "serialize_enrollment_timestamp"
+    )]
+    #[schemars(range(min = 0, max = 9_007_199_254_740_991_i64))]
+    pub issued_at_unix: i64,
+    #[serde(
+        deserialize_with = "deserialize_enrollment_timestamp",
+        serialize_with = "serialize_enrollment_timestamp"
+    )]
+    #[schemars(range(min = 0, max = 9_007_199_254_740_991_i64))]
+    pub expires_at_unix: i64,
+    pub signature: String,
+}
+
+fn deserialize_enrollment_timestamp<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<i64, D::Error> {
+    let value = i64::deserialize(deserializer)?;
+    if !(0..=9_007_199_254_740_991).contains(&value) {
+        return Err(serde::de::Error::custom(
+            "enrollment timestamp exceeds JSON safe-integer range",
+        ));
+    }
+    Ok(value)
+}
+
+fn serialize_enrollment_timestamp<S: serde::Serializer>(
+    value: &i64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !(0..=9_007_199_254_740_991).contains(value) {
+        return Err(serde::ser::Error::custom(
+            "enrollment timestamp exceeds JSON safe-integer range",
+        ));
+    }
+    serializer.serialize_i64(*value)
+}
+
+pub const RUNTIME_ENROLLMENT_LIFETIME_SECONDS: i64 = 3600;
+
+const RUNTIME_ENROLLMENT_DOMAIN: &[u8] = b"yoi.runtime.enrollment.v1\0";
+
+/// Domain-separated canonical bytes signed by the enrolling Runtime.
+pub fn runtime_enrollment_signing_bytes(
+    intent: &RuntimeEnrollmentIntent,
+    issued: i64,
+    expires: i64,
+) -> Vec<u8> {
+    let mut bytes = RUNTIME_ENROLLMENT_DOMAIN.to_vec();
+    bytes.extend(
+        serde_json::to_vec(&(intent, issued, expires))
+            .expect("typed runtime enrollment signing payload must serialize"),
+    );
+    bytes
+}
+
+/// Stable lowercase SHA-256 hex identity of the typed intent, independent of
+/// request timestamps and signature.
+pub fn runtime_enrollment_id(intent: &RuntimeEnrollmentIntent) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(RUNTIME_ENROLLMENT_DOMAIN);
+    hasher.update(
+        serde_json::to_vec(intent).expect("typed runtime enrollment intent must serialize"),
+    );
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnrollmentState {
+    Expired,
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeEnrollment {
+    pub enrollment_id: String,
+    pub intent: RuntimeEnrollmentIntent,
+    pub state: RuntimeEnrollmentState,
+    pub binding_id: Option<String>,
+    pub binding_current: bool,
+    pub connection_test: Option<RuntimeConnectionTestResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeEnrollmentListResponse {
+    pub items: Vec<RuntimeEnrollment>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnrollmentDecision {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeEnrollmentDecisionRequest {
+    pub decision: RuntimeEnrollmentDecision,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
@@ -15730,7 +15948,12 @@ mod openapi_artifact_tests {
             "auth_device_login_poll",
             "auth_logout",
             "auth_whoami",
+            "runtime_enrollment_identity",
         ];
+        // Enrollment uses its bounded signed body before a binding exists, not account bearer
+        // authentication or the binding-dependent Runtime request-source proof.
+        const RUNTIME_ENROLLMENT_PROOF: &[&str] =
+            &["runtime_enrollment_submit", "runtime_enrollment_status"];
         // These operations are authenticated by Runtime request-source proof, Worker source
         // identity, or a one-use Reviewer capability. They remain generated Rust client/Axum
         // operations, but must not appear as unauthenticated operations in the public OpenAPI.
@@ -15838,6 +16061,7 @@ mod openapi_artifact_tests {
                 .get(operation_id)
                 .unwrap_or_else(|| panic!("missing public OpenAPI operation {operation_id}"));
             let expected = if PUBLIC_UNAUTHENTICATED.contains(&operation_id)
+                || RUNTIME_ENROLLMENT_PROOF.contains(&operation_id)
                 || DOCUMENTED_SIGNED_INTERNAL.contains(&operation_id)
             {
                 &[][..]
@@ -15850,7 +16074,7 @@ mod openapi_artifact_tests {
             if expected.is_empty() {
                 assert!(
                     security.is_none(),
-                    "public unauthenticated operation {operation_id} must not require security"
+                    "operation {operation_id} uses no account bearer/browser security scheme"
                 );
                 continue;
             }

@@ -1,0 +1,167 @@
+<script lang="ts">
+  import { onDestroy, tick, untrack } from 'svelte';
+  import type { RuntimeEnrollment, RuntimeEnrollmentDecision } from '#lib/workspace/api/runtime-enrollments.ts';
+  import { listRuntimeEnrollments, decideRuntimeEnrollment } from '#lib/workspace/api/runtime-enrollments.ts';
+  import { previewRuntimePublicKeyFingerprint } from '#lib/workspace/api/runtime-management.ts';
+
+  let { workspaceId, onDecision }: { workspaceId: string; onDecision: () => void } = $props();
+  let rows = $state<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
+  let loading = $state(true);
+  let busyId = $state<string | null>(null);
+  let error = $state<string | null>(null);
+  let notice = $state<string | null>(null);
+  let needsRefresh = $state(false);
+  let unconfirmedEnrollment: string | null = null;
+  let generation = 0;
+  let activeWorkspace: string | null = null;
+  let heading: HTMLHeadingElement | undefined;
+  let refreshButton: HTMLButtonElement | undefined;
+  onDestroy(() => { generation += 1; });
+
+  $effect(() => {
+    const id = workspaceId;
+    if (activeWorkspace === id) return;
+    activeWorkspace = id;
+    untrack(() => {
+      rows = [];
+      notice = null;
+      unconfirmedEnrollment = null;
+      busyId = null;
+      void refresh(id);
+    });
+  });
+
+  async function refresh(id = workspaceId): Promise<void> {
+    const request = ++generation;
+    loading = true;
+    error = null;
+    needsRefresh = true;
+    try {
+      const response = await listRuntimeEnrollments(id);
+      const next = await Promise.all(response.items.map(async (enrollment) => ({
+        enrollment,
+        fingerprint: await previewRuntimePublicKeyFingerprint(enrollment.intent.public_bundle.public_key),
+      })));
+      if (request !== generation) return;
+      rows = next;
+      if (unconfirmedEnrollment) {
+        notice = next.some((row) => row.enrollment.enrollment_id === unconfirmedEnrollment)
+          ? 'Pending list refreshed. Review the enrollment before deciding again.'
+          : 'Enrollment is no longer pending. The previous decision outcome was not confirmed. Check the Runtime binding or CLI status.';
+        unconfirmedEnrollment = null;
+      }
+      needsRefresh = false;
+    } catch (cause) {
+      if (request === generation) error = cause instanceof Error ? cause.message : 'Enrollments could not be loaded.';
+    } finally {
+      if (request === generation) loading = false;
+    }
+  }
+
+  async function decide(enrollment: RuntimeEnrollment, decision: RuntimeEnrollmentDecision): Promise<void> {
+    if (loading || busyId || needsRefresh) return;
+    const request = generation;
+    const id = workspaceId;
+    busyId = enrollment.enrollment_id;
+    error = null;
+    notice = null;
+    try {
+      const result = await decideRuntimeEnrollment(id, enrollment, decision);
+      if (request !== generation) return;
+      rows = rows.filter((row) => row.enrollment.enrollment_id !== result.enrollment_id);
+      if (result.state === 'rejected') {
+        notice = 'Enrollment rejected. No binding was created.';
+      } else if (!result.binding_current) {
+        notice = 'Enrollment approved, but its binding is no longer current. Inspect the Runtime before continuing.';
+      } else if (!result.connection_test) {
+        notice = 'Enrollment approved. Binding registered; connection not tested.';
+      } else if (result.connection_test.status === 'compatible') {
+        notice = 'Enrollment approved. Signed ping succeeded at the recorded test time; each request authenticates independently.';
+      } else {
+        notice = `Enrollment approved. Connection test failed (${result.connection_test.failure_kind}); this is not a successful connection.`;
+      }
+      heading?.focus();
+      onDecision();
+      await refresh(id);
+    } catch (cause) {
+      if (request === generation) {
+        needsRefresh = true;
+        unconfirmedEnrollment = enrollment.enrollment_id;
+        error = `${cause instanceof Error ? cause.message : 'Decision outcome is unknown.'} Refresh enrollments before another decision. A failed response does not prove the decision was not saved.`;
+      }
+    } finally {
+      if (id === workspaceId) busyId = null;
+      if (request === generation && needsRefresh) {
+        await tick();
+        if (request === generation) refreshButton?.focus();
+      }
+    }
+  }
+</script>
+
+<section class="enrollments" aria-labelledby="enrollments-heading" aria-busy={loading || busyId !== null}>
+  <header class="enrollment-header">
+    <h2 id="enrollments-heading" bind:this={heading} tabindex="-1">Pending enrollment</h2>
+    <button bind:this={refreshButton} type="button" disabled={loading || busyId !== null} onclick={() => refresh()}>
+      {loading ? 'Refreshing enrollments…' : 'Refresh enrollments'}
+    </button>
+  </header>
+  <p class="enrollment-help">Review the Runtime identity and endpoint before approving this Workspace binding. Pending requests are not connected. Rejecting a request does not revoke or remove a registered Runtime.</p>
+  {#if notice}<p role="status" class="section-state">{notice}</p>{/if}
+  {#if error}<p role="alert" class="section-state error">{error}</p>{/if}
+  {#if loading}<p role="status" class="section-state">Reading pending Runtime enrollments…</p>{/if}
+  {#if rows.length === 0 && !loading && !error}
+    <p class="section-state">No pending Runtime enrollments.</p>
+  {/if}
+  <ul class="enrollment-list">
+    {#each rows as { enrollment, fingerprint } (enrollment.enrollment_id)}
+      <li>
+        <h3>{enrollment.intent.display_name || enrollment.intent.public_bundle.identity_id}</h3>
+        <p class="pending-state">Pending · Not connected</p>
+        <dl>
+          <div><dt>Runtime identity</dt><dd><code>{enrollment.intent.public_bundle.identity_id}</code></dd></div>
+          <div><dt>Endpoint</dt><dd><code>{enrollment.intent.endpoint}</code></dd></div>
+          <div><dt>Public key</dt><dd><code>{enrollment.intent.public_bundle.public_key}</code></dd></div>
+          <div><dt>Key fingerprint</dt><dd><code>{fingerprint}</code></dd></div>
+        </dl>
+        <div class="enrollment-actions">
+          <button type="button" disabled={loading || busyId !== null || needsRefresh} onclick={() => decide(enrollment, 'approve')}>{busyId === enrollment.enrollment_id ? 'Saving decision…' : 'Approve'}</button>
+          <button type="button" disabled={loading || busyId !== null || needsRefresh} onclick={() => decide(enrollment, 'reject')}>Reject</button>
+        </div>
+        <details>
+          <summary>Submission details</summary>
+          <dl>
+            <div><dt>Enrollment ID</dt><dd><code>{enrollment.enrollment_id}</code></dd></div>
+            <div><dt>Workspace key</dt><dd><code>{enrollment.intent.workspace_key_id}</code></dd></div>
+          </dl>
+        </details>
+      </li>
+    {/each}
+  </ul>
+</section>
+
+<style>
+  .enrollments { min-width: 0; }
+  button { display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: var(--radius-soft); padding: var(--space-2) var(--space-3); background: var(--bg-raised); color: var(--text-strong); font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--interactive-hover); }
+  button:active:not(:disabled) { background: var(--interactive-selected); }
+  button:disabled { cursor: not-allowed; opacity: 0.55; }
+  button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .section-state { font-size: var(--font-size-body); line-height: var(--line-height-body); }
+  .enrollment-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3); }
+  h2 { margin: 0; font-size: var(--font-size-body); line-height: var(--line-height-body); }
+  h3 { margin: 0; font-size: var(--font-size-body); line-height: var(--line-height-body); overflow-wrap: anywhere; }
+  .enrollment-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+  .enrollment-help { color: var(--text-muted); margin-block: var(--space-3) var(--space-4); max-width: 85ch; }
+  .enrollment-list { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--space-5); }
+  .enrollment-list li { min-width: 0; }
+  .pending-state { margin-block: var(--space-1) var(--space-3); color: var(--warning); }
+  dl { margin-block: var(--space-3); display: grid; gap: var(--space-2); }
+  dl > div { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: var(--space-2); }
+  dt { color: var(--text-muted); }
+  dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  code { font-family: var(--font-mono); }
+  details { margin-top: var(--space-3); }
+  summary { cursor: pointer; color: var(--text-muted); }
+  @media (max-width: 640px) { dl > div { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); } }
+</style>
