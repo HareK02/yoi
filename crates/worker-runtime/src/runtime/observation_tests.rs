@@ -307,7 +307,7 @@ mod observation_sync_tests {
                     .publish_protocol_event(protocol::Event::InternalWorker {
                         worker: lost.worker.clone(),
                         event: Box::new(protocol::Event::Snapshot {
-                            session: lost.session.clone(),
+                            session: lost.session.clone().unwrap(),
                             greeting: lost.greeting.clone().unwrap(),
                             state: running(1),
                             in_flight: lost.in_flight.clone(),

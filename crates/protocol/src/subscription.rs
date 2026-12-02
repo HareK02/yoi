@@ -288,6 +288,10 @@ pub enum EventSubscriptionSelector {
         worker_id: SubscriptionWorkerId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runtime_id: Option<String>,
+        /// Saved internal Session identity, resolved within the selected parent.
+        /// This selects a read-only conversation, not another Runtime Worker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        internal_session_id: Option<String>,
     },
     /// Server-derived Workspace projection. Workspace identity comes from the
     /// authenticated connection and is deliberately absent from this selector.
@@ -303,10 +307,14 @@ impl EventSubscriptionSelector {
             Self::WorkerProtocol {
                 worker_id,
                 runtime_id,
+                internal_session_id,
             } => {
                 worker_id.validate()?;
                 if let Some(runtime_id) = runtime_id {
                     validate_identifier("runtime_id", runtime_id, MAX_RESOURCE_ID_BYTES)?;
+                }
+                if let Some(session_id) = internal_session_id {
+                    validate_identifier("internal_session_id", session_id, MAX_RESOURCE_ID_BYTES)?;
                 }
                 Ok(())
             }
@@ -864,10 +872,20 @@ impl SubscriptionSnapshot {
             (
                 EventSubscriptionSelector::WorkerProtocol {
                     worker_id: selected,
+                    internal_session_id,
                     ..
                 },
-                Self::WorkerProtocol { worker_id, .. },
-            ) if selected == worker_id => worker_id.validate(),
+                Self::WorkerProtocol { worker_id, events },
+            ) if selected == worker_id => {
+                worker_id.validate()?;
+                if let Some(session_id) = internal_session_id
+                    && !matches!(events.first(), Some(WorkerProtocolEvent::InternalWorkerSnapshot { snapshot })
+                        if &snapshot.worker.session_id == session_id && snapshot.session.is_some())
+                {
+                    return Err(SubscriptionValidationError::SelectorSnapshotMismatch);
+                }
+                Ok(())
+            }
             (
                 EventSubscriptionSelector::WorkspaceWorkdirs,
                 Self::WorkspaceWorkdirs { workdirs },
@@ -1168,6 +1186,72 @@ mod tests {
                 field: "repository_authority"
             })
         ));
+    }
+
+    #[test]
+    fn internal_session_selector_preserves_parent_and_saved_identity() {
+        let json = serde_json::json!({
+            "topic": "worker_protocol", "worker_id": "parent-worker",
+            "runtime_id": "runtime", "internal_session_id": "saved-child-session"
+        });
+        let selector: EventSubscriptionSelector = serde_json::from_value(json.clone()).unwrap();
+        selector.validate().unwrap();
+        assert_eq!(serde_json::to_value(&selector).unwrap(), json);
+        for invalid in ["", " child", "child\n"] {
+            let mut invalid_json = json.clone();
+            invalid_json["internal_session_id"] = invalid.into();
+            let invalid_selector: EventSubscriptionSelector =
+                serde_json::from_value(invalid_json).unwrap();
+            assert!(invalid_selector.validate().is_err());
+        }
+        let other: EventSubscriptionSelector = serde_json::from_value(serde_json::json!({
+            "topic": "worker_protocol", "worker_id": "another-parent",
+            "runtime_id": "runtime", "internal_session_id": "saved-child-session"
+        }))
+        .unwrap();
+        assert_ne!(selector, other);
+        let root: EventSubscriptionSelector = serde_json::from_value(serde_json::json!({
+            "topic": "worker_protocol", "worker_id": "parent-worker", "runtime_id": "runtime"
+        }))
+        .unwrap();
+        assert_ne!(selector, root);
+    }
+
+    #[test]
+    fn selected_snapshot_rejects_another_session_or_discovery_only_body() {
+        let selector = EventSubscriptionSelector::WorkerProtocol {
+            worker_id: worker_id("parent"),
+            runtime_id: Some("runtime".into()),
+            internal_session_id: Some("child-session".into()),
+        };
+        let mut snapshot: SubscriptionSnapshot = serde_json::from_value(serde_json::json!({
+            "topic": "worker_protocol", "data": {
+                "worker_id": "parent", "events": [{
+                    "event": "internal_worker_snapshot", "data": {"snapshot": {
+                        "worker": {"session_id": "child-session", "name": "child", "kind": "sub_worker"},
+                        "session": {"entries": []}, "status": "stopped"
+                    }}
+                }]
+            }
+        })).unwrap();
+        snapshot.validate_for_selector(&selector).unwrap();
+        let SubscriptionSnapshot::WorkerProtocol { events, .. } = &mut snapshot else {
+            unreachable!()
+        };
+        let WorkerProtocolEvent::InternalWorkerSnapshot { snapshot: child } = &mut events[0] else {
+            unreachable!()
+        };
+        child.worker.session_id = "another-session".into();
+        assert!(snapshot.validate_for_selector(&selector).is_err());
+        let SubscriptionSnapshot::WorkerProtocol { events, .. } = &mut snapshot else {
+            unreachable!()
+        };
+        let WorkerProtocolEvent::InternalWorkerSnapshot { snapshot: child } = &mut events[0] else {
+            unreachable!()
+        };
+        child.worker.session_id = "child-session".into();
+        child.session = None;
+        assert!(snapshot.validate_for_selector(&selector).is_err());
     }
 
     #[test]

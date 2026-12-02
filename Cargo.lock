@@ -7646,6 +7646,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "client",
  "config-source",
  "content-history",
  "content-history-adapters",

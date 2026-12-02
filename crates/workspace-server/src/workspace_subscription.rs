@@ -181,6 +181,7 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                 EventSubscriptionSelector::WorkerProtocol {
                                     worker_id,
                                     runtime_id: Some(runtime_id),
+                                    internal_session_id,
                                 } => {
                                     let connection = match WorkspaceWorker::resolve_async(
                                         &api,
@@ -190,29 +191,43 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                     .await
                                     {
                                         Ok(worker) => worker
-                                            .connect_protocol(&context)
+                                            .connect_event_subscription(
+                                                &context,
+                                                internal_session_id.as_deref(),
+                                            )
                                             .await
                                             .map_err(|error| error.to_string()),
                                         Err(error) => Err(error.to_string()),
                                     };
                                     match connection {
                                         Ok(connection) => {
-                                            let methods = connection.sender.clone();
-                                            let task = tokio::spawn(run_worker_protocol(
-                                                request_id,
-                                                subscription_id.clone(),
-                                                runtime_id,
-                                                worker_id,
-                                                connection.events,
-                                                methods.end_status(),
-                                                control_outbound.clone(),
-                                                protocol_outbound.clone(),
-                                            ));
+                                            let methods = connection.methods;
+                                            let termination = connection.termination;
+                                            let control_outbound = control_outbound.clone();
+                                            let protocol_outbound = protocol_outbound.clone();
+                                            let task_subscription_id = subscription_id.clone();
+                                            let task = tokio::spawn(async move {
+                                                let end_status = termination.subscribe();
+                                                // Keep the pump owner alive even without a method capability.
+                                                let _termination = termination;
+                                                run_worker_protocol(
+                                                    request_id,
+                                                    task_subscription_id,
+                                                    runtime_id,
+                                                    worker_id,
+                                                    internal_session_id,
+                                                    connection.events,
+                                                    end_status,
+                                                    control_outbound,
+                                                    protocol_outbound,
+                                                )
+                                                .await;
+                                            });
                                             subscriptions.insert(
                                                 subscription_id,
                                                 ActiveSubscription {
                                                     task: SubscriptionTask(task),
-                                                    methods: Some(methods),
+                                                    methods,
                                                 },
                                             );
                                         }
@@ -261,11 +276,29 @@ pub(crate) async fn serve_workspace_subscription<S>(
                             }
                         }
                         SubscriptionFramePayload::WorkerProtocol(message) => {
-                            let Some(methods) = subscriptions
-                                .get(&message.subscription_id)
-                                .and_then(|value| value.methods.clone())
+                            let Some(subscription) = subscriptions.get(&message.subscription_id)
                             else {
                                 break;
+                            };
+                            let Some(methods) = subscription.methods.clone() else {
+                                // Read-only child subscriptions never acquire the root's sender.
+                                // Reject only this subscription, preserving other conversations.
+                                let mut subscription =
+                                    subscriptions.remove(&message.subscription_id).unwrap();
+                                subscription.task.0.abort();
+                                let _ = (&mut subscription.task.0).await;
+                                let _ = send_frame(
+                                    &control_outbound,
+                                    SubscriptionFrame::new(SubscriptionFramePayload::Event(
+                                        SubscriptionEvent::SubscriptionClosed {
+                                            subscription_id: message.subscription_id,
+                                            code: SubscriptionTerminationCode::Unauthorized,
+                                            message: "This subscription is read-only".into(),
+                                        },
+                                    )),
+                                )
+                                .await;
+                                continue;
                             };
                             if methods.send(&context, message.method).await.is_err() {
                                 break;
@@ -323,6 +356,7 @@ async fn run_worker_protocol(
     subscription_id: SubscriptionId,
     runtime_id: String,
     worker_id: protocol::subscription::SubscriptionWorkerId,
+    internal_session_id: Option<String>,
     mut events: mpsc::Receiver<protocol::Event>,
     end_status: tokio::sync::watch::Receiver<Option<WorkerProtocolEnd>>,
     control_outbound: mpsc::Sender<WsMessage>,
@@ -331,7 +365,17 @@ async fn run_worker_protocol(
     let initial_event_result =
         tokio::time::timeout(WORKER_PROTOCOL_SNAPSHOT_TIMEOUT, events.recv()).await;
     let initial_event = match initial_event_result {
-        Ok(Some(event @ protocol::Event::Snapshot { .. })) => event,
+        Ok(Some(event))
+            if match (&event, internal_session_id.as_deref()) {
+                (protocol::Event::Snapshot { .. }, None) => true,
+                (protocol::Event::InternalWorkerSnapshot { snapshot }, Some(selected)) => {
+                    snapshot.worker.session_id == selected && snapshot.session.is_some()
+                }
+                _ => false,
+            } =>
+        {
+            event
+        }
         Ok(Some(_)) => {
             let _ = send_rejected(
                 &control_outbound,
@@ -372,6 +416,7 @@ async fn run_worker_protocol(
                 selector: EventSubscriptionSelector::WorkerProtocol {
                     worker_id: worker_id.clone(),
                     runtime_id: Some(runtime_id),
+                    internal_session_id,
                 },
                 snapshot: SubscriptionSnapshot::WorkerProtocol {
                     worker_id: worker_id.clone(),
@@ -929,6 +974,7 @@ mod tests {
             subscription_id(),
             "runtime-1".to_string(),
             worker_id(),
+            None,
             events,
             tokio::sync::watch::channel(None).1,
             control_outbound,
@@ -994,6 +1040,7 @@ mod tests {
                 subscription_id(),
                 "runtime-1".into(),
                 worker_id(),
+                None,
                 events,
                 tokio::sync::watch::channel(Some(reason)).1,
                 control,

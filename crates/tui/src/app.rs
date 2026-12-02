@@ -252,6 +252,14 @@ pub struct InternalWorkerView {
     pub app: Box<App>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalWorkerSubscriptionState {
+    NotSubscribed,
+    Loading,
+    Ready,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerViewTab {
     pub label: String,
@@ -348,6 +356,7 @@ pub struct App {
     /// Presentation-only Internal Worker projections keyed by session identity.
     /// They are rendered in separate selectable views and never mixed into `blocks`.
     pub internal_workers: Vec<InternalWorkerView>,
+    pub internal_worker_subscription: Option<InternalWorkerSubscriptionState>,
     /// Selected Internal Worker transcript/task view. `None` is the parent (`main`)
     /// view; the stable session identity survives projection reordering.
     selected_internal_worker_session_id: Option<String>,
@@ -446,6 +455,7 @@ impl App {
             compaction_progress: None,
             run_error_messages: Vec::new(),
             internal_workers: Vec::new(),
+            internal_worker_subscription: None,
             selected_internal_worker_session_id: None,
             removed_internal_workers: std::collections::HashSet::new(),
             scroll: Scroll::default(),
@@ -540,73 +550,204 @@ impl App {
         }
     }
 
+    fn internal_worker_refs(&self) -> Vec<&InternalWorkerRef> {
+        let mut workers = Vec::new();
+        for view in &self.internal_workers {
+            workers.push(&view.worker);
+            workers.extend(view.app.internal_worker_refs());
+        }
+        workers
+    }
+
     pub fn worker_view_tabs(&self) -> Vec<WorkerViewTab> {
         let selected = self.selected_internal_worker_session_id.as_deref();
-        let mut tabs = Vec::with_capacity(self.internal_workers.len().saturating_add(1));
-        tabs.push(WorkerViewTab {
+        let mut tabs = vec![WorkerViewTab {
             label: "main".to_owned(),
             selected: selected.is_none(),
-        });
-        tabs.extend(self.internal_workers.iter().map(|view| {
+        }];
+        tabs.extend(self.internal_worker_refs().into_iter().map(|worker| {
             WorkerViewTab {
-                label: view
-                    .worker
+                label: worker
                     .name
                     .lines()
                     .next()
                     .filter(|name| !name.is_empty())
                     .unwrap_or("subworker")
                     .to_owned(),
-                selected: selected == Some(view.worker.session_id.as_str()),
+                selected: selected == Some(worker.session_id.as_str()),
             }
         }));
         tabs
     }
 
-    pub fn selected_internal_worker_index(&self) -> Option<usize> {
-        let selected = self.selected_internal_worker_session_id.as_deref()?;
-        self.internal_workers
-            .iter()
-            .position(|view| view.worker.session_id == selected)
+    fn internal_worker_view(&self, session_id: &str) -> Option<&App> {
+        for view in &self.internal_workers {
+            if view.worker.session_id == session_id {
+                return Some(&view.app);
+            }
+            if let Some(found) = view.app.internal_worker_view(session_id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn internal_worker_view_mut(&mut self, session_id: &str) -> Option<&mut App> {
+        for view in &mut self.internal_workers {
+            if view.worker.session_id == session_id {
+                return Some(&mut view.app);
+            }
+            if let Some(found) = view.app.internal_worker_view_mut(session_id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn selected_internal_worker_session_id(&self) -> Option<&str> {
+        self.selected_internal_worker_session_id
+            .as_deref()
+            .filter(|id| self.internal_worker_view(id).is_some())
     }
 
     pub fn selected_worker_view(&self) -> &App {
-        self.selected_internal_worker_index()
-            .map(|index| self.internal_workers[index].app.as_ref())
+        self.selected_internal_worker_session_id()
+            .and_then(|id| self.internal_worker_view(id))
             .unwrap_or(self)
     }
 
     pub fn selected_worker_view_mut(&mut self) -> &mut App {
-        if let Some(index) = self.selected_internal_worker_index() {
-            self.internal_workers[index].app.as_mut()
+        if let Some(id) = self
+            .selected_internal_worker_session_id()
+            .map(str::to_owned)
+        {
+            self.internal_worker_view_mut(&id)
+                .expect("selected descendant exists")
         } else {
             self
         }
     }
 
-    /// Cycle the presentation-only transcript/task view. Input and control
-    /// methods continue to target the parent Worker regardless of selection.
+    /// Cycle discovered descendants by saved Session identity. Commands always
+    /// remain parent-owned; selection grants only a transcript subscription.
     pub fn cycle_worker_view(&mut self) -> bool {
         self.cancel_completion_requests();
-        if self.internal_workers.is_empty() {
-            self.selected_internal_worker_session_id = None;
-            return false;
+        let workers = self.internal_worker_refs();
+        let next = match self.selected_internal_worker_session_id.as_deref() {
+            None => workers.first().copied(),
+            Some(id) => workers
+                .iter()
+                .position(|worker| worker.session_id == id)
+                .and_then(|index| workers.get(index + 1).copied()),
         }
+        .map(|worker| worker.session_id.clone());
+        let has_children = !workers.is_empty();
+        self.selected_internal_worker_session_id = next;
+        has_children
+    }
 
-        self.selected_internal_worker_session_id = self
-            .selected_internal_worker_index()
-            .and_then(|index| self.internal_workers.get(index.saturating_add(1)))
-            .map(|view| view.worker.session_id.clone())
-            .or_else(|| {
-                if self.selected_internal_worker_session_id.is_none() {
-                    self.internal_workers
-                        .first()
-                        .map(|view| view.worker.session_id.clone())
-                } else {
-                    None
-                }
-            });
-        true
+    pub(crate) fn end_internal_worker_subscription(&mut self, session_id: &str) {
+        if let Some(view) = self.internal_worker_view_mut(session_id) {
+            if view.internal_worker_subscription
+                != Some(InternalWorkerSubscriptionState::Unavailable)
+            {
+                view.internal_worker_subscription =
+                    Some(InternalWorkerSubscriptionState::NotSubscribed);
+            }
+            view.connected = false;
+        }
+    }
+
+    pub(crate) fn reconcile_internal_worker_selection(&mut self) {
+        if self.selected_internal_worker_session_id().is_none() {
+            self.selected_internal_worker_session_id = None;
+        }
+    }
+
+    pub(crate) fn begin_internal_worker_subscription(&mut self, session_id: &str) {
+        if let Some(view) = self.internal_worker_view_mut(session_id) {
+            view.internal_worker_subscription = Some(InternalWorkerSubscriptionState::Loading);
+            view.connected = false;
+        }
+    }
+
+    pub(crate) fn fail_internal_worker_subscription(&mut self, session_id: &str, error: String) {
+        if let Some(view) = self.internal_worker_view_mut(session_id) {
+            view.internal_worker_subscription = Some(InternalWorkerSubscriptionState::Unavailable);
+            view.invalidate_worker_observation();
+            view.push_error(format!(
+                "Child subscription unavailable: {error}. Reselect to retry."
+            ));
+        }
+    }
+
+    pub(crate) fn handle_internal_worker_subscription_event(
+        &mut self,
+        session_id: &str,
+        event: Event,
+    ) {
+        // Dropping the old stream cancels delivery. An already queued event must
+        // not recreate a removed child or leak into a different selected view.
+        if self.selected_internal_worker_session_id() != Some(session_id) {
+            return;
+        }
+        match &event {
+            Event::InternalWorkerObservationUnavailable { worker }
+                if worker.session_id == session_id =>
+            {
+                self.fail_internal_worker_subscription(
+                    session_id,
+                    "observation unavailable".into(),
+                );
+                return;
+            }
+            Event::InternalWorkerRemoved { worker } if worker.session_id == session_id => {
+                self.remove_internal_worker(worker.clone());
+                self.reconcile_internal_worker_selection();
+                return;
+            }
+            _ => {}
+        }
+        let view = self
+            .internal_worker_view_mut(session_id)
+            .expect("selected child exists");
+        if let Event::InternalWorkerSnapshot { snapshot } = event {
+            if snapshot.worker.session_id != session_id {
+                return;
+            }
+            if snapshot.session.is_none() {
+                self.fail_internal_worker_subscription(
+                    session_id,
+                    snapshot
+                        .error
+                        .unwrap_or_else(|| "child history unavailable".into()),
+                );
+                return;
+            }
+            // Retained sessions may have a body without live state or greeting.
+            // Preserve those absences rather than inventing execution metadata.
+            let mut refreshed = Self::internal_worker_view_from_snapshot(snapshot, view.mode).app;
+            Self::transfer_worker_view_projection(view, &mut refreshed);
+            refreshed.connected = !refreshed.worker_observation_unavailable;
+            refreshed.internal_worker_subscription = Some(InternalWorkerSubscriptionState::Ready);
+            *view = *refreshed;
+            return;
+        }
+        if matches!(event, Event::Snapshot { .. })
+            || view.internal_worker_subscription != Some(InternalWorkerSubscriptionState::Ready)
+        {
+            return;
+        }
+        match event {
+            Event::Shutdown => {
+                self.fail_internal_worker_subscription(session_id, "connection closed".into());
+            }
+            event => {
+                // Never execute a Method produced by a child projection (including
+                // completion refreshes). This stream has no command authority.
+                let _ = view.handle_worker_event(event);
+            }
+        }
     }
 
     pub fn cycle_mode(&mut self) {
@@ -2078,13 +2219,16 @@ impl App {
             Event::InternalWorker { worker, event } => {
                 self.apply_internal_worker_event(worker, *event)
             }
+            Event::InternalWorkerSnapshot { snapshot } => {
+                // Root live snapshots update discovery only. A body belongs to
+                // the separately selected subscription, never this parent view.
+                if snapshot.session.is_none() {
+                    self.apply_internal_worker_discovery(snapshot);
+                }
+            }
             Event::InternalWorkerObservationUnavailable { worker } => {
-                if let Some(child) = self
-                    .internal_workers
-                    .iter_mut()
-                    .find(|child| child.worker.session_id == worker.session_id)
-                {
-                    child.app.invalidate_worker_observation();
+                if let Some(child) = self.internal_worker_view_mut(&worker.session_id) {
+                    child.invalidate_worker_observation();
                 }
             }
             Event::InternalWorkerRemoved { worker } => self.remove_internal_worker(worker),
@@ -2849,12 +2993,40 @@ impl App {
         self.active_input_mut().move_down();
     }
 
-    /// Reset the block list and replay a connect-time `Event::Snapshot`.
-    ///
-    /// Walks the session-log entries in commit order, expanding each
-    /// LogEntry variant into the same blocks live events would have
-    /// produced. Followed by `Event::Entry` updates for anything
-    /// committed after the snapshot.
+    /// Discovery refreshes only the named subtree; siblings and independently
+    /// subscribed transcript bodies remain intact.
+    fn apply_internal_worker_discovery(&mut self, snapshot: InternalWorkerSnapshot) {
+        if self
+            .removed_internal_workers
+            .contains(&snapshot.worker.session_id)
+        {
+            return;
+        }
+        if let Some(index) = self
+            .internal_workers
+            .iter()
+            .position(|view| view.worker.session_id == snapshot.worker.session_id)
+        {
+            let previous = self.internal_workers.remove(index);
+            let updated =
+                Self::update_internal_worker_view_from_snapshot(previous, snapshot, self.mode);
+            self.internal_workers.insert(index, updated);
+        } else if let Some(parent) = snapshot
+            .worker
+            .parent_session_id
+            .as_deref()
+            .and_then(|id| self.internal_worker_view_mut(id))
+        {
+            parent.apply_internal_worker_discovery(snapshot);
+        } else {
+            self.internal_workers
+                .push(Self::internal_worker_view_from_snapshot(
+                    snapshot, self.mode,
+                ));
+        }
+        self.reconcile_internal_worker_selection();
+    }
+
     fn replace_internal_worker_snapshots(&mut self, snapshots: Vec<InternalWorkerSnapshot>) {
         let mode = self.mode;
         let mut previous = std::mem::take(&mut self.internal_workers);
@@ -2872,7 +3044,7 @@ impl App {
                 }
             })
             .collect();
-        if self.selected_internal_worker_index().is_none() {
+        if self.selected_internal_worker_session_id().is_none() {
             self.selected_internal_worker_session_id = None;
         }
         self.removed_internal_workers.clear();
@@ -2883,6 +3055,31 @@ impl App {
         snapshot: InternalWorkerSnapshot,
         mode: Mode,
     ) -> InternalWorkerView {
+        if snapshot.session.is_none() {
+            // Discovery refreshes are not empty transcript snapshots. Keep the
+            // separately subscribed body, in-flight projection and scroll state.
+            previous.worker = snapshot.worker;
+            previous.app.mode = mode;
+            if let Some(state) = snapshot.state {
+                if state.state_sequence >= previous.app.worker_state.state_sequence {
+                    previous.app.worker_observation_unavailable = false;
+                    previous.app.apply_worker_state_snapshot(&state);
+                }
+            } else {
+                previous.app.set_worker_status(snapshot.status);
+                previous.app.invalidate_worker_observation();
+            }
+            previous
+                .app
+                .replace_internal_worker_snapshots(snapshot.internal_workers);
+            if let Some(error) = snapshot.error {
+                previous.app.push_error(error);
+            }
+            if previous.app.worker_observation_unavailable {
+                previous.app.invalidate_worker_observation();
+            }
+            return previous;
+        }
         let mut refreshed = Self::internal_worker_view_from_snapshot(snapshot, mode);
         Self::transfer_worker_view_projection(&mut previous.app, &mut refreshed.app);
         refreshed
@@ -2899,8 +3096,12 @@ impl App {
             || (refreshed.worker_observation_unavailable && refreshed_sequence == previous_sequence)
         {
             refreshed.worker_state = previous.worker_state.clone();
-            refreshed.set_worker_status(previous.worker_state.catalog_status());
-            refreshed.run_started_at = previous.run_started_at;
+            // An absent execution snapshot preserves the sequence fence, not
+            // yesterday's catalog status over an explicit retained Stopped.
+            if !refreshed.worker_observation_unavailable {
+                refreshed.set_worker_status(previous.worker_status);
+                refreshed.run_started_at = previous.run_started_at;
+            }
             refreshed.worker_observation_unavailable |= previous.worker_observation_unavailable;
         }
 
@@ -2920,7 +3121,7 @@ impl App {
                 Self::transfer_worker_view_projection(&mut old.app, &mut child.app);
             }
         }
-        if refreshed.selected_internal_worker_index().is_none() {
+        if refreshed.selected_internal_worker_session_id().is_none() {
             refreshed.selected_internal_worker_session_id = None;
         }
         if refreshed.worker_observation_unavailable {
@@ -2954,15 +3155,20 @@ impl App {
     ) -> InternalWorkerView {
         let mut app = App::new(snapshot.worker.name.clone());
         app.mode = mode;
-        if let Some(greeting) = snapshot.greeting {
-            app.restore_snapshot(&snapshot.session, greeting, snapshot.in_flight);
-        } else {
-            app.restore_session(&snapshot.session, None);
-            app.apply_in_flight_snapshot(snapshot.in_flight);
+        app.internal_worker_subscription = Some(InternalWorkerSubscriptionState::NotSubscribed);
+        if let Some(session) = snapshot.session {
+            if let Some(greeting) = snapshot.greeting {
+                app.restore_snapshot(&session, greeting, snapshot.in_flight);
+            } else {
+                app.restore_session(&session, None);
+                app.apply_in_flight_snapshot(snapshot.in_flight);
+            }
+            app.internal_worker_subscription = Some(InternalWorkerSubscriptionState::Ready);
         }
         if let Some(state) = snapshot.state {
             app.apply_worker_state_snapshot(&state);
         } else {
+            app.set_worker_status(snapshot.status);
             app.invalidate_worker_observation();
         }
         if let Some(error) = snapshot.error {
@@ -3020,12 +3226,20 @@ impl App {
 
     fn remove_internal_worker(&mut self, worker: InternalWorkerRef) {
         self.cancel_completion_requests();
-        let session_id = worker.session_id;
+        let session_id = worker.session_id.clone();
         let Some(index) = self
             .internal_workers
             .iter()
             .position(|candidate| candidate.worker.session_id == session_id)
         else {
+            if let Some(parent) = worker
+                .parent_session_id
+                .as_deref()
+                .and_then(|id| self.internal_worker_view_mut(id))
+            {
+                parent.remove_internal_worker(worker.clone());
+            }
+            self.reconcile_internal_worker_selection();
             if self.selected_internal_worker_session_id.as_deref() == Some(session_id.as_str()) {
                 self.selected_internal_worker_session_id = None;
             }
@@ -3033,6 +3247,7 @@ impl App {
             return;
         };
         self.internal_workers.remove(index);
+        self.reconcile_internal_worker_selection();
         if self.selected_internal_worker_session_id.as_deref() == Some(session_id.as_str()) {
             self.selected_internal_worker_session_id = None;
         }
@@ -4946,10 +5161,10 @@ mod completion_flow_tests {
             status: WorkerStatus::Idle,
             state: Some(test_worker_state(WorkerStatus::Idle)),
             greeting: None,
-            session: protocol::SessionSnapshot {
+            session: Some(protocol::SessionSnapshot {
                 pending_submissions: protocol::PendingSubmissionsSnapshot::default(),
                 entries: Vec::new(),
-            },
+            }),
             in_flight: protocol::InFlightSnapshot::default(),
             error: None,
             sub_worker_restore_diagnostics: Vec::new(),
@@ -5720,10 +5935,10 @@ mod completion_flow_tests {
                     parent_session_id: Some("parent-session".into()),
                     kind: protocol::InternalWorkerKind::SubWorker,
                 },
-                session: protocol::SessionSnapshot {
+                session: Some(protocol::SessionSnapshot {
                     pending_submissions: protocol::PendingSubmissionsSnapshot::default(),
                     entries: Vec::new(),
-                },
+                }),
                 greeting: None,
                 status: WorkerStatus::Running,
                 state: Some(test_worker_state(WorkerStatus::Running)),

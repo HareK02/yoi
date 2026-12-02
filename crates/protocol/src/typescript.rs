@@ -392,10 +392,7 @@ fn rust_serialized_subscription_frame_fixtures() -> Vec<SubscriptionFrame> {
                             parent_session_id: Some("fixture-parent-session".into()),
                             kind: InternalWorkerKind::SubWorker,
                         },
-                        session: SessionSnapshot {
-                            pending_submissions: PendingSubmissionsSnapshot::default(),
-                            entries: Vec::new(),
-                        },
+                        session: None,
                         greeting: Some(greeting),
                         state: Some(WorkerStateSnapshot::initial()),
                         status: WorkerStatus::Idle,

@@ -41,6 +41,329 @@ pub fn subscribe_worker_protocol_session(handle: &WorkerHandle) -> WorkerProtoco
     }
 }
 
+/// Strip conversation bodies recursively while retaining discovery and availability.
+/// Raw registry snapshots must remain full: they attest the published stream and
+/// are also used for retained-session restore, not just transport delivery.
+pub fn internal_worker_discovery_snapshot(
+    mut snapshot: protocol::InternalWorkerSnapshot,
+) -> protocol::InternalWorkerSnapshot {
+    snapshot.session = None;
+    snapshot.in_flight = Default::default();
+    snapshot.internal_workers =
+        discovery_descendants(snapshot.internal_workers, &snapshot.worker.session_id);
+    snapshot
+}
+
+fn discovery_descendants(
+    descendants: Vec<protocol::InternalWorkerSnapshot>,
+    parent_session_id: &str,
+) -> Vec<protocol::InternalWorkerSnapshot> {
+    descendants
+        .into_iter()
+        .map(|mut snapshot| {
+            snapshot.worker.parent_session_id = Some(parent_session_id.to_owned());
+            internal_worker_discovery_snapshot(snapshot)
+        })
+        .collect()
+}
+
+fn selected_internal_worker_snapshot(mut snapshot: protocol::InternalWorkerSnapshot) -> Event {
+    snapshot.internal_workers =
+        discovery_descendants(snapshot.internal_workers, &snapshot.worker.session_id);
+    Event::InternalWorkerSnapshot { snapshot }
+}
+
+fn find_internal_worker_snapshot(
+    snapshots: Vec<protocol::InternalWorkerSnapshot>,
+    session_id: &str,
+) -> Option<protocol::InternalWorkerSnapshot> {
+    for snapshot in snapshots {
+        if snapshot.worker.session_id == session_id {
+            return Some(snapshot);
+        }
+        let descendants = snapshot
+            .internal_workers
+            .into_iter()
+            .map(|mut child| {
+                child.worker.parent_session_id = Some(snapshot.worker.session_id.clone());
+                child
+            })
+            .collect();
+        if let Some(found) = find_internal_worker_snapshot(descendants, session_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Project a full, atomically paired root snapshot for one transport selector.
+/// Membership is resolved from that published tree, never a display name or a
+/// newer live child registry. Missing sessions do not fall back to the parent.
+pub fn project_worker_protocol_snapshot(
+    event: Event,
+    internal_session_id: Option<&str>,
+) -> Result<Event, String> {
+    match event {
+        Event::Snapshot {
+            session,
+            greeting,
+            state,
+            in_flight,
+            internal_workers,
+            sub_worker_restore_diagnostics,
+        } => {
+            if let Some(id) = internal_session_id {
+                let selected = find_internal_worker_snapshot(internal_workers, id)
+                    .ok_or_else(|| "Internal Worker Session is unavailable".to_owned())?;
+                if selected.session.is_none() {
+                    return Err("Internal Worker Session body is unavailable".to_owned());
+                }
+                Ok(selected_internal_worker_snapshot(selected))
+            } else {
+                Ok(Event::Snapshot {
+                    session,
+                    greeting,
+                    state,
+                    in_flight,
+                    internal_workers: internal_workers
+                        .into_iter()
+                        .map(internal_worker_discovery_snapshot)
+                        .collect(),
+                    sub_worker_restore_diagnostics,
+                })
+            }
+        }
+        Event::InternalWorkerSnapshot { snapshot } => {
+            if let Some(id) = internal_session_id {
+                let selected = find_internal_worker_snapshot(vec![snapshot], id)
+                    .ok_or_else(|| "Internal Worker Session is unavailable".to_owned())?;
+                if selected.session.is_none() {
+                    return Err("Internal Worker Session body is unavailable".to_owned());
+                }
+                Ok(selected_internal_worker_snapshot(selected))
+            } else {
+                Ok(Event::InternalWorkerSnapshot {
+                    snapshot: internal_worker_discovery_snapshot(snapshot),
+                })
+            }
+        }
+        _ => Err("Expected a Worker protocol snapshot".to_owned()),
+    }
+}
+
+fn qualify_internal_worker_event(worker: &protocol::InternalWorkerRef, event: Event) -> Event {
+    match event {
+        Event::InternalWorker {
+            worker: mut child,
+            event,
+        } => {
+            child.parent_session_id = Some(worker.session_id.clone());
+            Event::InternalWorker {
+                worker: child,
+                event,
+            }
+        }
+        Event::InternalWorkerSnapshot { mut snapshot } => {
+            if snapshot.worker.session_id == worker.session_id {
+                snapshot.worker = worker.clone();
+            } else {
+                snapshot.worker.parent_session_id = Some(worker.session_id.clone());
+            }
+            Event::InternalWorkerSnapshot { snapshot }
+        }
+        event => event,
+    }
+}
+
+fn project_internal_worker_discovery_event(
+    worker: protocol::InternalWorkerRef,
+    event: Event,
+) -> Option<Event> {
+    let event = match qualify_internal_worker_event(&worker, event) {
+        Event::Snapshot {
+            greeting,
+            state,
+            internal_workers,
+            sub_worker_restore_diagnostics,
+            ..
+        } => {
+            return Some(Event::InternalWorkerSnapshot {
+                snapshot: protocol::InternalWorkerSnapshot {
+                    worker: worker.clone(),
+                    session: None,
+                    greeting: Some(greeting),
+                    status: state.catalog_status(),
+                    state: Some(state),
+                    error: None,
+                    in_flight: Default::default(),
+                    internal_workers: discovery_descendants(internal_workers, &worker.session_id),
+                    sub_worker_restore_diagnostics,
+                },
+            });
+        }
+        Event::InternalWorkerSnapshot { mut snapshot } => {
+            if snapshot.worker.session_id == worker.session_id {
+                snapshot.worker = worker.clone();
+            }
+            Event::InternalWorkerSnapshot {
+                snapshot: internal_worker_discovery_snapshot(snapshot),
+            }
+        }
+        Event::InternalWorker { worker, event } => {
+            project_internal_worker_discovery_event(worker, *event)?
+        }
+        event @ (Event::WorkerState { .. }
+        | Event::ContextUsage { .. }
+        | Event::Error { .. }
+        | Event::Shutdown
+        | Event::InternalWorkerObservationUnavailable { .. }
+        | Event::InternalWorkerRemoved { .. }) => event,
+        _ => return None,
+    };
+    Some(Event::InternalWorker {
+        worker,
+        event: Box::new(event),
+    })
+}
+
+/// Per-connection selection fence derived from the atomically paired full tree.
+/// Pure event projection cannot recognize an ancestor fence by selected ID alone.
+/// Transports keep this small ancestry binding, not a second conversation cache;
+/// a fenced selection must reconnect rather than consume queued descendant events.
+pub struct WorkerProtocolProjection {
+    internal_session_id: Option<String>,
+    ancestry: Vec<String>,
+    terminal: bool,
+}
+
+impl WorkerProtocolProjection {
+    pub fn new(
+        snapshot: Event,
+        internal_session_id: Option<&str>,
+    ) -> Result<(Self, Event), String> {
+        fn path(
+            snapshots: &[protocol::InternalWorkerSnapshot],
+            selected: &str,
+            ancestors: &mut Vec<String>,
+        ) -> bool {
+            for snapshot in snapshots {
+                ancestors.push(snapshot.worker.session_id.clone());
+                if snapshot.worker.session_id == selected
+                    || path(&snapshot.internal_workers, selected, ancestors)
+                {
+                    return true;
+                }
+                ancestors.pop();
+            }
+            false
+        }
+        let mut ancestry = Vec::new();
+        if let Some(id) = internal_session_id {
+            let found = match &snapshot {
+                Event::Snapshot {
+                    internal_workers, ..
+                } => path(internal_workers, id, &mut ancestry),
+                Event::InternalWorkerSnapshot { snapshot } => {
+                    path(std::slice::from_ref(snapshot), id, &mut ancestry)
+                }
+                _ => false,
+            };
+            if !found {
+                return Err("Internal Worker Session is unavailable".to_owned());
+            }
+        }
+        let projected = project_worker_protocol_snapshot(snapshot, internal_session_id)?;
+        Ok((
+            Self {
+                internal_session_id: internal_session_id.map(str::to_owned),
+                ancestry,
+                terminal: false,
+            },
+            projected,
+        ))
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    pub fn project_event(&mut self, event: Event) -> Option<Event> {
+        if self.terminal {
+            return None;
+        }
+        fn fences(event: &Event, ancestry: &[String]) -> bool {
+            match event {
+                Event::Shutdown => true,
+                Event::InternalWorkerRemoved { worker }
+                | Event::InternalWorkerObservationUnavailable { worker } => {
+                    ancestry.contains(&worker.session_id)
+                }
+                Event::InternalWorker { worker, event }
+                    if ancestry.contains(&worker.session_id) =>
+                {
+                    fences(event, ancestry)
+                }
+                _ => false,
+            }
+        }
+        if self.internal_session_id.is_some() && fences(&event, &self.ancestry) {
+            self.terminal = true;
+            return Some(Event::Shutdown);
+        }
+        let projected = project_worker_protocol_event(event, self.internal_session_id.as_deref());
+        if matches!(projected, Some(Event::Shutdown)) {
+            self.terminal = true;
+        }
+        projected
+    }
+}
+
+/// Select one conversation from the ordered parent stream. Child wrappers are
+/// unwrapped only at the selected Session; descendants remain discovery-only.
+/// The initial selector must first be checked against a full paired snapshot.
+pub fn project_worker_protocol_event(
+    event: Event,
+    internal_session_id: Option<&str>,
+) -> Option<Event> {
+    match (event, internal_session_id) {
+        (Event::InternalWorker { worker, event }, Some(id)) => {
+            let event = qualify_internal_worker_event(&worker, *event);
+            if worker.session_id == id {
+                match event {
+                    Event::InternalWorkerSnapshot { snapshot }
+                        if snapshot.worker.session_id == id =>
+                    {
+                        Some(selected_internal_worker_snapshot(snapshot))
+                    }
+                    event => project_worker_protocol_event(event, None),
+                }
+            } else {
+                project_worker_protocol_event(event, Some(id))
+            }
+        }
+        (Event::InternalWorkerSnapshot { snapshot }, Some(id)) => {
+            find_internal_worker_snapshot(vec![snapshot], id).map(selected_internal_worker_snapshot)
+        }
+        (Event::InternalWorker { worker, event }, None) => {
+            project_internal_worker_discovery_event(worker, *event)
+        }
+        (event @ Event::Snapshot { .. }, selector)
+        | (event @ Event::InternalWorkerSnapshot { .. }, selector) => {
+            project_worker_protocol_snapshot(event, selector).ok()
+        }
+        (Event::InternalWorkerObservationUnavailable { worker }, Some(id))
+            if worker.session_id == id =>
+        {
+            Some(Event::InternalWorkerObservationUnavailable { worker })
+        }
+        (Event::InternalWorkerRemoved { worker }, Some(id)) if worker.session_id == id => {
+            Some(Event::InternalWorkerRemoved { worker })
+        }
+        (event, None) => Some(event),
+        (_, Some(_)) => None,
+    }
+}
+
 pub fn live_log_entry_event(entry: LogEntry) -> Option<Event> {
     match entry {
         entry @ LogEntry::AnnotatedSegmentStart { .. } => {
@@ -516,3 +839,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "protocol_projection_tests.rs"]
+mod protocol_projection_tests;

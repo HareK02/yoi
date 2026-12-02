@@ -662,6 +662,12 @@ async fn connected_browser_sender_rechecks_revoked_credentials_or_membership_bef
             handle.connect_protocol(&context).await,
             Err(Error::WorkspacePermissionDenied(_))
         ));
+        assert!(matches!(
+            handle
+                .connect_event_subscription(&context, Some("selected-child"))
+                .await,
+            Err(Error::WorkspacePermissionDenied(_))
+        ));
         for method in browser_operation_methods() {
             assert!(matches!(
                 connection.sender.send(&context, method).await,
@@ -961,6 +967,12 @@ async fn browser_protocol_connection_and_cleanup_reject_cookie_origin_mismatch()
         unreachable!()
     };
     headers.insert(ORIGIN, "https://untrusted.example".parse().unwrap());
+    assert!(matches!(
+        handle
+            .connect_event_subscription(&context, Some("selected-child"))
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     assert!(matches!(
         handle.connect_protocol(&context).await,
         Err(Error::WorkspacePermissionDenied(_))
@@ -1920,4 +1932,32 @@ async fn browser_worker_operations_and_connections_recheck_exact_multiple_origin
         context.authorize_workspace(&api).await.is_err(),
         "existing connection must not retain a removed origin"
     );
+}
+
+#[tokio::test]
+async fn selected_internal_session_requires_root_observe_grant_before_runtime_access() {
+    let workspace = tempfile::tempdir().unwrap();
+    let api = test_api(workspace.path()).await;
+    let controller = operation_controller(&api).await;
+    let subject = RuntimeWorkerRef::new("offline-runtime", "selected-root");
+    seed_worker_source_member(&api, &subject.runtime_id, &subject.worker_id);
+    // This real grant permits removal, not observation. The offline Runtime must
+    // not be consulted in place of checking the root's observation authority.
+    seed_worker_control_grant(&api, &controller, &subject, "selected-without-observe");
+    let handle = WorkspaceWorker::resolve(&api, &subject.runtime_id, &subject.worker_id).unwrap();
+    match handle
+        .connect_event_subscription(
+            &WorkerOperationContext::WorkerControl { controller },
+            Some("saved-child-session"),
+        )
+        .await
+    {
+        Err(Error::InvalidInput(message)) => {
+            assert_eq!(message, "worker control permission observe was not granted");
+        }
+        Err(error) => {
+            panic!("expected the target grant denial before Runtime access, got {error:?}")
+        }
+        Ok(_) => panic!("selected Session observation bypassed the root's grant"),
+    }
 }
