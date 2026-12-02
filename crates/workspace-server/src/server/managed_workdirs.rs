@@ -29,12 +29,14 @@ use server_api::worker_workdirs::{
 pub(crate) trait ReservedManagedWorkdirChange: Send + Sync {
     fn runtime_request(&self) -> &RuntimeRequest;
 
-    /// Idempotently commit the exact expected connection to the canonical link
-    /// ledger after the exact Runtime receipt, minting a new connection lifetime
-    /// for replacement/capability changes. Never use attach's old-capability
-    /// intersection as widening authority. A lost commit response is reconciled
-    /// using this same receipt and connection owner, not another Runtime send.
-    async fn commit(&self, receipt: &RuntimeReceipt) -> ApiResult<Option<Connection>>;
+    /// After the canonical link/checkpoint transaction, release only this exact
+    /// admitted route. A lost acknowledgement leaves the durable Settling owner
+    /// for exact recovery; never reapply or roll back the committed connection.
+    async fn settle(
+        &self,
+        receipt: &RuntimeReceipt,
+        connection: Option<&Connection>,
+    ) -> ApiResult<()>;
 }
 
 /// Required integration seam for resource owners not exposed by RuntimeRegistry.
@@ -112,6 +114,46 @@ fn source_namespace(context: &WorkerOperationContext) -> String {
     // Structured source identity avoids delimiter collisions between Runtime and
     // Worker IDs. No public request field can select this receipt partition.
     serde_json::to_string(&source).expect("authenticated source serializes")
+}
+
+fn operation_namespace(
+    workspace: &str,
+    context: &WorkerOperationContext,
+    current_body_subject: Option<&str>,
+) -> String {
+    if let Some(subject) = current_body_subject {
+        // The Subject owns the request across body replacement. The current
+        // body's control/operation authority is still checked on every access.
+        return serde_json::to_string(&("subject", workspace, subject))
+            .expect("authenticated Subject namespace serializes");
+    }
+    source_namespace(context)
+}
+
+async fn management_source_namespace(
+    api: &WorkspaceApi,
+    context: &WorkerOperationContext,
+) -> ApiResult<String> {
+    let WorkerOperationContext::WorkerControl { controller } = context else {
+        return Ok(source_namespace(context));
+    };
+    let stage = api.clone();
+    let controller = controller.clone();
+    let subject = api
+        .store
+        .db_executor()
+        .run(move || {
+            // Retained former bodies fail here, rather than falling through to the
+            // ordinary Worker namespace after losing their singleton ownership.
+            subject_authorization::current_body_subject(&stage, &controller)
+                .map_err(|error| error.error)
+        })
+        .await?;
+    Ok(operation_namespace(
+        api.workspace_id(),
+        context,
+        subject.as_deref(),
+    ))
 }
 
 fn child_operation_id(workspace: &str, source: &str, operation: &str) -> String {
@@ -298,7 +340,8 @@ pub(crate) async fn managed_worker_workdir_status(
     let _authorization = worker
         .authorize_operation(context, "workdir_connections")
         .await?;
-    Ok(lookup(api, journal, source_namespace(context), request)
+    let source = management_source_namespace(api, context).await?;
+    Ok(lookup(api, journal, source, request)
         .await?
         .map(|record| record.operation))
 }
@@ -404,7 +447,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 .lock_owned()
                 .await,
         );
-        let source = source_namespace(&context);
+        let source = management_source_namespace(&api, &context).await?;
         let existing = lookup(&api, journal.clone(), source.clone(), request.clone()).await?;
         if let Some(record) = &existing {
             if matches!(
@@ -544,7 +587,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 if fresh {
                     let result = stage
                         .runtime
-                        .apply_worker_workdir_attachments_operation(&identity, runtime_child)
+                        .apply_reserved_worker_workdir_change(&identity, runtime_child)
                         .map_err(RuntimeRegistryError::into_error)?;
                     Ok(dispatch_evidence(result))
                 } else {
@@ -608,23 +651,58 @@ pub(crate) async fn mutate_managed_worker_workdir(
         {
             return Ok(record.operation);
         }
-        let connection = match reservation.commit(&receipt).await {
-            Ok(connection) if connection_matches(&request, &connection) => connection,
-            _ => return Ok(record.operation),
-        };
         let store = journal.clone();
         let saved = record.clone();
-        let applied = api
+        let routed_worker = worker.identity().clone();
+        let runtime_proof = receipt.clone();
+        let committed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let committed = match api
+            .store
+            .db_executor()
+            .run(move || {
+                store.commit_managed_workdir_operation(
+                    &saved,
+                    &routed_worker,
+                    &runtime_proof,
+                    &committed_at,
+                )
+            })
+            .await
+        {
+            Ok(committed) => committed,
+            // The link commit may itself be uncertain. Do not release the route
+            // or infer rejection; exact replay reads the atomic checkpoint.
+            Err(_) => return Ok(record.operation),
+        };
+        let connection = match &committed.operation.state {
+            OperationState::Applied { .. } => return Ok(committed.operation),
+            OperationState::Settling { connection } if connection_matches(&request, connection) => {
+                connection.clone()
+            }
+            _ => return Ok(record.operation),
+        };
+        if recheck_control(&api, &context, worker.identity(), "workdir_connections")
+            .await
+            .is_err()
+            || reservation
+                .settle(&receipt, connection.as_ref())
+                .await
+                .is_err()
+        {
+            return Ok(committed.operation);
+        }
+        let store = journal.clone();
+        let settled = api
             .store
             .db_executor()
             .run(move || {
                 store.compare_replace_managed_workdir_operation(
-                    &saved,
+                    &committed,
                     OperationState::Applied { connection },
                 )
             })
             .await?;
-        Ok(applied.operation)
+        Ok(settled.operation)
     })
     .await
     .map_err(|error| Error::Store(format!("managed Workdir task outcome unknown: {error}")))?

@@ -426,6 +426,28 @@ async fn attachment_operation_http_signed_scope_binds_worker_workspace_operation
             );
         }
     }
+    // A projection receipt is not evidence of a live reservation. This backend
+    // has no Controller reservation support; neither endpoint may fall back to
+    // the projection operation just exercised above, even for its exact receipt.
+    for suffix in ["/changes/apply", "/changes/settle"] {
+        let path = format!(
+            "/v1/workers/{}/workdir-attachments{suffix}",
+            worker.worker_id
+        );
+        let body = serde_json::to_vec(&operation).unwrap();
+        let claims = signed_claims(&trust, "POST", &path, &body);
+        let response = signed_request(app.clone(), &identity, &claims, body, "workspace-a").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let observed = runtime
+        .observe_worker_workdir_attachments_operation_scoped(&owner, &worker.worker_ref, operation)
+        .unwrap();
+    assert_eq!(
+        observed.result,
+        Outcome::Receipt {
+            receipt: receipt.unwrap()
+        }
+    );
 }
 
 #[tokio::test]

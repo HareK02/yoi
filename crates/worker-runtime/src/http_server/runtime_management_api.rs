@@ -1050,6 +1050,57 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         .map_err(api_error)
     }
 
+    async fn apply_reserved_worker_workdir_change(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirAttachmentsOperationReceipt, runtime_api::RuntimeApiError>
+    {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Reserved Workdir changes require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .apply_reserved_worker_workdir_change_scoped(&scope, &worker_ref, request)
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)
+    }
+
+    async fn settle_reserved_worker_workdir_change(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirChangeSettled, runtime_api::RuntimeApiError> {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Reserved Workdir changes require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .settle_worker_workdir_change_scoped(&scope, &worker_ref, request.clone())
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)?;
+        Ok(runtime_api::WorkerWorkdirChangeSettled {
+            worker_ref: runtime_api::WorkerRef {
+                worker_id: worker_ref.worker_id,
+            },
+            request,
+        })
+    }
+
     async fn observe_worker_workdir_attachments_operation(
         &self,
         worker_id: String,

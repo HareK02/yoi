@@ -75,6 +75,47 @@ fn host_child_identity_is_stable_and_scoped_without_tuple_delimiter_collisions()
 }
 
 #[test]
+fn management_receipt_namespace_follows_authenticated_subject_not_body_incarnation() {
+    // Namespace construction only; the caller obtains the Subject from the live
+    // singleton authority and reauthorizes target control before using it.
+    let first = WorkerOperationContext::WorkerControl {
+        controller: RuntimeWorkerRef::new("runtime-a", "body-a"),
+    };
+    let replacement = WorkerOperationContext::WorkerControl {
+        controller: RuntimeWorkerRef::new("runtime-b", "body-b"),
+    };
+    let namespace = operation_namespace("workspace", &first, Some("subject"));
+    assert_eq!(
+        namespace,
+        operation_namespace("workspace", &replacement, Some("subject"))
+    );
+    assert_ne!(
+        namespace,
+        operation_namespace("workspace", &replacement, Some("other-subject"))
+    );
+    assert_ne!(
+        namespace,
+        operation_namespace("other-workspace", &replacement, Some("subject"))
+    );
+    assert_ne!(
+        namespace,
+        operation_namespace("workspace", &replacement, None)
+    );
+    assert_ne!(
+        operation_namespace("workspace", &first, None),
+        operation_namespace("workspace", &replacement, None)
+    );
+    assert_eq!(
+        child_operation_id("workspace", &namespace, "operation"),
+        child_operation_id(
+            "workspace",
+            &operation_namespace("workspace", &replacement, Some("subject")),
+            "operation"
+        ),
+    );
+}
+
+#[test]
 fn compare_connection_requires_full_observation_and_detects_same_alias_aba() {
     let mut request = mutation();
     assert!(check_expected_connection(&request, None).is_ok());

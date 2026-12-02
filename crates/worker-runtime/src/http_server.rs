@@ -3738,6 +3738,15 @@ mod tests {
             required_runtime_permission(&Method::POST, "/v1/workers/7/workdir-attachments"),
             Some("workers:input")
         );
+        for path in [
+            "/v1/workers/7/workdir-attachments/changes/apply",
+            "/v1/workers/7/workdir-attachments/changes/settle",
+        ] {
+            assert_eq!(
+                required_runtime_permission(&Method::POST, path),
+                Some("workers:input")
+            );
+        }
     }
 
     fn test_bundle(profile: ProfileSelector) -> ConfigBundle {

@@ -87,7 +87,13 @@ pub type ManagedWorkerWorkdirStatusRequest = ManagedWorkerWorkdirMutationRequest
 pub enum ManagedWorkerWorkdirOperationState {
     /// Saved intent, not proof of dispatch or application.
     Accepted,
-    /// Both the Runtime receipt and canonical connection projection are committed.
+    /// Runtime application is confirmed; the canonical link and this checkpoint
+    /// are committed atomically. The live reservation is not yet confirmed released; retry
+    /// may settle only this saved child, never apply another route mutation.
+    Settling {
+        connection: Option<ManagedWorkerWorkdirConnection>,
+    },
+    /// Runtime application, canonical link and reservation settlement are confirmed.
     Applied {
         connection: Option<ManagedWorkerWorkdirConnection>,
     },
@@ -157,6 +163,7 @@ mod tests {
             ManagedWorkerWorkdirOperationState::Failed {
                 reason: "stale_connection".into(),
             },
+            ManagedWorkerWorkdirOperationState::Settling { connection: None },
             ManagedWorkerWorkdirOperationState::Applied { connection: None },
         ] {
             let wire = serde_json::to_value(&state).unwrap();

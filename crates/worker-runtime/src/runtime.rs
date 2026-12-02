@@ -8922,7 +8922,18 @@ impl WorkerRecord {
     }
     fn apply_logical_workdir_attachments(
         &mut self,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> Result<(), RuntimeError> {
+        self.apply_logical_workdir_attachments_with_route_admission(attachments, false)
+    }
+
+    // Only the exact Controller reservation can replace a Runtime-local route.
+    // Plain projection updates and Restore preparation cannot retire local claims
+    // as evidence of a live exchange they never reserved or applied.
+    fn apply_logical_workdir_attachments_with_route_admission(
+        &mut self,
         mut attachments: Vec<LogicalWorkdirAttachment>,
+        reserved_route_change: bool,
     ) -> Result<(), RuntimeError> {
         validate_logical_workdir_attachments(&attachments)?;
         attachments.sort_by(|left, right| left.alias.cmp(&right.alias));
@@ -8954,6 +8965,7 @@ impl WorkerRecord {
                 .as_str();
             if let Some(logical_id) = logical_by_alias.get(&local.alias)
                 && *logical_id != local_id
+                && !reserved_route_change
             {
                 return Err(RuntimeError::InvalidRequest(format!(
                     "logical Workdir attachment alias `{}` conflicts with Runtime-local Workdir {}",
@@ -14209,6 +14221,113 @@ mod tests {
             Err(RuntimeError::WorkerNotFound { .. })
         ));
         assert!(runtime.lock().unwrap().workspace_owners.is_empty());
+    }
+
+    #[test]
+    fn reserved_route_exchange_prunes_only_replaced_local_restore_claims() {
+        let runtime = runtime_with_backend();
+        let workspace_scope = scope("workspace-a", "server-a");
+        let worker = runtime
+            .create_worker_scoped(
+                &workspace_scope,
+                scoped_task_request("local route replacement", "workspace-a"),
+            )
+            .unwrap();
+        let mut record = runtime
+            .lock()
+            .unwrap()
+            .worker(&worker.worker_ref)
+            .unwrap()
+            .clone();
+        let alias = workdir::WorkdirAttachmentAlias::new("checkout").unwrap();
+        let retained_alias = workdir::WorkdirAttachmentAlias::new("reference").unwrap();
+        // Exercise the durable claim transform, not provider or live-use admission.
+        // The real Controller admission path is covered by reserved_live_change.
+        for (name, id) in [(&alias, "old-local"), (&retained_alias, "retained-local")] {
+            record
+                .workdir_attachments
+                .push(WorkingDirectoryAttachmentStatus {
+                    alias: name.clone(),
+                    working_directory: serde_json::from_value(serde_json::json!({
+                        "summary": {
+                            "working_directory_id": id, "repository_id": "repo",
+                            "materializer_kind": "runtime_git_clone", "status": "active"
+                        }
+                    }))
+                    .unwrap(),
+                });
+            record.request.as_mut().unwrap().workdir_attachments.push(
+                WorkingDirectoryAttachmentClaim {
+                    provider: Default::default(),
+                    alias: name.clone(),
+                    working_directory_id: id.into(),
+                    relative_cwd: Some("nested".into()),
+                    capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+                },
+            );
+            record
+                .request
+                .as_mut()
+                .unwrap()
+                .workdir_attachment_requests
+                .push(WorkingDirectoryAttachmentRequest {
+                    alias: name.clone(),
+                    working_directory: WorkingDirectoryRequest {
+                        repository: WorkingDirectoryRepository {
+                            id: "repo".into(),
+                            provider: "git".into(),
+                            source: server_api::RepositorySource {
+                                kind: server_api::RepositorySourceKind::Https,
+                                uri: "https://example.invalid/repository.git".into(),
+                            },
+                            source_fingerprint: "source".into(),
+                            selector: None,
+                        },
+                        display_name: None,
+                        materializer: MaterializerKind::RuntimeGitClone,
+                        backend_workdir_id: Some(id.into()),
+                        materialization: None,
+                    },
+                });
+        }
+        let desired = vec![
+            LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "new-remote".into(),
+                capabilities: workdir::WorkdirSessionCapabilities::ALL,
+            },
+            LogicalWorkdirAttachment {
+                alias: retained_alias.clone(),
+                working_directory_id: "retained-local".into(),
+                capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+            },
+        ];
+        let mut projection = record.clone();
+        assert!(
+            projection
+                .apply_logical_workdir_attachments(desired.clone())
+                .is_err()
+        );
+        assert_eq!(projection.workdir_attachments, record.workdir_attachments);
+        assert_eq!(projection.request, record.request);
+        record
+            .apply_logical_workdir_attachments_with_route_admission(desired.clone(), true)
+            .unwrap();
+        assert_eq!(record.logical_workdir_attachments, desired);
+        assert_eq!(record.workdir_attachments.len(), 1);
+        assert_eq!(record.workdir_attachments[0].alias, retained_alias);
+        let request = record.request.as_ref().unwrap();
+        assert_eq!(request.workdir_attachment_requests.len(), 1);
+        assert_eq!(request.workdir_attachment_requests[0].alias, retained_alias);
+        assert_eq!(request.workdir_attachments.len(), 1);
+        assert_eq!(
+            request.workdir_attachments[0].working_directory_id,
+            "retained-local"
+        );
+        assert_eq!(
+            request.workdir_attachments[0].relative_cwd.as_deref(),
+            Some("nested")
+        );
     }
 
     #[test]

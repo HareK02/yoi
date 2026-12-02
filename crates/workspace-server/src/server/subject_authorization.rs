@@ -646,7 +646,7 @@ fn policy(api: &WorkspaceApi, subject_id: &str) -> ApiResult<Option<CurrentSubje
     WorkerAuthorityView::from(api).policy(subject_id)
 }
 
-fn current_body_subject(
+pub(super) fn current_body_subject(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
 ) -> ApiResult<Option<String>> {

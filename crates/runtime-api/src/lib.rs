@@ -487,6 +487,15 @@ pub struct WorkerWorkdirAttachmentsRequest {
     pub logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
 }
 
+/// Confirmation of one exact live reservation settlement, not a new attachment
+/// receipt or proof of the Backend's canonical link commit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirChangeSettled {
+    pub worker_ref: WorkerRef,
+    pub request: WorkerWorkdirAttachmentsOperationRequest,
+}
+
 /// Exact-request observation, not an acknowledgement or permission to resend.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1882,6 +1891,35 @@ pub trait RuntimeApi {
         #[body] request: WorkerWorkdirAttachmentsOperationRequest,
     ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError>;
 
+    /// Apply only an exact live Controller reservation. No projection-only fallback.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/apply",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn apply_reserved_worker_workdir_change(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError>;
+
+    /// The authenticated Host settles after its canonical commit or known rejection.
+    /// This does not apply a route, commit a link, or accept an unknown result.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/settle",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn settle_reserved_worker_workdir_change(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<WorkerWorkdirChangeSettled, RuntimeApiError>;
+
     /// Observe the same full operation and Worker identity without admitting work.
     #[post(
         "/v1/workers/{worker_id}/workdir-attachments/operations/observe",
@@ -2671,6 +2709,28 @@ mod tests {
                 resulting_generation: "fixture-generation-after".into(),
             })
         }
+        async fn apply_reserved_worker_workdir_change(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirAttachmentsOperationRequest,
+        ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError> {
+            self.apply_worker_workdir_attachments_operation(worker_id, request)
+                .await
+        }
+
+        async fn settle_reserved_worker_workdir_change(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirAttachmentsOperationRequest,
+        ) -> Result<WorkerWorkdirChangeSettled, RuntimeApiError> {
+            Ok(WorkerWorkdirChangeSettled {
+                worker_ref: WorkerRef {
+                    worker_id: WorkerId::parse(&worker_id).unwrap(),
+                },
+                request,
+            })
+        }
+
         async fn observe_worker_workdir_attachments_operation(
             &self,
             worker_id: String,
@@ -3009,6 +3069,17 @@ mod tests {
             .unwrap();
         assert_eq!(applied.request, operation);
         assert_eq!(applied.worker_ref.worker_id.to_string(), worker_id);
+        let reserved_applied = client
+            .apply_reserved_worker_workdir_change(worker_id.clone(), operation.clone())
+            .await
+            .unwrap();
+        assert_eq!(reserved_applied, applied);
+        let settled = client
+            .settle_reserved_worker_workdir_change(worker_id.clone(), operation.clone())
+            .await
+            .unwrap();
+        assert_eq!(settled.worker_ref.worker_id.to_string(), worker_id);
+        assert_eq!(settled.request, operation);
         let observed = client
             .observe_worker_workdir_attachments_operation(worker_id, operation.clone())
             .await

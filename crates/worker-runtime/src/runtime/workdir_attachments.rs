@@ -227,7 +227,7 @@ impl Runtime {
         }
         worker
             .clone()
-            .apply_logical_workdir_attachments(attachments)?;
+            .apply_logical_workdir_attachments_with_route_admission(attachments, true)?;
         let backend = state.execution_backend.clone().ok_or_else(|| {
             RuntimeError::ExecutionBackendUnavailable {
                 message: "live Workdir reservation requires a Controller backend".into(),
@@ -387,7 +387,10 @@ impl Runtime {
         state
             .worker(worker_ref)?
             .clone()
-            .apply_logical_workdir_attachments(attachments.clone())?;
+            .apply_logical_workdir_attachments_with_route_admission(
+                attachments.clone(),
+                reserved_live_change,
+            )?;
         let backend = state.execution_backend.clone();
         drop(state);
         // Provider release alone does not remove the Controller's proxy routes.
@@ -418,7 +421,10 @@ impl Runtime {
         }
         let mut state = self.lock()?;
         let mut candidate = state.worker(worker_ref)?.clone();
-        candidate.apply_logical_workdir_attachments(attachments)?;
+        candidate.apply_logical_workdir_attachments_with_route_admission(
+            attachments,
+            reserved_live_change,
+        )?;
         let receipt = Receipt {
             worker_ref: runtime_api::WorkerRef {
                 worker_id: worker_ref.worker_id,

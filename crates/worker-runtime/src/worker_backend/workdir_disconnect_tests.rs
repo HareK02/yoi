@@ -61,14 +61,23 @@ mod workdir_disconnect_tests {
 
     #[test]
     fn reserved_live_change_reaches_controller_and_retains_fence_until_exact_receipt_settlement() {
+        assert_reserved_live_change("live-share");
+    }
+
+    #[test]
+    fn reserved_live_change_reuses_alias_for_different_workdir_without_retaining_old_handles() {
+        assert_reserved_live_change("replacement-share");
+    }
+
+    fn assert_reserved_live_change(replacement_workdir: &str) {
         use workdir::{WorkdirPath, WorkdirSessionCapabilities as Caps};
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("nested")).unwrap();
         let router = Arc::new(workdir::WorkdirSessionRouter::new());
         let alias = WorkdirAttachmentAlias::new("source").unwrap();
-        let session = |caps| -> workdir::WorkdirSessionHandle {
+        let session = |workdir_id: &str, caps| -> workdir::WorkdirSessionHandle {
             Arc::new(workdir::LocalWorkdirSession::materialized_bound(
-                workdir::Workdir::new("live-share"),
+                workdir::Workdir::new(workdir_id),
                 root.path().to_owned(),
                 root.path().to_owned(),
                 manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
@@ -76,7 +85,7 @@ mod workdir_disconnect_tests {
             ))
         };
         let old = router
-            .attach(alias.clone(), session(Caps::READ_ONLY))
+            .attach(alias.clone(), session("live-share", Caps::READ_ONLY))
             .unwrap();
         let backend = Arc::new(
             WorkerRuntimeExecutionBackend::new(DisconnectFactory {
@@ -118,7 +127,7 @@ mod workdir_disconnect_tests {
             expected_generation: generation,
             logical_workdir_attachments: vec![runtime_api::LogicalWorkdirAttachment {
                 alias: alias.clone(),
-                working_directory_id: "live-share".into(),
+                working_directory_id: replacement_workdir.into(),
                 capabilities: Caps::ALL,
             }],
         };
@@ -126,7 +135,10 @@ mod workdir_disconnect_tests {
             request: request.clone(),
             alias: alias.clone(),
             expected_route_generation: route_generation,
-            source: Some((session(Caps::ALL), WorkdirPath::new("nested").unwrap())),
+            source: Some((
+                session(replacement_workdir, Caps::ALL),
+                WorkdirPath::new("nested").unwrap(),
+            )),
         };
         runtime
             .reserve_worker_workdir_change_scoped(&scope, &detail.worker_ref, change.clone())
@@ -160,6 +172,7 @@ mod workdir_disconnect_tests {
         );
         let current = router.resolve(Some("source")).unwrap();
         assert_ne!(Some(current.generation), route_generation);
+        assert_eq!(current.session.workdir().id().as_str(), replacement_workdir);
         assert_eq!(current.session.capabilities(), Caps::ALL);
         assert_eq!(current.session.environment().cwd.as_str(), "nested");
         let write = || workdir::WriteRequest {
