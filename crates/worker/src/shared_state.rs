@@ -233,6 +233,19 @@ impl WorkerStateOwner {
         greeting.context_usage = tokens.map(|tokens| protocol::ContextUsage { tokens, source });
     }
 
+    pub(crate) fn update_flow(
+        &self,
+        flow: protocol::WorkerFlowObservation,
+    ) -> Option<WorkerStateSnapshot> {
+        let mut snapshot = self.state.write().expect("worker state lock poisoned");
+        if snapshot.flow == flow {
+            return None;
+        }
+        snapshot.state_sequence = next_state_sequence(&snapshot);
+        snapshot.flow = flow;
+        Some(snapshot.clone())
+    }
+
     pub(crate) fn transition(&self, state: WorkerState) -> WorkerStateSnapshot {
         let mut snapshot = self
             .state
@@ -619,6 +632,7 @@ mod tests {
                 state_sequence: 1,
                 last_command_id: 9,
                 last_finished_submission_request_id: None,
+                flow: protocol::WorkerFlowObservation::Unavailable,
                 state: WorkerState::Idle,
             }
         );
@@ -684,6 +698,7 @@ mod tests {
             json!({
                 "state_sequence": 1,
                 "last_command_id": 0,
+                "flow": { "kind": "unavailable" },
                 "state": {
                     "kind": "busy",
                     "state": { "kind": "maintenance", "state": "compacting" }

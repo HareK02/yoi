@@ -2,6 +2,9 @@
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceMultiplexer } from './multiplexer';
+import type { Event as ProtocolEvent, InternalWorkerSnapshot } from '#lib/generated/protocol.ts';
+import { createConsoleProjector, consoleWorkerViews } from './console/model.ts';
+import { subscribeInternalConsole } from './console/internal-subscription.ts';
 
 type SocketEvent = 'open' | 'message' | 'error' | 'close';
 type SocketListener = (event: { data?: unknown }) => void;
@@ -379,3 +382,198 @@ test('disposed connection ignores late access check and cannot reconnect', async
   expect(FakeWebSocket.instances).toHaveLength(1);
   expect(onStatus.mock.calls.some(call => call[1]?.kind === 'authorization')).toBe(false);
 });
+
+function discovery(sessionId: string, children: InternalWorkerSnapshot[] = []): InternalWorkerSnapshot {
+  return {
+    worker: { session_id: sessionId, parent_session_id: 'root-session', name: 'same-name', kind: 'sub_worker' },
+    session: null,
+    state: null,
+    status: 'stopped',
+    in_flight: { blocks: [], commands: [], compaction: null },
+    internal_workers: children,
+  };
+}
+
+function consoleSnapshot(text: string, children: InternalWorkerSnapshot[] = []): ProtocolEvent {
+  return {
+    event: 'snapshot', data: {
+      session: {
+        entries: [{ kind: 'message', role: 'assistant', content: [{ kind: 'text', text }],
+          entry_id: 'answer-1', timestamp: 1, provenance: 'model_output', derived_from: [] }],
+        pending_submissions: { notification_count: 0, head_id: null, submissions: [] },
+      },
+      greeting: { worker_name: 'worker-a', cwd: '/repo', provider: 'test', model: 'test',
+        scope_summary: 'test', tools: [], context_window: 1000, context_tokens: 1 },
+      state: { state_sequence: 0, last_command_id: 0, state: { kind: 'idle' }, flow: { kind: 'none' } },
+      in_flight: { blocks: [], commands: [] }, internal_workers: children,
+    },
+  };
+}
+
+function selectedSnapshot(sessionId: string, text: string, children: InternalWorkerSnapshot[] = []): ProtocolEvent {
+  const root = consoleSnapshot(text) as Extract<ProtocolEvent, { event: "snapshot" }>;
+  return { event: "internal_worker_snapshot", data: { snapshot: {
+    ...discovery(sessionId, children), session: root.data.session, greeting: null, state: null,
+  } } };
+}
+
+function subscribeRequests(socket: FakeWebSocket) {
+  return socket.sent.map(value => JSON.parse(value)).filter(frame =>
+    frame.frame === 'request' && frame.message.method === 'subscribe_events');
+}
+
+function acceptConsole(socket: FakeWebSocket, request: ReturnType<typeof subscribeRequests>[number],
+  subscriptionId: string, snapshot: ProtocolEvent) {
+  socket.message(JSON.stringify({
+    protocol_version: 2, frame: 'response', message: { result: 'subscribed', payload: {
+      request_id: request.message.params.request_id, subscription_id: subscriptionId,
+      selector: request.message.params.selector,
+      snapshot: { topic: 'worker_protocol', data: { worker_id: 'worker-a', events: [snapshot] } },
+    } },
+  }));
+}
+
+function consoleEvent(socket: FakeWebSocket, subscriptionId: string, event: ProtocolEvent) {
+  socket.message(JSON.stringify({ protocol_version: 2, frame: 'event', message: { event: 'event', data: {
+    subscription_id: subscriptionId, payload: { event: 'worker_protocol', data: { worker_id: 'worker-a', event } },
+  } } }));
+}
+
+// Only the socket boundary is simulated: generated decode/selector validation,
+// multiplexer routing, selected-session client and recursive console projection are real.
+test('selected child and grandchild streams isolate bodies, failures and unsubscribe from parent and other consoles', () => {
+  const mux = new WorkspaceMultiplexer('selected-child');
+  const projector = createConsoleProjector();
+  let rootSequence = 0;
+  mux.subscribe({ topic: 'worker_protocol', runtime_id: 'runtime-a', worker_id: 'worker-a' }, {
+    onFrame(frame) {
+      if (frame.frame === 'response' && frame.message.result === 'subscribed' && frame.message.payload.snapshot.topic === 'worker_protocol') {
+        projector.append(frame.message.payload.snapshot.data.events.map(event => ({ eventId: `root-${++rootSequence}`, event })));
+      } else if (frame.frame === 'event' && frame.message.event === 'event' && frame.message.data.payload.event === 'worker_protocol') {
+        projector.append([{ eventId: `root-${++rootSequence}`, event: frame.message.data.payload.data.event }]);
+      }
+    },
+  });
+  try {
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const grandchild = discovery('grandchild');
+    grandchild.worker.parent_session_id = 'child-a';
+    const children = [discovery('child-a', [grandchild]), discovery('child-b')];
+    acceptConsole(socket, subscribeRequests(socket)[0], 'root', consoleSnapshot('root body', children));
+    expect(consoleWorkerViews(projector.snapshot()).map(view => view.sessionId)).toEqual([null, 'child-a', 'grandchild', 'child-b']);
+    expect(projector.snapshot().internalWorkers[0].console.lines).toEqual([]);
+    expect(subscribeRequests(socket)).toHaveLength(1); // discovery never auto-subscribes
+
+    const childState = vi.fn();
+    const closeA = subscribeInternalConsole(mux, { worker_id: 'worker-a', runtime_id: 'runtime-a' }, 'child-a', {
+      onEvents: events => { projector.append(events); }, onState: childState,
+    });
+    const otherConsole = createConsoleProjector();
+    otherConsole.append([{ eventId: 'discovery', event: consoleSnapshot('other root', children) }]);
+    const closeOther = subscribeInternalConsole(mux, { worker_id: 'worker-a', runtime_id: 'runtime-a' }, 'child-a', {
+      onEvents: events => { otherConsole.append(events); }, onState: vi.fn(),
+    });
+    const requests = subscribeRequests(socket);
+    expect(requests[1].message.params.selector).toEqual({ topic: 'worker_protocol', worker_id: 'worker-a', runtime_id: 'runtime-a', internal_session_id: 'child-a' });
+    acceptConsole(socket, requests[1], 'child-a-stream', selectedSnapshot('child-a', 'child body', [grandchild]));
+    acceptConsole(socket, requests[2], 'other-console-stream', selectedSnapshot('child-a', 'other child body', [grandchild]));
+    consoleEvent(socket, 'child-a-stream', { event: 'text_done', data: { text: 'only first console' } });
+    expect(childState).toHaveBeenLastCalledWith({ kind: 'ready', source: 'live' });
+    expect(projector.snapshot().lines.map(line => line.body)).toEqual(['root body']);
+    expect(projector.snapshot().internalWorkers[0].console.lines.map(line => line.body)).toEqual(['child body', 'only first console']);
+    expect(otherConsole.snapshot().internalWorkers[0].console.lines.map(line => line.body)).toEqual(['other child body']);
+
+    closeA();
+    const unsubs = socket.sent.map(value => JSON.parse(value)).filter(frame => frame.message?.method === 'unsubscribe_events');
+    expect(unsubs.map(frame => frame.message.params.subscription_id)).toEqual(['child-a-stream']);
+    consoleEvent(socket, 'child-a-stream', { event: 'text_done', data: { text: 'late ignored' } });
+    const closeGrandchild = subscribeInternalConsole(mux, { worker_id: 'worker-a', runtime_id: 'runtime-a' }, 'grandchild', {
+      onEvents: events => { projector.append(events); }, onState: vi.fn(),
+    });
+    acceptConsole(socket, subscribeRequests(socket).at(-1), 'grandchild-stream', selectedSnapshot('grandchild', 'grandchild retained body'));
+    expect(consoleWorkerViews(projector.snapshot()).find(view => view.sessionId === 'grandchild')?.console.lines[0].body).toBe('grandchild retained body');
+    const failedState = vi.fn();
+    subscribeInternalConsole(mux, { worker_id: 'worker-a', runtime_id: 'runtime-a' }, 'child-b', {
+      onEvents: events => { projector.append(events); }, onState: failedState,
+    });
+    socket.message(JSON.stringify({ protocol_version: 2, frame: 'response', message: { result: 'subscription_rejected', payload: {
+      request_id: subscribeRequests(socket).at(-1).message.params.request_id, code: 'resource_not_found', message: 'Session unavailable',
+    } } }));
+    expect(failedState).toHaveBeenLastCalledWith({ kind: 'unavailable', reason: 'Session unavailable' });
+    expect(socket.closes).toEqual([]);
+    consoleEvent(socket, 'root', consoleSnapshot('root refreshed', children));
+    expect(consoleWorkerViews(projector.snapshot()).find(view => view.sessionId === 'grandchild')?.console.lines[0].body).toBe('grandchild retained body');
+    expect(projector.snapshot().internalWorkers[0].console.lines.some(line => line.body === 'late ignored')).toBe(false);
+    consoleEvent(socket, 'other-console-stream', { event: 'text_done', data: { text: 'still subscribed' } });
+    expect(otherConsole.snapshot().internalWorkers[0].console.lines.at(-1)?.body).toBe('still subscribed');
+    closeOther();
+    closeGrandchild();
+  } finally { mux.dispose(); }
+});
+
+test('pending selected subscribe is released on late acceptance and internal methods never reach the socket', () => {
+  const mux = new WorkspaceMultiplexer('selected-pending');
+  mux.subscribe({ topic: 'worker_protocol', worker_id: 'worker-a' }, { onFrame: vi.fn() });
+  try {
+    const socket = FakeWebSocket.instances[0]; socket.open();
+    const listener = { onFrame: vi.fn() };
+    const selected = mux.subscribe({ topic: 'worker_protocol', worker_id: 'worker-a', internal_session_id: 'child-a' }, listener);
+    expect(() => selected.sendWorkerMethod({ method: 'pause', params: { command: { command_id: 1 } } })).toThrow('read-only');
+    const request = subscribeRequests(socket).at(-1);
+    selected.close();
+    acceptConsole(socket, request, 'late-child-stream', consoleSnapshot('never render'));
+    expect(listener.onFrame).not.toHaveBeenCalled();
+    expect(socket.sent.map(value => JSON.parse(value)).filter(frame => frame.message?.method === 'unsubscribe_events')
+      .map(frame => frame.message.params.subscription_id)).toEqual(['late-child-stream']);
+    expect(socket.sent.some(value => JSON.parse(value).frame === 'worker_protocol')).toBe(false);
+  } finally { mux.dispose(); }
+});
+
+test('selected child reconnect replaces its snapshot before live without duplicating committed or in-flight lines', async () => {
+  vi.useFakeTimers();
+  const mux = new WorkspaceMultiplexer('selected-reconnect');
+  const projector = createConsoleProjector();
+  projector.append([{ eventId: 'root', event: consoleSnapshot('root body', [discovery('child-a')]) }]);
+  const state = vi.fn();
+  subscribeInternalConsole(mux, { worker_id: 'worker-a', runtime_id: 'runtime-a' }, 'child-a', {
+    onEvents: events => { projector.append(events); }, onState: state,
+  });
+  try {
+    const first = FakeWebSocket.instances[0]; first.open();
+    acceptConsole(first, subscribeRequests(first)[0], 'old-stream', selectedSnapshot('child-a', 'child body'));
+    consoleEvent(first, 'old-stream', { event: 'text_delta', data: { text: 'unfinished' } });
+    expect(projector.snapshot().internalWorkers[0].console.lines.at(-1)?.streaming).toBe(true);
+    first.close();
+    expect(state.mock.lastCall?.[0].kind).toBe('stale');
+    await vi.advanceTimersByTimeAsync(500);
+    const second = FakeWebSocket.instances[1]; second.open();
+    expect(subscribeRequests(second)[0].message.params.selector.internal_session_id).toBe('child-a');
+    acceptConsole(second, subscribeRequests(second)[0], 'new-stream', selectedSnapshot('child-a', 'fresh child body'));
+    consoleEvent(first, 'old-stream', { event: 'text_done', data: { text: 'old socket ignored' } });
+    consoleEvent(second, 'new-stream', { event: 'text_done', data: { text: 'new live body' } });
+    expect(projector.snapshot().internalWorkers[0].console.lines.map(line => line.body)).toEqual(['fresh child body', 'new live body']);
+    expect(projector.snapshot().internalWorkers[0].console.observationUnavailable).toBe(true);
+    expect(projector.snapshot().lines.map(line => line.body)).toEqual(['root body']);
+  } finally { mux.dispose(); }
+});
+
+for (const initial of [
+  consoleSnapshot('old initial event'),
+  selectedSnapshot('different-saved-id', 'wrong session'),
+  { event: 'internal_worker_snapshot', data: { snapshot: discovery('selected-id') } } as ProtocolEvent,
+]) {
+  test(`selected stream rejects incomplete or mismatched initial snapshot: ${JSON.stringify(initial).slice(0, 100)}`, () => {
+    const onEvents = vi.fn();
+    const onState = vi.fn();
+    const fake = { subscribe(_selector: unknown, listener: { onFrame(frame: unknown): void }) {
+      listener.onFrame({ frame: 'response', message: { result: 'subscribed', payload: {
+        snapshot: { topic: 'worker_protocol', data: { events: [initial] } },
+      } } });
+      return { close: vi.fn() };
+    } } as unknown as WorkspaceMultiplexer;
+    subscribeInternalConsole(fake, { worker_id: 'worker-a', runtime_id: 'runtime-a' }, 'selected-id', { onEvents, onState });
+    expect(onEvents).not.toHaveBeenCalled();
+    expect(onState.mock.lastCall?.[0].kind).toBe('unavailable');
+  });
+}

@@ -401,6 +401,9 @@ pub(super) fn current_reference() -> Result<Connection> {
 }
 fn reference_shape(current: i64) -> Result<Shape> {
     let conn = current_reference()?;
+    if current < 150 {
+        conn.execute_batch("DROP TABLE runtime_enrollments; DROP TABLE runtime_enrollment_clock;")?;
+    }
     if current < 149 {
         conn.execute_batch("DROP TRIGGER external_workdir_attach_fence_insert; DROP TRIGGER external_workdir_attach_fence_update; DROP TRIGGER external_workdir_owner_insert; DROP TRIGGER external_workdir_owner_update; ALTER TABLE external_workdir_grants DROP COLUMN resource_owner;")?;
     }

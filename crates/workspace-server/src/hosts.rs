@@ -1138,8 +1138,21 @@ pub struct WorkerCompletionsResult {
 
 pub use server_api::WorkerInputDisposition;
 
+fn public_submission_receipt(
+    ack: worker_runtime::execution::WorkerSubmissionAck,
+) -> runtime_api::WorkerSubmissionAck {
+    runtime_api::WorkerSubmissionAck {
+        submission_request_id: ack.submission_request_id,
+        submission_id: ack.submission_id,
+        disposition: ack.disposition,
+        outcome: ack.outcome,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerInputResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<runtime_api::WorkerSubmissionAck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<protocol::WorkerCommandResult>,
     pub state: InternalWorkerOperationState,
@@ -1944,6 +1957,7 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
 
     fn send_input(&self, worker_id: &str, _request: WorkerInputRequest) -> WorkerInputResult {
         WorkerInputResult {
+            submission: None,
             command: None,
             state: InternalWorkerOperationState::Unsupported,
             disposition: WorkerInputDisposition::Rejected,
@@ -4910,11 +4924,15 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             })?;
         if receipt.is_accepted() {
             Ok(WorkerInputResult {
+                submission: receipt.submission.clone().map(public_submission_receipt),
                 command: None,
                 state: InternalWorkerOperationState::Accepted,
                 disposition: WorkerInputDisposition::Accepted,
                 worker: RuntimeWorkerRef::new(&self.runtime_id, worker_id),
-                runtime_run_id: receipt.submission.map(|ack| ack.submission_request_id),
+                runtime_run_id: receipt
+                    .submission
+                    .as_ref()
+                    .map(|ack| ack.submission_request_id.clone()),
                 diagnostics: Vec::new(),
             })
         } else {
@@ -4973,6 +4991,7 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         };
         match self.runtime.send_input(&worker_ref, input) {
             Ok(ack) => WorkerInputResult {
+                submission: ack.submission.clone().map(public_submission_receipt),
                 command: ack.command,
                 state: InternalWorkerOperationState::Accepted,
                 disposition: WorkerInputDisposition::Accepted,
@@ -7867,6 +7886,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Ok(input) => input,
             Err(diagnostic) => {
                 return WorkerInputResult {
+                    submission: None,
                     command: None,
                     state: InternalWorkerOperationState::Rejected,
                     disposition: WorkerInputDisposition::Rejected,
@@ -7883,6 +7903,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             move |client| async move { client.send_worker_input(worker_id_owned, input).await },
         ) {
             Ok(response) => WorkerInputResult {
+                submission: response.ack.submission.clone(),
                 command: response.ack.command,
                 state: InternalWorkerOperationState::Accepted,
                 disposition: WorkerInputDisposition::Accepted,
@@ -8291,6 +8312,7 @@ fn embedded_input_rejected(
     diagnostic: RuntimeDiagnostic,
 ) -> WorkerInputResult {
     WorkerInputResult {
+        submission: None,
         command: diagnostic.command.clone(),
         state: InternalWorkerOperationState::Rejected,
         disposition,
@@ -8306,6 +8328,7 @@ fn remote_input_rejected(
     diagnostic: RuntimeDiagnostic,
 ) -> WorkerInputResult {
     WorkerInputResult {
+        submission: None,
         command: diagnostic.command.clone(),
         state: InternalWorkerOperationState::Rejected,
         disposition: match diagnostic.command.as_ref() {

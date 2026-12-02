@@ -312,7 +312,14 @@ export class WorkspaceMultiplexer {
       const subscription = clientId
         ? this.#subscriptions.get(clientId)
         : undefined;
-      if (!clientId || !subscription) return;
+      if (!clientId) return;
+      if (!subscription) {
+        this.#requests.delete(frame.message.payload.request_id);
+        // Selection may change while subscribe is in flight. Release the late
+        // server subscription without ever dispatching its snapshot.
+        this.#sendUnsubscribe(frame.message.payload.subscription_id);
+        return;
+      }
       if (!subscriptionFrameMatchesSelector(frame, subscription.selector)) {
         this.#rejectInboundFrame();
         return;
@@ -388,6 +395,10 @@ export class WorkspaceMultiplexer {
 
   #sendWorkerMethod(clientId: string, method: Method): void {
     const subscription = this.#subscriptions.get(clientId);
+    if (subscription?.selector.topic === "worker_protocol" &&
+      subscription.selector.internal_session_id != null) {
+      throw new Error("Internal Worker subscriptions are read-only");
+    }
     if (!subscription?.subscriptionId) {
       throw new Error("Worker protocol subscription is not open");
     }
@@ -398,6 +409,20 @@ export class WorkspaceMultiplexer {
     });
   }
 
+  #sendUnsubscribe(subscriptionId: SubscriptionId): void {
+    this.#send({
+      protocol_version: 2,
+      frame: "request",
+      message: {
+        method: "unsubscribe_events",
+        params: {
+          request_id: nextMultiplexerId("request"),
+          subscription_id: subscriptionId,
+        },
+      },
+    });
+  }
+
   #remove(clientId: string): void {
     const subscription = this.#subscriptions.get(clientId);
     if (!subscription) return;
@@ -405,17 +430,7 @@ export class WorkspaceMultiplexer {
     if (
       subscription.subscriptionId && this.#socket?.readyState === WebSocket.OPEN
     ) {
-      this.#send({
-        protocol_version: 2,
-        frame: "request",
-        message: {
-          method: "unsubscribe_events",
-          params: {
-            request_id: nextMultiplexerId("request"),
-            subscription_id: subscription.subscriptionId,
-          },
-        },
-      });
+      this.#sendUnsubscribe(subscription.subscriptionId);
       this.#runtimeSubscriptions.delete(subscription.subscriptionId);
     }
     if (!this.#hasClients()) {

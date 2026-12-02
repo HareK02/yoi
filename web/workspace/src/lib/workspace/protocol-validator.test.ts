@@ -36,7 +36,7 @@ function decode(value: unknown) {
   return decodeSubscriptionFrame(JSON.stringify(value));
 }
 
-Deno.test('Worker subscription snapshots above 16 MiB preserve every child transcript', () => {
+Deno.test('selected Worker subscription snapshots above 16 MiB decode without bundling descendant transcripts', () => {
   const fixture = decode(RUST_SERIALIZED_SUBSCRIPTION_FRAME_FIXTURES[2]);
   assert(fixture.ok, 'Rust snapshot fixture must decode');
   const frame = fixture.value;
@@ -48,15 +48,14 @@ Deno.test('Worker subscription snapshots above 16 MiB preserve every child trans
   const child = snapshot.data.internal_workers?.[0];
   assert(child, 'expected child snapshot fixture');
   const text = 'x'.repeat(1024 * 1024);
-  snapshot.data.internal_workers = Array.from({ length: 18 }, (_, index) => ({
-    ...structuredClone(child),
-    worker: { ...child.worker, session_id: `child-${index}` },
-    session: { ...child.session, entries: [{ entry_id: `entry-${index}`, timestamp: 1,
-      provenance: 'model_output', kind: 'message', role: 'assistant',
-      content: [{ kind: 'text', text }] }] },
+  snapshot.data.session.entries = Array.from({ length: 18 }, (_, index) => ({
+    entry_id: `entry-${index}`, timestamp: 1, derived_from: [],
+    provenance: 'model_output', kind: 'message', role: 'assistant',
+    content: [{ kind: 'text', text }],
   }));
+  snapshot.data.internal_workers = [{ ...child, session: null, in_flight: { blocks: [], commands: [] }, internal_workers: [] }];
   const input = JSON.stringify(subscribedFrame({
-    selector: { topic: 'worker_protocol', worker_id: 'worker-1' },
+    selector: { topic: 'worker_protocol', worker_id: 'worker-1', internal_session_id: child.worker.session_id },
     snapshot: { topic: 'worker_protocol', data: { worker_id: 'worker-1', events: [snapshot] } },
   }));
   assert(new TextEncoder().encode(input).byteLength > 16 * 1024 * 1024, 'fixture must exceed the old limit');

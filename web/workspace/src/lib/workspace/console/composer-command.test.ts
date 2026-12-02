@@ -35,6 +35,22 @@ Deno.test("parseSigilSegments leaves hash sigils as plain text", () => {
   }]);
 });
 
+Deno.test("Flow starts require an explicit segment while the same selector text remains continuation input", () => {
+  const selector = "builtin:coder-review";
+  assertEquals(buildComposerSegmentsRequest([{ kind: "flow", selector }]), {
+    ok: true,
+    request: {
+      kind: "user",
+      content: selector,
+      segments: [{ kind: "flow", selector }],
+    },
+  });
+  assertEquals(buildComposerRequest(selector), {
+    ok: true,
+    request: { kind: "user", content: selector },
+  });
+});
+
 Deno.test("uploaded-file-only input remains a typed run request", () => {
   const file = {
     artifact_id: "01900000-0000-7000-8000-000000000001",

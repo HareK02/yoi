@@ -1,0 +1,353 @@
+//! Public WorkerSendInput -> signed Backend -> Embedded/RuntimeHTTP Controller ->
+//! authorized capture over a new protocol connection. Real grants and FsStore;
+//! only the external model is substituted. Run in the normal Server lib suite.
+use super::*;
+use agen::tool::{Tool, ToolExecutionContext};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+struct CountModel(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl agen::llm_client::LlmClient for CountModel {
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+        Box::new(self.clone())
+    }
+    async fn stream(
+        &self,
+        _: agen::llm_client::Request,
+    ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
+    {
+        use agen::llm_client::event::{Event, StopReason};
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::pin(futures::stream::iter([
+            Ok(Event::text_block_start(0)),
+            Ok(Event::text_delta(0, "Recorded.")),
+            Ok(Event::text_block_stop(0, Some(StopReason::EndTurn))),
+        ])))
+    }
+}
+
+struct EmbeddedFixture {
+    api: WorkspaceApi,
+    base: String,
+    _server: AuthorizationCallbackServer,
+    _root: tempfile::TempDir,
+}
+impl EmbeddedFixture {
+    async fn new(model: CountModel) -> Self {
+        let root = super::super::restored_parent_control_tests::connected_restore_tempdir();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = test_server_config(root.path());
+        config.repositories.clear();
+        config.backend_base_url = Some(base.clone());
+        let control = Arc::new(test_control_store(&config));
+        seed_test_registered_workspace(control.as_ref(), &config)
+            .await
+            .unwrap();
+        let api = WorkspaceApi::new_with_embedded_configurators(
+            config,
+            control,
+            HostExecutors::default(),
+            |f| f.with_spawn_model_client_factory(move || Box::new(model.clone())),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let server = AuthorizationCallbackServer::start(listener, build_router(api.clone()));
+        Self {
+            api,
+            base,
+            _server: server,
+            _root: root,
+        }
+    }
+}
+
+async fn spawn(api: &WorkspaceApi, runtime: &str, name: &str) -> RuntimeWorkerRef {
+    let Json(result) = create_workspace_worker_as_owner(
+        State(api.clone()),
+        HeaderMap::new(),
+        Json(CreateWorkspaceWorkerRequest {
+            runtime_id: runtime.into(),
+            display_name: name.into(),
+            singleton_key: None,
+            profile: Some("project:authority-editor".into()),
+            initial_submit: vec![],
+            workdir_attachments: vec![],
+            feature_connections: Default::default(),
+            control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    RuntimeWorkerRef::new(result.runtime_id, result.worker_id)
+}
+fn client(
+    base: &str,
+    identity: &RuntimeIdentityMaterial,
+    parent: &RuntimeWorkerRef,
+) -> Arc<dyn worker::WorkspaceClient> {
+    Arc::new(
+        worker_runtime::worker_source::RuntimeOwnedWorkspaceClient::new(
+            TEST_WORKSPACE_ID,
+            base,
+            &parent.runtime_id,
+            &parent.worker_id,
+        )
+        .with_runtime_request_source(identity, base),
+    )
+}
+async fn capture(
+    client: Arc<dyn worker::WorkspaceClient>,
+    target: &RuntimeWorkerRef,
+) -> worker::WorkspaceResponse {
+    let target = target.clone();
+    tokio::task::spawn_blocking(move || {
+        client.execute_server_operation(worker::WorkspaceServerOperation::WorkerObservationCapture(
+            server_api::WorkerObservationSubjectRef::RuntimeWorker {
+                runtime_id: target.runtime_id,
+                worker_id: target.worker_id,
+            },
+        ))
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+async fn observed(
+    client: Arc<dyn worker::WorkspaceClient>,
+    target: &RuntimeWorkerRef,
+    receipt: &runtime_api::WorkerSubmissionAck,
+    expected: protocol::SubmissionOutcome,
+) -> protocol::SessionSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        // The endpoint opens and drops a new authorized protocol connection on
+        // each capture. No live event receiver is used to recover the result.
+        let response = capture(client.clone(), target).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let snapshot: server_api::WorkerObservationCaptureResponse =
+            serde_json::from_str(&response.body).unwrap();
+        if let Some(outcome) = snapshot
+            .session
+            .pending_submissions
+            .outcomes
+            .iter()
+            .find(|o| o.submission_request_id == receipt.submission_request_id)
+        {
+            assert_eq!(outcome.submission_id, receipt.submission_id);
+            if outcome.outcome == expected {
+                return snapshot.session;
+            }
+            assert_eq!(outcome.outcome, protocol::SubmissionOutcome::Accepted);
+        }
+        assert!(Instant::now() < deadline, "outcome missing: {:?}", receipt);
+        tokio::task::yield_now().await;
+    }
+}
+async fn send(
+    tool: &Arc<dyn Tool>,
+    target: &RuntimeWorkerRef,
+    request: &str,
+    segments: Vec<protocol::Segment>,
+) -> runtime_api::WorkerSubmissionAck {
+    let output=tool.execute(&json!({"target":{"kind":"runtime_worker","runtime_id":target.runtime_id,"worker_id":target.worker_id},"content":"submission marker","segments":segments,"submission_request_id":request}).to_string(),ToolExecutionContext::new(request,"submit-caller",0)).await.unwrap();
+    let result: server_api::RuntimeWorkerInputResult =
+        serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        result.disposition,
+        server_api::WorkerInputDisposition::Accepted
+    );
+    let receipt = result
+        .submission
+        .expect("public caller must receive correlation");
+    assert!(!receipt.submission_request_id.is_empty());
+    assert!(!receipt.submission_id.is_empty());
+    receipt
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn embedded_public_submit_failure_is_correlated_after_caller_reconnect() {
+    exercise(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn remote_public_submit_failure_is_correlated_after_caller_reconnect() {
+    exercise(true).await;
+}
+
+async fn exercise(remote: bool) {
+    crate::restore_test_environment::require_restore_test_environment();
+    let model = CountModel::default();
+    let calls = model.0.clone();
+    let remote_fixture = if remote {
+        Some(ConnectedWorkerHarness::start(model.clone()).await)
+    } else {
+        None
+    };
+    let embedded_fixture = if remote {
+        None
+    } else {
+        Some(EmbeddedFixture::new(model).await)
+    };
+    let (api, base, identity, runtime) = if let Some(f) = remote_fixture.as_ref() {
+        (
+            &f.api,
+            f.backend_url.as_str(),
+            &f.identity,
+            CONNECTED_RUNTIME,
+        )
+    } else {
+        let f = embedded_fixture.as_ref().unwrap();
+        (
+            &f.api,
+            f.base.as_str(),
+            &*EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+            EMBEDDED_WORKER_RUNTIME_ID,
+        )
+    };
+    install_subject_profiles(api, "workspace_read");
+    api.store.put_flow_source_for_kind(TEST_WORKSPACE_ID,FlowSourceKind::Workspace,"flows/example.dcdl",r#"{
+        schema_version=1; name="example"; initial="complete";
+        states={complete={instructions="Continue."; transitions.finish={target="done";condition="Explicitly finished.";};};done={instructions="Done.";terminal=true;};};
+    }"#,"2026-12-02T00:00:00Z").unwrap();
+    let parent = spawn(api, runtime, "Submit caller").await;
+    let active = spawn(api, runtime, "Active Flow").await;
+    let invalid = spawn(api, runtime, "Resolution failure").await;
+    for (i, target) in [&active, &invalid].iter().enumerate() {
+        api.store
+            .create_worker_control_grant(&WorkerControlGrantRecord {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                grant_id: format!("submit-control-{i}"),
+                controller: parent.clone(),
+                subject: (*target).clone(),
+                relation: "spawned".into(),
+                origin: "test".into(),
+                permissions: vec!["send_input".into(), "observe".into()],
+                operation_id: format!("submit-control-{i}"),
+                created_at: now_registry_timestamp(),
+                revoked_at: None,
+            })
+            .unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let sender = client(base, identity, &parent);
+    let tools = super::super::restored_parent_control_tests::tools_for_restored_client(
+        root.path(),
+        sender.clone(),
+    )
+    .await;
+    let start = send(
+        &tools["WorkerSendInput"],
+        &active,
+        "start-flow",
+        vec![protocol::Segment::Flow {
+            selector: "workspace:example".into(),
+        }],
+    )
+    .await;
+    observed(
+        sender.clone(),
+        &active,
+        &start,
+        protocol::SubmissionOutcome::InputCommitted,
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for (target, selector, reason) in [
+        (
+            &active,
+            "workspace:example",
+            protocol::SubmissionFailureReason::ActiveFlow,
+        ),
+        (
+            &invalid,
+            "invalid-selector PRIVATE_MARKER",
+            protocol::SubmissionFailureReason::FlowResolution,
+        ),
+    ] {
+        let request = format!("failed-{}", target.worker_id);
+        let segments = vec![protocol::Segment::Flow {
+            selector: selector.into(),
+        }];
+        let before = capture(sender.clone(), target).await;
+        assert_eq!(before.status, 200, "{}", before.body);
+        let before: server_api::WorkerObservationCaptureResponse =
+            serde_json::from_str(&before.body).unwrap();
+        let receipt = send(
+            &tools["WorkerSendInput"],
+            target,
+            &request,
+            segments.clone(),
+        )
+        .await;
+        let expected = protocol::SubmissionOutcome::FailedBeforeCommit { reason };
+        let after = observed(sender.clone(), target, &receipt, expected).await;
+        assert_eq!(
+            after.entries, before.session.entries,
+            "failed input must not become a user turn"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "precommit failure must not call model"
+        );
+        // New caller transport, same authenticated source and explicit request.
+        let reconnected = client(base, identity, &parent);
+        observed(reconnected.clone(), target, &receipt, expected).await;
+        let new_root = tempfile::tempdir().unwrap();
+        let new_tools = super::super::restored_parent_control_tests::tools_for_restored_client(
+            new_root.path(),
+            reconnected.clone(),
+        )
+        .await;
+        let replay = send(&new_tools["WorkerSendInput"], target, &request, segments).await;
+        assert_eq!(replay.submission_request_id, receipt.submission_request_id);
+        assert_eq!(replay.submission_id, receipt.submission_id);
+        assert_eq!(replay.disposition, receipt.disposition);
+        assert_eq!(
+            replay.outcome, expected,
+            "replay must expose advanced outcome, not frozen Ack"
+        );
+        let final_snapshot = observed(reconnected.clone(), target, &replay, expected).await;
+        assert_eq!(final_snapshot.entries, before.session.entries);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "retry must never execute failed input"
+        );
+    }
+    api.store
+        .revoke_worker_control_grant(
+            TEST_WORKSPACE_ID,
+            "submit-control-0",
+            &now_registry_timestamp(),
+        )
+        .unwrap();
+    // The production client fails on non-success. Inspect the same signed HTTP
+    // endpoint raw to assert the exact authorization response and non-disclosure.
+    let (denied_status, denied) = connected_worker_request(base, identity, &parent, "POST",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/worker-observation/session"),
+        &json!({"kind":"runtime_worker","runtime_id":active.runtime_id,"worker_id":active.worker_id})).await;
+    assert_eq!(denied_status, StatusCode::NOT_FOUND);
+    assert!(!denied.to_string().contains(&start.submission_id));
+    for target in [&parent, &active, &invalid] {
+        WorkspaceWorker::resolve(api, &target.runtime_id, &target.worker_id)
+            .unwrap()
+            .stop(
+                &WorkerOperationContext::Backend,
+                WorkerLifecycleRequest {
+                    stop_intent: None,
+                    reason: Some("fixture cleanup".into()),
+                    ticket_assignment: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    shutdown_workspace_feature_storage(api).await.unwrap();
+}

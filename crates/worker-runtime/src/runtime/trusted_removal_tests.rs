@@ -510,6 +510,7 @@ mod trusted_removal_tests {
                         .unwrap()
                         .submissions
                         .push(crate::execution::WorkerSubmissionAck {
+                            outcome: protocol::SubmissionOutcome::Accepted,
                             submission_request_id: if history == "missing-receipt" {
                                 "unrecorded-input"
                             } else {

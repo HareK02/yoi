@@ -3901,7 +3901,10 @@ impl RuntimeExecutionTaskScope {
             .iter()
             .find(|saved| saved.submission_request_id == ack.submission_request_id)
         {
-            if saved != ack {
+            // Acceptance identity is immutable, but a later exact receipt can
+            // observe input commit or a precommit failure. Retain the original
+            // acknowledgement without mistaking outcome progress for a new acceptance.
+            if saved.submission_id != ack.submission_id || saved.disposition != ack.disposition {
                 return Err("original Controller submission acceptance changed".into());
             }
         } else {
@@ -5260,6 +5263,7 @@ where
                             submission_request_id,
                             submission_id,
                             disposition,
+                            outcome,
                         }) if submission_request_id == request_id => {
                             #[cfg(test)]
                             if lost_ack.as_deref() == Some(request_id.as_str()) {
@@ -5267,7 +5271,7 @@ where
                                 // Controller emitted its durable acceptance.
                                 continue;
                             }
-                            return Ok((submission_id, disposition));
+                            return Ok((submission_id, disposition, outcome));
                         }
                         Ok(Event::SubmissionRejected {
                             submission_request_id,
@@ -5303,13 +5307,15 @@ where
             .await
             .map_err(|_| "timed out waiting for durable Worker Submit acceptance".to_string())?
         })
-        .map(|(submission_id, disposition)| {
-            WorkerExecutionResult::accepted_submission(
+        .map(|(submission_id, disposition, outcome)| {
+            let mut result = WorkerExecutionResult::accepted_submission(
                 operation,
                 submission_request_id,
                 submission_id,
                 disposition,
-            )
+            );
+            result.submission.as_mut().expect("submission receipt").outcome = outcome;
+            result
         })
         .unwrap_or_else(|message| WorkerExecutionResult::errored(operation, message))
     }
@@ -8596,12 +8602,18 @@ where
                 if receipt.submission_request_id == request_id
                     && !receipt.submission_id.trim().is_empty() =>
             {
-                WorkerExecutionResult::accepted_submission(
+                let mut result = WorkerExecutionResult::accepted_submission(
                     WorkerExecutionOperation::Input,
                     receipt.submission_request_id,
                     receipt.submission_id,
                     receipt.disposition,
-                )
+                );
+                result
+                    .submission
+                    .as_mut()
+                    .expect("submission receipt")
+                    .outcome = receipt.outcome;
+                result
             }
             Ok(Some(_)) => unknown(
                 "Worker returned a mismatched receipt; submission acceptance remains unknown",
@@ -12338,6 +12350,7 @@ mod tests {
             )),
             last_command_id: 2,
             last_finished_submission_request_id: Some("request-old".to_string()),
+            ..protocol::WorkerStateSnapshot::initial()
         };
         let current = Arc::new(RwLock::new(running.clone()));
         let mut stale = Event::WorkerState {
@@ -15116,9 +15129,32 @@ mod tests {
                 })
                 .unwrap();
             let before = session();
+            let entries_before = handle.committed_entries();
+            let original = accepted.submission.clone().unwrap();
+            assert_eq!(original.outcome, protocol::SubmissionOutcome::Accepted);
+            let retained = backend.workers.lock().unwrap()[&detail.worker_ref]
+                .tasks
+                .submissions
+                .clone();
+            assert_eq!(*retained.lock().unwrap(), vec![original.clone()]);
             let found = backend.reconcile_submission(&detail.worker_ref, input.clone());
             assert!(found.is_accepted(), "{found:?}");
-            assert_eq!(found.submission, accepted.submission);
+            let mut committed = original.clone();
+            committed.outcome = protocol::SubmissionOutcome::InputCommitted;
+            assert_eq!(found.submission, Some(committed.clone()));
+            assert_eq!(
+                before.pending_submissions.outcomes,
+                vec![protocol::SubmissionOutcomeSummary {
+                    submission_request_id: committed.submission_request_id.clone(),
+                    submission_id: committed.submission_id.clone(),
+                    outcome: committed.outcome,
+                }]
+            );
+            assert_eq!(*retained.lock().unwrap(), vec![original]);
+            assert_eq!(
+                serde_json::to_value(handle.committed_entries()).unwrap(),
+                serde_json::to_value(&entries_before).unwrap()
+            );
             assert_eq!(found.execution_id, accepted.execution_id);
             assert!(found.termination.is_none());
 
@@ -15831,7 +15867,13 @@ mod tests {
 
     #[test]
     fn running_worker_replays_retry_and_queues_a_new_submit() {
-        let client = MockClient::sequential(vec![MockResponse::Hang(vec![])]);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let client = MockClient::sequential(vec![MockResponse::Gated {
+            started: started.clone(),
+            release: Arc::new(tokio::sync::Notify::new()),
+            events: simple_text_events(),
+        }]);
+        let calls = client.call_count.clone();
         let runtime_base = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
@@ -15846,7 +15888,8 @@ mod tests {
         };
         let backend = Arc::new(WorkerRuntimeExecutionBackend::new(factory).unwrap());
         let runtime =
-            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend).unwrap();
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend.clone())
+                .unwrap();
         runtime.store_config_bundle(test_bundle()).unwrap();
         let detail = runtime
             .create_worker(create_request("queued-submit"))
@@ -15861,8 +15904,34 @@ mod tests {
             first.submission.as_ref().map(|ack| ack.disposition),
             Some(protocol::SubmissionDisposition::Started)
         );
+        backend
+            .run_on_adapter_runtime(async move {
+                tokio::time::timeout(Duration::from_secs(5), started.notified())
+                    .await
+                    .map_err(|_| "model stream did not reach retry gate".to_string())
+            })
+            .unwrap();
+        let handle = backend.get_execution(&detail.worker_ref).unwrap().0;
+        let entries_before = handle.committed_entries();
+        let original = first.submission.clone().unwrap();
+        assert_eq!(original.outcome, protocol::SubmissionOutcome::Accepted);
         let retry = runtime.send_input(&detail.worker_ref, first_input).unwrap();
-        assert_eq!(retry.submission, first.submission);
+        let mut committed = original.clone();
+        committed.outcome = protocol::SubmissionOutcome::InputCommitted;
+        assert_eq!(retry.submission, Some(committed));
+        assert_eq!(
+            serde_json::to_value(handle.committed_entries()).unwrap(),
+            serde_json::to_value(&entries_before).unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *backend.workers.lock().unwrap()[&detail.worker_ref]
+                .tasks
+                .submissions
+                .lock()
+                .unwrap(),
+            vec![original]
+        );
         let mut conflicting_retry = WorkerInput::user("different");
         conflicting_retry.submission_request_id = Some("request-first".into());
         assert!(

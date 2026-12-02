@@ -318,7 +318,7 @@ async fn finished_submission(events: &mut tokio::sync::broadcast::Receiver<proto
 
 // Public Feature installation needs a Worker tool host. This non-controller host
 // uses the *restored controller's* client unchanged, not a fabricated parent signer.
-async fn tools_for_restored_client(
+pub(super) async fn tools_for_restored_client(
     root: &Path,
     client: Arc<dyn worker::WorkspaceClient>,
 ) -> BTreeMap<String, Arc<dyn Tool>> {

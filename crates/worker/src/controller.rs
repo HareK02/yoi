@@ -52,6 +52,7 @@ pub struct SubmissionReceipt {
     pub submission_request_id: String,
     pub submission_id: String,
     pub disposition: protocol::SubmissionDisposition,
+    pub outcome: protocol::SubmissionOutcome,
 }
 
 type WorkdirDisconnectNotice = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
@@ -1065,6 +1066,13 @@ impl WorkerController {
             manifest_toml,
             greeting,
         );
+        let flow_state = shared_state.clone();
+        let flow_events = working_event_tx.clone();
+        worker.attach_flow_observer(Arc::new(move |flow| {
+            if let Some(snapshot) = flow_state.update_flow(flow) {
+                let _ = flow_events.send(Event::WorkerState { snapshot });
+            }
+        }));
         shared_state.set_feature_invocations(worker.feature_invocations());
         if worker.manifest().feature.flow.enabled {
             shared_state.enable_flow_transition();
@@ -2171,6 +2179,7 @@ where
                         submission_request_id: acceptance.submission_request_id,
                         submission_id: acceptance.submission_id,
                         disposition: acceptance.disposition,
+                        outcome: acceptance.outcome,
                     });
                 }
                 Err(error) => {
@@ -2202,6 +2211,7 @@ where
                         submission_request_id: acceptance.submission_request_id,
                         submission_id: acceptance.submission_id,
                         disposition: acceptance.disposition,
+                        outcome: acceptance.outcome,
                     });
                 }
                 Err(error) => {
@@ -2652,6 +2662,7 @@ async fn controller_loop<C, St>(
                             submission_request_id: acceptance.submission_request_id.clone(),
                             submission_id: acceptance.submission_id.clone(),
                             disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                         });
                         if let Some(activation) = acceptance.activation {
                             pending = Some(PendingRun::Submit(activation));
@@ -2690,6 +2701,7 @@ async fn controller_loop<C, St>(
                             submission_request_id: acceptance.submission_request_id.clone(),
                             submission_id: acceptance.submission_id.clone(),
                             disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                         });
                         if let Some(activation) = acceptance.activation {
                             pending = Some(PendingRun::Submit(activation));
@@ -3179,6 +3191,9 @@ where
     tokio::pin!(worker_future);
     let mut shutdown_requested = false;
     let mut pause_requested = false;
+    let mut uncommitted_submission = input_commit
+        .as_ref()
+        .map(|(_, submission)| submission.clone());
 
     loop {
         tokio::select! {
@@ -3198,6 +3213,7 @@ where
             }, if input_commit.is_some() => {
                 let submission = input_commit.take().map(|(_, submission)| submission);
                 if committed.is_ok() {
+                    uncommitted_submission = None;
                     if let Some(submission) = submission {
                         pending_submissions.finish_activation(&submission.submission_id);
                         let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
@@ -3210,21 +3226,51 @@ where
                         WorkerStatus::Running,
                     )
                     .await;
-                } else if let Some(submission) = submission {
-                    pending_submissions.abort_activation(submission);
                 }
+                // A closed hook is not a retry instruction. Keep the request
+                // until the future supplies its correlated precommit outcome.
             }
             result = &mut worker_future => {
                 if let Some((mut receiver, submission)) = input_commit.take() {
                     match receiver.try_recv() {
                         Ok(()) => {
+                            uncommitted_submission = None;
                             pending_submissions.finish_activation(&submission.submission_id);
                             let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                                 pending: pending_submissions.snapshot(),
                             });
                         }
-                        Err(_) => pending_submissions.abort_activation(submission),
+                        Err(_) => {}
                     }
+                }
+                if let Some(submission) = uncommitted_submission.take() {
+                    let reason = match &result {
+                        Err(WorkerError::FlowAlreadyActive) => protocol::SubmissionFailureReason::ActiveFlow,
+                        Err(WorkerError::FlowInput(_)) => protocol::SubmissionFailureReason::FlowResolution,
+                        Err(WorkerError::FeatureInvocation(_)) => protocol::SubmissionFailureReason::InputValidation,
+                        Err(WorkerError::Store(_)) => protocol::SubmissionFailureReason::Persistence,
+                        _ => protocol::SubmissionFailureReason::InputPreparation,
+                    };
+                    if let Err(error) = pending_submissions.fail_activation(&submission, reason) {
+                        tracing::error!(error = %error, "failed to save precommit submission outcome");
+                        let _ = working_event_tx.send(Event::Error {
+                            code: ErrorCode::Internal,
+                            message: "Submission did not commit input and its outcome could not be saved; execution requires attention. Do not resubmit with a new request id.".into(),
+                        });
+                        return (WorkerStatus::Running, shutdown_requested, false);
+                    }
+                    let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
+                        pending: pending_submissions.snapshot(),
+                    });
+                    let message = match reason {
+                        protocol::SubmissionFailureReason::ActiveFlow => WorkerError::FlowAlreadyActive.to_string(),
+                        protocol::SubmissionFailureReason::FlowResolution => "New Flow start failed during resolution or validation; no input was committed.".into(),
+                        protocol::SubmissionFailureReason::InputValidation => "Submission input validation failed before input commit.".into(),
+                        protocol::SubmissionFailureReason::Persistence => "Submission input could not be persisted; no input was committed.".into(),
+                        protocol::SubmissionFailureReason::InputPreparation => "Submission preparation failed before input commit.".into(),
+                    };
+                    let _ = working_event_tx.send(Event::Error { code: ErrorCode::Internal, message });
+                    return (WorkerStatus::Idle, shutdown_requested, false);
                 }
                 return match result {
                     Ok(r) => {
@@ -3381,6 +3427,7 @@ where
                                     submission_request_id: acceptance.submission_request_id,
                                     submission_id: acceptance.submission_id,
                                     disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                                 });
                                 let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                                     pending: pending_submissions.snapshot(),
@@ -3417,6 +3464,7 @@ where
                                     submission_request_id: acceptance.submission_request_id,
                                     submission_id: acceptance.submission_id,
                                     disposition: acceptance.disposition,
+                            outcome: acceptance.outcome,
                                 });
                                 let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                                     pending: pending_submissions.snapshot(),

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
+  import PendingRuntimeEnrollments from '#lib/workspace/settings/PendingRuntimeEnrollments.svelte';
   import type {
     RuntimeConnectionTestResponse,
     RuntimePublicIdentityBundle,
@@ -227,6 +228,14 @@
       </button>
     {/if}
   </header>
+
+  {#if data.workspace.permissions.manage_runtimes}
+    <PendingRuntimeEnrollments workspaceId={data.workspaceId} onDecision={() => {
+      void refreshPageData().catch(() => {
+        requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
+      });
+    }} />
+  {/if}
 
   {#if showAddRuntime && data.workspace.permissions.manage_runtimes}
     <form class="settings-runtime-form" onsubmit={addRuntime}>

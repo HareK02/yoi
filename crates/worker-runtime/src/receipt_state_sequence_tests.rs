@@ -6,6 +6,7 @@ fn receipt_sequence_document(worker: &PersistedWorkerRecord) -> serde_json::Valu
     let snapshot = serde_json::json!({
         "last_command_id": 37,
         "last_finished_submission_request_id": "retained-finished-input",
+        "flow": {"kind": "unavailable"},
         "state": {"kind": "idle"}
     });
     let history_key = "stop_results";

@@ -131,6 +131,12 @@ export type WorkerBusyState = { "kind": "run", "state": WorkerRunState } | { "ki
 
 export type WorkerState = { "kind": "idle" } | { "kind": "busy", "state": WorkerBusyState };
 
+export type WorkerFlowStatus = "active" | "completed" | "cancelled";
+
+export type WorkerFlowState = { instance_id: string, definition_id: string, definition_digest: string, definition_name: string, current_state: string, current_state_terminal: boolean, status: WorkerFlowStatus, };
+
+export type WorkerFlowObservation = { "kind": "unavailable" } | { "kind": "none" } | { "kind": "observed", flow: WorkerFlowState, };
+
 export type WorkerStateSnapshot = {
 /**
  * Source-authored ordering within one Worker execution. Snapshot and live
@@ -147,7 +153,14 @@ last_command_id: number,
  * post-Run state transition has been published. This is a teardown fence,
  * not a successful-result claim; cancelled and failed Runs may also finish.
  */
-last_finished_submission_request_id?: string | null, state: WorkerState, };
+last_finished_submission_request_id?: string | null, state: WorkerState,
+/**
+ * Read-only projection of committed pinned Flow state. An omitted field from
+ * a source without Flow observation support means unavailable, never no Flow.
+ * Current responses always emit this field; the schema describes that output
+ * even though deserialization accepts older observations without it.
+ */
+flow: WorkerFlowObservation, };
 
 export type TurnResult = "finished" | "paused";
 
@@ -304,7 +317,11 @@ export type PendingSubmissionSummary = { submission_id: string,
  */
 preview?: string | null, accepted_at_ms: number, segment_count: number, byte_len: number, };
 
-export type PendingSubmissionsSnapshot = { notification_count: number,
+export type PendingSubmissionsSnapshot = {
+/**
+ * Retained request outcomes, including failures with no user turn.
+ */
+outcomes?: Array<SubmissionOutcomeSummary>, notification_count: number,
 /**
  * Ordered display-only previews of waiting notifications, each bounded like
  * PendingSubmissionSummary::preview. Older runtimes omit this field.
@@ -312,6 +329,12 @@ export type PendingSubmissionsSnapshot = { notification_count: number,
 notification_previews?: Array<string>, head_id: string | null, submissions: Array<PendingSubmissionSummary>, };
 
 export type SubmissionDisposition = "started" | "queued";
+
+export type SubmissionFailureReason = "active_flow" | "flow_resolution" | "input_validation" | "input_preparation" | "persistence";
+
+export type SubmissionOutcome = { "stage": "accepted" } | { "stage": "input_committed" } | { "stage": "failed_before_commit", reason: SubmissionFailureReason, };
+
+export type SubmissionOutcomeSummary = { submission_request_id: string, submission_id: string, outcome: SubmissionOutcome, };
 
 export type SessionSnapshot = { pending_submissions: PendingSubmissionsSnapshot, entries: Array<SessionSnapshotEntry>, };
 
@@ -347,7 +370,12 @@ export type InternalWorkerRef = { session_id: string, name: string, parent_sessi
 
 export type SubWorkerRestoreDiagnostic = { child_id: string, name: string, error: string, };
 
-export type InternalWorkerSnapshot = { worker: InternalWorkerRef, session: SessionSnapshot,
+export type InternalWorkerSnapshot = { worker: InternalWorkerRef,
+/**
+ * Present only in a selected conversation snapshot. Discovery never embeds
+ * retained history, and unavailable sessions remain explicit metadata.
+ */
+session?: SessionSnapshot | null,
 /**
  * Public execution metadata for this child. Older snapshots and service
  * workers may omit it; clients must never substitute the parent's values.
@@ -424,7 +452,12 @@ export type SubscriptionWorkerState = "idle" | "running" | "paused" | "stopped";
 
 export type SubscriptionWorkerAvailability = "observed" | "unavailable";
 
-export type EventSubscriptionSelector = { "topic": "runtime_workers" } | { "topic": "worker_lifecycle", worker_ids: SubscriptionWorkerIds, } | { "topic": "worker_protocol", worker_id: SubscriptionWorkerId, runtime_id?: string | null, } | { "topic": "workspace_workers" } | { "topic": "workspace_workdirs" };
+export type EventSubscriptionSelector = { "topic": "runtime_workers" } | { "topic": "worker_lifecycle", worker_ids: SubscriptionWorkerIds, } | { "topic": "worker_protocol", worker_id: SubscriptionWorkerId, runtime_id?: string | null,
+/**
+ * Saved internal Session identity, resolved within the selected parent.
+ * This selects a read-only conversation, not another Runtime Worker.
+ */
+internal_session_id?: string | null, } | { "topic": "workspace_workers" } | { "topic": "workspace_workdirs" };
 
 export type SubscriptionWorkerWorkdirAttachment = {
 /**
@@ -503,7 +536,7 @@ export type Method = { "method": "submit", "params": { submission_request_id: st
  */
 request_id?: string | null, context?: CompletionContext | null, } } | { "method": "list_workers" } | { "method": "restore_worker", "params": { name: string, } } | { "method": "register_peer", "params": { name: string, } };
 
-export type Event = { "event": "submission_accepted", "data": { submission_request_id: string, submission_id: string, disposition: SubmissionDisposition, } } | { "event": "submission_rejected", "data": { submission_request_id: string, message: string, } } | { "event": "notification_accepted", "data": { notification_request_id: string, } } | { "event": "notification_rejected", "data": { notification_request_id: string, message: string, } } | { "event": "pending_submissions_changed", "data": { pending: PendingSubmissionsSnapshot, } } | { "event": "user_message", "data": {
+export type Event = { "event": "submission_accepted", "data": { submission_request_id: string, submission_id: string, disposition: SubmissionDisposition, outcome: SubmissionOutcome, } } | { "event": "submission_rejected", "data": { submission_request_id: string, message: string, } } | { "event": "notification_accepted", "data": { notification_request_id: string, } } | { "event": "notification_rejected", "data": { notification_request_id: string, message: string, } } | { "event": "pending_submissions_changed", "data": { pending: PendingSubmissionsSnapshot, } } | { "event": "user_message", "data": {
 /**
  * Stable durable history identity. Older mixed-version producers omit it.
  */
@@ -553,4 +586,4 @@ internal_workers?: Array<InternalWorkerSnapshot>,
  * Unrestorable children remain diagnostics on their accessible parent;
  * they do not create Session identities or control targets.
  */
-sub_worker_restore_diagnostics?: Array<SubWorkerRestoreDiagnostic>, } } | { "event": "internal_worker", "data": { worker: InternalWorkerRef, event: Event, } } | { "event": "internal_worker_observation_unavailable", "data": { worker: InternalWorkerRef, } } | { "event": "internal_worker_removed", "data": { worker: InternalWorkerRef, } } | { "event": "segment_rotated", "data": { session: SessionSnapshot, } } | { "event": "worker_state", "data": { snapshot: WorkerStateSnapshot, } } | { "event": "command_acknowledged", "data": { acknowledgement: WorkerCommandAcknowledgement, } } | { "event": "command", "data": { event: CommandEvent, } } | { "event": "completions", "data": { kind: CompletionKind, prefix: string, request_id?: string | null, context?: CompletionContext | null, entries: Array<CompletionEntry>, } } | { "event": "rewind_applied", "data": { session: SessionSnapshot, input: Array<Segment>, summary: RewindSummary, } } | { "event": "workers_listed", "data": { workers: unknown, } } | { "event": "worker_restored", "data": { result: unknown, } } | { "event": "peer_registered", "data": { result: unknown, } } | { "event": "alert", "data": Alert } | { "event": "memory_worker", "data": MemoryWorkerEvent } | { "event": "compaction_progress", "data": { compaction: InFlightCompaction | null, } } | { "event": "compact_start", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_done", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_failed", "data": { lifecycle: CompactionLifecycle, } } | { "event": "shutdown" };
+sub_worker_restore_diagnostics?: Array<SubWorkerRestoreDiagnostic>, } } | { "event": "internal_worker", "data": { worker: InternalWorkerRef, event: Event, } } | { "event": "internal_worker_snapshot", "data": { snapshot: InternalWorkerSnapshot, } } | { "event": "internal_worker_observation_unavailable", "data": { worker: InternalWorkerRef, } } | { "event": "internal_worker_removed", "data": { worker: InternalWorkerRef, } } | { "event": "segment_rotated", "data": { session: SessionSnapshot, } } | { "event": "worker_state", "data": { snapshot: WorkerStateSnapshot, } } | { "event": "command_acknowledged", "data": { acknowledgement: WorkerCommandAcknowledgement, } } | { "event": "command", "data": { event: CommandEvent, } } | { "event": "completions", "data": { kind: CompletionKind, prefix: string, request_id?: string | null, context?: CompletionContext | null, entries: Array<CompletionEntry>, } } | { "event": "rewind_applied", "data": { session: SessionSnapshot, input: Array<Segment>, summary: RewindSummary, } } | { "event": "workers_listed", "data": { workers: unknown, } } | { "event": "worker_restored", "data": { result: unknown, } } | { "event": "peer_registered", "data": { result: unknown, } } | { "event": "alert", "data": Alert } | { "event": "memory_worker", "data": MemoryWorkerEvent } | { "event": "compaction_progress", "data": { compaction: InFlightCompaction | null, } } | { "event": "compact_start", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_done", "data": { lifecycle: CompactionLifecycle, } } | { "event": "compact_failed", "data": { lifecycle: CompactionLifecycle, } } | { "event": "shutdown" };

@@ -106,6 +106,8 @@ impl FileRefAtom {
     }
 }
 
+/// A new Flow start request, never an implicit continuation or replacement.
+/// Continue the pinned active Flow with normal text and no Flow atom.
 #[derive(Debug, Clone)]
 pub struct FlowRefAtom {
     pub selector: String,
@@ -113,7 +115,7 @@ pub struct FlowRefAtom {
 
 impl FlowRefAtom {
     pub fn label(&self) -> String {
-        format!("[Flow: {}]", self.selector)
+        format!("[Start Flow: {}]", self.selector)
     }
 }
 

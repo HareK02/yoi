@@ -189,7 +189,7 @@ function snapshotEvent(session = emptySession()): ProtocolEvent {
         context_window: 0,
         context_tokens: 0,
       },
-      state: { state_sequence: 0, last_command_id: 0, state: { kind: "idle" } },
+      state: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "idle" } },
       in_flight: { blocks: [], commands: [], compaction: null },
       internal_workers: [],
     },
@@ -275,7 +275,7 @@ test("a completed live run displays its stats below the answer", async () => {
   } });
   protocolEvent({ event: "run_end", data: { result: "finished" } });
   protocolEvent({ event: "worker_state", data: {
-    snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "idle" } },
+    snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "idle" } },
   } });
   await waitFor(() => {
     const rows = view.container.querySelectorAll(".console-line");
@@ -321,7 +321,7 @@ test("reopening Console keeps the Composer run clock and cumulative traffic", as
     await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(visit));
     const snapshot = snapshotEvent();
     if (snapshot.event !== "snapshot") throw new Error("expected snapshot");
-    snapshot.data.state = { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } };
+    snapshot.data.state = { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } };
     snapshot.data.session.entries = [
       { kind: "invoke", trigger: "user_send", timestamp: startedAt, entry_id: "invoke", provenance: "legacy_unknown", derived_from: [] },
       { kind: "usage", timestamp: startedAt + 1000, entry_id: "usage", provenance: "legacy_unknown", derived_from: [], input_tokens: 25_000, cache_read_input_tokens: 20_000, output_tokens: 300 },
@@ -399,7 +399,7 @@ test("Feature and argument completion correlate same-prefix ABA, context and oth
 
 test.each(["running", "paused"] as const)("Composer edits remain available while Worker is %s", async (state) => {
   const { cm, view } = await liveComposer();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state } } } } });
   await settleMicrotasks();
   cm.focus();
   await fireEvent.paste(cm.contentDOM, { clipboardData: { getData: () => "next input" } });
@@ -418,7 +418,7 @@ test.each([
 ])("$label notifies a running Worker; the Stop button still cancels", async ({ platform, modifier }) => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
   const { cm, view } = await liveComposer();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   const stop = await view.findByRole("button", { name: "Stop Worker" });
   cm.focus();
   multiplexer.sendWorkerMethod.mockClear();
@@ -466,7 +466,7 @@ test.each([
 ] as const)("Shift submit queues the next input on $platform while $state", async ({ platform, modifier, state }) => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
   const { cm } = await liveComposer();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state } } } } });
   await screen.findByRole("button", { name: "Queue Submit" });
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "next turn" } });
@@ -478,7 +478,7 @@ test.each([
     submission_request_id: expect.any(String), input: [{ kind: "text", content: "next turn" }],
   } });
   expect(cm.state.doc.toString()).toBe("next turn");
-  protocolEvent({ event: "submission_accepted", data: { submission_request_id: queued.params.submission_request_id, submission_id: "queued-input", disposition: "queued" } });
+  protocolEvent({ event: "submission_accepted", data: { submission_request_id: queued.params.submission_request_id, submission_id: "queued-input", disposition: "queued", outcome: { stage: "accepted" } } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
   if (state === "paused") {
@@ -494,7 +494,7 @@ test.each([
 ])("paused send uses Notify on $platform (button=$button), not Resume or Submit", async ({ platform, modifier, button }) => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
   const { cm, view } = await liveComposer();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "paused" } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "paused" } } } } });
   await view.findByRole("button", { name: "Queue Submit" });
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "continue with this context" } });
@@ -513,7 +513,7 @@ test.each([
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   // Only the Worker, not the UI, determines when the turn has started.
   expect(view.queryByRole("button", { name: "Stop Worker" })).toBeNull();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   await view.findByRole("button", { name: "Stop Worker" });
 });
 
@@ -534,7 +534,7 @@ test("running submit shortcut preserves structured drafts instead of sending the
   const { cm, view } = await liveComposer();
   await selectRun(cm);
   const draft = cm.state.doc.toString();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   await view.findByRole("button", { name: "Stop Worker" });
   multiplexer.sendWorkerMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ctrlKey: true });
@@ -587,7 +587,7 @@ test("Submit rejection keeps exact typed draft, request/invocation IDs, and only
   expect(cm.state.doc.toString()).toBe(doc);
   await fireEvent.submit(form);
   expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
-  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "s", disposition: "started" } });
+  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "s", disposition: "started", outcome: { stage: "accepted" } } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   expect(undo(cm)).toBe(false);
 });
@@ -620,7 +620,7 @@ test("failed upload retry preserves middle insertion, Undo, unknown admission an
   latestListener().onFrame(subscribedFrame());
   await fireEvent.click(await screen.findByRole("button", { name: "Retry admission" }));
   expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
-  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "accepted", disposition: "queued" } });
+  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "accepted", disposition: "queued", outcome: { stage: "accepted" } } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   view.unmount();
   expect(fetchMock.mock.calls.some(([_path, init]) => init?.method === "DELETE")).toBe(false);
@@ -634,7 +634,7 @@ test("late acceptance after rejection does not clear newer draft edits", async (
   protocolEvent({ event: "submission_rejected", data: { submission_request_id: first.params.submission_request_id, message: "try later" } });
   await waitFor(() => expect(cm.state.readOnly).toBe(false));
   cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: "newer draft" }, selection: { anchor: 11 } });
-  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "old", disposition: "queued" } });
+  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "old", disposition: "queued", outcome: { stage: "accepted" } } });
   await settleMicrotasks();
   expect(cm.state.doc.toString()).toBe("newer draft");
 });
@@ -698,7 +698,7 @@ test("unknown Submit keeps its original retry while edits survive disconnect and
   expect(multiplexer.sendWorkerMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
   await fireEvent.click(screen.getByRole("button", { name: "Retry admission" }));
   expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
-  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "accepted", disposition: "queued" } });
+  protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "accepted", disposition: "queued", outcome: { stage: "accepted" } } });
   await settleMicrotasks();
   expect(cm.state.doc.toString()).toBe("new draft while disconnected");
   view.unmount();
@@ -727,7 +727,7 @@ test("cancelled attachment ignores late completion and deletes only abandoned st
 
 test.each(["notification_rejected", "notification_accepted"] as const)("Notify keeps text until authoritative %s", async (outcome) => {
   const { cm } = await liveComposer();
-  protocolEvent({ event: "worker_state", data: { snapshot: { state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   cm.dispatch({ changes: { from: 0, insert: "通知" }, selection: { anchor: 2 } });
   await fireEvent.click(await screen.findByRole("button", { name: "Notify Worker" }));
   const first = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "notify" }>;
@@ -758,6 +758,27 @@ afterEach(() => {
 
 function subworkerFrame() {
   const child = { session_id: "child-session", name: "reviewer", kind: "sub_worker" as const };
+  const snapshot = snapshotEvent(sessionWithUserMessage("parent question")) as Extract<ProtocolEvent, { event: "snapshot" }>;
+  snapshot.data.internal_workers = [{
+    worker: child, session: null, status: "idle",
+    in_flight: { blocks: [] }, internal_workers: [],
+  }];
+  const frame = subscribedFrame();
+  frame.message.payload.snapshot.data.events = [snapshot];
+  return frame;
+}
+
+function selectedConversationFrame(session: SessionSnapshot, sessionId: string) {
+  const frame = subscribedFrame(session);
+  const root = frame.message.payload.snapshot.data.events[0] as Extract<ProtocolEvent, { event: "snapshot" }>;
+  frame.message.payload.snapshot.data.events[0] = { event: "internal_worker_snapshot", data: { snapshot: {
+    worker: { session_id: sessionId, name: "reviewer", kind: "sub_worker" },
+    session, status: "stopped", greeting: null, state: null, in_flight: { blocks: [] },
+  } } };
+  return frame;
+}
+
+function subworkerConversationFrame() {
   const session = sessionWithUserMessage("child question");
   const reply = {
     kind: "message" as const, entry_id: "child-reply", timestamp: 2,
@@ -765,17 +786,10 @@ function subworkerFrame() {
     content: [{ kind: "text" as const, text: "child answer" }],
   };
   session.entries.push(reply, { ...reply, entry_id: "child-reply-2" });
-  const snapshot = snapshotEvent(sessionWithUserMessage("parent question")) as Extract<ProtocolEvent, { event: "snapshot" }>;
-  snapshot.data.internal_workers = [{
-    worker: child, session, status: "idle",
-    in_flight: { blocks: [] }, internal_workers: [],
-  }];
-  const frame = subscribedFrame();
-  frame.message.payload.snapshot.data.events = [snapshot, ...[reply, reply].map((entry): ProtocolEvent => ({
-    event: "internal_worker", data: {
-      worker: child, event: { event: "session_entry_committed", data: { entry } },
-    },
-  }))];
+  const frame = selectedConversationFrame(session, "child-session");
+  frame.message.payload.snapshot.data.events.push(...[reply, reply].map((entry): ProtocolEvent => ({
+    event: "session_entry_committed", data: { entry },
+  })));
   return frame;
 }
 
@@ -808,6 +822,11 @@ test("restore diagnostics render only in their accessible parent without Session
   expect(screen.queryByRole("button", { name: "unavailable-child" })).toBeNull();
   const selector = await screen.findByRole("group", { name: "Worker transcript view" });
   await fireEvent.click(within(selector).getByRole("button", { name: "healthy" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(2));
+  const childFrame = selectedConversationFrame(emptySession(), "readable-child-session");
+  const childSnapshot = childFrame.message.payload.snapshot.data.events[0] as Extract<ProtocolEvent, { event: "internal_worker_snapshot" }>;
+  childSnapshot.data.snapshot.sub_worker_restore_diagnostics = snapshot.data.internal_workers[0].sub_worker_restore_diagnostics;
+  latestListener().onFrame(childFrame);
   expect(await screen.findByText(/unavailable-grandchild \(unreadable-grandchild-id\)/)).toBeTruthy();
   expect(screen.queryByText(/unreadable-child-registry-id/)).toBeNull();
   expect(screen.queryByRole("button", { name: "unavailable-grandchild" })).toBeNull();
@@ -815,7 +834,9 @@ test("restore diagnostics render only in their accessible parent without Session
 
   snapshot.data.sub_worker_restore_diagnostics = [];
   snapshot.data.internal_workers[0].sub_worker_restore_diagnostics = [];
-  protocolEvent(snapshot);
+  const refreshed = subscribedFrame();
+  refreshed.message.payload.snapshot.data.events = [snapshot];
+  multiplexer.listeners[0].onFrame(refreshed);
   await waitFor(() => expect(screen.queryByText(/unreadable-grandchild-id/)).toBeNull());
   await fireEvent.click(within(selector).getByRole("button", { name: "main" }));
   expect(screen.queryByText(/unreadable-child-registry-id/)).toBeNull();
@@ -834,6 +855,12 @@ test("switching to a SubWorker after snapshot/commit overlap renders each entry 
   await fireEvent.scroll(mainScroll);
   const selector = await screen.findByRole("group", { name: "Worker transcript view" });
   await fireEvent.click(within(selector).getByRole("button", { name: "reviewer" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(2));
+  expect(multiplexer.subscribe.mock.calls[1][0]).toEqual({
+    topic: "worker_protocol", worker_id: "worker-a", runtime_id: "runtime-a", internal_session_id: "child-session",
+  });
+  latestListener().onFrame(subworkerConversationFrame());
+  await screen.findAllByText("child answer");
   const transcript = await screen.findByRole("article", { name: "reviewer transcript" });
   const assertEntries = () => {
     const ids = [...transcript.querySelectorAll("[data-console-line-id]")].map((line) => line.getAttribute("data-console-line-id"));
@@ -854,8 +881,66 @@ test("switching to a SubWorker after snapshot/commit overlap renders each entry 
   expect(screen.queryByText("child answer")).toBeNull();
   await waitFor(() => expect(view.container.querySelector(".console-scroll")?.scrollTop).toBe(250));
   await fireEvent.click(within(selector).getByRole("button", { name: "reviewer" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(3));
+  latestListener().onFrame(subworkerConversationFrame());
   await waitFor(() => expect(view.container.querySelector(".console-scroll")?.scrollTop).toBe(140));
-  expect(multiplexer.close).not.toHaveBeenCalled();
+  expect(multiplexer.close).toHaveBeenCalledOnce();
+});
+
+test("discovered retained descendants subscribe only on selection and child failure/retry leaves parent and draft intact", async () => {
+  mockLiveSessionFetch();
+  const view = render(ConsolePage, { data: pageData() });
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
+  const rootListener = latestListener();
+  const frame = subworkerFrame();
+  const rootSnapshot = frame.message.payload.snapshot.data.events[0] as Extract<ProtocolEvent, { event: "snapshot" }>;
+  const child = rootSnapshot.data.internal_workers![0];
+  child.status = "stopped";
+  child.internal_workers = [{
+    worker: { session_id: "grandchild-session", parent_session_id: "child-session", name: "nested", kind: "sub_worker" },
+    session: null, status: "stopped", in_flight: { blocks: [] },
+  }];
+  rootListener.onFrame(frame);
+  await screen.findByText("parent question");
+  const composer = EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)!;
+  composer.dispatch({ changes: { from: 0, insert: "keep parent draft" } });
+  const selector = screen.getByRole("group", { name: "Worker transcript view" });
+  expect(within(selector).getByRole("button", { name: "reviewer / nested" })).toBeTruthy();
+  expect(multiplexer.subscribe).toHaveBeenCalledOnce();
+
+  await fireEvent.click(within(selector).getByRole("button", { name: "reviewer" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(2));
+  expect(await screen.findByText("Loading conversation")).toBeTruthy();
+  const childListener = latestListener();
+  const childFrame = subworkerConversationFrame();
+  (childFrame.message.payload.snapshot.data.events[0] as Extract<ProtocolEvent, { event: "internal_worker_snapshot" }>).data.snapshot.internal_workers = child.internal_workers;
+  childListener.onFrame(childFrame);
+  expect(await screen.findByText("Read-only retained conversation")).toBeTruthy();
+  expect(await screen.findAllByText("child answer")).toHaveLength(2);
+  await fireEvent.click(within(selector).getByRole("button", { name: "reviewer / nested" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(3));
+  expect(multiplexer.close).toHaveBeenCalledOnce();
+  expect(multiplexer.subscribe.mock.calls[2][0]).toEqual({ topic: "worker_protocol", runtime_id: "runtime-a", worker_id: "worker-a", internal_session_id: "grandchild-session" });
+  const failedListener = latestListener();
+  failedListener.onFrame({ frame: "response", message: { result: "subscription_rejected", payload: { message: "Saved Session unavailable" } } });
+  expect(await screen.findByText("Conversation unavailable")).toBeTruthy();
+  expect(screen.queryByText("child answer")).toBeNull();
+  expect(composer.state.doc.toString()).toBe("keep parent draft");
+  await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(4));
+  const grandchild = selectedConversationFrame(sessionWithUserMessage("retained grandchild"), "grandchild-session");
+  latestListener().onFrame(grandchild);
+  expect(await screen.findByText("retained grandchild")).toBeTruthy();
+  // Late callbacks from an unsubscribed child cannot overwrite the selected Session.
+  failedListener.onFrame(subworkerConversationFrame());
+  await settleMicrotasks();
+  expect(screen.queryByText("child answer")).toBeNull();
+  await fireEvent.click(within(selector).getByRole("button", { name: "main" }));
+  expect(await screen.findByText("parent question")).toBeTruthy();
+  expect(screen.queryByText("Conversation unavailable")).toBeNull();
+  expect(multiplexer.close).toHaveBeenCalledTimes(3); // only selected children; root remains open
+  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(composer.state.doc.toString()).toBe("keep parent draft");
 });
 
 test.each(["switch", "retry"] as const)("a transcript rendering failure stays local and allows %s recovery", async (recovery) => {
@@ -877,6 +962,8 @@ test.each(["switch", "retry"] as const)("a transcript rendering failure stays lo
   composer.dispatch({ changes: { from: 0, insert: "keep my draft" } });
   const selector = screen.getByRole("group", { name: "Worker transcript view" });
   await fireEvent.click(within(selector).getByRole("button", { name: "reviewer" }));
+  await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(2));
+  latestListener().onFrame(subworkerConversationFrame());
   const failure = await screen.findByRole("alert");
   expect(within(failure).getByText("Unable to display conversation")).toBeTruthy();
   expect(errorLog).toHaveBeenCalledWith("Console transcript rendering failed", expect.any(Error));
@@ -892,14 +979,14 @@ test.each(["switch", "retry"] as const)("a transcript rendering failure stays lo
     projection.mockRestore();
     const recoveredProjection = vi.spyOn(consoleModel, "projectConsoleLines");
     // Wait for the queued snapshot to reach projection before retrying the renderer.
-    latestListener().onFrame(subworkerFrame());
+    latestListener().onFrame(subworkerConversationFrame());
     await waitFor(() => expect(recoveredProjection).toHaveBeenCalled());
     await fireEvent.click(within(failure).getByRole("button", { name: "Retry display" }));
     expect(await screen.findAllByText("child answer")).toHaveLength(2);
   }
   expect(screen.queryByText("Unable to display conversation")).toBeNull();
   expect(composer.state.doc.toString()).toBe("keep my draft");
-  expect(multiplexer.subscribe).toHaveBeenCalledOnce();
+  expect(multiplexer.subscribe).toHaveBeenCalledTimes(2);
 });
 
 test.each(["live_protocol", "retained_snapshot"] as const)("overlapping history and %s render tool activity once in both modes", async (availability) => {

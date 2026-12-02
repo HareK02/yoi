@@ -715,6 +715,7 @@ mod tests {
             availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
             lifecycle: Some(protocol::WorkerLifecycleState::Active),
             worker_state: Some(protocol::WorkerStateSnapshot {
+                flow: protocol::WorkerFlowObservation::Unavailable,
                 state_sequence: 0,
                 state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
                     protocol::WorkerRunState::Running,
@@ -831,6 +832,7 @@ mod tests {
         ) -> worker_runtime::execution::WorkerExecutionSpawnResult {
             worker_runtime::execution::WorkerExecutionSpawnResult::connected(
                 protocol::WorkerStateSnapshot {
+                    flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
                     last_finished_submission_request_id: None,
@@ -878,6 +880,7 @@ mod tests {
             } else {
                 WorkerExecutionSpawnResult::connected(
                     protocol::WorkerStateSnapshot {
+                        flow: protocol::WorkerFlowObservation::Unavailable,
                         state_sequence: 0,
                         last_command_id: 0,
                         last_finished_submission_request_id: None,
@@ -1451,6 +1454,7 @@ mod tests {
         short.display_name = short.label.clone();
         short.state = "idle".to_string();
         short.worker_state = Some(protocol::WorkerStateSnapshot {
+            flow: protocol::WorkerFlowObservation::Unavailable,
             state_sequence: 0,
             state: protocol::WorkerState::Idle,
             last_command_id: 0,

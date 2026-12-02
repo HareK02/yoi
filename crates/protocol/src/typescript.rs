@@ -119,6 +119,9 @@ pub fn generated_protocol_types() -> String {
     push_decl::<WorkerMaintenanceState>(&cfg, &mut output);
     push_decl::<WorkerBusyState>(&cfg, &mut output);
     push_decl::<WorkerState>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowStatus>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowState>(&cfg, &mut output);
+    push_decl::<crate::WorkerFlowObservation>(&cfg, &mut output);
     push_decl::<WorkerStateSnapshot>(&cfg, &mut output);
     push_decl::<TurnResult>(&cfg, &mut output);
     push_decl::<InvokeKind>(&cfg, &mut output);
@@ -161,6 +164,9 @@ pub fn generated_protocol_types() -> String {
     push_decl::<PendingSubmissionSummary>(&cfg, &mut output);
     push_decl::<PendingSubmissionsSnapshot>(&cfg, &mut output);
     push_decl::<SubmissionDisposition>(&cfg, &mut output);
+    push_decl::<crate::SubmissionFailureReason>(&cfg, &mut output);
+    push_decl::<crate::SubmissionOutcome>(&cfg, &mut output);
+    push_decl::<crate::SubmissionOutcomeSummary>(&cfg, &mut output);
     push_decl::<SessionSnapshot>(&cfg, &mut output);
     push_decl::<ReasoningConfig>(&cfg, &mut output);
     push_decl::<ContextTokenSource>(&cfg, &mut output);
@@ -392,10 +398,7 @@ fn rust_serialized_subscription_frame_fixtures() -> Vec<SubscriptionFrame> {
                             parent_session_id: Some("fixture-parent-session".into()),
                             kind: InternalWorkerKind::SubWorker,
                         },
-                        session: SessionSnapshot {
-                            pending_submissions: PendingSubmissionsSnapshot::default(),
-                            entries: Vec::new(),
-                        },
+                        session: None,
                         greeting: Some(greeting),
                         state: Some(WorkerStateSnapshot::initial()),
                         status: WorkerStatus::Idle,
