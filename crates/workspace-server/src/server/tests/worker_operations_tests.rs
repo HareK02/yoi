@@ -1945,16 +1945,19 @@ async fn selected_internal_session_requires_root_observe_grant_before_runtime_ac
     // not be consulted in place of checking the root's observation authority.
     seed_worker_control_grant(&api, &controller, &subject, "selected-without-observe");
     let handle = WorkspaceWorker::resolve(&api, &subject.runtime_id, &subject.worker_id).unwrap();
-    assert!(matches!(
-        handle
-            .connect_event_subscription(
-                &WorkerOperationContext::WorkerControl { controller },
-                Some("saved-child-session"),
-            )
-            .await,
-        Err(Error::RuntimeControlFailed {
-            cause: protocol::control_failure::RuntimeControlCause::AuthorizationFailed,
-            ..
-        })
-    ));
+    match handle
+        .connect_event_subscription(
+            &WorkerOperationContext::WorkerControl { controller },
+            Some("saved-child-session"),
+        )
+        .await
+    {
+        Err(Error::InvalidInput(message)) => {
+            assert_eq!(message, "worker control permission observe was not granted");
+        }
+        Err(error) => {
+            panic!("expected the target grant denial before Runtime access, got {error:?}")
+        }
+        Ok(_) => panic!("selected Session observation bypassed the root's grant"),
+    }
 }
