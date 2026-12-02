@@ -192,6 +192,34 @@ impl Runtime {
         for attachment in &attachments {
             state.ensure_workdir_not_removing(&attachment.working_directory_id)?;
         }
+        // Validate ownership, restore claims and local alias conflicts before
+        // any live effect. Refresh the candidate after notification delivery so
+        // concurrent execution observations are not overwritten by this clone.
+        state
+            .worker(worker_ref)?
+            .clone()
+            .apply_logical_workdir_attachments(attachments.clone())?;
+        let backend = state.execution_backend.clone();
+        drop(state);
+        // Provider release alone does not remove the Controller's proxy routes.
+        // Do this before the receipt: a failed notice or live cleanup remains
+        // retryable under this exact request, never a successful projection-only
+        // operation. Keep the Worker operation lock, but not the Runtime lock.
+        if let Some(backend) = backend {
+            let desired = attachments
+                .iter()
+                .map(|attachment| {
+                    (
+                        attachment.alias.clone(),
+                        attachment.working_directory_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            backend
+                .revoke_workdir_attachments(worker_ref, &request.request_id, &desired)
+                .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
+        }
+        let mut state = self.lock()?;
         let mut candidate = state.worker(worker_ref)?.clone();
         candidate.apply_logical_workdir_attachments(attachments)?;
         let receipt = Receipt {

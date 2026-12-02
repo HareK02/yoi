@@ -1592,9 +1592,11 @@ fn publish_initial_internal_snapshot(
     }
     let mut snapshot = published.snapshot.lock().unwrap();
     snapshot.snapshot.worker = worker.clone();
-    let Some(event) = internal_worker_live_snapshot(snapshot.snapshot.clone()) else {
-        return;
-    };
+    let event = internal_worker_live_snapshot(snapshot.snapshot.clone()).unwrap_or_else(|| {
+        Event::InternalWorkerSnapshot {
+            snapshot: snapshot.snapshot.clone(),
+        }
+    });
     let _ = parent_tx.send(Event::InternalWorker {
         worker: worker.clone(),
         event: Box::new(event),
@@ -1604,7 +1606,9 @@ fn publish_initial_internal_snapshot(
 // Retained publication replaces committed history and ends already-published
 // identities; it never manufactures a live WorkerState or a runnable Snapshot.
 fn retained_terminal_events(snapshot: &InternalWorkerSnapshot) -> Vec<Event> {
-    let mut events = Vec::new();
+    let mut events = vec![Event::InternalWorkerSnapshot {
+        snapshot: snapshot.clone(),
+    }];
     for child in &snapshot.internal_workers {
         events.extend(retained_terminal_events(child).into_iter().map(|event| {
             Event::InternalWorker {
@@ -1613,9 +1617,11 @@ fn retained_terminal_events(snapshot: &InternalWorkerSnapshot) -> Vec<Event> {
             }
         }));
     }
-    events.push(Event::SegmentRotated {
-        session: snapshot.session.clone(),
-    });
+    if let Some(session) = &snapshot.session {
+        events.push(Event::SegmentRotated {
+            session: session.clone(),
+        });
+    }
     if let Some(message) = &snapshot.error {
         events.push(Event::Error {
             code: protocol::ErrorCode::Internal,
@@ -1628,7 +1634,7 @@ fn retained_terminal_events(snapshot: &InternalWorkerSnapshot) -> Vec<Event> {
 
 fn internal_worker_live_snapshot(snapshot: InternalWorkerSnapshot) -> Option<Event> {
     Some(Event::Snapshot {
-        session: snapshot.session,
+        session: snapshot.session?,
         greeting: snapshot.greeting?,
         state: snapshot.state?,
         in_flight: snapshot.in_flight,
@@ -2097,6 +2103,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_session_reads_only_root_published_descendants_and_retained_visibility() {
+        let registry = registry();
+        let select_snapshot = |id: &str| {
+            registry
+                .internal_worker_snapshots()
+                .into_iter()
+                .find_map(|snapshot| {
+                    match crate::ipc::protocol_session::project_worker_protocol_snapshot(
+                        Event::InternalWorkerSnapshot { snapshot },
+                        Some(id),
+                    ) {
+                        Ok(Event::InternalWorkerSnapshot { snapshot }) => Some(snapshot),
+                        _ => None,
+                    }
+                })
+        };
+        let (child, _tx) = record("same-name", InternalWorkerVisibility::ParentClient).await;
+        let (grandchild, _tx) = record("same-name", InternalWorkerVisibility::ParentClient).await;
+        let (private, _tx) = record("private", InternalWorkerVisibility::ServicePrivate).await;
+        let child_id = child.session.session_id_string();
+        let grandchild_id = grandchild.session.session_id_string();
+        let private_id = private.session.session_id_string();
+        child
+            .child_registry
+            .internal_records
+            .lock()
+            .unwrap()
+            .push(grandchild.clone());
+        registry
+            .internal_records
+            .lock()
+            .unwrap()
+            .extend([child.clone(), private]);
+        assert!(
+            select_snapshot(&grandchild_id).is_none(),
+            "child-registry membership is not yet published at the root"
+        );
+        assert!(select_snapshot(&private_id).is_none());
+        assert!(select_snapshot("same-name").is_none());
+
+        let mut published_grandchild = grandchild
+            .published
+            .snapshot
+            .lock()
+            .unwrap()
+            .snapshot
+            .clone();
+        published_grandchild.worker.parent_session_id = Some(child_id.clone());
+        published_grandchild.error = Some("retained observation".into());
+        published_grandchild.state = None;
+        published_grandchild.greeting = None;
+        child
+            .published
+            .snapshot
+            .lock()
+            .unwrap()
+            .snapshot
+            .internal_workers
+            .push(published_grandchild);
+        let selected = select_snapshot(&grandchild_id).unwrap();
+        assert_eq!(
+            selected.worker.parent_session_id.as_deref(),
+            Some(child_id.as_str())
+        );
+        assert!(selected.state.is_none());
+        assert!(selected.greeting.is_none());
+        assert_eq!(selected.error.as_deref(), Some("retained observation"));
+
+        // A newer child source is deliberately not eligible until forwarded.
+        grandchild
+            .session
+            .force_status(InternalWorkerSessionStatus::Running);
+        assert!(select_snapshot(&grandchild_id).unwrap().state.is_none());
+        registry
+            .internal_records
+            .lock()
+            .unwrap()
+            .retain(|record| record.session.session_id_string() != child_id);
+        registry.retain_internal_observation(child);
+        assert!(select_snapshot(&child_id).is_some());
+        assert!(select_snapshot(&grandchild_id).is_some());
+        assert!(select_snapshot("missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn newly_retained_sessions_publish_discovery_without_a_runnable_snapshot() {
+        let registry = registry();
+        let (parent_tx, mut parent_rx) = broadcast::channel(16);
+        registry.attach_parent_protocol(parent_tx, "parent-session".into());
+        let (retained, _tx) = record("retained", InternalWorkerVisibility::ParentClient).await;
+        {
+            let mut published = retained.published.snapshot.lock().unwrap();
+            published.snapshot.state = None;
+            published.snapshot.status = protocol::WorkerStatus::Stopped;
+            published.snapshot.error = Some("retained unavailable".into());
+        }
+        registry.retain_internal_observation(retained);
+        let discovery = crate::ipc::protocol_session::project_worker_protocol_event(
+            parent_rx.recv().await.unwrap(),
+            None,
+        )
+        .unwrap();
+        let Event::InternalWorker { event, .. } = discovery else {
+            panic!("expected retained discovery wrapper");
+        };
+        let Event::InternalWorkerSnapshot { snapshot } = *event else {
+            panic!("expected retained discovery");
+        };
+        assert!(snapshot.session.is_none());
+        assert!(snapshot.state.is_none());
+        assert!(snapshot.greeting.is_none());
+        assert_eq!(snapshot.status, protocol::WorkerStatus::Stopped);
+        assert_eq!(snapshot.error.as_deref(), Some("retained unavailable"));
+        assert!(registry.internal_worker_snapshots()[0].session.is_some());
+    }
+
+    #[tokio::test]
     async fn parent_visible_internal_attachment_resolves_by_session_identity() {
         let registry = registry();
         let (visible, _visible_tx) =
@@ -2417,6 +2540,8 @@ mod tests {
             .unwrap()
             .push(record.clone());
         registry.start_protocol_forwarding(record.clone());
+        parent_rx.recv().await.unwrap(); // paired no-greeting discovery
+
         child_tx
             .send(Event::WorkerState {
                 snapshot: protocol::WorkerStatus::Running.into(),
@@ -2446,7 +2571,7 @@ mod tests {
             .unwrap();
         let snapshot = registry.internal_worker_snapshots().pop().unwrap();
         assert_eq!(snapshot.status, protocol::WorkerStatus::Running);
-        assert!(snapshot.session.entries.is_empty());
+        assert!(snapshot.session.as_ref().unwrap().entries.is_empty());
         assert!(snapshot.in_flight.is_empty());
         drop(guard);
         // The reconnect baseline is the exact published prefix, not the child's
@@ -2468,7 +2593,7 @@ mod tests {
         assert_eq!(replay.snapshot.session, current.session);
         assert_eq!(replay.snapshot.in_flight, current.in_flight);
         assert_eq!(current.status, protocol::WorkerStatus::Idle);
-        assert_eq!(current.session.entries.len(), 1);
+        assert_eq!(current.session.as_ref().unwrap().entries.len(), 1);
     }
 
     #[tokio::test]
@@ -2495,6 +2620,8 @@ mod tests {
         assert_eq!(initial.status, protocol::WorkerStatus::Idle);
         assert!(initial.in_flight.is_empty());
         registry.start_protocol_forwarding(record.clone());
+        parent_rx.recv().await.unwrap(); // paired no-greeting discovery
+
         parent_rx.recv().await.unwrap();
         parent_rx.recv().await.unwrap();
         let published = registry.internal_worker_snapshots().pop().unwrap();
@@ -2522,6 +2649,8 @@ mod tests {
                 .unwrap();
         }
         registry.start_protocol_forwarding(record.clone());
+        parent_rx.recv().await.unwrap(); // paired no-greeting discovery
+
         assert!(matches!(
             parent_rx.recv().await.unwrap(),
             Event::InternalWorkerObservationUnavailable { .. }
@@ -2558,6 +2687,7 @@ mod tests {
             .unwrap()
             .push(record.clone());
         registry.start_protocol_forwarding(record.clone());
+        parent_rx.recv().await.unwrap(); // paired no-greeting discovery
 
         child_tx
             .send(Event::TextDone {
@@ -2596,7 +2726,7 @@ mod tests {
         ));
         let snapshots = registry.internal_worker_snapshots();
         assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].session.entries.len(), 1);
+        assert_eq!(snapshots[0].session.as_ref().unwrap().entries.len(), 1);
 
         record
             .session
@@ -2645,6 +2775,11 @@ mod tests {
             InternalWorkerKind::Service { ref kind } if kind == "compaction"
         ));
         assert!(registry.list_internal().is_empty());
+        assert!(
+            matches!(parent_rx.recv().await.unwrap(), Event::InternalWorker { event, .. }
+            if matches!(event.as_ref(), Event::InternalWorkerSnapshot { snapshot }
+                if snapshot.greeting.is_none() && snapshot.session.is_some()))
+        );
 
         child_tx
             .send(Event::TextDone {

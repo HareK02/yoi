@@ -157,6 +157,89 @@ fn run_error_previews_reads_and_search_pages_are_bounded() {
 }
 
 #[test]
+fn run_completion_is_typed_observation_only_and_honors_read_limits() {
+    let completion = SessionSnapshotEntry {
+        entry_id: "completion".into(),
+        timestamp: 42,
+        provenance: SessionEntryProvenance::LegacyUnknown,
+        derived_from: Vec::new(),
+        use_policy: None,
+        data: SessionSnapshotEntryData::RunCompleted {
+            result: protocol::RunResult::Finished,
+        },
+    };
+    let capture = SessionCapture::from_session_snapshot(
+        "session",
+        "segment",
+        snapshot(vec![completion.clone()]),
+    );
+    let hits = capture.search(&SearchOptions {
+        query: "finished".into(),
+        kind: Some(ReferenceKind::parse("run_completed").unwrap()),
+        ..Default::default()
+    });
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind.as_str(), "run_completed");
+    assert_eq!(capture.overview()[0].id, hits[0].id);
+    let scoped = capture.scoped_ref(&hits[0].id).unwrap();
+    let raw = capture
+        .read_raw(
+            &scoped,
+            CapturePurpose::Observation,
+            RawField::RunCompletionResult,
+            0,
+            128,
+        )
+        .unwrap();
+    assert_eq!(raw.text, "finished");
+    let slice = capture
+        .slice(CapturePurpose::Observation, None, 10, 4096)
+        .unwrap();
+    assert_eq!(slice.slice().items.len(), 1);
+    assert_eq!(slice.slice().items[0].text, "finished");
+    for detail in [ReadDetail::Compact, ReadDetail::Full] {
+        let read = capture.read(
+            ReadSelector::Id("Ecompletion"),
+            ReadOptions {
+                detail,
+                max_bytes: 24,
+                ..Default::default()
+            },
+        );
+        assert!(read.truncated);
+        assert!(read.entries[0].text.len() <= 24);
+    }
+    for purpose in [CapturePurpose::MemoryEvidence, CapturePurpose::Recording] {
+        let mut dto = capture.to_dto();
+        match purpose {
+            CapturePurpose::MemoryEvidence => dto.entries[0].policy.memory_evidence = true,
+            CapturePurpose::Recording => dto.entries[0].policy.recording_material = true,
+            CapturePurpose::Observation => unreachable!(),
+        }
+        assert!(matches!(
+            SessionCapture::try_from_dto(dto, CaptureLimits::default()),
+            Err(CaptureError::Invalid(_))
+        ));
+    }
+    let mut hidden = completion;
+    hidden.use_policy = Some(protocol::SessionEntryUsePolicy {
+        observation_readable: false,
+        memory_evidence: true,
+    });
+    let hidden =
+        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![hidden]));
+    assert!(hidden.overview().is_empty());
+    assert!(hidden.search(&SearchOptions::default()).is_empty());
+    assert!(
+        hidden
+            .read(ReadSelector::Id("Ecompletion"), ReadOptions::default())
+            .entries
+            .is_empty()
+    );
+    assert!(hidden.evidence_for("Ecompletion").is_none());
+}
+
+#[test]
 fn run_error_observation_policy_is_respected_and_evidence_policy_cannot_be_elevated() {
     let mut error = run_error("error", "hidden diagnostic");
     error.use_policy = Some(protocol::SessionEntryUsePolicy {

@@ -468,6 +468,7 @@ fn feature_invocation_typed_history_draft_transport_and_rewind_restore_without_f
         panic!("expected Submit");
     };
     app.handle_worker_event(Event::SubmissionAccepted {
+        outcome: protocol::SubmissionOutcome::Accepted,
         submission_request_id,
         submission_id: "accepted".into(),
         disposition: protocol::SubmissionDisposition::Started,

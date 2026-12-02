@@ -3,6 +3,8 @@
 //! deterministic; cleanup admission, Runtime receipts, CAS and storage are real.
 //! Explicit legacy rows and SQL triggers exercise compatibility and failed writes.
 use super::*;
+#[path = "external_grant_resource_tests.rs"]
+mod resource_tests;
 use api_macros::reqwest::ClientError;
 use server_api::{ServerApiClient, WorkdirManagementApiError};
 use workdir::management_failure::{
@@ -61,6 +63,15 @@ async fn grant_cleanup_fixture() -> GrantCleanupFixture {
         worker,
         workdir_id,
     }
+}
+
+async fn sync_cleanup_fixture_attachments(api: &WorkspaceApi, worker: &RuntimeWorkerRef) {
+    let stage = api.clone();
+    let worker = worker.clone();
+    tokio::task::spawn_blocking(move || sync_runtime_worker_workdir_attachments(&stage, &worker))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 // Old saved rows have no never-dispatched authority. Seed their original shape
@@ -843,14 +854,13 @@ async fn external_grant_session_grace_expiry_hides_pending_cleanup_then_releases
         .unwrap();
     assert_eq!(completed.status, "expired");
     assert_eq!(completed.cleanup_state, "completed");
-    assert_eq!(
+    assert!(
         api.store
             .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
             .unwrap()
             .unwrap()
             .operation()
-            .runtime_status,
-        Some(crate::hosts::RuntimeOperationStatus::Accepted)
+            .resources_absent
     );
 }
 
@@ -1334,11 +1344,9 @@ async fn external_grant_completed_cleanup_inspection_keeps_audit_without_repeati
         .unwrap()
         .unwrap();
     assert!(owner.operation().settled);
-    assert!(owner.operation().runtime_dispatched);
-    assert_eq!(
-        owner.operation().runtime_status,
-        Some(crate::hosts::RuntimeOperationStatus::Accepted)
-    );
+    assert!(owner.operation().resources_absent);
+    assert!(!owner.operation().runtime_dispatched);
+    assert_eq!(owner.operation().runtime_status, None);
     let saved = api
         .store
         .external_workdir_cleanup_observation(TEST_WORKSPACE_ID, &grant.grant_id)
@@ -1534,8 +1542,8 @@ async fn external_grant_inspections_are_read_only_while_cleanup_continuations_se
     assert_eq!(responses[0].cleanup_failures, responses[1].cleanup_failures);
     assert_eq!(
         external_workdir_cleanup_reconciliation_count(&grant.working_directory_id),
-        reconciliations + 1,
-        "queued continuation must reread owner completion before Runtime dispatch",
+        reconciliations,
+        "already absent resources require no Runtime dispatch, including queued continuations",
     );
     let saved = api
         .store
@@ -1707,6 +1715,8 @@ async fn external_grant_owned_unknown_survives_reopen_without_get_or_restart_red
         .latest_workdir_worker_link(TEST_WORKSPACE_ID, &grant.working_directory_id)
         .unwrap()
         .unwrap();
+    // Runtime must actually retain the resource for uncertainty to remain.
+    sync_cleanup_fixture_attachments(api, &fixture.worker).await;
     let now = Utc::now().to_rfc3339();
     assert!(
         api.store
@@ -1731,7 +1741,7 @@ async fn external_grant_owned_unknown_survives_reopen_without_get_or_restart_red
             worker: fixture.worker.clone(),
             connection_id: link.connection_id.clone(),
             alias: link.alias.clone(),
-            expected_generation: "fixture-incarnation-generation".into(),
+            expected_generation: Some("fixture-incarnation-generation".into()),
             logical_workdir_attachments: api
                 .store
                 .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
@@ -1768,7 +1778,7 @@ async fn external_grant_owned_unknown_survives_reopen_without_get_or_restart_red
         CleanupAdmission::Existing(_)
     ));
     let mut changed = request.clone();
-    changed.target.as_mut().unwrap().expected_generation = "another-generation".into();
+    changed.target.as_mut().unwrap().expected_generation = Some("another-generation".into());
     assert!(matches!(
         api.store
             .begin_external_workdir_cleanup_operation(&changed, &[], &now),
@@ -3279,7 +3289,7 @@ async fn external_grant_terminal_websocket_refusal_keeps_cleanup_secondary() {
 }
 
 #[tokio::test]
-async fn external_grant_lost_runtime_response_settles_only_original_receipt_without_resend() {
+async fn external_grant_lost_runtime_response_settles_from_resources_without_receipt_or_resend() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tower::ServiceExt;
     #[derive(Clone)]
@@ -3383,6 +3393,7 @@ async fn external_grant_lost_runtime_response_settles_only_original_receipt_with
             unlinked_at: None,
         })
         .unwrap();
+    sync_cleanup_fixture_attachments(api, &fixture.worker).await;
     let response = client
         .external_workdir_grant_revoke(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
         .await
@@ -3413,7 +3424,8 @@ async fn external_grant_lost_runtime_response_settles_only_original_receipt_with
     }
     assert_eq!(sends.load(Ordering::SeqCst), 1);
     let frozen = unknown.operation().request.clone();
-    hide_query.store(false, Ordering::SeqCst);
+    // Receipt lookup stays unavailable: current resource absence is sufficient.
+    assert!(hide_query.load(Ordering::SeqCst));
     cleanup_external_workdir_attachments(api, &grant.working_directory_id)
         .await
         .unwrap();
@@ -3445,7 +3457,7 @@ async fn external_grant_lost_runtime_response_settles_only_original_receipt_with
     assert!(!published.cleanup_failures.is_empty());
     let public = serde_json::to_string(&published).unwrap();
     assert!(!public.contains(&frozen.operation_id));
-    assert!(!public.contains(&frozen.target.unwrap().expected_generation));
+    assert!(!public.contains(&frozen.target.unwrap().expected_generation.unwrap()));
 }
 
 #[tokio::test]
@@ -3507,7 +3519,7 @@ async fn external_grant_unknown_child_does_not_block_workspace_reopen_or_authori
                 worker,
                 connection_id: link.connection_id,
                 alias: link.alias,
-                expected_generation: "unavailable-original-generation".into(),
+                expected_generation: Some("unavailable-original-generation".into()),
                 logical_workdir_attachments: Vec::new(),
             }),
         };
@@ -3697,7 +3709,7 @@ async fn external_grant_reused_alias_does_not_close_replacement_session_or_dispa
             worker: fixture.worker.clone(),
             connection_id: original.connection_id.clone(),
             alias: original.alias.clone(),
-            expected_generation: "not-dispatched-fixture-generation".into(),
+            expected_generation: Some("not-dispatched-fixture-generation".into()),
             logical_workdir_attachments: Vec::new(),
         }),
     };
@@ -3740,9 +3752,10 @@ async fn external_grant_reused_alias_does_not_close_replacement_session_or_dispa
         .unwrap()
         .attachments
         .insert(fixture.worker.clone(), session.clone());
+    sync_cleanup_fixture_attachments(api, &fixture.worker).await;
     cleanup_external_workdir_attachments(api, &grant.working_directory_id)
         .await
-        .expect_err("historical connection is not release authority");
+        .expect("the old resource is absent; its alias now belongs to another Workdir");
     assert!(Arc::ptr_eq(
         api.workdir_sessions
             .lock()
@@ -3770,7 +3783,9 @@ async fn external_grant_reused_alias_does_not_close_replacement_session_or_dispa
         .unwrap()
         .unwrap();
     assert_eq!(owner.operation().request, admitted.operation().request);
-    assert!(!owner.operation().release_confirmed);
+    assert!(owner.operation().release_confirmed);
+    assert!(owner.operation().resources_absent);
+    assert!(owner.operation().settled);
     assert!(!owner.operation().runtime_dispatched);
     assert_eq!(owner.operation().runtime_status, None);
     assert_eq!(

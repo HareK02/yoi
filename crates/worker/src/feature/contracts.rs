@@ -89,6 +89,7 @@ pub trait WorkerControlService: Send + Sync {
         content: String,
         kind: WorkerControlInputKind,
         segments: Option<Vec<protocol::Segment>>,
+        submission_request_id: Option<String>,
     ) -> Result<WorkspaceResponse, WorkspaceClientError>;
     async fn stop_worker(
         &self,

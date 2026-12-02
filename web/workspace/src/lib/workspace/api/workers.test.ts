@@ -198,7 +198,10 @@ Deno.test("Worker summary parser preserves the optional submission completion fe
         { last_finished_submission_request_id: "completed-submit" },
       ]
     ) {
-      const snapshot = { state_sequence: 0, last_command_id: 7, ...completion, state };
+      const snapshot = {
+        state_sequence: 0, last_command_id: 7, ...completion,
+        flow: { kind: "none" }, state,
+      };
       const parsed = parseWorkerSummary({
         ...worker,
         resource_key: "W-1",
@@ -248,10 +251,67 @@ Deno.test("Worker summary parser validates submission completion fences without 
   }
 });
 
-Deno.test("Console Worker API loading accepts a completed submission snapshot", async () => {
+const activeNonterminalFlow = {
+  instance_id: "flow-instance-a",
+  definition_id: "flow-definition-a",
+  definition_digest: "a".repeat(64),
+  definition_name: "builtin:coder-review",
+  current_state: "complete",
+  current_state_terminal: false,
+  status: "active",
+};
+
+Deno.test("Worker summary parser distinguishes missing Flow observation from no Flow and preserves status independently", () => {
+  const parseFlow = (observation: Record<string, unknown>) => parseWorkerSummary({
+    ...worker,
+    resource_key: "W-1",
+    availability: "observed",
+    worker_state: {
+      state_sequence: 0, last_command_id: 0,
+      state: { kind: "idle" },
+      ...observation,
+    },
+  }).worker_state?.flow;
+  assertEquals(parseFlow({}), { kind: "unavailable" });
+  for (const flow of [
+    { kind: "unavailable" },
+    { kind: "none" },
+    { kind: "observed", flow: activeNonterminalFlow },
+    { kind: "observed", flow: { ...activeNonterminalFlow, current_state: "done", current_state_terminal: true, status: "completed" } },
+    { kind: "observed", flow: { ...activeNonterminalFlow, status: "cancelled" } },
+  ]) {
+    assertEquals(parseFlow({ flow }), flow);
+  }
+});
+
+Deno.test("Worker summary Flow parser rejects malformed observations and private extra fields", () => {
+  for (const [flow, reason] of [
+    [null, "flow must be an object"],
+    [{ kind: "future" }, "flow.kind is invalid"],
+    [{ kind: "none", flow: activeNonterminalFlow }, "unknown field flow"],
+    [{ kind: "observed" }, "flow.flow must be an object"],
+    [{ kind: "observed", flow: { ...activeNonterminalFlow, definition_digest: 42 } }, "definition_digest must be a string"],
+    [{ kind: "observed", flow: { ...activeNonterminalFlow, current_state_terminal: "false" } }, "current_state_terminal must be a boolean"],
+    [{ kind: "observed", flow: { ...activeNonterminalFlow, status: "terminal" } }, "status is invalid"],
+    [{ kind: "observed", flow: { ...activeNonterminalFlow, instructions: "private" } }, "unknown field instructions"],
+  ] as const) {
+    assertThrows(() => parseWorkerSummary({
+      ...worker,
+      resource_key: "W-1",
+      availability: "observed",
+      worker_state: {
+        state_sequence: 0, last_command_id: 0,
+        state: { kind: "idle" }, flow,
+      },
+    }), Error, reason);
+  }
+});
+
+Deno.test("Console Worker API loading preserves a completed submission and an independent active Flow", async () => {
   const snapshot = {
     state_sequence: 0, last_command_id: 0,
     last_finished_submission_request_id: "completed-submit",
+    flow: { kind: "observed", flow: activeNonterminalFlow },
     state: { kind: "idle" },
   };
   const result = await loadJson(

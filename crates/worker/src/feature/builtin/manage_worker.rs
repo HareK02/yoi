@@ -255,6 +255,7 @@ impl WorkerControlService for WorkspaceWorkerControlService {
         content: String,
         kind: WorkerControlInputKind,
         segments: Option<Vec<protocol::Segment>>,
+        submission_request_id: Option<String>,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         if segments.is_some()
             && (kind != WorkerControlInputKind::User
@@ -282,7 +283,7 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                         runtime_id,
                         worker_id,
                         request: server_api::RuntimeWorkerInputRequest {
-                            submission_request_id: None,
+                            submission_request_id,
                             kind: Some(kind.to_string()),
                             content,
                             segments,
@@ -882,9 +883,15 @@ struct WorkerSubmitInput {
     /// Exact Worker target returned by WorkerList; self is not accepted.
     target: WorkerTargetInput,
     content: String,
-    /// Typed user input, including an explicit Flow. Validated by the Runtime input boundary.
+    /// Typed user input. A Flow segment requests a new Flow instance, even for the
+    /// same selector; it never continues or replaces an active Flow. To continue
+    /// the pinned active Flow, send normal text without a Flow segment.
+    /// Validated by the Runtime input boundary.
     #[serde(default)]
     segments: Option<Vec<protocol::Segment>>,
+    /// Stable original intent. Exact retry retains this and the full input.
+    #[serde(default)]
+    submission_request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -953,16 +960,16 @@ impl WorkerOperation {
     fn description(self) -> &'static str {
         match self {
             Self::List => {
-                "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket handling, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failure fails the list rather than asserting Idle. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
+                "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket handling, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failures are shown as unavailable for that target, not Idle; other granted Workers remain listed. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
             }
             Self::Details => {
                 "Read current details of a Runtime target selected from WorkerList under its current control grant. Returns all live Workdir attachment alias/working_directory_id/connection_id for explicit TicketWorkerAssign selection when binding-read permission exists (null is not an empty set), plus the current Restore observation token when permitted. This read is not an operation receipt or a grant; effects recheck state, permissions and fences. Refresh before a new Restore intent, not for replay of an unknown outcome."
             }
             Self::Spawn => {
-                "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, TicketWorkerAssign, and subsequent WorkerSendInput are independent operations. For Ticket implementation work, create with empty initial_submit, assign the existing Worker, then send the work request only after confirmed assignment. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of the Ticket implementation assignment; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission, with an optional Flow segment. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
+                "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, TicketWorkerAssign, and subsequent WorkerSendInput are independent operations. For Ticket implementation work, create with empty initial_submit, assign the existing Worker, then send the work request only after confirmed assignment. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of the Ticket implementation assignment; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission; an optional Flow segment requests a new Flow instance, not continuation. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
             }
             Self::SendInput => {
-                "Start a fresh turn for an Idle Worker. Runtime input may include typed segments with an explicit Flow; Notify and SubWorkers remain text-only. A restored Session retains pinned Flow instructions; catalog updates do not migrate it. An active Flow rejects replacement; explicit selection on a new Worker or after a terminal instance resolves the current catalog through normal Runtime checks. For MR continuation, include its identity and current intent; the Worker must reread saved phase/ownership/source/review/publications, not assume a new implementation or repeat approval. Non-Idle Workers reject WorkerSendInput without queueing. Use WorkerNotify for advisory information during work already in progress. Direct SubWorkers also require Idle."
+                "Start a fresh turn for an Idle Worker. Runtime input may include typed segments; attaching a Flow segment is a new Flow START request, even for the same Flow name, never implicit continuation. To continue an existing pinned active Flow, send normal text without a Flow segment. Notify and SubWorkers remain text-only. A restored Session retains pinned Flow instructions; catalog updates do not migrate it. An active Flow rejects any new Flow start without changing the existing instance; explicit selection on a new Worker or after a terminal instance resolves the current catalog through normal Runtime checks. For MR continuation, include its identity and current intent; the Worker must reread saved phase/ownership/source/review/publications, not assume a new implementation or repeat approval. Non-Idle Workers reject WorkerSendInput without queueing. Use WorkerNotify for advisory information during work already in progress. Direct SubWorkers also require Idle."
             }
             Self::Notify => {
                 "Send an advisory notification to a known Runtime Worker so information can be incorporated into work already in progress without creating a queued Submit."
@@ -1055,6 +1062,7 @@ impl Tool for WorkspaceWorkerTool {
                         target: input.target,
                         content: input.content,
                         segments: None,
+                        submission_request_id: None,
                     }
                 } else {
                     let input = parse::<DirectSubWorkerMessageInput>(
@@ -1065,6 +1073,7 @@ impl Tool for WorkspaceWorkerTool {
                         target: input.target.into(),
                         content: input.content,
                         segments: None,
+                        submission_request_id: None,
                     }
                 };
                 let content = non_empty(input.content, "content")?;
@@ -1082,7 +1091,23 @@ impl Tool for WorkspaceWorkerTool {
                 let direct_subworker = matches!(&subject, WorkerControlSubject::SubWorker { .. });
                 let response = self
                     .control
-                    .send_input(subject, content, kind, input.segments)
+                    .send_input(
+                        subject,
+                        content,
+                        kind,
+                        input.segments,
+                        if self.runtime_worker_control
+                            && self.operation == WorkerOperation::SendInput
+                        {
+                            Some(
+                                input
+                                    .submission_request_id
+                                    .unwrap_or_else(|| format!("worker-input:{}", ctx.call_id)),
+                            )
+                        } else {
+                            None
+                        },
+                    )
                     .await
                     .map_err(control_tool_error)?;
                 if direct_subworker && response.is_success() {
@@ -1814,6 +1839,7 @@ mod tests {
                     }).to_string()
                 } else if is_worker_input {
                     serde_json::to_string(&server_api::RuntimeWorkerInputResult {
+                        submission: None,
                         command: None,
                         control_explanation: None,
                         control: None,
@@ -1913,6 +1939,7 @@ mod tests {
             content: String,
             kind: WorkerControlInputKind,
             segments: Option<Vec<protocol::Segment>>,
+            submission_request_id: Option<String>,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
             let WorkerControlSubject::SubWorker { name, session_id } = subject else {
                 return Err(WorkspaceClientError::Request(
@@ -2078,6 +2105,7 @@ mod tests {
             },
         };
         let input = server_api::RuntimeWorkerInputResult {
+            submission: None,
             command: Some(command.clone()),
             control: Some(C::ExecutionRejected),
             control_explanation: None,
@@ -2220,6 +2248,7 @@ mod tests {
             ),
         ] {
             let input = server_api::RuntimeWorkerInputResult {
+                submission: None,
                 command: None,
                 control_explanation: None,
                 control: None,
@@ -2280,6 +2309,7 @@ mod tests {
         );
 
         let input = server_api::RuntimeWorkerInputResult {
+            submission: None,
             command: None,
             control_explanation: None,
             control: None,
@@ -2641,6 +2671,7 @@ mod tests {
         use tools::failure::ToolFailureBoundary as B;
 
         let rejected = server_api::RuntimeWorkerInputResult {
+            submission: None,
             command: None,
             control_explanation: None,
             control: None,
@@ -2712,6 +2743,7 @@ mod tests {
                 "continue".to_string(),
                 WorkerControlInputKind::User,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2726,6 +2758,7 @@ mod tests {
                 },
                 "continue".to_string(),
                 WorkerControlInputKind::User,
+                None,
                 None,
             )
             .await
@@ -3713,6 +3746,7 @@ mod tests {
                                 WorkerControlInputKind::User
                             },
                             None,
+                            None,
                         )
                         .await
                 }
@@ -4107,6 +4141,7 @@ mod tests {
                 stale_control.clone(),
                 "must not reach replacement".into(),
                 WorkerControlInputKind::User,
+                None,
                 None,
             )
             .await

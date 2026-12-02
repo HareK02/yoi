@@ -546,9 +546,37 @@ pub async fn restore_backend_worker(
 pub async fn connect_backend_runtime(
     target: BackendRuntimeTarget,
 ) -> Result<Client<WebSocket>, BackendRuntimeClientError> {
+    connect_backend_worker_protocol(target, None).await
+}
+
+/// Subscribe read-only to one Internal Worker Session in the root Worker's visible tree.
+pub async fn connect_backend_internal_worker(
+    target: BackendRuntimeTarget,
+    internal_session_id: &str,
+) -> Result<Client<WebSocket>, BackendRuntimeClientError> {
+    if internal_session_id.is_empty() {
+        return Err(BackendRuntimeClientError::InvalidTarget(
+            "internal_session_id must not be empty".to_string(),
+        ));
+    }
+    connect_backend_worker_protocol(target, Some(internal_session_id)).await
+}
+
+async fn connect_backend_worker_protocol(
+    target: BackendRuntimeTarget,
+    internal_session_id: Option<&str>,
+) -> Result<Client<WebSocket>, BackendRuntimeClientError> {
     validate_target(&target)?;
     let api = BackendApiClient::from_stored_token(&target.base_url)?;
-    let request = protocol_ws_request(&target, &api).map_err(|error| {
+    connect_backend_worker_protocol_with_api(&target, &api, internal_session_id).await
+}
+
+async fn connect_backend_worker_protocol_with_api(
+    target: &BackendRuntimeTarget,
+    api: &BackendApiClient,
+    internal_session_id: Option<&str>,
+) -> Result<Client<WebSocket>, BackendRuntimeClientError> {
+    let request = protocol_ws_request(target, api, internal_session_id).map_err(|error| {
         BackendRuntimeClientError::Protocol(format!(
             "Backend protocol request could not be constructed for {}: {error}",
             target.display_label()
@@ -557,7 +585,7 @@ pub async fn connect_backend_runtime(
     match WebSocket::connect(request).await {
         Ok(socket) => Ok(Client::new(socket)),
         Err(WebSocketError::WebSocket(error)) => Err(BackendRuntimeClientError::Protocol(
-            protocol_connect_error_message(&target, &api, &error),
+            protocol_connect_error_message(target, api, &error),
         )),
     }
 }
@@ -687,8 +715,14 @@ fn validate_list_target(
 fn protocol_ws_request(
     target: &BackendRuntimeTarget,
     api: &BackendApiClient,
+    internal_session_id: Option<&str>,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
-    let mut request = protocol_ws_url(target)
+    let mut url = protocol_ws_url(target);
+    if let Some(session_id) = internal_session_id {
+        url.push_str("?internal_session_id=");
+        url.push_str(&path_segment_encode(session_id));
+    }
+    let mut request = url
         .into_client_request()
         .map_err(|error| error.to_string())?;
     let value = HeaderValue::from_str(&api.authorization_header_value())
@@ -965,11 +999,73 @@ mod tests {
             "websocket-secret",
         )
         .unwrap();
-        let request = protocol_ws_request(&target, &api).unwrap();
+        let request = protocol_ws_request(&target, &api, None).unwrap();
         assert_eq!(
             request.headers().get(AUTHORIZATION).unwrap(),
             "Bearer websocket-secret"
         );
+    }
+
+    #[tokio::test]
+    async fn selected_protocol_connector_preserves_auth_root_identity_and_session_query() {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let target = BackendRuntimeTarget::new(&base_url, "workspace", "runtime", "root");
+            let api = BackendApiClient::from_access_token_for_test(&base_url, "selected-secret")
+                .unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    socket,
+                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        assert_eq!(request.headers()[AUTHORIZATION], "Bearer selected-secret");
+                        assert_eq!(
+                            request.uri().to_string(),
+                            "/api/w/workspace/runtimes/runtime/workers/root/protocol/ws?internal_session_id=child%2Fone%20%26%3F"
+                        );
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                let event = protocol::Event::InternalWorkerSnapshot {
+                    snapshot: serde_json::from_value(serde_json::json!({
+                        "worker": {"session_id": "child/one &?", "name": "display only", "kind": "sub_worker"},
+                        "session": {"entries": []},
+                        "status": "stopped"
+                    }))
+                    .unwrap(),
+                };
+                ws.send(Message::Text(protocol::stream::encode_event(&event).unwrap().into()))
+                    .await
+                    .unwrap();
+                ws.close(None).await.unwrap();
+            });
+            let mut client = connect_backend_worker_protocol_with_api(
+                &target,
+                &api,
+                Some("child/one &?"),
+            )
+            .await
+            .unwrap();
+            match client.next_event().await.unwrap().unwrap() {
+                protocol::Event::InternalWorkerSnapshot { snapshot } => {
+                    assert_eq!(snapshot.worker.session_id, "child/one &?");
+                    assert!(snapshot.session.is_some());
+                    assert!(snapshot.greeting.is_none());
+                    assert!(snapshot.state.is_none());
+                }
+                other => panic!("selected snapshot expected, got {other:?}"),
+            }
+            server.await.unwrap();
+        })
+        .await
+        .expect("selected connector must complete");
     }
 
     #[test]

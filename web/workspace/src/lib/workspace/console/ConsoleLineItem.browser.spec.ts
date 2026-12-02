@@ -119,6 +119,7 @@ function reconnectSnapshot(text: string): Event {
         context_tokens: 20,
       },
       state: {
+        flow: { kind: "none" },
         state_sequence: 0, last_command_id: 0,
         state: { kind: "busy", state: { kind: "run", state: "running" } },
       },

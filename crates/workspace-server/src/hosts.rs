@@ -1138,8 +1138,21 @@ pub struct WorkerCompletionsResult {
 
 pub use server_api::WorkerInputDisposition;
 
+fn public_submission_receipt(
+    ack: worker_runtime::execution::WorkerSubmissionAck,
+) -> runtime_api::WorkerSubmissionAck {
+    runtime_api::WorkerSubmissionAck {
+        submission_request_id: ack.submission_request_id,
+        submission_id: ack.submission_id,
+        disposition: ack.disposition,
+        outcome: ack.outcome,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerInputResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<runtime_api::WorkerSubmissionAck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<protocol::WorkerCommandResult>,
     pub state: InternalWorkerOperationState,
@@ -1858,8 +1871,8 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
     fn worker_activity(
         &self,
         _request: runtime_api::WorkerActivityRequest,
-    ) -> Result<runtime_api::WorkerActivityResponse, String> {
-        Err("Worker activity read is unsupported".into())
+    ) -> Result<runtime_api::WorkerActivityResponse, RuntimeControlCause> {
+        Err(RuntimeControlCause::UnsupportedOperation)
     }
     fn session_material_catalog(
         &self,
@@ -1944,6 +1957,7 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
 
     fn send_input(&self, worker_id: &str, _request: WorkerInputRequest) -> WorkerInputResult {
         WorkerInputResult {
+            submission: None,
             command: None,
             state: InternalWorkerOperationState::Unsupported,
             disposition: WorkerInputDisposition::Rejected,
@@ -3262,10 +3276,10 @@ impl RuntimeRegistry {
         validate_backend_identifier("runtime_id", runtime_id)?;
         self.runtime(runtime_id)?
             .worker_activity(request)
-            .map_err(|message| RuntimeRegistryError::RuntimeOperationFailed {
+            .map_err(|cause| RuntimeRegistryError::RuntimeControlFailed {
                 runtime_id: runtime_id.into(),
-                code: "worker_activity_failed".into(),
-                message,
+                cause,
+                diagnostics: Vec::new(),
             })
     }
     pub fn session_material_catalog(
@@ -4714,14 +4728,14 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
     fn worker_activity(
         &self,
         request: runtime_api::WorkerActivityRequest,
-    ) -> Result<runtime_api::WorkerActivityResponse, String> {
+    ) -> Result<runtime_api::WorkerActivityResponse, RuntimeControlCause> {
         if request.workspace_id != self.workspace_id {
-            return Err("Worker activity Workspace mismatch".into());
+            return Err(RuntimeControlCause::WorkspaceBindingMismatch);
         }
         let scope = RuntimeWorkspaceScope::new(&request.workspace_id, "embedded-backend");
         self.runtime
             .worker_activity_scoped(&scope, &request)
-            .map_err(|e| e.to_string())
+            .map_err(|error| embedded_control_cause(&error))
     }
     fn session_material_catalog(
         &self,
@@ -4910,11 +4924,15 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             })?;
         if receipt.is_accepted() {
             Ok(WorkerInputResult {
+                submission: receipt.submission.clone().map(public_submission_receipt),
                 command: None,
                 state: InternalWorkerOperationState::Accepted,
                 disposition: WorkerInputDisposition::Accepted,
                 worker: RuntimeWorkerRef::new(&self.runtime_id, worker_id),
-                runtime_run_id: receipt.submission.map(|ack| ack.submission_request_id),
+                runtime_run_id: receipt
+                    .submission
+                    .as_ref()
+                    .map(|ack| ack.submission_request_id.clone()),
                 diagnostics: Vec::new(),
             })
         } else {
@@ -4973,6 +4991,7 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         };
         match self.runtime.send_input(&worker_ref, input) {
             Ok(ack) => WorkerInputResult {
+                submission: ack.submission.clone().map(public_submission_receipt),
                 command: ack.command,
                 state: InternalWorkerOperationState::Accepted,
                 disposition: WorkerInputDisposition::Accepted,
@@ -7769,13 +7788,16 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn worker_activity(
         &self,
         request: runtime_api::WorkerActivityRequest,
-    ) -> Result<runtime_api::WorkerActivityResponse, String> {
-        self.run_runtime_api(
+    ) -> Result<runtime_api::WorkerActivityResponse, RuntimeControlCause> {
+        self.run_runtime_api_typed(
             self.request_timeout,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.worker_activity(request).await },
         )
-        .map_err(|diagnostic| diagnostic.message)
+        .map_err(|error| match error {
+            RemoteRuntimeApiError::ClientSetup(_) => RuntimeControlCause::ClientSetupFailed,
+            RemoteRuntimeApiError::Client(error) => remote_lookup_cause(&error),
+        })
     }
     fn session_material_catalog(
         &self,
@@ -7864,6 +7886,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Ok(input) => input,
             Err(diagnostic) => {
                 return WorkerInputResult {
+                    submission: None,
                     command: None,
                     state: InternalWorkerOperationState::Rejected,
                     disposition: WorkerInputDisposition::Rejected,
@@ -7880,6 +7903,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             move |client| async move { client.send_worker_input(worker_id_owned, input).await },
         ) {
             Ok(response) => WorkerInputResult {
+                submission: response.ack.submission.clone(),
                 command: response.ack.command,
                 state: InternalWorkerOperationState::Accepted,
                 disposition: WorkerInputDisposition::Accepted,
@@ -8288,6 +8312,7 @@ fn embedded_input_rejected(
     diagnostic: RuntimeDiagnostic,
 ) -> WorkerInputResult {
     WorkerInputResult {
+        submission: None,
         command: diagnostic.command.clone(),
         state: InternalWorkerOperationState::Rejected,
         disposition,
@@ -8303,6 +8328,7 @@ fn remote_input_rejected(
     diagnostic: RuntimeDiagnostic,
 ) -> WorkerInputResult {
     WorkerInputResult {
+        submission: None,
         command: diagnostic.command.clone(),
         state: InternalWorkerOperationState::Rejected,
         disposition: match diagnostic.command.as_ref() {
@@ -9582,6 +9608,54 @@ mod tests {
                 },
             }
             server.join().expect("mock remote server finished");
+        }
+    }
+
+    #[test]
+    fn worker_activity_remote_failure_preserves_cause_without_private_error_text() {
+        for (status, expected) in [
+            (404, RuntimeControlCause::WorkerMissing),
+            (403, RuntimeControlCause::AuthorizationFailed),
+            (500, RuntimeControlCause::RemoteRejected),
+        ] {
+            let (base_url, server) = serve_mock_http(vec![mock_response(
+                "POST",
+                "/v1/session-public/worker-activity",
+                true,
+                status,
+                json!({"error":{"code":"worker_not_found","message":"TEST_ONLY_PRIVATE_DETAIL"}})
+                    .to_string(),
+            )]);
+            let registry = RuntimeRegistry::new(Vec::new());
+            registry.register(
+                RemoteWorkerRuntime::new(
+                    RemoteRuntimeConfig::new(
+                        "remote:test",
+                        "Remote Test",
+                        base_url,
+                        Some("secret-token".into()),
+                    ),
+                    "workspace-test".into(),
+                    "http://127.0.0.1:8787".into(),
+                )
+                .unwrap(),
+            );
+            let error = registry
+                .worker_activity(
+                    "remote:test",
+                    runtime_api::WorkerActivityRequest {
+                        workspace_id: "workspace-test".into(),
+                        worker_id: EmbeddedWorkerId::now_v7().to_string(),
+                        run_cursor: None,
+                        stop_after: None,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&error, RuntimeRegistryError::RuntimeControlFailed { cause, .. } if *cause == expected)
+            );
+            assert!(!format!("{error:?}").contains("TEST_ONLY_PRIVATE_DETAIL"));
+            server.join().unwrap();
         }
     }
 

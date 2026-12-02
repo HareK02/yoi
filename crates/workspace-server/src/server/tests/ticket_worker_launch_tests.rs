@@ -83,6 +83,25 @@ impl LaunchExecutionBackend {
 }
 
 impl WorkerExecutionBackend for LaunchExecutionBackend {
+    // Deterministic executor has no live Controllers or proxy routes. The real
+    // adapter/Controller disconnect path is tested in worker-runtime.
+    fn revoke_workdir_attachments(
+        &self,
+        _: &worker_runtime::identity::WorkerRef,
+        _: &str,
+        _: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn workdir_attachments_conform_to(
+        &self,
+        _: &worker_runtime::identity::WorkerRef,
+        _: &[(workdir::WorkdirAttachmentAlias, String)],
+    ) -> std::result::Result<bool, String> {
+        Ok(true)
+    }
+
     fn backend_id(&self) -> &str {
         "ticket-worker-launch-test"
     }

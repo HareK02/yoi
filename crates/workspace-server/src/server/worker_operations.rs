@@ -903,6 +903,41 @@ impl WorkspaceWorker {
             .await
     }
 
+    pub(crate) async fn connect_event_subscription(
+        &self,
+        context: &WorkerOperationContext,
+        internal_session_id: Option<&str>,
+    ) -> Result<WorkspaceWorkerEventConnection> {
+        let Some(internal_session_id) = internal_session_id else {
+            let connection = self.connect_protocol(context).await?;
+            return Ok(WorkspaceWorkerEventConnection {
+                termination: connection.sender.termination.clone(),
+                methods: Some(connection.sender),
+                events: connection.events,
+            });
+        };
+        let _guard = self
+            .authorize_operation(context, "observe")
+            .await
+            .map_err(|error| error.error)?;
+        let source = match context {
+            WorkerOperationContext::Browser { source, .. } => Some(source),
+            _ => None,
+        };
+        let connection = connect_workspace_internal_worker_protocol(
+            &self.api,
+            &self.identity,
+            source,
+            internal_session_id,
+        )
+        .await?;
+        Ok(WorkspaceWorkerEventConnection {
+            methods: None,
+            events: connection.events,
+            termination: connection.termination,
+        })
+    }
+
     pub(crate) async fn connect_protocol(
         &self,
         context: &WorkerOperationContext,
@@ -935,6 +970,11 @@ pub(crate) struct WorkspaceWorkerMethodSender {
     worker: WorkspaceWorker,
     methods: tokio::sync::mpsc::Sender<protocol::Method>,
     pub(super) termination: WorkerProtocolTermination,
+}
+pub(crate) struct WorkspaceWorkerEventConnection {
+    pub(crate) methods: Option<WorkspaceWorkerMethodSender>,
+    pub(crate) events: tokio::sync::mpsc::Receiver<protocol::Event>,
+    pub(crate) termination: WorkerProtocolTermination,
 }
 pub(crate) struct WorkspaceWorkerConnection {
     pub(crate) sender: WorkspaceWorkerMethodSender,

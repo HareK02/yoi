@@ -28,7 +28,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use protocol::{AlertLevel, CompletionEntry, Greeting, Segment, WorkerEvent};
 
 use crate::app::{
-    ActionbarNoticeLevel, App, CompletionState, WorkerViewTab, alert_source_label, fmt_tokens,
+    ActionbarNoticeLevel, App, CompletionState, InternalWorkerSubscriptionState, WorkerViewTab,
+    alert_source_label, fmt_tokens,
 };
 use crate::block::{Block, CompactEvent, ThinkingBlock, ThinkingState};
 use crate::command::CommandCandidate;
@@ -84,15 +85,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .split(area);
 
-    let selected_index = app.selected_internal_worker_index();
-    if let Some(index) = selected_index {
-        let task_pane_open = app.task_pane_open;
-        let view = app.internal_workers[index].app.as_mut();
-        view.task_pane_open = task_pane_open;
-        draw_history(frame, view, chunks[0]);
-    } else {
-        draw_history(frame, app, chunks[0]);
-    }
+    let task_pane_open = app.task_pane_open;
+    let view = app.selected_worker_view_mut();
+    view.task_pane_open = task_pane_open;
+    draw_history(frame, view, chunks[0]);
     if run_status_h > 0 {
         draw_run_status(frame, app, chunks[2]);
     }
@@ -535,6 +531,24 @@ pub fn compute_history(app: &App, width: u16) -> HistoryLayout {
     // Step 1: collect logical lines from each block (unwrapped).
     let mut logical: Vec<(Line<'static>, bool)> = Vec::new();
     let mut logical_turn_starts: Vec<usize> = Vec::new();
+    let subscription_notice = match app.internal_worker_subscription {
+        Some(InternalWorkerSubscriptionState::NotSubscribed) => {
+            Some("Child transcript not subscribed (cached history may be shown).")
+        }
+        Some(InternalWorkerSubscriptionState::Loading) => {
+            Some("Loading selected child transcript…")
+        }
+        Some(InternalWorkerSubscriptionState::Unavailable) => {
+            Some("Child transcript unavailable. Reselect to retry; cached history may be shown.")
+        }
+        _ => None,
+    };
+    if let Some(notice) = subscription_notice {
+        logical.push((
+            Line::from(notice).style(Style::default().fg(Color::Yellow)),
+            false,
+        ));
+    }
     let mut first = true;
     let mut previous_selectable = false;
     let mut i = 0;
@@ -1333,7 +1347,7 @@ fn chip_span_for(seg: &Segment, fallback: Style) -> (Style, String) {
         ),
         Segment::Flow { selector } => (
             Style::default().fg(Color::Yellow),
-            format!("[Flow: {selector}]"),
+            format!("[Start Flow: {selector}]"),
         ),
         Segment::Unknown => (fallback, "[unknown segment]".to_owned()),
     }
@@ -1366,7 +1380,7 @@ fn segment_display_text(seg: &Segment) -> String {
         ),
         Segment::FileRef { path } => format!("@{path}"),
         Segment::FeatureInvoke { invocation } => invocation.display_input(),
-        Segment::Flow { selector } => format!("[Flow: {selector}]"),
+        Segment::Flow { selector } => format!("[Start Flow: {selector}]"),
         Segment::Unknown => "[unknown segment]".to_owned(),
     }
 }
@@ -2170,6 +2184,7 @@ mod tests {
     fn set_pending_submission(app: &mut App, id: &str) {
         app.handle_worker_event(Event::PendingSubmissionsChanged {
             pending: protocol::PendingSubmissionsSnapshot {
+                outcomes: vec![],
                 notification_count: 0,
                 notification_previews: vec![],
                 head_id: Some(id.into()),

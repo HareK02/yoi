@@ -162,6 +162,7 @@ fn stop_termination_cleanup_error_settles_execution_without_resuming_stop_or_ove
         .unwrap()
         .submissions
         .push(crate::execution::WorkerSubmissionAck {
+            outcome: protocol::SubmissionOutcome::Accepted,
             submission_request_id: "not-original".into(),
             submission_id: "other".into(),
             disposition: protocol::SubmissionDisposition::Started,

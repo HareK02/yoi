@@ -11,7 +11,6 @@ import type {
 } from './protocol';
 
 export const SUBSCRIPTION_PROTOCOL_VERSION = __PROTOCOL_VERSION__;
-export const MAX_SUBSCRIPTION_FRAME_JSON_BYTES = __MAX_FRAME_BYTES__;
 export const MAX_SUBSCRIPTION_STRING_BYTES = __MAX_STRING_BYTES__;
 export const MAX_SUBSCRIPTION_COLLECTION_ITEMS = __MAX_COLLECTION_ITEMS__;
 export const MAX_SUBSCRIPTION_VALUE_DEPTH = __MAX_VALUE_DEPTH__;
@@ -29,7 +28,6 @@ const utf8 = new TextEncoder();
 type JsonObject = Record<string, unknown>;
 type RejectionReason =
   | 'invalid_transport'
-  | 'frame_too_large'
   | 'invalid_json'
   | 'aggregate_limit'
   | 'invalid_structure'
@@ -46,9 +44,6 @@ export type SubscriptionFrameDecodeResult =
  */
 export function decodeSubscriptionFrame(input: unknown): SubscriptionFrameDecodeResult {
   if (typeof input !== 'string') return { ok: false, reason: 'invalid_transport' };
-  if (utf8.encode(input).byteLength > MAX_SUBSCRIPTION_FRAME_JSON_BYTES) {
-    return { ok: false, reason: 'frame_too_large' };
-  }
 
   let candidate: unknown;
   try {

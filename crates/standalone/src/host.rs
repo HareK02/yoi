@@ -25,8 +25,8 @@ use session_store::{
 use thiserror::Error;
 use worker::bootstrap::{WorkerBootstrap, WorkerBootstrapError, WorkerBootstrapLayout};
 use worker::ipc::protocol_session::{
-    WorkerProtocolSessionStreams, dispatch_worker_protocol_method, live_log_entry_event,
-    subscribe_worker_protocol_session,
+    WorkerProtocolProjection, WorkerProtocolSessionStreams, dispatch_worker_protocol_method,
+    live_log_entry_event, subscribe_worker_protocol_session,
 };
 use worker::runtime::worker_allocation::ScopeLockError;
 use worker::{BootstrappedWorker, WorkerError, WorkerFilesystemAuthority, WorkerWorkspaceContext};
@@ -127,6 +127,7 @@ impl StandaloneHost {
         Box::pin(Self::start_with_optional_model_client(launch, None)).await
     }
 
+    /// Supply the process-owned model transport for this Host, its Jobs and Internal children.
     pub async fn start_with_model_client<C>(
         launch: ResolvedStandaloneLaunch,
         model_client: C,
@@ -243,7 +244,9 @@ impl StandaloneHost {
             bootstrap = bootstrap.with_subjektiv_host(subject.host.clone());
         }
         if let Some(model_client) = model_client {
-            bootstrap = bootstrap.with_model_client(model_client);
+            bootstrap = bootstrap
+                .with_internal_model_client(model_client.clone_boxed())
+                .with_model_client(model_client);
         }
         let mut prepared = match bootstrap.prepare().await {
             Ok(prepared) => prepared,
@@ -374,6 +377,7 @@ impl StandaloneHost {
         .await
     }
 
+    /// Restore with an explicit model transport for the Host, Jobs and Internal children.
     pub async fn restore_with_model_client<C>(
         state_dir: PathBuf,
         worker_id: WorkerId,
@@ -479,7 +483,9 @@ impl StandaloneHost {
             bootstrap = bootstrap.with_subjektiv_host(subject.host.clone());
         }
         if let Some(model_client) = model_client {
-            bootstrap = bootstrap.with_model_client(model_client);
+            bootstrap = bootstrap
+                .with_internal_model_client(model_client.clone_boxed())
+                .with_model_client(model_client);
         }
         let mut prepared = bootstrap
             .prepare_restored(&storage_key)
@@ -581,6 +587,15 @@ impl StandaloneHost {
     /// initial history snapshot are merged behind the client boundary.
     pub fn connect(&self) -> Client<InProcessSocket> {
         Client::new(connect_protocol(self.handle.clone(), &self.protocol_tasks))
+    }
+
+    /// Open a read-only subscription selected by saved Session identity, not display name.
+    pub fn connect_internal_worker(
+        &self,
+        session_id: &str,
+    ) -> Result<Client<InProcessSocket>, String> {
+        connect_selected_protocol(self.handle.clone(), &self.protocol_tasks, Some(session_id))
+            .map(Client::new)
     }
 
     /// Logical Subject disconnection, not Worker shutdown or completion of its represented work.
@@ -821,18 +836,51 @@ pub(crate) fn connect_protocol(
     handle: worker::WorkerHandle,
     tasks: &std::sync::Mutex<tokio::task::JoinSet<()>>,
 ) -> InProcessSocket {
-    let streams = subscribe_worker_protocol_session(&handle);
+    connect_selected_protocol(handle, tasks, None)
+        .expect("root Worker protocol snapshot is always available")
+}
+
+fn connect_selected_protocol(
+    handle: worker::WorkerHandle,
+    tasks: &std::sync::Mutex<tokio::task::JoinSet<()>>,
+    internal_session_id: Option<&str>,
+) -> Result<InProcessSocket, String> {
+    // Subscribe under the Worker's normal snapshot guard before projecting any body.
+    let (projection, streams) = subscribe_projected_protocol(&handle, internal_session_id)?;
     let (socket, peer) = InProcessSocket::pair();
     let mut tasks = tasks.lock().unwrap();
     while tasks.try_join_next().is_some() {}
-    tasks.spawn(run_protocol_session(handle, streams, peer));
-    socket
+    tasks.spawn(run_protocol_session(
+        handle,
+        streams,
+        peer,
+        internal_session_id.map(str::to_owned),
+        projection,
+    ));
+    Ok(socket)
+}
+
+fn subscribe_projected_protocol(
+    handle: &worker::WorkerHandle,
+    internal_session_id: Option<&str>,
+) -> Result<(WorkerProtocolProjection, WorkerProtocolSessionStreams), String> {
+    let _publication_guard = handle.protocol_snapshot_publish_guard();
+    let mut streams = subscribe_worker_protocol_session(handle);
+    let (projection, snapshot) =
+        WorkerProtocolProjection::new(streams.snapshot_event, internal_session_id)?;
+    streams.snapshot_event = snapshot;
+    if internal_session_id.is_some() {
+        streams.alert_snapshot.clear();
+    }
+    Ok((projection, streams))
 }
 
 async fn run_protocol_session(
     handle: worker::WorkerHandle,
     streams: WorkerProtocolSessionStreams,
     mut peer: InProcessPeer,
+    internal_session_id: Option<String>,
+    mut projection: WorkerProtocolProjection,
 ) {
     let WorkerProtocolSessionStreams {
         snapshot_event,
@@ -851,6 +899,11 @@ async fn run_protocol_session(
                 let Some(message) = message else {
                     return;
                 };
+                // Observation-only: no method, including read-shaped requests,
+                // may be dispatched to the root Controller from a selected view.
+                if internal_session_id.is_some() {
+                    return;
+                }
                 let Ok(method) = decode_method(&message) else {
                     return;
                 };
@@ -864,23 +917,36 @@ async fn run_protocol_session(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let Ok(event) = handle.alerter.freshen_event(event) else {
-                            // The retained anchor was evicted; reconnect must obtain
-                            // a paired session/Alert snapshot rather than a stale row.
-                            return;
+                        let event = if internal_session_id.is_none() {
+                            let Ok(event) = handle.alerter.freshen_event(event) else {
+                                // The retained anchor was evicted; reconnect must obtain
+                                // a paired session/Alert snapshot rather than a stale row.
+                                return;
+                            };
+                            event
+                        } else {
+                            // Child Alerts belong to the child's stream; neither their
+                            // anchors nor filtered root Alerts belong to this alerter.
+                            event
                         };
-                        if !send_protocol_event(&peer, event).await {
+                        let Some(event) = projection.project_event(event) else {
+                            continue;
+                        };
+                        if !send_protocol_event(&peer, event).await || projection.is_terminal() {
                             return;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let replacement = subscribe_worker_protocol_session(&handle);
+                        let Ok((replacement_projection, replacement)) = subscribe_projected_protocol(&handle, internal_session_id.as_deref()) else {
+                            return;
+                        };
                         let WorkerProtocolSessionStreams {
                             snapshot_event,
                             log_entries: replacement_log_entries,
                             alert_snapshot,
                             events: replacement_events,
                         } = replacement;
+                        projection = replacement_projection;
                         log_entries = replacement_log_entries;
                         events = replacement_events;
                         if !send_protocol_snapshot(&peer, alert_snapshot, snapshot_event).await {
@@ -893,6 +959,9 @@ async fn run_protocol_session(
             entry = log_entries.recv() => {
                 match entry {
                     Ok(entry) => {
+                        if internal_session_id.is_some() {
+                            continue;
+                        }
                         if let Some(event) = live_log_entry_event(entry)
                             && !send_protocol_event(&peer, event).await
                         {
@@ -900,13 +969,16 @@ async fn run_protocol_session(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let replacement = subscribe_worker_protocol_session(&handle);
+                        let Ok((replacement_projection, replacement)) = subscribe_projected_protocol(&handle, internal_session_id.as_deref()) else {
+                            return;
+                        };
                         let WorkerProtocolSessionStreams {
                             snapshot_event,
                             log_entries: replacement_log_entries,
                             alert_snapshot,
                             events: replacement_events,
                         } = replacement;
+                        projection = replacement_projection;
                         log_entries = replacement_log_entries;
                         events = replacement_events;
                         if !send_protocol_snapshot(&peer, alert_snapshot, snapshot_event).await {

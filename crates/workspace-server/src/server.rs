@@ -3954,6 +3954,22 @@ async fn authorize_workspace_account(
         .await
         .map_err(server_error_response)?
     {
+        let workspace = workspace_id.to_owned();
+        let account = actor.account_id.clone();
+        let user = actor.user_id.clone();
+        let check = store.clone();
+        if store
+            .db_executor()
+            .run(move || check.workspace_account_is_deleting_owner(&workspace, &account, &user))
+            .await
+            .map_err(server_error_response)?
+        {
+            return Err(repository_api_rejection(
+                path,
+                StatusCode::CONFLICT,
+                "Workspace is deleting and no longer accepts requests",
+            ));
+        }
         return Err(repository_api_rejection(
             path,
             StatusCode::FORBIDDEN,
@@ -4004,6 +4020,10 @@ async fn authorize_scoped_workspace_request(
     request: &mut Request,
 ) -> std::result::Result<(), Response> {
     let request_path = request.uri().path().to_owned();
+    if runtime_enrollment::public_request(request.method(), &request_path, workspace_id) {
+        return require_active_scoped_workspace(api.store.as_ref(), workspace_id, &request_path)
+            .await;
+    }
     let bound_check = request_path.ends_with("/authorization/bound-check");
     let auth_started = std::time::Instant::now();
     if bound_check {
@@ -4165,6 +4185,9 @@ async fn require_active_scoped_workspace(
     }
 }
 
+#[path = "server_runtime_enrollment.rs"]
+mod runtime_enrollment;
+
 async fn authorize_workspace_api_request(
     State(api): State<WorkspaceApi>,
     mut request: Request,
@@ -4176,6 +4199,17 @@ async fn authorize_workspace_api_request(
         return next.run(request).await;
     }
     let request_path = request.uri().path().to_owned();
+    // Narrow first-contact exception; handlers authenticate the signed Runtime intent.
+    // Existing binding proof and owner/settings authentication stay unchanged.
+    if runtime_enrollment::public_request(request.method(), &request_path, api.workspace_id()) {
+        if let Err(response) =
+            require_active_scoped_workspace(api.store.as_ref(), api.workspace_id(), &request_path)
+                .await
+        {
+            return response;
+        }
+        return next.run(request).await;
+    }
     let bound_check = request_path.ends_with("/authorization/bound-check");
     let auth_started = std::time::Instant::now();
     if bound_check {
@@ -8817,6 +8851,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::workspace_worker_remove(
             service.clone(),
         ))
+        .merge(runtime_enrollment::routes(service.clone()))
         .merge(server_api::server_api_axum::runtime_list_alias(
             service.clone(),
         ))
@@ -9015,23 +9050,24 @@ fn worker_input_request_from_api(
         }
     };
     if let Some(id) = request.submission_request_id.as_ref() {
-        if kind != WorkerInputKind::Notify
+        if !matches!(kind, WorkerInputKind::Notify | WorkerInputKind::User)
             || id.is_empty()
             || id.len() > 256
             || id.trim() != id
             || id.chars().any(char::is_control)
         {
             return Err(Error::InvalidInput(
-                "submission_request_id requires Notify and a nonempty bounded identifier".into(),
+                "submission_request_id requires user/Notify input and a nonempty bounded identifier".into(),
             ));
         }
     }
     Ok(WorkerInputRequest {
-        kind,
+        kind: kind.clone(),
         content: request.content,
-        submission_request_id: request
-            .submission_request_id
-            .map(|id| format!("public-notify:{id}")),
+        submission_request_id: request.submission_request_id.map(|id| match kind {
+            WorkerInputKind::Notify => format!("public-notify:{id}"),
+            _ => format!("public-submit:{id}"),
+        }),
         source: None,
         segments: request.segments,
     })
@@ -9216,6 +9252,7 @@ fn restore_public_evidence(
 
 fn worker_input_result_to_api(result: WorkerInputResult) -> server_api::RuntimeWorkerInputResult {
     server_api::RuntimeWorkerInputResult {
+        submission: result.submission,
         command: result.command,
         control: retained_control_cause(&result.diagnostics),
         control_explanation: retained_control_explanation(&result.diagnostics),
@@ -12168,6 +12205,88 @@ impl server_api::ServerApi for ServerApiContractService {
             request,
         )
         .await
+    }
+
+    async fn runtime_enrollment_identity(
+        &self,
+        workspace_id: String,
+    ) -> std::result::Result<WorkspacePublicIdentityBundle, server_api::RepositoryApiError> {
+        runtime_enrollment::identity(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_submit(
+        &self,
+        workspace_id: String,
+        request: server_api::SignedRuntimeEnrollmentRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::submit(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_status(
+        &self,
+        workspace_id: String,
+        request: server_api::SignedRuntimeEnrollmentRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::status(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_list(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+    ) -> std::result::Result<
+        server_api::RuntimeEnrollmentListResponse,
+        server_api::RepositoryApiError,
+    > {
+        runtime_enrollment::list(
+            State(self.workspace_api()?.clone()),
+            AxumPath(ScopedWorkspacePath { workspace_id }),
+            Extension(actor),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_enrollment_decide(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        enrollment_id: String,
+        request: server_api::RuntimeEnrollmentDecisionRequest,
+    ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        runtime_enrollment::decide(
+            State(self.workspace_api()?.clone()),
+            AxumPath(runtime_enrollment::DecisionPath {
+                workspace_id,
+                enrollment_id,
+            }),
+            Extension(actor),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn runtime_list_alias(
@@ -24074,6 +24193,9 @@ async fn scoped_execute_current_worker_workdir_operation(
             output.handle = provider_handle;
             let page = session.command_output(output).await.map_err(workdir_operation_transport_error)?;
             if page.terminal.is_some() {
+                // Extraction through close/restoration shares the cleanup fence.
+                let session_lock = current_worker_session_lock(&api, &worker);
+                let _session_guard = session_lock.lock_owned().await;
                 // Retain the binding for a retry after an unknown HTTP outcome.
                 api.workdir_sessions.lock().unwrap().mark_terminal(&worker, &external_handle);
                 // Output retry retention is not ownership of the evicted provider.
@@ -28527,7 +28649,12 @@ fn workspace_worker_discovery_page(
 ) -> WorkspaceWorkerDiscoveryPage {
     let mut workers = workers
         .into_iter()
-        .filter(|worker| worker.workspace.visibility == "workspace_scoped")
+        .filter(|worker| {
+            matches!(
+                worker.workspace.visibility.as_str(),
+                "workspace_scoped" | "backend_registry"
+            )
+        })
         .filter(|worker| {
             query.is_none_or(|query| {
                 worker.resource_key == query
@@ -28638,10 +28765,23 @@ async fn list_known_workers(
             let truncated = grants.len() > limit;
             let mut items = Vec::with_capacity(grants.len().min(limit));
             for grant in grants.into_iter().take(limit) {
-                let summary = api
-                    .runtime
-                    .worker(&grant.subject)
-                    .map_err(|error| error.into_error())?;
+                // Grants authorize discovery; a failed Runtime observation is local to
+                // this target and must never be represented as Idle or hide its peers.
+                let (display_name, state) = match api.runtime.worker(&grant.subject) {
+                    Ok(summary) => (summary.display_name.clone(), worker_list_state(&summary)),
+                    Err(_) => {
+                        let record = api
+                            .store
+                            .get_worker_registry(&path.workspace_id, &grant.subject)?
+                            .ok_or_else(|| Error::UnknownWorker {
+                                worker: grant.subject.clone(),
+                            })?;
+                        (
+                            record.display_name,
+                            server_api::WorkerListState::Unavailable,
+                        )
+                    }
+                };
                 let worker_key = api
                     .store
                     .worker_resource_key(&path.workspace_id, &grant.subject)?
@@ -28654,8 +28794,8 @@ async fn list_known_workers(
                         worker_id: grant.subject.worker_id,
                     },
                     worker: worker_key,
-                    display_name: summary.display_name.clone(),
-                    state: worker_list_state(&summary),
+                    display_name,
+                    state,
                     relation: grant.relation,
                     permissions: grant.permissions,
                 });
@@ -31124,12 +31264,43 @@ async fn cleanup_external_workdir_attachments_with_lock(
         .store
         .db_executor()
         .run(move || {
-            stage_api
+            let target = stage_api
                 .store
-                .latest_workdir_worker_link(&stage_api.config.workspace_id, &stage_workdir_id)
+                .latest_workdir_worker_link(&stage_api.config.workspace_id, &stage_workdir_id)?;
+            // A deleted Backend link does not prove Runtime absence. Retained
+            // identity locates its owner for a read, not for alias-based effects.
+            let worker = if let Some(target) = &target {
+                Some(target.worker.clone())
+            } else if let Some(workdir) = stage_api
+                .store
+                .get_workdir_registry(&stage_api.config.workspace_id, &stage_workdir_id)?
+            {
+                if let Some(grant) = workdir.source.external_grant_id() {
+                    stage_api
+                        .store
+                        .external_workdir_cleanup_operation(&stage_api.config.workspace_id, grant)?
+                        .and_then(|owner| {
+                            owner
+                                .operation()
+                                .request
+                                .target
+                                .as_ref()
+                                .map(|t| t.worker.clone())
+                        })
+                        .or(stage_api
+                            .store
+                            .external_workdir_cleanup_intent(&stage_api.config.workspace_id, grant)?
+                            .and_then(|intent| intent.resource_target().map(|t| t.worker.clone())))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok::<_, Error>((target, worker))
         })
         .await;
-    let target = match target {
+    let (target, worker) = match target {
         Ok(target) => target,
         Err(error) => {
             let query = external_grant_failure::attributed(
@@ -31144,9 +31315,9 @@ async fn cleanup_external_workdir_attachments_with_lock(
             return Err(error);
         }
     };
-    let guard = if let Some(target) = &target {
+    let guard = if let Some(target_worker) = &worker {
         if let Some((worker, guard)) = already_locked_worker {
-            if worker != &target.worker {
+            if worker != target_worker {
                 let conflict = ApiError::from(Error::WorkdirAttachmentConflict(
                     "External cleanup attachment owner changed".into(),
                 ));
@@ -31158,7 +31329,7 @@ async fn cleanup_external_workdir_attachments_with_lock(
             Some(guard.clone())
         } else {
             Some(Arc::new(
-                current_worker_session_lock(api, &target.worker)
+                current_worker_session_lock(api, target_worker)
                     .lock_owned()
                     .await,
             ))
@@ -31169,10 +31340,10 @@ async fn cleanup_external_workdir_attachments_with_lock(
     // Keep the ordinary Worker lock through the owner reread and settlement,
     // not only detach/Runtime dispatch. A queued inspection must see completion
     // before it can replace pending state and discard independent audit causes.
-    let locked_worker = target
+    let locked_worker = worker
         .as_ref()
         .zip(guard.as_ref())
-        .map(|(target, guard)| (&target.worker, guard));
+        .map(|(worker, guard)| (worker, guard));
     cleanup_external_workdir_attachments_settle_locked(
         api,
         workdir_id,
@@ -33717,6 +33888,7 @@ async fn scoped_worker_protocol_ws(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath(path): AxumPath<ScopedRuntimeWorkerPath>,
+    Query(query): Query<WorkerProtocolQuery>,
 ) -> Response {
     if let Err(err) = validate_workspace_scope(&api, &path.workspace_id) {
         return err.into_response();
@@ -33725,6 +33897,7 @@ async fn scoped_worker_protocol_ws(
         State(api),
         Extension(actor),
         AxumPath((path.worker.runtime_id, path.worker.worker_id)),
+        Query(query),
         headers,
         ws,
     )
@@ -35718,6 +35891,15 @@ async fn test_runtime_connection(
         .filter(|binding| binding.revoked_at.is_none())
         .ok_or_else(|| Error::UnknownRuntime(runtime_id.clone()))?;
 
+    test_runtime_connection_binding(&api, binding).await
+}
+
+async fn test_runtime_connection_binding(
+    api: &WorkspaceApi,
+    binding: WorkspaceRuntimeBinding,
+) -> ApiResult<Json<RuntimeConnectionTestResponse>> {
+    let binding = require_current_runtime_test_binding(api, binding).await?;
+    let runtime_id = binding.runtime_id.clone();
     let checked_at = Utc::now().to_rfc3339();
     let runtime = api.runtime.clone();
     let ping_runtime_id = runtime_id.clone();
@@ -37586,10 +37768,16 @@ pub(crate) fn authorize_browser_worker_method(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct WorkerProtocolQuery {
+    internal_session_id: Option<String>,
+}
+
 async fn worker_protocol_ws(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath((runtime_id, worker_id)): AxumPath<(String, String)>,
+    Query(query): Query<WorkerProtocolQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -37602,6 +37790,31 @@ async fn worker_protocol_ws(
         source: authenticated_browser_input_source(&actor),
     };
     ws.on_upgrade(move |mut socket| async move {
+        if let Some(session_id) = query.internal_session_id {
+            match worker
+                .connect_event_subscription(&context, Some(&session_id))
+                .await
+            {
+                Ok(connection) => {
+                    worker_protocol::workspace_internal_worker_protocol_session(
+                        connection, socket, context, api,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let _ = tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, async {
+                        let _ = send_protocol_event(
+                            &mut socket,
+                            &protocol_error_event(error.to_string()),
+                        )
+                        .await;
+                        let _ = socket.send(WsMessage::Close(None)).await;
+                    })
+                    .await;
+                }
+            }
+            return;
+        }
         match worker.connect_protocol(&context).await {
             Ok(connection) => workspace_worker_protocol_session(connection, socket, context).await,
             Err(error) => {
@@ -37632,6 +37845,58 @@ pub(crate) async fn connect_workspace_worker_protocol(
             let scope =
                 worker_runtime::RuntimeWorkspaceScope::new(api.workspace_id(), "embedded-backend");
             connect_embedded_worker_protocol(source, scope, api.host_executors.host()?).await
+        }
+    }
+}
+
+async fn connect_workspace_internal_worker_protocol(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    input_source: Option<&protocol::AuthenticatedInputSource>,
+    internal_session_id: &str,
+) -> Result<WorkspaceWorkerProtocolConnection> {
+    match workspace_worker_protocol_source(api, worker).await? {
+        RuntimeObservationSource::RemoteWs(config) => {
+            connect_remote_worker_protocol_selected(config, input_source, Some(internal_session_id))
+                .await
+        }
+        RuntimeObservationSource::Embedded(source) => {
+            let scope =
+                worker_runtime::RuntimeWorkspaceScope::new(api.workspace_id(), "embedded-backend");
+            let capture_source = source.clone();
+            let internal_session_id = internal_session_id.to_owned();
+            let mut transport = api
+                .host_executors
+                .host()?
+                .run(move || {
+                    capture_source
+                        .runtime
+                        .attach_internal_worker_protocol_scoped(
+                            &scope,
+                            &capture_source.worker_ref,
+                            &internal_session_id,
+                        )
+                        .map_err(|error| Error::RuntimeOperationFailed {
+                            runtime_id: capture_source.worker.runtime_id.clone(),
+                            code: "embedded_internal_worker_protocol_connect_failed".into(),
+                            message: error.to_string(),
+                        })
+                })
+                .await?;
+            Ok(spawn_worker_protocol_pump(
+                move |_methods, events| async move {
+                    if let Err(reason) = enqueue_worker_protocol_event(&events, transport.snapshot)
+                    {
+                        return reason;
+                    }
+                    while let Some(event) = transport.events.recv().await {
+                        if let Err(reason) = enqueue_worker_protocol_event(&events, event) {
+                            return reason;
+                        }
+                    }
+                    WorkerProtocolEnd::Disconnected
+                },
+            ))
         }
     }
 }
@@ -37692,9 +37957,27 @@ async fn connect_remote_worker_protocol(
     config: RuntimeObservationSourceConfig,
     input_source: Option<&protocol::AuthenticatedInputSource>,
 ) -> Result<WorkspaceWorkerProtocolConnection> {
-    let mut request = config
-        .endpoint
-        .clone()
+    connect_remote_worker_protocol_selected(config, input_source, None).await
+}
+
+async fn connect_remote_worker_protocol_selected(
+    config: RuntimeObservationSourceConfig,
+    input_source: Option<&protocol::AuthenticatedInputSource>,
+    internal_session_id: Option<&str>,
+) -> Result<WorkspaceWorkerProtocolConnection> {
+    let endpoint = match internal_session_id {
+        Some(internal_session_id) => {
+            let mut endpoint = url::Url::parse(&config.endpoint).map_err(|error| {
+                Error::Config(format!("invalid Runtime protocol endpoint: {error}"))
+            })?;
+            endpoint
+                .query_pairs_mut()
+                .append_pair("internal_session_id", internal_session_id);
+            endpoint.to_string()
+        }
+        None => config.endpoint.clone(),
+    };
+    let mut request = endpoint
         .into_client_request()
         .map_err(|error| Error::Config(format!("invalid Runtime protocol endpoint: {error}")))?;
     if let Some(token) = &config.bearer_token {
@@ -37706,22 +37989,36 @@ async fn connect_remote_worker_protocol(
         );
     }
     insert_authenticated_input_source_header(request.headers_mut(), input_source)?;
-    let (socket, _) =
-        tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, connect_async(request))
-            .await
-            .map_err(|_| Error::RuntimeOperationFailed {
-                runtime_id: config.worker.runtime_id.clone(),
-                code: "worker_protocol_connect_timeout".into(),
-                message: "Worker protocol connection handshake timed out; no method was admitted"
-                    .into(),
-            })?
-            .map_err(|error| Error::RuntimeOperationFailed {
-                runtime_id: config.worker.runtime_id.clone(),
-                code: "worker_protocol_connect_failed".into(),
-                message: error.to_string(),
-            })?;
+    let (socket, _) = tokio::time::timeout(
+        WORKER_PROTOCOL_TRANSPORT_TIMEOUT,
+        tokio_tungstenite::connect_async_with_config(
+            request,
+            Some(
+                // One retained conversation can itself exceed the default frame ceiling.
+                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                    .max_frame_size(None)
+                    .max_message_size(None),
+            ),
+            false,
+        ),
+    )
+    .await
+    .map_err(|_| Error::RuntimeOperationFailed {
+        runtime_id: config.worker.runtime_id.clone(),
+        code: "worker_protocol_connect_timeout".into(),
+        message: "Worker protocol connection handshake timed out; no method was admitted".into(),
+    })?
+    .map_err(|error| Error::RuntimeOperationFailed {
+        runtime_id: config.worker.runtime_id.clone(),
+        code: "worker_protocol_connect_failed".into(),
+        message: error.to_string(),
+    })?;
     let (sink, stream) = socket.split();
-    Ok(remote_worker_protocol_bridge(sink, stream))
+    Ok(if internal_session_id.is_some() {
+        remote_worker_protocol_bridge_with_access(sink, stream, true)
+    } else {
+        remote_worker_protocol_bridge(sink, stream)
+    })
 }
 
 async fn connect_embedded_worker_protocol(
@@ -37746,10 +38043,18 @@ async fn connect_embedded_worker_protocol(
                 })
         })
         .await?;
+    let snapshot = worker::ipc::protocol_session::project_worker_protocol_snapshot(
+        transport.snapshot.clone(),
+        None,
+    )
+    .map_err(|message| Error::RuntimeOperationFailed {
+        runtime_id: source.worker.runtime_id.clone(),
+        code: "embedded_worker_protocol_invalid_snapshot".into(),
+        message,
+    })?;
     Ok(spawn_worker_protocol_pump(
         move |mut methods, events| async move {
-            if let Err(reason) = enqueue_worker_protocol_event(&events, transport.snapshot.clone())
-            {
+            if let Err(reason) = enqueue_worker_protocol_event(&events, snapshot) {
                 return reason;
             }
             loop {
@@ -37779,6 +38084,7 @@ async fn connect_embedded_worker_protocol(
                         match result {
                             Ok(direct_events) => {
                                 for event in direct_events {
+                                    let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                                     let terminal = matches!(event, protocol::Event::Shutdown);
                                     if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
                                     if terminal { return WorkerProtocolEnd::Disconnected; }
@@ -37793,6 +38099,7 @@ async fn connect_embedded_worker_protocol(
                     }
                     event = transport.events.recv() => match event {
                         Some(event) => {
+                            let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                             let terminal = matches!(event, protocol::Event::Shutdown);
                             if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
                             if terminal { return WorkerProtocolEnd::Disconnected; }
@@ -38012,7 +38319,17 @@ async fn embedded_worker_protocol_ws_session(
             return;
         }
     };
-    if !send_protocol_event(&mut socket, &transport.snapshot).await {
+    let snapshot = match worker::ipc::protocol_session::project_worker_protocol_snapshot(
+        transport.snapshot.clone(),
+        None,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = send_protocol_event(&mut socket, &protocol_error_event(error)).await;
+            return;
+        }
+    };
+    if !send_protocol_event(&mut socket, &snapshot).await {
         return;
     }
 
@@ -38035,6 +38352,7 @@ async fn embedded_worker_protocol_ws_session(
                                 ) {
                                     Ok(events) => {
                                         for event in events {
+                                            let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                                             let terminal = matches!(event, protocol::Event::Shutdown);
                                             if !send_protocol_event(&mut socket, &event).await {
                                                 return;
@@ -38095,6 +38413,7 @@ async fn embedded_worker_protocol_ws_session(
             upstream_event = transport.events.recv() => {
                 match upstream_event {
                     Some(event) => {
+                        let Some(event) = worker::ipc::protocol_session::project_worker_protocol_event(event, None) else { continue };
                         let terminal = matches!(event, protocol::Event::Shutdown);
                         if !send_protocol_event(&mut socket, &event).await {
                             return;
@@ -41586,6 +41905,7 @@ mod failure_boundary_tests {
             vec![extra.clone(), primary.clone()],
         ] {
             let result = worker_input_result_to_api(WorkerInputResult {
+                submission: None,
                 command: None,
                 runtime_run_id: None,
                 worker: RuntimeWorkerRef::new("runtime", "worker"),
@@ -41661,6 +41981,10 @@ mod db_execution_tests;
 
 #[cfg(test)]
 mod tests {
+    mod runtime_enrollment_tests {
+        include!("server_runtime_enrollment_tests.rs");
+    }
+
     include!("server/core_worker_creation_tests.rs");
     include!("server/subject_permission_policy_tests.rs");
 
@@ -42102,6 +42426,7 @@ mod tests {
         }
     }
     mod external_grant_failure_tests;
+    mod selected_session_subscription_tests;
     mod subject_spawn_tests;
     mod subjektiv_jobs_tests;
     mod subjektiv_journal_tests;
@@ -44970,6 +45295,7 @@ mod tests {
             let idle_only = request.kind == WorkerInputKind::UserIfIdle;
             self.input_requests.lock().unwrap().push(request);
             crate::hosts::WorkerInputResult {
+                submission: None,
                 command: None,
                 state: if idle_only {
                     InternalWorkerOperationState::Rejected
@@ -52868,6 +53194,119 @@ mod tests {
         );
     }
 
+    // API integration: real grant/policy admission and Runtime registry, recording execution.
+    #[tokio::test]
+    async fn known_worker_list_retains_unavailable_targets_and_live_peers() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let api = test_api(workspace.path()).await;
+        let mut workers = Vec::new();
+        for name in ["controller", "live-peer"] {
+            let Json(created) = create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(CreateWorkspaceWorkerRequest {
+                    runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+                    display_name: name.into(),
+                    singleton_key: None,
+                    profile: Some("builtin:companion".into()),
+                    initial_submit: Vec::new(),
+                    workdir_attachments: Vec::new(),
+                    feature_connections: Default::default(),
+                    control_operation_id: Some(format!("list-{name}")),
+                    authorization: test_worker_operation_authorization(&[(
+                        "worker",
+                        &["worker.list"],
+                    )]),
+                }),
+            )
+            .await
+            .unwrap();
+            workers.push(RuntimeWorkerRef::new(
+                &created.runtime_id,
+                &created.worker_id,
+            ));
+        }
+        let controller = &workers[0];
+        let live = &workers[1];
+        let missing =
+            RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, WorkerId::now_v7().to_string());
+        let offline = RuntimeWorkerRef::new("offline-runtime", "retained-worker");
+        let revoked =
+            RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, WorkerId::now_v7().to_string());
+        for (index, target) in [&missing, &offline, &revoked, live].into_iter().enumerate() {
+            if target != live {
+                seed_worker_source_member(&api, &target.runtime_id, &target.worker_id);
+            }
+            api.store
+                .create_worker_control_grant(&WorkerControlGrantRecord {
+                    workspace_id: api.workspace_id().into(),
+                    grant_id: format!("list-{index}"),
+                    controller: controller.clone(),
+                    subject: target.clone(),
+                    relation: "spawned".into(),
+                    origin: "test".into(),
+                    permissions: vec!["observe".into()],
+                    operation_id: format!("list-{index}"),
+                    created_at: format!("2026-07-27T00:00:0{index}Z"),
+                    revoked_at: (target == &revoked).then(|| "2026-07-28T00:00:00Z".into()),
+                })
+                .unwrap();
+        }
+        let grants_before = api
+            .store
+            .list_active_worker_control_grants(api.workspace_id(), controller, 10)
+            .unwrap();
+        let Json(listed) = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(controller),
+        )
+        .await
+        .unwrap();
+        assert!(!listed.truncated);
+        assert_eq!(listed.items.len(), 3);
+        for (item, target) in listed.items.iter().zip([&missing, &offline, live]) {
+            assert_eq!(item.subject.runtime_id, target.runtime_id);
+            assert_eq!(item.subject.worker_id, target.worker_id);
+            assert_eq!(
+                Some(item.worker.clone()),
+                api.store
+                    .worker_resource_key(api.workspace_id(), target)
+                    .unwrap()
+            );
+            assert_eq!(item.permissions, ["observe"]);
+        }
+        assert_eq!(
+            listed.items[0].state,
+            server_api::WorkerListState::Unavailable
+        );
+        assert_eq!(listed.items[0].display_name, missing.worker_id);
+        assert_eq!(
+            listed.items[1].state,
+            server_api::WorkerListState::Unavailable
+        );
+        assert_eq!(listed.items[2].state, server_api::WorkerListState::Idle);
+        assert_eq!(
+            grants_before,
+            api.store
+                .list_active_worker_control_grants(api.workspace_id(), controller, 10)
+                .unwrap()
+        );
+        let denied = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn explicit_orchestrator_launch_marks_only_the_dedicated_worker() {
         let workspace = tempfile::tempdir().unwrap();
@@ -53816,6 +54255,7 @@ mod tests {
         method_tx: tokio::sync::mpsc::Sender<protocol::Method>,
         method_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<protocol::Method>>>,
         events: tokio::sync::broadcast::Sender<protocol::Event>,
+        internal_workers: Mutex<Vec<protocol::InternalWorkerSnapshot>>,
         protocol_methods:
             Arc<std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, protocol::Method)>>>,
     }
@@ -53839,6 +54279,7 @@ mod tests {
                 method_tx,
                 method_rx: std::sync::Mutex::new(Some(method_rx)),
                 events,
+                internal_workers: Mutex::new(vec![]),
                 protocol_methods,
             }
         }
@@ -53943,7 +54384,7 @@ mod tests {
                     commands: Vec::new(),
                     compaction: None,
                 },
-                internal_workers: Vec::new(),
+                internal_workers: self.internal_workers.lock().unwrap().clone(),
                 sub_worker_restore_diagnostics: Vec::new(),
             }
         }
@@ -54831,6 +55272,7 @@ mod tests {
                     protocol::SubmissionDisposition::Started,
                 )
                 .with_worker_state(protocol::WorkerStateSnapshot {
+                    flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
                     last_finished_submission_request_id: Some(submission_request_id),
@@ -69447,42 +69889,13 @@ mod tests {
         assert!(before.is_empty());
 
         let discovered = workspace_worker_discovery_page(
-            vec![server_api::WorkerSummary {
-                restore_observation_token: None,
-                lifecycle: None,
-                removal: None,
-                runtime_id: target.runtime_id.clone(),
-                worker_id: target.worker_id.clone(),
-                resource_key: "W-2".to_string(),
-                host_id: "host-test".to_string(),
-                display_name: "ungranted-peer".to_string(),
-                label: "ungranted-peer".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                singleton_key: None,
-                tags: Vec::new(),
-                workspace: server_api::WorkerWorkspaceSummary {
-                    visibility: "workspace_scoped".to_string(),
-                    identity: "workspace-test".to_string(),
-                    workspace_id: Some(TEST_WORKSPACE_ID.to_string()),
-                },
-                availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
-                state: "idle".to_string(),
-                worker_state: None,
-                last_seen_at: None,
-                pinned: false,
-                retention_state: "normal".to_string(),
-                implementation: server_api::WorkerImplementationSummary {
-                    kind: "remote".to_string(),
-                    display_hint: "remote".to_string(),
-                },
-                workdir_attachments: Vec::new(),
-                diagnostics: Vec::new(),
-            }],
-            None,
+            workers_response(api.clone()).unwrap().items,
+            Some("worker-target"),
             0,
             10,
-            workspace_worker_discovery_filter_fingerprint(None),
+            workspace_worker_discovery_filter_fingerprint(Some("worker-target")),
         );
+        assert_eq!(discovered.workers.len(), 1);
         let WorkspaceWorkerSubject::RuntimeWorker {
             runtime_id,
             worker_id,
@@ -69583,7 +69996,8 @@ mod tests {
         let body: WorkspaceWorkerDiscoveryPage =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert!(body.workers.is_empty());
+        assert_eq!(body.workers.len(), 1);
+        assert_eq!(body.workers[0].resource_key, target_key);
         assert!(body.next_cursor.is_none());
     }
 
@@ -73955,6 +74369,7 @@ mod tests {
                         )
                         .unwrap(),
                         runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
+                        internal_session_id: None,
                     },
                 },
             ),
@@ -74000,6 +74415,7 @@ mod tests {
                         )
                         .unwrap(),
                         runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
+                        internal_session_id: None,
                     },
                 },
             ),

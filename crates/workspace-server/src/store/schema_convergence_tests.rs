@@ -222,12 +222,20 @@ mod schema_convergence_contract {
                 version: 148,
                 name: schema_convergence::MIGRATION_NAME.into(),
             });
+            expected.push(WorkspaceSchemaMigrationStep {
+                version: 149,
+                name: external_workdir_owner::MIGRATION_NAME.into(),
+            });
+            expected.push(WorkspaceSchemaMigrationStep {
+                version: 150,
+                name: runtime_enrollment_store::MIGRATION_NAME.into(),
+            });
             assert_eq!(plan.migrations, expected);
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");
-            drop(conn);
-            drop(SqliteWorkspaceStore::open_for_test(&path).unwrap());
-            let conn = Connection::open(&path).unwrap();
-            configure_sqlite(&conn).unwrap();
+            // Check this migration's row/table preservation at its own boundary;
+            // later schema changes have separate conversion contracts.
+            if version == 146 { objective_retirement::migrate(&conn).unwrap(); }
+            schema_convergence::migrate(&conn).unwrap();
             storage_formats::verify_history(&conn, 148).unwrap();
             ticket::verify_sqlite_ticket_schema(&conn).unwrap();
             let after = snapshot(&conn);
@@ -277,6 +285,12 @@ mod schema_convergence_contract {
                     "convergence must not rebuild tables or FKs"
                 );
             }
+            external_workdir_owner::migrate(&conn).unwrap();
+            runtime_enrollment_store::migrate(&conn).unwrap();
+            // Open owns storage-identity adoption, which is not a domain migration.
+            // Compare fully opened stores, then verify that the next open is inert.
+            drop(SqliteWorkspaceStore::open_for_test(&path).unwrap());
+            let after = snapshot(&conn);
             let fresh_dir = tempfile::tempdir().unwrap();
             let fresh =
                 SqliteWorkspaceStore::open_for_test(fresh_dir.path().join("server.db")).unwrap();

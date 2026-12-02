@@ -72,6 +72,7 @@ Deno.test("Submit admission keeps exact typed draft and stable IDs across reject
         submission_request_id: "stable-request",
         submission_id: "s",
         disposition: "started",
+        outcome: { stage: "accepted" },
       },
     }),
     null,
@@ -112,6 +113,7 @@ Deno.test("Submit admission keeps exact typed draft and stable IDs across reject
       submission_request_id: "stable-request",
       submission_id: "s",
       disposition: "queued",
+      outcome: { stage: "accepted" },
     },
   });
   assertEquals(accepted?.accepted, true);

@@ -604,7 +604,22 @@ fn validate_fresh_runtime_store_layout(root: &Path) -> Result<(), RuntimeError> 
             path: entry.path(),
             source,
         })?;
-        if entry.file_name() == "auth.toml" && file_type.is_file() {
+        let name = entry.file_name();
+        let enrollment_receipt = name.to_str().is_some_and(|name| {
+            name.strip_prefix("enrollment-")
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+        });
+        // Local auth setup can precede the first Runtime start. These sidecars
+        // are not a Runtime snapshot or Worker authority; never consume them as one.
+        if file_type.is_file()
+            && (name == "auth.toml" || name == "auth-command.lock" || enrollment_receipt)
+        {
             continue;
         }
         return Err(RuntimeError::StoreCorrupt {
@@ -2634,26 +2649,35 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("runtime");
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("auth.toml"), b"fixture auth material").unwrap();
+        let receipt = format!("enrollment-{}.json", "a".repeat(64));
+        let sidecars = ["auth.toml", "auth-command.lock", receipt.as_str()];
+        for name in sidecars {
+            fs::write(root.join(name), b"fixture auth material").unwrap();
+        }
 
         let opened = FsRuntimeStore::open_or_create(root.clone(), "runtime-test").unwrap();
 
         assert!(opened.state.is_none());
         assert!(root.join(WORKERS_DIR).is_dir());
-        assert_eq!(
-            fs::read(root.join("auth.toml")).unwrap(),
-            b"fixture auth material"
-        );
+        for name in sidecars {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"fixture auth material");
+        }
     }
 
     #[test]
     fn snapshotless_directory_rejects_non_auth_persistence() {
-        for unexpected in ["events.jsonl", "unknown.json"] {
+        for unexpected in [
+            "events.jsonl".to_owned(),
+            "unknown.json".to_owned(),
+            "auth-command.lock.old".to_owned(),
+            format!("enrollment-{}.json", "a".repeat(63)),
+            format!("enrollment-{}.json", "A".repeat(64)),
+        ] {
             let parent = tempfile::tempdir().unwrap();
             let root = parent.path().join("runtime");
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("auth.toml"), b"fixture auth material").unwrap();
-            fs::write(root.join(unexpected), b"must remain").unwrap();
+            fs::write(root.join(&unexpected), b"must remain").unwrap();
 
             let error = FsRuntimeStore::open_or_create(root.clone(), "runtime-test").unwrap_err();
 
@@ -2661,7 +2685,7 @@ mod tests {
                 error,
                 RuntimeError::StoreCorrupt { path, .. } if path == root
             ));
-            assert_eq!(fs::read(root.join(unexpected)).unwrap(), b"must remain");
+            assert_eq!(fs::read(root.join(&unexpected)).unwrap(), b"must remain");
             assert!(!root.join(WORKERS_DIR).exists());
         }
     }

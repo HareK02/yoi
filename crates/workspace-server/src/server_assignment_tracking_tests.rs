@@ -2092,20 +2092,31 @@ async fn two_subjects_signed_assignment_isolates_current_subjects_and_stale_rece
         set_test_ticket_target(&mut input, "test-repository", branch);
         let ticket = browser_ticket_backend(&api).unwrap().create(input).unwrap();
         grant_test_assignment_ticket(&api, &subject.id, &ticket.id);
+        let create = json!({"runtime_id":EMBEDDED_WORKER_RUNTIME_ID, "display_name":name,
+            "control_operation_id":format!("create-body-{name}"),
+            "profile":"builtin:companion", "initial_submit":[],
+            "feature_connections": [{"feature_id":"builtin:subjektiv","version":1,"payload":{"subject_id":subject.id}}],
+            "workdir_attachments":[]});
+        let create_path = format!("/api/w/{TEST_WORKSPACE_ID}/workers");
         let created = request_json_authenticated(
             app.clone(),
             "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/workers"),
-            Some(
-                json!({"runtime_id":EMBEDDED_WORKER_RUNTIME_ID, "display_name":name,
-                "profile":"builtin:companion", "initial_submit":[],
-                "feature_connections": [{"feature_id":"builtin:subjektiv","version":1,"payload":{"subject_id":subject.id}}],
-                "workdir_attachments":[]}),
-            ),
+            &create_path,
+            Some(create.clone()),
             &token,
             StatusCode::OK,
         )
         .await;
+        let replay = request_json_authenticated(
+            app.clone(),
+            "POST",
+            &create_path,
+            Some(create),
+            &token,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(replay["worker_id"], created["worker_id"]);
         let body = RuntimeWorkerRef::new(
             EMBEDDED_WORKER_RUNTIME_ID,
             created["worker_id"].as_str().unwrap(),

@@ -66,6 +66,57 @@ pub(super) fn stalled_remote_bridge() -> (
     (connection, entered, dropped, sent)
 }
 
+#[tokio::test]
+async fn remote_actual_connector_accepts_snapshot_above_16_mib_then_live_events() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let entries = (0..18).map(|i| protocol::SessionSnapshotEntry {
+                entry_id: format!("entry-{i}"), timestamp: 1,
+                provenance: protocol::SessionEntryProvenance::ModelOutput,
+                derived_from: vec![], use_policy: None,
+                data: protocol::SessionSnapshotEntryData::Message {
+                    role: protocol::SessionMessageRole::Assistant,
+                    content: vec![protocol::SessionContentPart::Text { text: "x".repeat(1024 * 1024) }],
+                },
+            }).collect();
+            let event = protocol::Event::Snapshot {
+                session: protocol::SessionSnapshot { pending_submissions: Default::default(), entries },
+                greeting: protocol::Greeting {
+                    worker_name: "large-snapshot".into(), cwd: "/fixture".into(),
+                    provider: "test".into(), model: "test".into(), reasoning: None,
+                    scope_summary: String::new(), tools: vec![], context_window: 0,
+                    context_tokens: 0, context_usage: None,
+                },
+                state: protocol::WorkerStateSnapshot::initial(), in_flight: Default::default(),
+                internal_workers: vec![], sub_worker_restore_diagnostics: vec![],
+            };
+            let encoded = protocol::stream::encode_event(&event).unwrap();
+            assert!(encoded.len() > 16 * 1024 * 1024);
+            socket.send(TungsteniteMessage::Text(encoded.into())).await.unwrap();
+            let live = protocol::stream::encode_event(&protocol::Event::TextDelta { text: "after-snapshot".into() }).unwrap();
+            socket.send(TungsteniteMessage::Text(live.into())).await.unwrap();
+        });
+        let mut connection = connect_remote_worker_protocol(RuntimeObservationSourceConfig {
+            worker: RuntimeWorkerRef::new("test-runtime", "test-worker"),
+            endpoint: format!("ws://{addr}/protocol/ws"), bearer_token: None,
+        }, None).await.unwrap();
+        let Some(protocol::Event::Snapshot { session, .. }) = connection.events.recv().await else {
+            panic!("large initial snapshot was not delivered");
+        };
+        assert_eq!(session.entries.len(), 18);
+        for entry in session.entries {
+            let protocol::SessionSnapshotEntryData::Message { content, .. } = entry.data else { panic!("expected message") };
+            assert!(matches!(&content[..], [protocol::SessionContentPart::Text { text }] if text.len() == 1024 * 1024));
+        }
+        assert!(matches!(connection.events.recv().await, Some(protocol::Event::TextDelta { text }) if text == "after-snapshot"));
+        peer.await.unwrap();
+    }).await.expect("large snapshot connector test timed out");
+}
+
 #[tokio::test(start_paused = true)]
 async fn remote_pending_method_timeout_closes_both_queues_and_never_retries_unknown_delivery() {
     let (mut connection, entered, dropped, sent) = stalled_remote_bridge();

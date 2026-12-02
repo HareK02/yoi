@@ -392,6 +392,7 @@ mod tests {
             ),
         ] {
             let result = Ok(WorkerInputResult {
+                submission: None,
                 command: None,
                 state,
                 disposition,

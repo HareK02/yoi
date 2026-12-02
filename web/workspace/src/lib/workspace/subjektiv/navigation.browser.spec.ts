@@ -41,9 +41,7 @@ test("Workspace resource navigation exposes Subjects without retired Workspace M
       schema_version: 1,
       auth: {
         Passkey: {
-          rp_id: "example.test",
-          origin: "https://example.test",
-          public_base_url: "https://example.test",
+          public_urls: ["https://example.test"],
           cookie_name: "fixture",
         },
       },

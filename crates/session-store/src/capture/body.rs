@@ -99,7 +99,10 @@ pub enum CaptureBody {
     PublicSystem {
         text: String,
     },
-    // Saved diagnostics are observation data, never provider messages or evidence inputs.
+    // Saved outcomes and diagnostics are observation data, never provider messages or evidence inputs.
+    RunCompleted {
+        result: protocol::RunResult,
+    },
     RunError {
         message: String,
         failure: Option<protocol::RunFailureKind>,
@@ -191,7 +194,7 @@ impl CaptureBody {
 
     pub(super) fn to_item(&self) -> Option<Item> {
         Some(match self {
-            Self::RunError { .. } => return None,
+            Self::RunError { .. } | Self::RunCompleted { .. } => return None,
             Self::CanonicalPublic { text, .. } => Item::system_message(text.clone()),
             Self::Message { role, content } => Item::Message {
                 id: None,
@@ -240,6 +243,16 @@ impl CaptureBody {
                 .collect(),
             Self::PublicSystem { text } => vec![(RawField::PublicSystem, text)],
             Self::RunError { message, .. } => vec![(RawField::RunErrorMessage, message)],
+            Self::RunCompleted { result } => vec![(
+                RawField::RunCompletionResult,
+                match result {
+                    protocol::RunResult::Finished => "finished",
+                    protocol::RunResult::Paused => "paused",
+                    protocol::RunResult::LimitReached => "limit_reached",
+                    protocol::RunResult::Cancelled => "cancelled",
+                    protocol::RunResult::RolledBack => "rolled_back",
+                },
+            )],
             Self::ToolCall { arguments, .. } => vec![(RawField::ToolArguments, arguments)],
             Self::ToolResult {
                 summary, content, ..
@@ -271,6 +284,7 @@ impl CaptureBody {
             },
             Self::PublicSystem { .. } => CaptureBodyMetadata::PublicSystem,
             Self::RunError { failure, .. } => CaptureBodyMetadata::RunError { failure: *failure },
+            Self::RunCompleted { result } => CaptureBodyMetadata::RunCompleted { result: *result },
             Self::ToolCall { call_id, name, .. } => CaptureBodyMetadata::ToolCall {
                 call_id: call_id.clone(),
                 name: name.clone(),
@@ -560,10 +574,12 @@ impl CaptureDto {
                         }
                     }
                 }
-                CaptureBody::RunError { .. }
+                CaptureBody::RunError { .. } | CaptureBody::RunCompleted { .. }
                     if entry.policy.memory_evidence || entry.policy.recording_material =>
                 {
-                    return Err(CaptureError::Invalid("run error must be observation-only"));
+                    return Err(CaptureError::Invalid(
+                        "run outcome must be observation-only",
+                    ));
                 }
                 CaptureBody::Message { content, .. } if content.is_empty() => {
                     return Err(CaptureError::Invalid("empty message parts"));
@@ -615,6 +631,7 @@ pub struct ScopedSessionEntryRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RawField {
+    RunCompletionResult,
     RunErrorMessage,
     CanonicalPublic,
     MessagePart(usize),
@@ -639,6 +656,9 @@ pub struct RawRead {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CaptureBodyMetadata {
+    RunCompleted {
+        result: protocol::RunResult,
+    },
     RunError {
         failure: Option<protocol::RunFailureKind>,
     },

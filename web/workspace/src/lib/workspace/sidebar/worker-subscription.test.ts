@@ -89,14 +89,14 @@ function event(
 Deno.test('Worker list state uses the authoritative live snapshot separately from lifecycle', () => {
   const active = worker('runtime-a', 'worker-1');
   active.worker_state = {
-    state_sequence: 0, last_command_id: 1,
+    flow: { kind: 'none' }, state_sequence: 0, last_command_id: 1,
     state: { kind: 'busy', state: { kind: 'run', state: 'paused' } },
   };
   assertEquals(liveWorkerState(active), 'paused');
 
   const unavailable = worker('runtime-a', 'worker-2', false, 'unavailable');
   unavailable.worker_state = {
-    state_sequence: 0, last_command_id: 2,
+    flow: { kind: 'none' }, state_sequence: 0, last_command_id: 2,
     state: { kind: 'busy', state: { kind: 'run', state: 'running' } },
   };
   assertEquals(liveWorkerState(unavailable), 'unknown');
@@ -120,6 +120,7 @@ Deno.test('Worker list state uses the authoritative live snapshot separately fro
 
 Deno.test('Worker display preserves nonactive lifecycle instead of obsolete snapshots or catalog stopped status', () => {
   const staleSnapshot = {
+    flow: { kind: 'none' as const },
     state_sequence: 1,
     state: { kind: 'idle' as const },
     last_command_id: 1,

@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[path = "worker_submission_observation_tests.rs"]
+mod submission_observation_tests;
+
+#[cfg(test)]
 #[path = "image_recovery_tests.rs"]
 mod image_recovery_tests;
 
@@ -49,6 +53,7 @@ use manifest::{
     SharedScope, WorkerManifest, WorkerManifestConfig,
 };
 
+use crate::compact::diagnostic::{CompactDiagnostic, CompactFailureCapture};
 use crate::compact::state::{
     AutomaticCompactBlock, AutomaticCompactDecision, AutomaticCompactTrigger, CompactState,
     CompactionOutcome,
@@ -89,7 +94,8 @@ const MAX_PENDING_SUBMISSIONS: usize = 32;
 const MAX_PENDING_SUBMISSION_BYTES: u64 = 1024 * 1024;
 const MAX_PENDING_ARTIFACT_REFS: usize = 64;
 const MAX_ACTIVATION_REQUEST_ID_BYTES: usize = 128;
-const MAX_SUBMISSION_RECEIPTS: usize = 128;
+const MAX_SUBMISSION_RECEIPTS: usize = 1024;
+const MAX_NOTIFICATION_RECEIPTS: usize = 128;
 const MAX_INVOCATION_RECEIPTS: usize = 1024;
 const MAX_INVOCATION_IDENTITY_BYTES: usize = 256;
 
@@ -210,6 +216,8 @@ struct SubmissionReceipt {
     submission_id: String,
     payload_digest: String,
     disposition: protocol::SubmissionDisposition,
+    #[serde(default)]
+    outcome: protocol::SubmissionOutcome,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -292,19 +300,11 @@ impl PendingActivationState {
         if receipt.payload_digest != submission_payload_digest(input) {
             return Err(PendingSubmissionError::IdempotencyConflict.to_string());
         }
-        // Immediate admission is only durable after UserInput and its clearing
-        // checkpoint commit. Queued admission already persisted its receipt.
-        if receipt.disposition == protocol::SubmissionDisposition::Started
-            && self.activating.as_ref().is_some_and(|pending| {
-                pending.submission_id == receipt.submission_id && !pending.was_queued
-            })
-        {
-            return Ok(None);
-        }
         Ok(Some(crate::controller::SubmissionReceipt {
             submission_request_id: receipt.submission_request_id.clone(),
             submission_id: receipt.submission_id.clone(),
             disposition: receipt.disposition,
+            outcome: receipt.outcome,
         }))
     }
 
@@ -333,6 +333,15 @@ impl PendingActivationState {
             (None, None) => None,
         };
         protocol::PendingSubmissionsSnapshot {
+            outcomes: self
+                .receipts
+                .iter()
+                .map(|receipt| protocol::SubmissionOutcomeSummary {
+                    submission_request_id: receipt.submission_request_id.clone(),
+                    submission_id: receipt.submission_id.clone(),
+                    outcome: receipt.outcome,
+                })
+                .collect(),
             notification_count: u32::try_from(self.pending_notifications.len()).unwrap_or(u32::MAX),
             notification_previews: self
                 .pending_notifications
@@ -364,16 +373,15 @@ impl PendingActivationState {
 
     fn remember_notification_receipt(&mut self, receipt: NotificationReceipt) {
         self.notification_receipts.push_back(receipt);
-        while self.notification_receipts.len() > MAX_SUBMISSION_RECEIPTS {
+        while self.notification_receipts.len() > MAX_NOTIFICATION_RECEIPTS {
             self.notification_receipts.pop_front();
         }
     }
 
     fn remember_receipt(&mut self, receipt: SubmissionReceipt) {
         self.receipts.push_back(receipt);
-        while self.receipts.len() > MAX_SUBMISSION_RECEIPTS {
-            self.receipts.pop_front();
-        }
+        // Never evict a Submit identity: that would make an exact retry executable.
+        // New admissions fail closed at the bounded receipt capacity instead.
     }
 }
 
@@ -2615,6 +2623,7 @@ pub(crate) struct SubmissionAcceptance {
     pub(crate) submission_request_id: String,
     pub(crate) submission_id: String,
     pub(crate) disposition: protocol::SubmissionDisposition,
+    pub(crate) outcome: protocol::SubmissionOutcome,
     pub(crate) activation: Option<PendingSubmission>,
 }
 
@@ -2630,6 +2639,10 @@ pub(crate) enum PendingSubmissionError {
     InvalidInvocation(String),
     #[error("submission request id was already used with a different payload")]
     IdempotencyConflict,
+    #[error(
+        "session Submit receipt capacity reached (maximum {MAX_SUBMISSION_RECEIPTS}); use an explicitly new Session for new work"
+    )]
+    ReceiptLimit,
     #[error("pending submission queue is full (maximum {MAX_PENDING_SUBMISSIONS})")]
     CountLimit,
     #[error("pending submission bytes exceed {MAX_PENDING_SUBMISSION_BYTES}")]
@@ -2808,10 +2821,14 @@ where
                 submission_request_id,
                 submission_id: receipt.submission_id.clone(),
                 disposition: receipt.disposition,
+                outcome: receipt.outcome,
                 activation: None,
             });
         }
 
+        if current.receipts.len() >= MAX_SUBMISSION_RECEIPTS {
+            return Err(PendingSubmissionError::ReceiptLimit);
+        }
         let submission_id = uuid::Uuid::now_v7().to_string();
         let pending = PendingSubmission {
             submission_request_id: submission_request_id.clone(),
@@ -2836,6 +2853,7 @@ where
             submission_id: submission_id.clone(),
             payload_digest,
             disposition,
+            outcome: protocol::SubmissionOutcome::Accepted,
         });
 
         if activate_now {
@@ -2879,21 +2897,22 @@ where
             }
             current.pending.push_back(pending.clone());
         }
-        if !activate_now {
-            if let Err(error) = self.pin_submission_files(&pending) {
-                *current = original;
-                return Err(error);
-            }
-            if let Err(error) = self.persist_locked(&current) {
-                let _ = self.release_submission_files(&pending);
-                *current = original;
-                return Err(error);
-            }
+        // Acceptance, including immediate activation, must survive a lost ack or
+        // failure before UserInput commits. Pin until commit or terminal rejection.
+        if let Err(error) = self.pin_submission_files(&pending) {
+            *current = original;
+            return Err(error);
+        }
+        if let Err(error) = self.persist_locked(&current) {
+            let _ = self.release_submission_files(&pending);
+            *current = original;
+            return Err(error);
         }
         Ok(SubmissionAcceptance {
             submission_request_id,
             submission_id,
             disposition,
+            outcome: protocol::SubmissionOutcome::Accepted,
             activation: activate_now.then_some(pending),
         })
     }
@@ -3064,6 +3083,7 @@ where
         Ok(Some(PendingActivation::Submission(pending)))
     }
 
+    #[cfg(test)]
     pub(crate) fn abort_activation(&self, pending: PendingSubmission) {
         let _append_guard = self
             .writer
@@ -3092,6 +3112,50 @@ where
         }
     }
 
+    /// Preserve the accepted request and a safe terminal outcome without making
+    /// rejected input into a conversation turn or putting it back in the FIFO.
+    pub(crate) fn fail_activation(
+        &self,
+        pending: &PendingSubmission,
+        reason: protocol::SubmissionFailureReason,
+    ) -> Result<(), PendingSubmissionError> {
+        let _append_guard = self
+            .writer
+            .state
+            .append_lock
+            .lock()
+            .expect("segment append lock poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .expect("pending activation state poisoned");
+        if state.activating.as_ref().map(|item| &item.submission_id) != Some(&pending.submission_id)
+        {
+            return Ok(());
+        }
+        let mut failed = state.clone();
+        if let Some(receipt) = failed
+            .receipts
+            .iter_mut()
+            .find(|receipt| receipt.submission_id == pending.submission_id)
+        {
+            receipt.outcome = protocol::SubmissionOutcome::FailedBeforeCommit { reason };
+        }
+        failed.activating = None;
+        if let Err(error) = self.persist_locked(&failed) {
+            self.writer.state.fail_closed_activation();
+            return Err(error);
+        }
+        *state = failed;
+        drop(state);
+        // The durable outcome is authoritative even if releasing an artifact pin
+        // needs reconciliation. Never restore executable input after this fence.
+        if let Err(error) = self.release_submission_files(pending) {
+            tracing::warn!(error = %error, "failed to release rejected submission pins");
+        }
+        Ok(())
+    }
+
     pub(crate) fn activation_extension(&self) -> SessionExtension {
         let state = self
             .state
@@ -3104,7 +3168,7 @@ where
                 .iter_mut()
                 .find(|receipt| receipt.submission_id == activating.submission_id)
         {
-            receipt.disposition = protocol::SubmissionDisposition::Started;
+            receipt.outcome = protocol::SubmissionOutcome::InputCommitted;
         }
         committed.activating = None;
         pending_activation_extension(&committed)
@@ -3126,7 +3190,7 @@ where
                 .iter_mut()
                 .find(|receipt| receipt.submission_id == submission_id)
             {
-                receipt.disposition = protocol::SubmissionDisposition::Started;
+                receipt.outcome = protocol::SubmissionOutcome::InputCommitted;
             }
             state.activating = None;
         }
@@ -3471,7 +3535,35 @@ where
     }
 }
 
+type FlowObservationPublisher =
+    Arc<std::sync::OnceLock<Arc<dyn Fn(protocol::WorkerFlowObservation) + Send + Sync>>>;
+
+fn flow_observation(state: Option<&flow::FlowRuntimeState>) -> protocol::WorkerFlowObservation {
+    let Some(state) = state else {
+        return protocol::WorkerFlowObservation::None;
+    };
+    let Ok(observed) = state.observation() else {
+        return protocol::WorkerFlowObservation::Unavailable;
+    };
+    protocol::WorkerFlowObservation::Observed {
+        flow: protocol::WorkerFlowState {
+            instance_id: observed.instance_id.into(),
+            definition_id: observed.definition_id.into(),
+            definition_digest: observed.definition_digest.into(),
+            definition_name: observed.definition_name.into(),
+            current_state: observed.current_state.into(),
+            current_state_terminal: observed.current_state_terminal,
+            status: match observed.status {
+                flow::FlowInstanceStatus::Active => protocol::WorkerFlowStatus::Active,
+                flow::FlowInstanceStatus::Completed => protocol::WorkerFlowStatus::Completed,
+                flow::FlowInstanceStatus::Cancelled => protocol::WorkerFlowStatus::Cancelled,
+            },
+        },
+    }
+}
+
 struct SessionFlowRuntimeStateCommitter<St: Store + Clone> {
+    publisher: FlowObservationPublisher,
     writer: LogWriterHandle<St>,
 }
 
@@ -3489,7 +3581,11 @@ where
                 domain: FLOW_RUNTIME_EXTENSION_DOMAIN.to_string(),
                 payload,
             })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(publish) = self.publisher.get() {
+            publish(flow_observation(Some(state)));
+        }
+        Ok(())
     }
 }
 
@@ -4099,6 +4195,7 @@ impl ProtectedInputSupply {
 struct ProtectedCompactorClient {
     inner: Box<dyn LlmClient>,
     supply: ProtectedInputSupply,
+    failure_capture: CompactFailureCapture,
 }
 
 #[async_trait::async_trait]
@@ -4107,11 +4204,31 @@ impl LlmClient for ProtectedCompactorClient {
         &self,
         request: agen::llm_client::Request,
     ) -> Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError> {
+        use futures_util::StreamExt;
+        self.failure_capture.clear();
         self.supply
             .authorize(std::iter::empty())
             .await
-            .map_err(agen::llm_client::ClientError::Config)?;
-        self.inner.stream(request).await
+            .map_err(|error| {
+                self.failure_capture
+                    .record(CompactDiagnostic::new("protected_input_authorization"));
+                agen::llm_client::ClientError::Config(error)
+            })?;
+        let stream = self.inner.stream(request).await.inspect_err(|error| {
+            self.failure_capture
+                .record(CompactDiagnostic::client(error));
+        })?;
+        let capture = self.failure_capture.clone();
+        Ok(Box::pin(stream.map(move |event| {
+            match &event {
+                Err(error) => capture.record(CompactDiagnostic::client(error)),
+                Ok(agen::llm_client::event::Event::Error(_)) => {
+                    capture.record(CompactDiagnostic::new("provider_error_event"))
+                }
+                _ => {}
+            }
+            event
+        })))
     }
     fn clone_boxed(&self) -> Box<dyn LlmClient> {
         Box::new(self.clone())
@@ -4572,6 +4689,7 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// Runtime-owned durable Flow state reconstructed from Worker session
     /// extensions on restore.
     flow_runtime_state: Arc<Mutex<Option<flow::FlowRuntimeState>>>,
+    flow_observation_publisher: FlowObservationPublisher,
     flow_feature_enabled: bool,
     /// Shared, atomically-swappable view of the Worker's resolved scope.
     /// Cloned into local WorkdirSession providers used by builtin tools, fs_view,
@@ -5025,6 +5143,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             workdir_sessions,
             workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(None)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -5582,6 +5701,25 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         report
     }
 
+    pub(crate) fn attach_flow_observer(
+        &self,
+        publish: Arc<dyn Fn(protocol::WorkerFlowObservation) + Send + Sync>,
+    ) {
+        let _ = self.flow_observation_publisher.set(publish);
+        self.publish_flow_observation();
+    }
+
+    fn publish_flow_observation(&self) {
+        if let Some(publish) = self.flow_observation_publisher.get() {
+            publish(flow_observation(
+                self.flow_runtime_state
+                    .lock()
+                    .expect("flow runtime state poisoned")
+                    .as_ref(),
+            ));
+        }
+    }
+
     /// Install the Flow transition feature against this Worker's Runtime-owned
     /// durable Flow state. Workspace authority is used only when resolving a
     /// new immutable source snapshot during Submit.
@@ -5602,7 +5740,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let coordinator = Arc::new(
             crate::feature::builtin::flow_transition::RuntimeFlowCoordinatorClient::new(
                 self.flow_runtime_state.clone(),
-                Arc::new(SessionFlowRuntimeStateCommitter { writer }),
+                Arc::new(SessionFlowRuntimeStateCommitter {
+                    writer,
+                    publisher: self.flow_observation_publisher.clone(),
+                }),
             ),
         );
         Ok(self.install_flow_transition_feature(coordinator))
@@ -6633,6 +6774,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .flow_runtime_state
             .lock()
             .expect("flow_runtime_state poisoned") = snapshot.flow_runtime_state;
+        self.publish_flow_observation();
         self.user_segments.truncate(snapshot.user_segments_len);
         *self
             .pending_attachments
@@ -6691,9 +6833,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .as_ref()
             .is_some_and(|state| state.instance.status == flow::FlowInstanceStatus::Active)
         {
-            return Err(WorkerError::FlowInput(
-                "Worker already has an active Flow instance".to_string(),
-            ));
+            return Err(WorkerError::FlowAlreadyActive);
         }
 
         let selector = flow_segments[0]
@@ -6889,6 +7029,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .lock()
                 .expect("flow_runtime_state poisoned") = Some(state);
         }
+        self.publish_flow_observation();
         self.user_segments.push(input.clone());
         on_input_committed();
 
@@ -7974,7 +8115,12 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let request_block_message = request_block.map(|block| {
             format!(
                 "mid-run compaction could not continue: {}",
-                automatic_compact_block_error(block)
+                automatic_compact_block_error(
+                    block,
+                    self.compact_state
+                        .as_ref()
+                        .and_then(|state| state.failure_diagnostic())
+                )
             )
         });
         self.persist_turn(history_before, &result, request_block_message.as_deref())
@@ -7982,7 +8128,12 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.dispatch_run_committed(run_id, hook_exit).await;
 
         if let Some(block) = request_block {
-            let error = automatic_compact_block_error(block);
+            let error = automatic_compact_block_error(
+                block,
+                self.compact_state
+                    .as_ref()
+                    .and_then(|state| state.failure_diagnostic()),
+            );
             let error = if matches!(result, EngineRunExit::Yielded) {
                 self.terminalize_compaction_run_failure(
                     request_block_message.expect("blocked request has a terminal reason"),
@@ -8607,6 +8758,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             started_at_ms,
             trigger,
         }));
+        let failure_capture = CompactFailureCapture::default();
         let outcome = if let Some(cancel) = cancel.as_mut() {
             tokio::select! {
                 biased;
@@ -8614,11 +8766,16 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     let _ = changed;
                     Err(WorkerError::CompactCancelled)
                 }
-                result = self.compact_impl(retained_tokens, &mut lifecycle, trigger) => result,
+                result = self.compact_impl(retained_tokens, &mut lifecycle, trigger, failure_capture.clone()) => result,
             }
         } else {
-            self.compact_impl(retained_tokens, &mut lifecycle, trigger)
-                .await
+            self.compact_impl(
+                retained_tokens,
+                &mut lifecycle,
+                trigger,
+                failure_capture.clone(),
+            )
+            .await
         };
         match outcome {
             Ok((new_segment_id, _summary, stats)) => {
@@ -8632,20 +8789,51 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 Ok(new_segment_id)
             }
             Err(error) => {
+                // Preserve primary diagnostics before cleanup can replace the operational
+                // error. They are observations, not authority to resume or skip cleanup.
+                let internal_worker_started = lifecycle.internal_worker.is_some();
+                let category = compact_failure_category(&error);
+                let diagnostic = if matches!(error, WorkerError::CompactCancelled) {
+                    CompactDiagnostic::new("cancelled")
+                } else {
+                    failure_capture
+                        .get()
+                        .unwrap_or_else(|| CompactDiagnostic::new(category.as_str()))
+                };
+                let detail = format!(
+                    "category={} {diagnostic} correlation_id={}",
+                    category.as_str(),
+                    attempt.correlation_id()
+                );
+                if trigger != CompactionTrigger::Manual {
+                    if let Some(state) = &self.compact_state {
+                        state.record_failure_diagnostic(detail.clone());
+                    }
+                }
+                let mut cleanup_failed =
+                    matches!(&error, WorkerError::CompactionCleanupPending { .. });
                 let error = if matches!(&error, WorkerError::CompactionCleanupPending { .. }) {
                     error
                 } else {
                     match self.release_compaction_service(&mut lifecycle).await {
                         Ok(()) => error,
-                        Err(cleanup_error) => cleanup_error,
+                        Err(cleanup_error) => {
+                            cleanup_failed = true;
+                            cleanup_error
+                        }
                     }
                 };
                 let observed_segment_id = self.segment_state.location().segment_id;
-                for metric in attempt.failure_metrics(
-                    observed_segment_id,
-                    started.elapsed(),
-                    compact_failure_category(&error),
-                ) {
+                for metric in
+                    attempt.failure_metrics(observed_segment_id, started.elapsed(), category)
+                {
+                    let metric = if metric.name == "compact.finish" {
+                        diagnostic
+                            .annotate(metric)
+                            .with_dimension("cleanup_failed", cleanup_failed.to_string())
+                    } else {
+                        metric
+                    };
                     self.try_record_metric(&metric);
                 }
                 lifecycle.state = if matches!(&error, WorkerError::CompactCancelled) {
@@ -8657,7 +8845,19 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 if !matches!(&error, WorkerError::CompactionCleanupPending { .. }) {
                     self.set_compaction_progress(None);
                 }
-                Err(error)
+                if internal_worker_started
+                    && matches!(
+                        &error,
+                        WorkerError::Engine(_) | WorkerError::InvalidState(_)
+                    )
+                {
+                    Err(WorkerError::CompactFailureDiagnostic {
+                        source: Box::new(error),
+                        diagnostic: detail,
+                    })
+                } else {
+                    Err(error)
+                }
             }
         }
     }
@@ -8764,6 +8964,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         retained_tokens: u64,
         lifecycle: &mut CompactionLifecycle,
         trigger: CompactionTrigger,
+        failure_capture: CompactFailureCapture,
     ) -> Result<(SegmentId, String, CompactSuccessStats), WorkerError> {
         use crate::compact::worker::{
             CompactWorkerContext, CompactWorkerInterceptor, CompactionOutputFeature,
@@ -8786,6 +8987,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     .map(|entry| &entry.annotation),
             )
             .await
+            .inspect_err(|_| {
+                failure_capture.record(CompactDiagnostic::new("protected_input_authorization"))
+            })
             .map_err(WorkerError::InvalidState)?;
         let frozen_context = match &self.session_context_source {
             Some(source) => source
@@ -8999,6 +9203,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let summary_client: Box<dyn LlmClient> = Box::new(ProtectedCompactorClient {
             inner: self.build_compactor_client()?,
             supply: self.protected_input_supply(),
+            failure_capture: failure_capture.clone(),
         });
         let summary_system_prompt = self
             .prompts
@@ -9017,7 +9222,8 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             finish_warning_remaining_tokens,
             final_reserve_tokens,
             compactor_warning_cb,
-        );
+        )
+        .with_failure_capture(failure_capture.clone());
         let tracker_for_engine = summary_usage_tracker.clone();
         let features = crate::feature::FeatureRegistryBuilder::new()
             .with_module(
@@ -9118,7 +9324,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             // outer compaction boundary performs the single stop attempt.
             return Err(WorkerError::InvalidState(error.to_string()));
         }
-        ensure_compaction_internal_turn_succeeded(handle.wait_for_turn_outcome().await)?;
+        ensure_compaction_internal_turn_succeeded(
+            handle.wait_for_turn_outcome().await,
+            &failure_capture,
+        )?;
 
         // Guard: nudge the worker once more if the expected outputs
         // (summary, and any auto-read nominations when default refs
@@ -9153,7 +9362,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .send(prompt)
                 .await
                 .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-            ensure_compaction_internal_turn_succeeded(handle.wait_for_turn_outcome().await)?;
+            ensure_compaction_internal_turn_succeeded(
+                handle.wait_for_turn_outcome().await,
+                &failure_capture,
+            )?;
         }
 
         let mut final_ctx = ctx.lock().expect("compact ctx poisoned").clone();
@@ -9169,7 +9381,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .send(prompt)
                 .await
                 .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-            ensure_compaction_internal_turn_succeeded(handle.wait_for_turn_outcome().await)?;
+            ensure_compaction_internal_turn_succeeded(
+                handle.wait_for_turn_outcome().await,
+                &failure_capture,
+            )?;
             final_ctx = ctx.lock().expect("compact ctx poisoned").clone();
             summary_text = final_ctx
                 .summary
@@ -9751,6 +9966,7 @@ where
             workdir_sessions,
             workspace_context: common.workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(None)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -9862,6 +10078,7 @@ where
             workdir_sessions,
             workspace_context: common.workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(None)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -10328,6 +10545,7 @@ where
             workdir_sessions,
             workspace_context: common.workspace_context,
             flow_runtime_state: Arc::new(Mutex::new(flow_runtime_state)),
+            flow_observation_publisher: Arc::default(),
             flow_feature_enabled: false,
             scope,
             hook_builder: HookRegistryBuilder::new(),
@@ -11220,9 +11438,29 @@ fn restored_flow_runtime_state(
 
 fn ensure_compaction_internal_turn_succeeded(
     outcome: Option<crate::internal_worker::InternalWorkerTurnOutcome>,
+    capture: &CompactFailureCapture,
 ) -> Result<(), WorkerError> {
     use crate::internal_worker::InternalWorkerTurnOutcome;
 
+    match &outcome {
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Finished)) => capture.clear(),
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached)) => {
+            capture.record_fallback("turn_limit")
+        }
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Interrupted {
+            code, ..
+        })) => capture.record_fallback(match code {
+            ErrorCode::ProviderError => "provider_interrupted",
+            ErrorCode::ToolError => "tool_interrupted",
+            _ => "engine_interrupted",
+        }),
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Paused)) => {
+            capture.record_fallback("unexpected_pause")
+        }
+        Some(InternalWorkerTurnOutcome::Failed { .. }) => capture.record_fallback("worker_failed"),
+        None => capture.record_fallback("missing_turn_outcome"),
+        _ => {}
+    }
     match outcome {
         Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Finished)) => Ok(()),
         Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached)) => {
@@ -11249,11 +11487,15 @@ fn ensure_compaction_internal_turn_succeeded(
     }
 }
 
-fn automatic_compact_block_error(block: AutomaticCompactBlock) -> WorkerError {
+fn automatic_compact_block_error(
+    block: AutomaticCompactBlock,
+    diagnostic: Option<String>,
+) -> WorkerError {
     match block {
         AutomaticCompactBlock::Thrash => WorkerError::CompactThrash,
         AutomaticCompactBlock::Failed(category) => WorkerError::AutomaticCompactFailed {
             category: category.as_str(),
+            diagnostic: diagnostic.unwrap_or_else(|| "diagnostic unavailable".into()),
         },
         AutomaticCompactBlock::Attempted => WorkerError::AutomaticCompactState(
             "automatic compaction attempt already claimed for this logical run".to_string(),
@@ -11264,6 +11506,7 @@ fn automatic_compact_block_error(block: AutomaticCompactBlock) -> WorkerError {
 
 fn compact_failure_category(error: &WorkerError) -> CompactFailureCategory {
     match error {
+        WorkerError::CompactFailureDiagnostic { source, .. } => compact_failure_category(source),
         WorkerError::CompactCancelled => CompactFailureCategory::Cancelled,
         WorkerError::CompactSummaryMissing => CompactFailureCategory::SummaryMissing,
         WorkerError::CompactSummaryTooLarge { .. } => CompactFailureCategory::SummaryTooLarge,
@@ -11348,6 +11591,11 @@ pub enum WorkerError {
     #[error("Feature invocation rejected: {0}")]
     FeatureInvocation(String),
 
+    #[error(
+        "Cannot start a new Flow: Worker already has an active Flow instance. The existing Flow is unchanged; continue it with an ordinary text message without a Flow segment."
+    )]
+    FlowAlreadyActive,
+
     #[error("Flow input rejected: {0}")]
     FlowInput(String),
 
@@ -11403,8 +11651,20 @@ pub enum WorkerError {
     #[error("compaction thrash: context still exceeds threshold immediately after compact")]
     CompactThrash,
 
-    #[error("automatic compaction failed and the provider request remained unsafe: {category}")]
-    AutomaticCompactFailed { category: &'static str },
+    #[error(
+        "automatic compaction failed and the provider request remained unsafe: {category}; {diagnostic}"
+    )]
+    AutomaticCompactFailed {
+        category: &'static str,
+        diagnostic: String,
+    },
+
+    #[error("compaction failed: {diagnostic}")]
+    CompactFailureDiagnostic {
+        #[source]
+        source: Box<WorkerError>,
+        diagnostic: String,
+    },
 
     #[error("invalid automatic compaction state: {0}")]
     AutomaticCompactState(String),
@@ -14312,32 +14572,42 @@ status: 200,
     fn compaction_internal_turn_preserves_typed_stop_causes() {
         use crate::internal_worker::InternalWorkerTurnOutcome;
 
-        let limit = ensure_compaction_internal_turn_succeeded(Some(
-            InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached),
-        ))
+        let capture = CompactFailureCapture::default();
+        let limit = ensure_compaction_internal_turn_succeeded(
+            Some(InternalWorkerTurnOutcome::Completed(
+                WorkerRunResult::LimitReached,
+            )),
+            &capture,
+        )
         .unwrap_err();
         assert!(
             matches!(limit, WorkerError::Engine(EngineError::Aborted(message)) if message.contains("turn limit"))
         );
 
-        let interrupted = ensure_compaction_internal_turn_succeeded(Some(
-            InternalWorkerTurnOutcome::Completed(WorkerRunResult::Interrupted {
-                code: ErrorCode::ProviderError,
-                message: "summary provider failed".to_string(),
-            }),
-        ))
+        let interrupted = ensure_compaction_internal_turn_succeeded(
+            Some(InternalWorkerTurnOutcome::Completed(
+                WorkerRunResult::Interrupted {
+                    code: ErrorCode::ProviderError,
+                    message: "summary provider failed".to_string(),
+                },
+            )),
+            &capture,
+        )
         .unwrap_err();
         assert!(
             matches!(interrupted, WorkerError::Engine(EngineError::Aborted(message)) if message == "summary provider failed")
         );
 
-        let cancelled = ensure_compaction_internal_turn_succeeded(Some(
-            InternalWorkerTurnOutcome::Completed(WorkerRunResult::Cancelled),
-        ))
+        let cancelled = ensure_compaction_internal_turn_succeeded(
+            Some(InternalWorkerTurnOutcome::Completed(
+                WorkerRunResult::Cancelled,
+            )),
+            &capture,
+        )
         .unwrap_err();
         assert!(matches!(cancelled, WorkerError::CompactCancelled));
 
-        let unknown = ensure_compaction_internal_turn_succeeded(None).unwrap_err();
+        let unknown = ensure_compaction_internal_turn_succeeded(None, &capture).unwrap_err();
         assert!(
             matches!(unknown, WorkerError::InvalidState(message) if message.contains("without a typed turn outcome"))
         );
@@ -15888,6 +16158,85 @@ status: 200,
         drop(recovered);
     }
 
+    // Real compaction and cleanup ownership, with only the model and one stop
+    // failure injected. Cleanup must not rewrite the primary durable diagnosis.
+    #[tokio::test]
+    async fn compaction_cleanup_failure_preserves_primary_provider_diagnostic() {
+        #[derive(Clone)]
+        struct FailingClient {
+            registry: Arc<crate::spawn::registry::SpawnedWorkerRegistry>,
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for FailingClient {
+            fn clone_boxed(&self) -> Box<dyn LlmClient> {
+                Box::new(self.clone())
+            }
+            async fn stream(
+                &self,
+                _: agen::llm_client::Request,
+            ) -> Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError>
+            {
+                let session = self
+                    .registry
+                    .internal_worker_snapshots()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .worker
+                    .session_id;
+                self.registry.fail_service_stops_for_test(&session, 1);
+                Err(agen::llm_client::ClientError::Api {
+                    status: Some(403),
+                    code: None,
+                    message: "private-provider-payload".into(),
+                    retry_after: None,
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = session_store::FsStore::new(dir.path().join("sessions")).unwrap();
+        let registry = crate::spawn::registry::SpawnedWorkerRegistry::new_for_internal_services();
+        let client = FailingClient {
+            registry: registry.clone(),
+        };
+        let mut worker = Worker::new(
+            minimal_manifest(),
+            Engine::<_, Mutable, SessionHistoryMetadata>::new_annotated(client),
+            store.clone(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+            Scope::empty(),
+        )
+        .await
+        .unwrap();
+        worker.internal_worker_registry = Some(registry);
+        worker.ensure_segment_head().await.unwrap();
+        let session = worker.session_id();
+        let error = worker.compact(0).await.unwrap_err();
+        assert!(matches!(
+            error,
+            WorkerError::CompactionCleanupPending { .. }
+        ));
+        assert!(worker.has_pending_compaction_cleanup());
+        let metrics = session_metrics::read_session_metrics(&store, session).unwrap();
+        let failure = &metrics
+            .iter()
+            .find(|record| record.metric.name == "compact.finish")
+            .unwrap()
+            .metric;
+        assert_eq!(failure.dimensions["failure_category"], "internal_worker");
+        assert_eq!(failure.dimensions["failure_cause"], "provider_api");
+        assert_eq!(failure.dimensions["http_status"], "403");
+        assert_eq!(failure.dimensions["cleanup_failed"], "true");
+        assert!(
+            !serde_json::to_string(failure)
+                .unwrap()
+                .contains("private-provider-payload")
+        );
+        worker.retry_pending_compaction_cleanup().await.unwrap();
+        assert!(!worker.has_pending_compaction_cleanup());
+    }
+
     #[tokio::test]
     async fn shutdown_cleanup_stays_blocked_until_registered_service_stops() {
         let dir = tempfile::tempdir().unwrap();
@@ -16183,9 +16532,7 @@ status: 200,
         let duplicate = worker.prepare_flow_input(vec![Segment::Flow {
             selector: "builtin:coder-review".to_string(),
         }]);
-        assert!(
-            matches!(duplicate, Err(WorkerError::FlowInput(message)) if message.contains("active Flow"))
-        );
+        assert!(matches!(duplicate, Err(WorkerError::FlowAlreadyActive)));
 
         let mut detached = Worker::new(
             minimal_manifest(),
@@ -17898,7 +18245,7 @@ permission = "write"
     }
 
     #[test]
-    fn submission_receipt_reconciliation_never_confirms_uncommitted_start() {
+    fn submission_receipt_reconciliation_distinguishes_acceptance_from_input_commit() {
         let temp = tempfile::tempdir().unwrap();
         let handle = PendingSubmissionHandle::for_test(temp.path());
         let input = vec![Segment::text("not committed yet")];
@@ -17912,9 +18259,14 @@ permission = "write"
                 .unwrap()
                 .reconcile_submission("job-start", &input, &handle.direct_client_namespace())
                 .unwrap()
-                .is_none()
+                .is_some_and(|receipt| receipt.outcome == protocol::SubmissionOutcome::Accepted)
         );
-        handle.abort_activation(accepted.activation.unwrap());
+        handle
+            .fail_activation(
+                &accepted.activation.unwrap(),
+                protocol::SubmissionFailureReason::InputPreparation,
+            )
+            .unwrap();
         assert!(
             handle
                 .state
@@ -17922,7 +18274,10 @@ permission = "write"
                 .unwrap()
                 .reconcile_submission("job-start", &input, &handle.direct_client_namespace())
                 .unwrap()
-                .is_none()
+                .is_some_and(|receipt| matches!(
+                    receipt.outcome,
+                    protocol::SubmissionOutcome::FailedBeforeCommit { .. }
+                ))
         );
     }
 
@@ -19657,6 +20012,7 @@ permission = "write"
                     .unwrap();
                     let calls = Arc::new(AtomicUsize::new(0));
                     install_recovery_invocation(&mut original, calls.clone());
+                    original.ensure_segment_head().await.unwrap();
                     let input = vec![recovery_invocation(scenario)];
                     if scenario == "corrupt" {
                         let _ = original.run(vec![Segment::text("rewind target")]).await;

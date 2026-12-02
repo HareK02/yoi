@@ -1984,6 +1984,7 @@ async fn started_submit_emits_one_durable_acceptance_receipt() {
                     submission_request_id: received_request_id,
                     submission_id,
                     disposition,
+                    ..
                 } if received_request_id == submission_request_id => {
                     receipts.push((submission_id, disposition));
                 }

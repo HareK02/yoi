@@ -397,7 +397,9 @@ fn help_command(invocation: CommandInvocation<'_>) -> CommandExecution {
         .map(|command| format!("{} ({})", command.name, command.usage))
         .collect::<Vec<_>>()
         .join(", ");
-    CommandExecution::notice(format!("available commands: {list}"))
+    CommandExecution::notice(format!(
+        "available commands: {list}. A Flow segment requests a new Flow instance, even for the same name. An active Flow rejects new starts without changing the existing instance. To continue the pinned active Flow, send normal text without a Flow segment."
+    ))
 }
 
 fn noop_command(invocation: CommandInvocation<'_>) -> CommandExecution {

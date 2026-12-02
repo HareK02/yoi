@@ -160,9 +160,35 @@ async fn assert_external_spawn(mixed: bool) {
     let request = json!({
         "runtime_id": CONNECTED_RUNTIME, "display_name": "External investigation", "profile": "builtin:coder",
         "control_operation_id": "external-create-once", "initial_submit": [{"kind":"text","content":"Read README.md, then attempt Write."}],
-        "workdir_attachments": attachments, "feature_connections": {}, "authorization":{"kind":"assignment"}
+        "workdir_attachments": attachments, "feature_connections": [], "authorization":{"kind":"assignment"}
     });
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers");
+    let reservations = || {
+        harness
+            .api
+            .config_store
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM worker_create_reservations WHERE workspace_id=?1",
+                    [TEST_WORKSPACE_ID],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let before = reservations();
+    let mut obsolete = request.clone();
+    obsolete["feature_connections"] = json!({});
+    let (status, _, bytes) = harness
+        .human_raw(reqwest::Method::POST, &path, obsolete)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        String::from_utf8_lossy(&bytes)
+            .contains("expected a bounded array of Feature initializations")
+    );
+    assert_eq!(reservations(), before);
+    assert!(harness.runtime.list_workers().unwrap().is_empty());
     let (status, created) = harness
         .human(reqwest::Method::POST, &path, request.clone())
         .await;

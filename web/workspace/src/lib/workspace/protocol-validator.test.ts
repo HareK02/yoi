@@ -36,6 +36,34 @@ function decode(value: unknown) {
   return decodeSubscriptionFrame(JSON.stringify(value));
 }
 
+Deno.test('selected Worker subscription snapshots above 16 MiB decode without bundling descendant transcripts', () => {
+  const fixture = decode(RUST_SERIALIZED_SUBSCRIPTION_FRAME_FIXTURES[2]);
+  assert(fixture.ok, 'Rust snapshot fixture must decode');
+  const frame = fixture.value;
+  assert(frame.frame === 'event' && frame.message.event === 'event', 'expected event fixture');
+  const payload = frame.message.data.payload;
+  assert(payload.event === 'worker_protocol', 'expected Worker protocol fixture');
+  const snapshot = payload.data.event;
+  assert(snapshot.event === 'snapshot', 'expected snapshot fixture');
+  const child = snapshot.data.internal_workers?.[0];
+  assert(child, 'expected child snapshot fixture');
+  const text = 'x'.repeat(1024 * 1024);
+  snapshot.data.session.entries = Array.from({ length: 18 }, (_, index) => ({
+    entry_id: `entry-${index}`, timestamp: 1, derived_from: [],
+    provenance: 'model_output', kind: 'message', role: 'assistant',
+    content: [{ kind: 'text', text }],
+  }));
+  snapshot.data.internal_workers = [{ ...child, session: null, in_flight: { blocks: [], commands: [] }, internal_workers: [] }];
+  const input = JSON.stringify(subscribedFrame({
+    selector: { topic: 'worker_protocol', worker_id: 'worker-1', internal_session_id: child.worker.session_id },
+    snapshot: { topic: 'worker_protocol', data: { worker_id: 'worker-1', events: [snapshot] } },
+  }));
+  assert(new TextEncoder().encode(input).byteLength > 16 * 1024 * 1024, 'fixture must exceed the old limit');
+  const result = decodeSubscriptionFrame(input);
+  assert(result.ok, result.ok ? '' : `large snapshot rejected: ${result.reason}`);
+  assertEquals(JSON.stringify(result.value), input);
+});
+
 Deno.test('generated subscription validator accepts a current exact frame', () => {
   const result = decode(subscribedFrame());
   assert(result.ok, `expected valid frame, got ${JSON.stringify(result)}`);

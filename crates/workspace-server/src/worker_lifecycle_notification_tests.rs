@@ -1,6 +1,33 @@
 // Real SQLite common-ledger tests. Runtime terminal production and delivery to a
 // Controller are separate integration boundaries, not simulated by these tests.
+fn lifecycle_observation() -> SubscriptionWorker {
+    SubscriptionWorker {
+        lifecycle: Some(protocol::WorkerLifecycleState::Stopped),
+        restore_observation_token: None,
+        worker_id: SubscriptionWorkerId::new("replacement").unwrap(),
+        runtime_id: Some("r".into()),
+        resource_key: None,
+        availability: SubscriptionWorkerAvailability::Observed,
+        worker_state: None,
+        state: protocol::subscription::SubscriptionWorkerState::Stopped,
+        has_running_internal_workers: false,
+        workspace_id: Some("w".into()),
+        display_name: Some("retained child".into()),
+        profile: None,
+        job: None,
+        workdir_attachments: Vec::new(),
+    }
+}
+
 fn lifecycle_grant(store: &SqliteWorkspaceStore, id: &str) -> WorkerControlGrantRecord {
+    store
+        .apply_worker_registry_observation(
+            "w",
+            "r",
+            &lifecycle_observation(),
+            "2026-11-17T12:00:00Z",
+        )
+        .unwrap();
     store
         .create_worker_control_grant(&WorkerControlGrantRecord {
             workspace_id: "w".into(),
@@ -218,6 +245,66 @@ async fn worker_lifecycle_concurrent_capture_and_failed_routing_replay_one_sourc
     let current = store.lifecycle_scan_targets("w", 1).unwrap().remove(0);
     assert_eq!(current.run_cursor.as_deref(), Some("{}"));
     assert_eq!(current.stop_after.as_deref(), Some("stop-1"));
+}
+
+#[tokio::test]
+async fn worker_lifecycle_unavailable_source_preserves_progress_and_resumes_on_observation() {
+    let (dir, store) = tracking_store_fixture().await;
+    let grant = lifecycle_grant(&store, "retained");
+    let scan = store.lifecycle_scan_targets("w", 1).unwrap().remove(0);
+    store
+        .checkpoint_worker_lifecycle("w", &scan, Some("{}"), Some("stop-1"))
+        .unwrap();
+    store
+        .capture_worker_lifecycle(
+            "w",
+            &grant.grant_id,
+            &lifecycle_event("saved", WorkerLifecycleOutcome::Errored),
+        )
+        .unwrap();
+    store
+        .mark_worker_registry_observation_unavailable(
+            "w",
+            "r",
+            Some("replacement"),
+            "2026-11-17T12:01:00Z",
+        )
+        .unwrap();
+    assert!(
+        store.lifecycle_scan_targets("w", 10).unwrap().is_empty(),
+        "a grant is not proof that the activity source is available"
+    );
+    assert_eq!(
+        store
+            .get_worker_control_grant("w", &grant.grant_id)
+            .unwrap(),
+        Some(grant.clone())
+    );
+    assert_eq!(store.pending_worker_lifecycle("w", 10).unwrap().len(), 1);
+    drop(store);
+    let store = SqliteWorkspaceStore::open_for_test(dir.path().join("workspace.db")).unwrap();
+    assert!(store.lifecycle_scan_targets("w", 10).unwrap().is_empty());
+    store
+        .apply_worker_registry_observation(
+            "w",
+            "r",
+            &lifecycle_observation(),
+            "2026-11-17T12:02:00Z",
+        )
+        .unwrap();
+    let resumed = store.lifecycle_scan_targets("w", 10).unwrap().remove(0);
+    assert_eq!(resumed.grant, grant);
+    assert_eq!(resumed.run_cursor.as_deref(), Some("{}"));
+    assert_eq!(resumed.stop_after.as_deref(), Some("stop-1"));
+    assert_eq!(store.pending_worker_lifecycle("w", 10).unwrap().len(), 1);
+
+    // No observation after startup is unknown, not an empty or completed source.
+    store.with_conn(|conn| {
+        conn.execute("DELETE FROM worker_registry_observations WHERE workspace_id='w' AND runtime_id='r' AND worker_id='replacement'", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(store.lifecycle_scan_targets("w", 10).unwrap().is_empty());
+    assert_eq!(store.pending_worker_lifecycle("w", 10).unwrap().len(), 1);
 }
 
 #[tokio::test]
