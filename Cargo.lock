@@ -7645,6 +7645,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "client",
  "config-source",
  "content-history",
  "content-history-adapters",

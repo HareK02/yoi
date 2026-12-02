@@ -276,6 +276,63 @@ pub(super) async fn workspace_worker_protocol_session<S>(
     )
     .await;
 }
+// Selected Sessions never carry a method sender. Keep their downstream bridge
+// read-only too, including direct/scoped aliases used by the Backend TUI client.
+pub(super) async fn workspace_internal_worker_protocol_session<S>(
+    mut connection: worker_operations::WorkspaceWorkerEventConnection,
+    mut socket: S,
+    context: WorkerOperationContext,
+    api: WorkspaceApi,
+) where
+    S: Stream<Item = std::result::Result<WsMessage, axum::Error>> + Sink<WsMessage> + Unpin,
+{
+    let termination = connection.termination.clone();
+    let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
+    let session = async {
+        loop {
+            tokio::select! {
+                _ = recheck.tick() => {
+                    if context.authorize_workspace_read(&api).await.is_err() { return WorkerProtocolEnd::Disconnected; }
+                },
+                inbound = socket.next() => match inbound {
+                    Some(Ok(WsMessage::Text(_))) => {
+                        if context.authorize_workspace_read(&api).await.is_err() { return WorkerProtocolEnd::Disconnected; }
+                        let event = protocol_error_event("Internal Worker subscriptions are read-only");
+                        if let Ok(text) = protocol::stream::encode_event(&event) {
+                            let _ = browser_send(&mut socket, WsMessage::Text(text.into())).await;
+                        }
+                        return WorkerProtocolEnd::Disconnected;
+                    }
+                    Some(Ok(WsMessage::Ping(value))) => {
+                        if let Err(reason) = browser_send(&mut socket, WsMessage::Pong(value)).await { return reason; }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {},
+                    _ => return WorkerProtocolEnd::Disconnected,
+                },
+                event = connection.events.recv() => {
+                    let Some(event) = event else { return WorkerProtocolEnd::Disconnected; };
+                    if context.authorize_workspace_read(&api).await.is_err() { return WorkerProtocolEnd::Disconnected; }
+                    let shutdown = matches!(event, protocol::Event::Shutdown);
+                    let Ok(text) = protocol::stream::encode_event(&event) else { return WorkerProtocolEnd::Disconnected; };
+                    if let Err(reason) = browser_send(&mut socket, WsMessage::Text(text.into())).await { return reason; }
+                    if shutdown { return WorkerProtocolEnd::Disconnected; }
+                }
+            }
+        }
+    };
+    let reason = tokio::select! {
+        biased;
+        reason = termination.ended() => reason,
+        reason = session => reason,
+    };
+    termination.terminate(reason);
+    let _ = tokio::time::timeout(
+        WORKER_PROTOCOL_TRANSPORT_TIMEOUT,
+        socket.send(WsMessage::Close(None)),
+    )
+    .await;
+}
+
 async fn browser_send<S: Sink<WsMessage> + Unpin>(
     socket: &mut S,
     message: WsMessage,

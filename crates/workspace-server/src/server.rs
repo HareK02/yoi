@@ -33755,6 +33755,7 @@ async fn scoped_worker_protocol_ws(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath(path): AxumPath<ScopedRuntimeWorkerPath>,
+    Query(query): Query<WorkerProtocolQuery>,
 ) -> Response {
     if let Err(err) = validate_workspace_scope(&api, &path.workspace_id) {
         return err.into_response();
@@ -33763,6 +33764,7 @@ async fn scoped_worker_protocol_ws(
         State(api),
         Extension(actor),
         AxumPath((path.worker.runtime_id, path.worker.worker_id)),
+        Query(query),
         headers,
         ws,
     )
@@ -37624,10 +37626,16 @@ pub(crate) fn authorize_browser_worker_method(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct WorkerProtocolQuery {
+    internal_session_id: Option<String>,
+}
+
 async fn worker_protocol_ws(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath((runtime_id, worker_id)): AxumPath<(String, String)>,
+    Query(query): Query<WorkerProtocolQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -37640,6 +37648,31 @@ async fn worker_protocol_ws(
         source: authenticated_browser_input_source(&actor),
     };
     ws.on_upgrade(move |mut socket| async move {
+        if let Some(session_id) = query.internal_session_id {
+            match worker
+                .connect_event_subscription(&context, Some(&session_id))
+                .await
+            {
+                Ok(connection) => {
+                    worker_protocol::workspace_internal_worker_protocol_session(
+                        connection, socket, context, api,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let _ = tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, async {
+                        let _ = send_protocol_event(
+                            &mut socket,
+                            &protocol_error_event(error.to_string()),
+                        )
+                        .await;
+                        let _ = socket.send(WsMessage::Close(None)).await;
+                    })
+                    .await;
+                }
+            }
+            return;
+        }
         match worker.connect_protocol(&context).await {
             Ok(connection) => workspace_worker_protocol_session(connection, socket, context).await,
             Err(error) => {
