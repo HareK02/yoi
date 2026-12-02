@@ -1212,6 +1212,12 @@ pub struct BackendJobRecoveryCursor {
 #[async_trait]
 pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
     fn workspace_account_has_access(&self, workspace: &str, account: &str) -> Result<bool>;
+    fn workspace_account_is_deleting_owner(
+        &self,
+        workspace: &str,
+        account: &str,
+        user: &str,
+    ) -> Result<bool>;
     fn workspace_members_list(
         &self,
         workspace: &str,
@@ -5409,6 +5415,14 @@ fn insert_workspace_runtime_binding_audit(
 impl ControlPlaneStore for SqliteWorkspaceStore {
     fn workspace_account_has_access(&self, workspace: &str, account: &str) -> Result<bool> {
         self.with_conn(|conn| workspace_members::access(conn, workspace, account))
+    }
+    fn workspace_account_is_deleting_owner(
+        &self,
+        workspace: &str,
+        account: &str,
+        user: &str,
+    ) -> Result<bool> {
+        self.with_conn(|conn| workspace_members::is_deleting_owner(conn, workspace, account, user))
     }
     fn workspace_members_list(
         &self,

@@ -105,6 +105,231 @@ mod workspace_membership_api {
     }
 
     #[tokio::test]
+    async fn deleting_workspace_rejects_owner_without_disclosing_state_or_creating_repository() {
+        let f = Fixture::new().await;
+        f.add().await;
+        let store = f.api.store.as_ref();
+        let owner = store
+            .get_workspace(TEST_WORKSPACE_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        let owner_user: String = f
+            .api
+            .config_store
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT user_id FROM users WHERE account_id=?1",
+                    [&owner.owner_account_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let deleting_owner = |workspace: &str, account: &str, user: &str| {
+            store
+                .workspace_account_is_deleting_owner(workspace, account, user)
+                .unwrap()
+        };
+        assert!(!deleting_owner(
+            TEST_WORKSPACE_ID,
+            &owner.owner_account_id,
+            &owner_user
+        ));
+        assert_eq!(
+            f.request(Some(&f.owner), "GET", &f.path("workspace"), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // Keep the last-accessible-Workspace deletion blocker in the real reservation path.
+        WorkspaceCatalogService::new(
+            f.api.store.clone(),
+            Arc::new(FsWorkspaceSigningMaterialStore::new(
+                workspace_signing_material_root(&f.api.config.database_path),
+            )),
+        )
+        .create(
+            WorkspaceCreateRequest {
+                operation_key: "keep-owner-workspace".into(),
+                display_name: "Retained Workspace".into(),
+                repository: None,
+            },
+            owner.owner_account_id.clone(),
+        )
+        .unwrap();
+        let preflight = store
+            .workspace_deletion_preflight(&owner.owner_account_id, TEST_WORKSPACE_ID)
+            .unwrap();
+        store
+            .reserve_workspace_deletion(
+                &owner.owner_account_id,
+                TEST_WORKSPACE_ID,
+                &server_api::WorkspaceDeletionRequest {
+                    operation_id: "deleting-rejection".into(),
+                    expected_workspace_updated_at: preflight.expected_workspace_updated_at,
+                    confirmation: preflight.display_name,
+                },
+            )
+            .unwrap();
+        assert!(
+            !store
+                .workspace_account_has_access(TEST_WORKSPACE_ID, &owner.owner_account_id)
+                .unwrap()
+        );
+        assert!(deleting_owner(
+            TEST_WORKSPACE_ID,
+            &owner.owner_account_id,
+            &owner_user
+        ));
+        for (workspace, account, user) in [
+            (
+                "unknown-workspace",
+                owner.owner_account_id.as_str(),
+                owner_user.as_str(),
+            ),
+            (
+                TEST_WORKSPACE_ID,
+                "account-membership-member",
+                owner_user.as_str(),
+            ),
+            (
+                TEST_WORKSPACE_ID,
+                owner.owner_account_id.as_str(),
+                "user-membership-member",
+            ),
+        ] {
+            assert!(!deleting_owner(workspace, account, user));
+        }
+        let repositories = store.list_repositories(TEST_WORKSPACE_ID).unwrap();
+        let membership_before: Vec<(String, String)> = f.api.config_store.with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT account_id,membership_key FROM workspace_members WHERE workspace_id=?1 ORDER BY account_id")?;
+                Ok(stmt.query_map([TEST_WORKSPACE_ID], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
+            }).unwrap();
+        let path = f.path("repositories");
+        let body = json!({"repository_key":"blocked-by-deletion", "source": f._dir.path().join("blocked-by-deletion").display().to_string()});
+        let (status, conflict) = f
+            .request(Some(&f.owner), "POST", &path, Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        let typed: server_api::RepositoryApiError = serde_json::from_value(conflict).unwrap();
+        assert_eq!(typed.error, "Conflict");
+        assert!(typed.message.contains("deleting"));
+        for (token, expected) in [
+            (Some(f.member.as_str()), StatusCode::FORBIDDEN),
+            (Some(f.outsider.as_str()), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let (status, denied) = f.request(token, "POST", &path, Some(body.clone())).await;
+            assert_eq!(status, expected, "{denied}");
+            assert!(!denied.to_string().contains("deleting"), "{denied}");
+        }
+        // Owner-only paths must also stop at rejection rather than entering their handlers.
+        let (status, denied) = f.request(Some(&f.owner), "POST", &f.path("members"), Some(json!({
+                "operation_key":"blocked-member-add", "account_handle":"user-membership-outsider", "expected_membership_change_key":"add-member"
+            }))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert!(denied["message"].as_str().unwrap().contains("deleting"));
+
+        store
+            .create_browser_session(&BrowserSessionRecord {
+                token_hash: crate::auth::token_hash("deleting-owner-session"),
+                session_id: "deleting-owner-session".into(),
+                user_id: owner_user.clone(),
+                created_at: crate::auth::now_rfc3339(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                revoked_at: None,
+            })
+            .unwrap();
+        let AuthConfig::Passkey {
+            cookie_name,
+            public_urls,
+            ..
+        } = &f.api.config.auth;
+        let browser_request = |origin: Option<&str>| {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("cookie", format!("{cookie_name}=deleting-owner-session"))
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(origin) = origin {
+                req = req.header(ORIGIN, origin);
+            }
+            req.body(Body::from(body.to_string())).unwrap()
+        };
+        for (origin, expected) in [
+            (None, StatusCode::FORBIDDEN),
+            (Some(public_urls[0].as_str()), StatusCode::CONFLICT),
+        ] {
+            let res = f
+                .app
+                .clone()
+                .oneshot(browser_request(origin))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), expected);
+            let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+            let denied: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                denied.to_string().contains("deleting"),
+                origin.is_some(),
+                "{denied}"
+            );
+            if origin.is_some() {
+                let typed: server_api::RepositoryApiError = serde_json::from_value(denied).unwrap();
+                assert_eq!(typed.error, "Conflict");
+            }
+        }
+        assert!(
+            store
+                .revoke_browser_session(
+                    &crate::auth::token_hash("deleting-owner-session"),
+                    &crate::auth::now_rfc3339()
+                )
+                .unwrap()
+        );
+        let res = f
+            .app
+            .clone()
+            .oneshot(browser_request(Some(&public_urls[0])))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let denied = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&denied).contains("deleting"));
+
+        // An old credential for a now-provisional user must not recover this diagnostic.
+        f.api.config_store.with_conn(|conn| {
+                conn.execute("INSERT INTO user_activations(user_id,issuance_id,code_hash,expires_at,failed_attempts) VALUES(?1,'pending','hash','2099-01-01T00:00:00Z',0)", [&owner_user])?;
+                Ok(())
+            }).unwrap();
+        assert!(!deleting_owner(
+            TEST_WORKSPACE_ID,
+            &owner.owner_account_id,
+            &owner_user
+        ));
+        let (status, denied) = f.request(Some(&f.owner), "POST", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+        assert!(!denied.to_string().contains("deleting"));
+        assert_eq!(
+            store.list_repositories(TEST_WORKSPACE_ID).unwrap(),
+            repositories
+        );
+        assert!(
+            store
+                .get_repository_by_key(TEST_WORKSPACE_ID, "blocked-by-deletion")
+                .unwrap()
+                .is_none()
+        );
+        let membership_after: Vec<(String, String)> = f.api.config_store.with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT account_id,membership_key FROM workspace_members WHERE workspace_id=?1 ORDER BY account_id")?;
+                Ok(stmt.query_map([TEST_WORKSPACE_ID], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
+            }).unwrap();
+        assert_eq!(membership_after, membership_before);
+        assert!(!f._dir.path().join("blocked-by-deletion").exists());
+    }
+
+    #[tokio::test]
     async fn journal_read_post_requires_current_member_and_never_grants_owner_writes() {
         let f = Fixture::new().await;
         let subject = open_subjektiv_store(&f.api)

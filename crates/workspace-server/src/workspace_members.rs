@@ -15,6 +15,30 @@ pub(super) fn access(conn: &Connection, workspace: &str, account: &str) -> Resul
         params![workspace, account], |r| r.get(0))?)
 }
 
+// This only identifies a rejection reason for the current user owner; it never grants access.
+pub(super) fn is_deleting_owner(
+    conn: &Connection,
+    workspace: &str,
+    account: &str,
+    user: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM workspaces w
+            JOIN accounts a ON a.account_id=w.owner_account_id AND a.kind='user'
+            JOIN users u ON u.account_id=a.account_id AND u.user_id=?3
+            WHERE w.workspace_id=?1 AND w.owner_account_id=?2 AND w.state='deleting'
+            AND NOT EXISTS(
+                SELECT 1 FROM users pending_user
+                JOIN user_activations p ON p.user_id=pending_user.user_id
+                WHERE pending_user.account_id=a.account_id
+            )
+        )",
+        params![workspace, account, user],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn require_member(conn: &Connection, workspace: &str, account: &str) -> Result<()> {
     if !access(conn, workspace, account)? {
         return Err(Error::WorkspacePermissionDenied(

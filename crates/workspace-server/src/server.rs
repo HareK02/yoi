@@ -3954,6 +3954,22 @@ async fn authorize_workspace_account(
         .await
         .map_err(server_error_response)?
     {
+        let workspace = workspace_id.to_owned();
+        let account = actor.account_id.clone();
+        let user = actor.user_id.clone();
+        let check = store.clone();
+        if store
+            .db_executor()
+            .run(move || check.workspace_account_is_deleting_owner(&workspace, &account, &user))
+            .await
+            .map_err(server_error_response)?
+        {
+            return Err(repository_api_rejection(
+                path,
+                StatusCode::CONFLICT,
+                "Workspace is deleting and no longer accepts requests",
+            ));
+        }
         return Err(repository_api_rejection(
             path,
             StatusCode::FORBIDDEN,
