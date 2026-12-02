@@ -34,6 +34,8 @@ mod chat;
 mod core_worker_creation;
 mod external_grant_failure;
 mod external_operation_audit;
+#[cfg(test)]
+mod external_receive_test;
 mod feature_initialization;
 mod grant_cleanup;
 mod launch_policy_registry;
@@ -30640,7 +30642,11 @@ async fn serve_external_workdir_provider(
     let mut revoking = false;
     let (terminal_status, closed_reason, terminal_error) = loop {
         tokio::select! {
-            _ = heartbeat.tick() => {
+            _ = async {
+                #[cfg(test)]
+                external_receive_test::before_heartbeat(&initial_grant.grant_id).await;
+                heartbeat.tick().await
+            } => {
                 if last_heartbeat_ack.elapsed() > std::time::Duration::from_secs(30) {
                     break ("offline", Closed::HeartbeatTimeout, Some(Error::ExternalWorkdirConnectionClosed {
                         reason: Reason::GrantConnectionTransportFailed,
@@ -30733,11 +30739,18 @@ async fn serve_external_workdir_provider(
                     reason: Reason::GrantConnectionTransportFailed,
                 })),
             },
-            incoming = async {
-                let incoming = socket.next().await;
-                if external_provider_membership(&api, &initial_grant).await.is_err() { return None; }
-                incoming
-            } => match incoming {
+            // Membership checks may yield; retain the selected frame until they finish.
+            incoming = socket.next() => {
+                #[cfg(test)]
+                external_receive_test::selected(&initial_grant.grant_id);
+                #[cfg(test)]
+                external_receive_test::received(&initial_grant.grant_id).await;
+                let incoming = if external_provider_membership(&api, &initial_grant).await.is_ok() {
+                    incoming
+                } else {
+                    None
+                };
+                match incoming {
                 Some(Ok(WsMessage::Text(text)))
                     if text.len() <= workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES => {
                     let frame = match serde_json::from_str::<ExternalWorkdirProviderFrame>(&text) {
@@ -30791,6 +30804,7 @@ async fn serve_external_workdir_provider(
                 Some(Err(error)) => break ("offline", Closed::PeerClosed, Some(Error::ExternalWorkdirTransport(error))),
                 _ => break ("offline", Closed::InvalidFrame,
                     Some(Error::ExternalWorkdirConnectionClosed { reason: Reason::GrantConnectionProtocolFailed })),
+                }
             }
         }
     };

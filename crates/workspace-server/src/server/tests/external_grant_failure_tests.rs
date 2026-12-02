@@ -2243,6 +2243,151 @@ async fn external_grant_failure_activation_and_audit_compensation_are_independen
     }
 }
 
+// A ready command or heartbeat must not discard a frame during its membership check.
+#[tokio::test]
+async fn external_provider_received_frame_survives_competing_branches() {
+    use tokio_tungstenite::tungstenite::Message;
+    for heartbeat in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(dir.path());
+        let api = test_api(dir.path()).await;
+        let (client, _tasks, base, _) = client(&api).await;
+        let grant = client
+            .external_workdir_grant_create(TEST_WORKSPACE_ID.into(), request())
+            .await
+            .unwrap();
+        let gate = external_receive_test::install(&grant.grant_id);
+        let mut socket = register_provider(&api, &base, &grant).await;
+        registered(&mut socket).await;
+        socket.send(Message::Text("not-json".into())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.received.notified())
+            .await
+            .unwrap();
+        if heartbeat {
+            gate.heartbeat.notify_one();
+        } else {
+            let connection = api
+                .external_workdir_providers
+                .lock()
+                .unwrap()
+                .connection(&grant.grant_id)
+                .unwrap();
+            connection
+                .sender
+                .send(ExternalProviderCommand::Cancel {
+                    operation_id: ExternalWorkdirOperationId::new("receive-contention").unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.decision.notified())
+            .await
+            .unwrap();
+        gate.release.notify_one();
+        assert!(
+            !gate.cancelled.load(Ordering::Acquire),
+            "received frame was discarded by a competing branch"
+        );
+        assert!(gate.selected.load(Ordering::Acquire));
+        let response = observed_connection(&client, &grant.grant_id, 1).await;
+        assert_eq!(response.connection_observations.len(), 1);
+        assert_eq!(
+            response.connection_observations[0].closed_reason,
+            Some(server_api::ExternalWorkdirConnectionClosedReason::InvalidFrame)
+        );
+        assert_eq!(
+            connection_reasons(&response),
+            vec![Reason::GrantConnectionProtocolFailed]
+        );
+    }
+}
+
+// Close and cancellation commands wait for the selected frame's membership decision;
+// retiring the Workspace during that wait must deny processing, not authorize it.
+#[tokio::test]
+async fn external_provider_pending_membership_rechecks_access_and_reclaims_peer_close() {
+    use tokio_tungstenite::tungstenite::Message;
+    for revoke in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(dir.path());
+        let api = test_api(dir.path()).await;
+        let (client, _tasks, base, _) = client(&api).await;
+        let grant = client
+            .external_workdir_grant_create(TEST_WORKSPACE_ID.into(), request())
+            .await
+            .unwrap();
+        let gate = external_receive_test::install(&grant.grant_id);
+        let mut socket = register_provider(&api, &base, &grant).await;
+        registered(&mut socket).await;
+        socket.send(Message::Ping(Vec::new().into())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.received.notified())
+            .await
+            .unwrap();
+        assert!(gate.selected.load(Ordering::Acquire));
+        assert!(
+            api.external_workdir_providers
+                .lock()
+                .unwrap()
+                .connection(&grant.grant_id)
+                .is_some()
+        );
+        if revoke {
+            api.config_store
+                .with_conn(|conn| {
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE workspaces SET state='deleting' WHERE workspace_id=?1",
+                            [TEST_WORKSPACE_ID]
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            let saved_grant = api
+                .store
+                .get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !api.store
+                    .workspace_account_has_access(TEST_WORKSPACE_ID, &saved_grant.created_by)
+                    .unwrap()
+            );
+        }
+        socket.send(Message::Close(None)).await.unwrap();
+        gate.release.notify_one();
+        gate.heartbeat.notify_one();
+        let evidence = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let saved = api
+                    .store
+                    .external_workdir_connection_observations(TEST_WORKSPACE_ID, &grant.grant_id)
+                    .unwrap();
+                if !saved.is_empty() {
+                    break saved;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].closed_reason,
+            server_api::ExternalWorkdirConnectionClosedReason::PeerClosed
+        );
+        assert!(
+            api.external_workdir_providers
+                .lock()
+                .unwrap()
+                .connection(&grant.grant_id)
+                .is_none()
+        );
+        assert!(!gate.cancelled.load(Ordering::Acquire));
+    }
+}
+
 #[tokio::test]
 async fn external_grant_failure_terminal_primary_survives_state_or_audit_failure() {
     use server_api::ExternalWorkdirConnectionClosedReason as Closed;
