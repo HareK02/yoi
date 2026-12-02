@@ -10131,7 +10131,7 @@ pub struct RuntimeWorkerInputRequest {
     #[serde(default)]
     pub kind: Option<String>,
     pub content: String,
-    /// Stable Notify identity. Non-Notify unary input does not share this replay contract.
+    /// Stable caller identity for user Submit or Notify; exact retries retain the full input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

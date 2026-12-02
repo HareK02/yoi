@@ -255,6 +255,7 @@ impl WorkerControlService for WorkspaceWorkerControlService {
         content: String,
         kind: WorkerControlInputKind,
         segments: Option<Vec<protocol::Segment>>,
+        submission_request_id: Option<String>,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         if segments.is_some()
             && (kind != WorkerControlInputKind::User
@@ -282,7 +283,7 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                         runtime_id,
                         worker_id,
                         request: server_api::RuntimeWorkerInputRequest {
-                            submission_request_id: None,
+                            submission_request_id,
                             kind: Some(kind.to_string()),
                             content,
                             segments,
@@ -888,6 +889,9 @@ struct WorkerSubmitInput {
     /// Validated by the Runtime input boundary.
     #[serde(default)]
     segments: Option<Vec<protocol::Segment>>,
+    /// Stable original intent. Exact retry retains this and the full input.
+    #[serde(default)]
+    submission_request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1058,6 +1062,7 @@ impl Tool for WorkspaceWorkerTool {
                         target: input.target,
                         content: input.content,
                         segments: None,
+                        submission_request_id: None,
                     }
                 } else {
                     let input = parse::<DirectSubWorkerMessageInput>(
@@ -1068,6 +1073,7 @@ impl Tool for WorkspaceWorkerTool {
                         target: input.target.into(),
                         content: input.content,
                         segments: None,
+                        submission_request_id: None,
                     }
                 };
                 let content = non_empty(input.content, "content")?;
@@ -1085,7 +1091,23 @@ impl Tool for WorkspaceWorkerTool {
                 let direct_subworker = matches!(&subject, WorkerControlSubject::SubWorker { .. });
                 let response = self
                     .control
-                    .send_input(subject, content, kind, input.segments)
+                    .send_input(
+                        subject,
+                        content,
+                        kind,
+                        input.segments,
+                        if self.runtime_worker_control
+                            && self.operation == WorkerOperation::SendInput
+                        {
+                            Some(
+                                input
+                                    .submission_request_id
+                                    .unwrap_or_else(|| format!("worker-input:{}", ctx.call_id)),
+                            )
+                        } else {
+                            None
+                        },
+                    )
                     .await
                     .map_err(control_tool_error)?;
                 if direct_subworker && response.is_success() {
@@ -1917,6 +1939,7 @@ mod tests {
             content: String,
             kind: WorkerControlInputKind,
             segments: Option<Vec<protocol::Segment>>,
+            submission_request_id: Option<String>,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
             let WorkerControlSubject::SubWorker { name, session_id } = subject else {
                 return Err(WorkspaceClientError::Request(
@@ -2720,6 +2743,7 @@ mod tests {
                 "continue".to_string(),
                 WorkerControlInputKind::User,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2734,6 +2758,7 @@ mod tests {
                 },
                 "continue".to_string(),
                 WorkerControlInputKind::User,
+                None,
                 None,
             )
             .await
@@ -3721,6 +3746,7 @@ mod tests {
                                 WorkerControlInputKind::User
                             },
                             None,
+                            None,
                         )
                         .await
                 }
@@ -4115,6 +4141,7 @@ mod tests {
                 stale_control.clone(),
                 "must not reach replacement".into(),
                 WorkerControlInputKind::User,
+                None,
                 None,
             )
             .await

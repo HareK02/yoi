@@ -148,15 +148,11 @@ mod restore_candidate {
     }
 
     fn queue_checkpoint(entries: &[LogEntry]) -> serde_json::Value {
-        entries
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                LogEntry::Extension {
-                    domain, payload, ..
-                } if domain == "worker.pending_activations.v1" => Some(payload.clone()),
-                _ => None,
-            })
+        // Input commit carries its checkpoint inside AnnotatedUserInput. Fold
+        // both standalone admission and nested atomic commit records in order.
+        session_store::collect_state(entries).extensions.into_iter().rev()
+            .find(|(domain, _)| domain == "worker.pending_activations.v1")
+            .map(|(_, payload)| payload)
             .expect("real Controller must have committed its pending activation checkpoint")
     }
 
@@ -1584,6 +1580,7 @@ mod restore_candidate {
     fn activate_saved_inputs_drains_fifo_once_and_replays_durable_receipts() {
         let fixture = Fixture::new();
         let before = fixture.canonical_files();
+        let mut expected_outcomes = recorded_outcomes(&fixture.entries());
         fixture.prepare();
         fixture.assert_quiet();
         assert_eq!(fixture.canonical_files(), before);
@@ -1639,7 +1636,6 @@ mod restore_candidate {
             .unwrap();
         let persisted = fixture.current_entries();
         let outcomes = recorded_outcomes(&persisted);
-        let mut expected_outcomes = recorded_outcomes(&fixture.entries());
         for original in &fixture.receipts {
             assert_eq!(original["data"]["outcome"], serde_json::json!({"stage": "accepted"}));
             let expected = expected_outcomes.iter_mut().find(|summary|

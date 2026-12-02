@@ -9032,23 +9032,24 @@ fn worker_input_request_from_api(
         }
     };
     if let Some(id) = request.submission_request_id.as_ref() {
-        if kind != WorkerInputKind::Notify
+        if !matches!(kind, WorkerInputKind::Notify | WorkerInputKind::User)
             || id.is_empty()
             || id.len() > 256
             || id.trim() != id
             || id.chars().any(char::is_control)
         {
             return Err(Error::InvalidInput(
-                "submission_request_id requires Notify and a nonempty bounded identifier".into(),
+                "submission_request_id requires user/Notify input and a nonempty bounded identifier".into(),
             ));
         }
     }
     Ok(WorkerInputRequest {
-        kind,
+        kind: kind.clone(),
         content: request.content,
-        submission_request_id: request
-            .submission_request_id
-            .map(|id| format!("public-notify:{id}")),
+        submission_request_id: request.submission_request_id.map(|id| match kind {
+            WorkerInputKind::Notify => format!("public-notify:{id}"),
+            _ => format!("public-submit:{id}"),
+        }),
         source: None,
         segments: request.segments,
     })
