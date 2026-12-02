@@ -833,21 +833,40 @@ impl WorkerE2eEnvironment {
         self.start_runtime_process()
     }
 
+    /// enrollment自身のowner承認を通すため、trust追加・Backend登録は行わない。
+    pub fn start_runtime_for_enrollment(&mut self) -> Result<()> {
+        if self.runtime_public_identity.is_none() {
+            self.initialize_runtime_identity(self.runtime_id.clone())?;
+        }
+        self.spawn_runtime_process_at("127.0.0.1:0")
+    }
+
+    /// CLIが保存したtrust snapshotを同じendpointで読み直す。bindingは変更しない。
+    pub fn restart_runtime_for_enrollment(&mut self) -> Result<()> {
+        let listen = format!("127.0.0.1:{}", self.runtime_port()?);
+        self.crash_runtime()?;
+        self.spawn_runtime_process_at(&listen)
+    }
+
     fn start_runtime_process(&mut self) -> Result<()> {
+        self.spawn_runtime_process_at("127.0.0.1:0")?;
+        self.register_runtime_endpoint()
+    }
+
+    fn spawn_runtime_process_at(&mut self, listen: &str) -> Result<()> {
         if self.runtime.is_some() {
             return Err(HarnessError::Protocol("Runtime is already running".into()));
         }
         let runtime_binary = self.binaries.binary("yoi-runtime")?;
-        let runtime_identity = self
-            .runtime_public_identity
-            .clone()
-            .ok_or_else(|| HarnessError::Protocol("Runtime identity is not initialized".into()))?;
-        let server_url = self.required_server_url()?.to_string();
-        let workspace_id = self.required_workspace_id()?.to_string();
+        if self.runtime_public_identity.is_none() {
+            return Err(HarnessError::Protocol(
+                "Runtime identity is not initialized".into(),
+            ));
+        }
         let mut command = self.runtime_server_command(&runtime_binary);
         command.args([
             "--bind",
-            "127.0.0.1:0",
+            listen,
             "--display-name",
             &format!("E2E {}", self.runtime_id),
             "--store",
@@ -869,8 +888,22 @@ impl WorkerE2eEnvironment {
         let runtime_addr = runtime.wait_for_address("listening on ", STARTUP_WAIT)?;
         let runtime_url = format!("http://{runtime_addr}");
         self.runtime = Some(runtime);
-        self.runtime_url = Some(runtime_url.clone());
+        self.runtime_url = Some(runtime_url);
+        self.write_metadata("runtime-listening")?;
+        Ok(())
+    }
 
+    fn register_runtime_endpoint(&self) -> Result<()> {
+        let runtime_identity = self
+            .runtime_public_identity
+            .as_ref()
+            .ok_or_else(|| HarnessError::Protocol("Runtime identity is not initialized".into()))?;
+        let runtime_url = self
+            .runtime_url
+            .as_ref()
+            .ok_or_else(|| HarnessError::Protocol("Runtime is not started".into()))?;
+        let server_url = self.required_server_url()?;
+        let workspace_id = self.required_workspace_id()?;
         let registered = self.request_json(
             self.client
                 .get(format!("{server_url}/api/w/{workspace_id}/runtimes")),
@@ -1454,6 +1487,21 @@ impl WorkerE2eEnvironment {
         self.capture_command(binary, args, false, SETUP_WAIT)
     }
 
+    /// 短い非秘密の対話回答だけを渡す。process管理と出力制限は通常CLIと共有する。
+    pub fn run_cli_with_input(
+        &self,
+        binary: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<std::process::Output> {
+        if input.len() > 4096 {
+            return Err(HarnessError::Protocol(
+                "CLI input exceeds fixture bound".into(),
+            ));
+        }
+        self.capture_command_with_input(binary, args, false, SETUP_WAIT, Some(input))
+    }
+
     fn capture_command(
         &self,
         binary: &Path,
@@ -1461,8 +1509,23 @@ impl WorkerE2eEnvironment {
         redact_stdout: bool,
         timeout: Duration,
     ) -> Result<std::process::Output> {
+        self.capture_command_with_input(binary, args, redact_stdout, timeout, None)
+    }
+
+    fn capture_command_with_input(
+        &self,
+        binary: &Path,
+        args: &[&str],
+        redact_stdout: bool,
+        timeout: Duration,
+        input: Option<&[u8]>,
+    ) -> Result<std::process::Output> {
         let mut command = self.isolated_command(binary);
-        command.args(args).stdin(Stdio::null());
+        command.args(args).stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         // credentialを含むstdoutは呼出元へだけ返す。raw fileは作らない。
         let mut process = ManagedProcess::spawn_captured(
             "setup command",
@@ -1471,6 +1534,14 @@ impl WorkerE2eEnvironment {
             None,
             CaptureLimits::command_output(),
         )?;
+        if let Some(input) = input {
+            let mut stdin = process
+                .child
+                .stdin
+                .take()
+                .ok_or_else(|| HarnessError::Protocol("CLI stdin is unavailable".into()))?;
+            stdin.write_all(input)?;
+        }
         let result = process.collect_output(timeout);
         let output = result.as_ref().ok();
         let mut log = OpenOptions::new()
@@ -1535,6 +1606,25 @@ impl WorkerE2eEnvironment {
         }
         self.command_host_environment = Some((executable_path, user_bus_address));
         Ok(())
+    }
+
+    /// owner認証を保ったdecision応答喪失。relayはupstreamの完全応答後に切断する。
+    pub fn lose_backend_response(&self, path: &str, body: &Value) -> Result<Value> {
+        if !path.starts_with("/api/") {
+            return Err(HarnessError::Protocol("expected a Backend API path".into()));
+        }
+        let request = self
+            .client
+            .post(format!("{}{path}", self.required_server_url()?))
+            .bearer_auth(
+                self.access_token
+                    .as_ref()
+                    .ok_or_else(|| HarnessError::Protocol("missing fixture owner token".into()))?,
+            )
+            .json(body)
+            .build()
+            .map_err(|_| HarnessError::Protocol("build owner decision request".into()))?;
+        response_loss::drop_response(&self.client, request)
     }
 
     /// Exercise an authenticated product API; rejected bodies are never retained.
