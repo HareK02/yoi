@@ -1230,6 +1230,8 @@ type SpawnModelClientFactory =
 #[derive(Clone)]
 pub struct ProfileRuntimeWorkerFactory {
     spawn_model_client_factory: Option<SpawnModelClientFactory>,
+    #[cfg(feature = "test-support")]
+    test_notification_coalesce_delay: Option<Duration>,
     plugin_runtime: Option<Arc<dyn crate::plugin::PluginToolRuntime>>,
     initialization_registry: Arc<ProfileFeatureInitializationRegistry>,
     observation_hub: Arc<RuntimeWorkerObservationHub>,
@@ -1402,6 +1404,8 @@ impl ProfileRuntimeWorkerFactory {
         let profile_base_dir = profile_base_dir.into();
         Self {
             spawn_model_client_factory: None,
+            #[cfg(feature = "test-support")]
+            test_notification_coalesce_delay: None,
             plugin_runtime: None,
             initialization_registry: Arc::new(feature_initializers()),
             observation_hub: Arc::new(RuntimeWorkerObservationHub::default()),
@@ -1430,6 +1434,17 @@ impl ProfileRuntimeWorkerFactory {
         factory: impl Fn() -> Box<dyn agen::llm_client::client::LlmClient> + Send + Sync + 'static,
     ) -> Self {
         self.spawn_model_client_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Configure only this fixture factory's freshly spawned Controllers.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_spawn_notification_coalesce_delay(mut self, delay: Duration) -> Self {
+        assert!(
+            !delay.is_zero(),
+            "fixture notifications retain a coalescing window"
+        );
+        self.test_notification_coalesce_delay = Some(delay);
         self
     }
 
@@ -2723,6 +2738,10 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             }
             RuntimeRestoreFailure::from_bootstrap(RuntimeRestoreStage::Reconstruction, error)
         })?;
+        #[cfg(feature = "test-support")]
+        if let Some(delay) = self.test_notification_coalesce_delay {
+            prepared = prepared.with_test_notification_coalesce_delay(delay);
+        }
         let worker = prepared.worker_mut();
         if worker.manifest().feature.sub_worker.enabled {
             let storage = session_store::external_storage::FeatureExternalStorage::open(

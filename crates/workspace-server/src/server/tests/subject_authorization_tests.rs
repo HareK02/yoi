@@ -4441,6 +4441,24 @@ impl ConnectedWorkerHarness {
         Self::start_configured(model, None, app_layer).await
     }
 
+    async fn start_with_layer_and_notification_delay<
+        M: agen::llm_client::LlmClient + Clone + 'static,
+    >(
+        model: M,
+        app_layer: impl FnOnce(Router) -> Router,
+        delay: std::time::Duration,
+    ) -> Self {
+        Self::start_prepared_layers_with_notification_delay(
+            model,
+            None,
+            app_layer,
+            |_| {},
+            |r| r,
+            Some(delay),
+        )
+        .await
+    }
+
     async fn start_with_database<M: agen::llm_client::LlmClient + Clone + 'static>(
         model: M,
         prepare: impl FnOnce(&ServerConfig),
@@ -4478,6 +4496,27 @@ impl ConnectedWorkerHarness {
         app_layer: impl FnOnce(Router) -> Router,
         prepare: impl FnOnce(&mut ServerConfig),
         runtime_layer: impl FnOnce(Router) -> Router,
+    ) -> Self {
+        Self::start_prepared_layers_with_notification_delay(
+            model,
+            plugin_https_transport,
+            app_layer,
+            prepare,
+            runtime_layer,
+            None,
+        )
+        .await
+    }
+
+    async fn start_prepared_layers_with_notification_delay<
+        M: agen::llm_client::LlmClient + Clone + 'static,
+    >(
+        model: M,
+        plugin_https_transport: Option<Arc<crate::plugin_https::HttpsTransport>>,
+        app_layer: impl FnOnce(Router) -> Router,
+        prepare: impl FnOnce(&mut ServerConfig),
+        runtime_layer: impl FnOnce(Router) -> Router,
+        notification_delay: Option<std::time::Duration>,
     ) -> Self {
         const RUNTIME: &str = CONNECTED_RUNTIME;
         let dir = tempfile::tempdir().unwrap();
@@ -4575,6 +4614,9 @@ impl ConnectedWorkerHarness {
         .with_workspace_request_client(workspace_client.clone())
         .with_runtime_store_dir(&runtime_root)
         .with_spawn_model_client_factory(move || Box::new(model.clone()));
+        if let Some(delay) = notification_delay {
+            factory = factory.with_test_spawn_notification_coalesce_delay(delay);
+        }
         if plugins_enabled {
             // This is the Runtime's registered Server, also used by the HTTP
             // verifier above, not a fabricated Plugin admission response. All
