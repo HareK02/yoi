@@ -2722,7 +2722,7 @@ async fn inherited_summary_counts_against_hard_input_limit_and_failure_does_not_
             let error = result.expect_err("mandatory input over hard cap must fail, not truncate");
             assert!(
                 matches!(error, WorkerError::CompactCancelled)
-                    || error.to_string().contains("input occupancy"),
+                    || error.to_string().contains("cause=input_budget_exceeded"),
                 "unexpected hard-cap failure: {error:?}"
             );
             assert_eq!(
@@ -3809,7 +3809,7 @@ async fn journal_snapshot_counts_against_compactor_hard_input_cap_without_mutati
             );
             assert!(
                 matches!(error, WorkerError::CompactCancelled)
-                    || error.to_string().contains("input occupancy"),
+                    || error.to_string().contains("cause=input_budget_exceeded"),
                 "{error:?}"
             );
             assert_eq!(
@@ -3976,3 +3976,6 @@ async fn identical_reference_and_retained_inputs_preserve_distinct_metadata_afte
             .any(|entry| entry.annotation.entry_id == historical.metadata.entry_id)
     );
 }
+
+#[path = "compact_events/failure_diagnostics.rs"]
+mod failure_diagnostics;

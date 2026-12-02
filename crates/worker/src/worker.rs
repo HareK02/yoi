@@ -49,6 +49,7 @@ use manifest::{
     SharedScope, WorkerManifest, WorkerManifestConfig,
 };
 
+use crate::compact::diagnostic::{CompactDiagnostic, CompactFailureCapture};
 use crate::compact::state::{
     AutomaticCompactBlock, AutomaticCompactDecision, AutomaticCompactTrigger, CompactState,
     CompactionOutcome,
@@ -4099,6 +4100,7 @@ impl ProtectedInputSupply {
 struct ProtectedCompactorClient {
     inner: Box<dyn LlmClient>,
     supply: ProtectedInputSupply,
+    failure_capture: CompactFailureCapture,
 }
 
 #[async_trait::async_trait]
@@ -4107,11 +4109,31 @@ impl LlmClient for ProtectedCompactorClient {
         &self,
         request: agen::llm_client::Request,
     ) -> Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError> {
+        use futures_util::StreamExt;
+        self.failure_capture.clear();
         self.supply
             .authorize(std::iter::empty())
             .await
-            .map_err(agen::llm_client::ClientError::Config)?;
-        self.inner.stream(request).await
+            .map_err(|error| {
+                self.failure_capture
+                    .record(CompactDiagnostic::new("protected_input_authorization"));
+                agen::llm_client::ClientError::Config(error)
+            })?;
+        let stream = self.inner.stream(request).await.inspect_err(|error| {
+            self.failure_capture
+                .record(CompactDiagnostic::client(error));
+        })?;
+        let capture = self.failure_capture.clone();
+        Ok(Box::pin(stream.map(move |event| {
+            match &event {
+                Err(error) => capture.record(CompactDiagnostic::client(error)),
+                Ok(agen::llm_client::event::Event::Error(_)) => {
+                    capture.record(CompactDiagnostic::new("provider_error_event"))
+                }
+                _ => {}
+            }
+            event
+        })))
     }
     fn clone_boxed(&self) -> Box<dyn LlmClient> {
         Box::new(self.clone())
@@ -7974,7 +7996,12 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let request_block_message = request_block.map(|block| {
             format!(
                 "mid-run compaction could not continue: {}",
-                automatic_compact_block_error(block)
+                automatic_compact_block_error(
+                    block,
+                    self.compact_state
+                        .as_ref()
+                        .and_then(|state| state.failure_diagnostic())
+                )
             )
         });
         self.persist_turn(history_before, &result, request_block_message.as_deref())
@@ -7982,7 +8009,12 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.dispatch_run_committed(run_id, hook_exit).await;
 
         if let Some(block) = request_block {
-            let error = automatic_compact_block_error(block);
+            let error = automatic_compact_block_error(
+                block,
+                self.compact_state
+                    .as_ref()
+                    .and_then(|state| state.failure_diagnostic()),
+            );
             let error = if matches!(result, EngineRunExit::Yielded) {
                 self.terminalize_compaction_run_failure(
                     request_block_message.expect("blocked request has a terminal reason"),
@@ -8607,6 +8639,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             started_at_ms,
             trigger,
         }));
+        let failure_capture = CompactFailureCapture::default();
         let outcome = if let Some(cancel) = cancel.as_mut() {
             tokio::select! {
                 biased;
@@ -8614,11 +8647,16 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     let _ = changed;
                     Err(WorkerError::CompactCancelled)
                 }
-                result = self.compact_impl(retained_tokens, &mut lifecycle, trigger) => result,
+                result = self.compact_impl(retained_tokens, &mut lifecycle, trigger, failure_capture.clone()) => result,
             }
         } else {
-            self.compact_impl(retained_tokens, &mut lifecycle, trigger)
-                .await
+            self.compact_impl(
+                retained_tokens,
+                &mut lifecycle,
+                trigger,
+                failure_capture.clone(),
+            )
+            .await
         };
         match outcome {
             Ok((new_segment_id, _summary, stats)) => {
@@ -8632,20 +8670,51 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 Ok(new_segment_id)
             }
             Err(error) => {
+                // Preserve primary diagnostics before cleanup can replace the operational
+                // error. They are observations, not authority to resume or skip cleanup.
+                let internal_worker_started = lifecycle.internal_worker.is_some();
+                let category = compact_failure_category(&error);
+                let diagnostic = if matches!(error, WorkerError::CompactCancelled) {
+                    CompactDiagnostic::new("cancelled")
+                } else {
+                    failure_capture
+                        .get()
+                        .unwrap_or_else(|| CompactDiagnostic::new(category.as_str()))
+                };
+                let detail = format!(
+                    "category={} {diagnostic} correlation_id={}",
+                    category.as_str(),
+                    attempt.correlation_id()
+                );
+                if trigger != CompactionTrigger::Manual {
+                    if let Some(state) = &self.compact_state {
+                        state.record_failure_diagnostic(detail.clone());
+                    }
+                }
+                let mut cleanup_failed =
+                    matches!(&error, WorkerError::CompactionCleanupPending { .. });
                 let error = if matches!(&error, WorkerError::CompactionCleanupPending { .. }) {
                     error
                 } else {
                     match self.release_compaction_service(&mut lifecycle).await {
                         Ok(()) => error,
-                        Err(cleanup_error) => cleanup_error,
+                        Err(cleanup_error) => {
+                            cleanup_failed = true;
+                            cleanup_error
+                        }
                     }
                 };
                 let observed_segment_id = self.segment_state.location().segment_id;
-                for metric in attempt.failure_metrics(
-                    observed_segment_id,
-                    started.elapsed(),
-                    compact_failure_category(&error),
-                ) {
+                for metric in
+                    attempt.failure_metrics(observed_segment_id, started.elapsed(), category)
+                {
+                    let metric = if metric.name == "compact.finish" {
+                        diagnostic
+                            .annotate(metric)
+                            .with_dimension("cleanup_failed", cleanup_failed.to_string())
+                    } else {
+                        metric
+                    };
                     self.try_record_metric(&metric);
                 }
                 lifecycle.state = if matches!(&error, WorkerError::CompactCancelled) {
@@ -8657,7 +8726,19 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 if !matches!(&error, WorkerError::CompactionCleanupPending { .. }) {
                     self.set_compaction_progress(None);
                 }
-                Err(error)
+                if internal_worker_started
+                    && matches!(
+                        &error,
+                        WorkerError::Engine(_) | WorkerError::InvalidState(_)
+                    )
+                {
+                    Err(WorkerError::CompactFailureDiagnostic {
+                        source: Box::new(error),
+                        diagnostic: detail,
+                    })
+                } else {
+                    Err(error)
+                }
             }
         }
     }
@@ -8764,6 +8845,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         retained_tokens: u64,
         lifecycle: &mut CompactionLifecycle,
         trigger: CompactionTrigger,
+        failure_capture: CompactFailureCapture,
     ) -> Result<(SegmentId, String, CompactSuccessStats), WorkerError> {
         use crate::compact::worker::{
             CompactWorkerContext, CompactWorkerInterceptor, CompactionOutputFeature,
@@ -8786,6 +8868,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     .map(|entry| &entry.annotation),
             )
             .await
+            .inspect_err(|_| {
+                failure_capture.record(CompactDiagnostic::new("protected_input_authorization"))
+            })
             .map_err(WorkerError::InvalidState)?;
         let frozen_context = match &self.session_context_source {
             Some(source) => source
@@ -8999,6 +9084,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let summary_client: Box<dyn LlmClient> = Box::new(ProtectedCompactorClient {
             inner: self.build_compactor_client()?,
             supply: self.protected_input_supply(),
+            failure_capture: failure_capture.clone(),
         });
         let summary_system_prompt = self
             .prompts
@@ -9017,7 +9103,8 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             finish_warning_remaining_tokens,
             final_reserve_tokens,
             compactor_warning_cb,
-        );
+        )
+        .with_failure_capture(failure_capture.clone());
         let tracker_for_engine = summary_usage_tracker.clone();
         let features = crate::feature::FeatureRegistryBuilder::new()
             .with_module(
@@ -9118,7 +9205,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             // outer compaction boundary performs the single stop attempt.
             return Err(WorkerError::InvalidState(error.to_string()));
         }
-        ensure_compaction_internal_turn_succeeded(handle.wait_for_turn_outcome().await)?;
+        ensure_compaction_internal_turn_succeeded(
+            handle.wait_for_turn_outcome().await,
+            &failure_capture,
+        )?;
 
         // Guard: nudge the worker once more if the expected outputs
         // (summary, and any auto-read nominations when default refs
@@ -9153,7 +9243,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .send(prompt)
                 .await
                 .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-            ensure_compaction_internal_turn_succeeded(handle.wait_for_turn_outcome().await)?;
+            ensure_compaction_internal_turn_succeeded(
+                handle.wait_for_turn_outcome().await,
+                &failure_capture,
+            )?;
         }
 
         let mut final_ctx = ctx.lock().expect("compact ctx poisoned").clone();
@@ -9169,7 +9262,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .send(prompt)
                 .await
                 .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-            ensure_compaction_internal_turn_succeeded(handle.wait_for_turn_outcome().await)?;
+            ensure_compaction_internal_turn_succeeded(
+                handle.wait_for_turn_outcome().await,
+                &failure_capture,
+            )?;
             final_ctx = ctx.lock().expect("compact ctx poisoned").clone();
             summary_text = final_ctx
                 .summary
@@ -11220,9 +11316,29 @@ fn restored_flow_runtime_state(
 
 fn ensure_compaction_internal_turn_succeeded(
     outcome: Option<crate::internal_worker::InternalWorkerTurnOutcome>,
+    capture: &CompactFailureCapture,
 ) -> Result<(), WorkerError> {
     use crate::internal_worker::InternalWorkerTurnOutcome;
 
+    match &outcome {
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Finished)) => capture.clear(),
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached)) => {
+            capture.record_fallback("turn_limit")
+        }
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Interrupted {
+            code, ..
+        })) => capture.record_fallback(match code {
+            ErrorCode::ProviderError => "provider_interrupted",
+            ErrorCode::ToolError => "tool_interrupted",
+            _ => "engine_interrupted",
+        }),
+        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Paused)) => {
+            capture.record_fallback("unexpected_pause")
+        }
+        Some(InternalWorkerTurnOutcome::Failed { .. }) => capture.record_fallback("worker_failed"),
+        None => capture.record_fallback("missing_turn_outcome"),
+        _ => {}
+    }
     match outcome {
         Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Finished)) => Ok(()),
         Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached)) => {
@@ -11249,11 +11365,15 @@ fn ensure_compaction_internal_turn_succeeded(
     }
 }
 
-fn automatic_compact_block_error(block: AutomaticCompactBlock) -> WorkerError {
+fn automatic_compact_block_error(
+    block: AutomaticCompactBlock,
+    diagnostic: Option<String>,
+) -> WorkerError {
     match block {
         AutomaticCompactBlock::Thrash => WorkerError::CompactThrash,
         AutomaticCompactBlock::Failed(category) => WorkerError::AutomaticCompactFailed {
             category: category.as_str(),
+            diagnostic: diagnostic.unwrap_or_else(|| "diagnostic unavailable".into()),
         },
         AutomaticCompactBlock::Attempted => WorkerError::AutomaticCompactState(
             "automatic compaction attempt already claimed for this logical run".to_string(),
@@ -11264,6 +11384,7 @@ fn automatic_compact_block_error(block: AutomaticCompactBlock) -> WorkerError {
 
 fn compact_failure_category(error: &WorkerError) -> CompactFailureCategory {
     match error {
+        WorkerError::CompactFailureDiagnostic { source, .. } => compact_failure_category(source),
         WorkerError::CompactCancelled => CompactFailureCategory::Cancelled,
         WorkerError::CompactSummaryMissing => CompactFailureCategory::SummaryMissing,
         WorkerError::CompactSummaryTooLarge { .. } => CompactFailureCategory::SummaryTooLarge,
@@ -11403,8 +11524,20 @@ pub enum WorkerError {
     #[error("compaction thrash: context still exceeds threshold immediately after compact")]
     CompactThrash,
 
-    #[error("automatic compaction failed and the provider request remained unsafe: {category}")]
-    AutomaticCompactFailed { category: &'static str },
+    #[error(
+        "automatic compaction failed and the provider request remained unsafe: {category}; {diagnostic}"
+    )]
+    AutomaticCompactFailed {
+        category: &'static str,
+        diagnostic: String,
+    },
+
+    #[error("compaction failed: {diagnostic}")]
+    CompactFailureDiagnostic {
+        #[source]
+        source: Box<WorkerError>,
+        diagnostic: String,
+    },
 
     #[error("invalid automatic compaction state: {0}")]
     AutomaticCompactState(String),
@@ -14312,32 +14445,42 @@ status: 200,
     fn compaction_internal_turn_preserves_typed_stop_causes() {
         use crate::internal_worker::InternalWorkerTurnOutcome;
 
-        let limit = ensure_compaction_internal_turn_succeeded(Some(
-            InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached),
-        ))
+        let capture = CompactFailureCapture::default();
+        let limit = ensure_compaction_internal_turn_succeeded(
+            Some(InternalWorkerTurnOutcome::Completed(
+                WorkerRunResult::LimitReached,
+            )),
+            &capture,
+        )
         .unwrap_err();
         assert!(
             matches!(limit, WorkerError::Engine(EngineError::Aborted(message)) if message.contains("turn limit"))
         );
 
-        let interrupted = ensure_compaction_internal_turn_succeeded(Some(
-            InternalWorkerTurnOutcome::Completed(WorkerRunResult::Interrupted {
-                code: ErrorCode::ProviderError,
-                message: "summary provider failed".to_string(),
-            }),
-        ))
+        let interrupted = ensure_compaction_internal_turn_succeeded(
+            Some(InternalWorkerTurnOutcome::Completed(
+                WorkerRunResult::Interrupted {
+                    code: ErrorCode::ProviderError,
+                    message: "summary provider failed".to_string(),
+                },
+            )),
+            &capture,
+        )
         .unwrap_err();
         assert!(
             matches!(interrupted, WorkerError::Engine(EngineError::Aborted(message)) if message == "summary provider failed")
         );
 
-        let cancelled = ensure_compaction_internal_turn_succeeded(Some(
-            InternalWorkerTurnOutcome::Completed(WorkerRunResult::Cancelled),
-        ))
+        let cancelled = ensure_compaction_internal_turn_succeeded(
+            Some(InternalWorkerTurnOutcome::Completed(
+                WorkerRunResult::Cancelled,
+            )),
+            &capture,
+        )
         .unwrap_err();
         assert!(matches!(cancelled, WorkerError::CompactCancelled));
 
-        let unknown = ensure_compaction_internal_turn_succeeded(None).unwrap_err();
+        let unknown = ensure_compaction_internal_turn_succeeded(None, &capture).unwrap_err();
         assert!(
             matches!(unknown, WorkerError::InvalidState(message) if message.contains("without a typed turn outcome"))
         );
@@ -15886,6 +16029,85 @@ status: 200,
                 .unwrap(),
         );
         drop(recovered);
+    }
+
+    // Real compaction and cleanup ownership, with only the model and one stop
+    // failure injected. Cleanup must not rewrite the primary durable diagnosis.
+    #[tokio::test]
+    async fn compaction_cleanup_failure_preserves_primary_provider_diagnostic() {
+        #[derive(Clone)]
+        struct FailingClient {
+            registry: Arc<crate::spawn::registry::SpawnedWorkerRegistry>,
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for FailingClient {
+            fn clone_boxed(&self) -> Box<dyn LlmClient> {
+                Box::new(self.clone())
+            }
+            async fn stream(
+                &self,
+                _: agen::llm_client::Request,
+            ) -> Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError>
+            {
+                let session = self
+                    .registry
+                    .internal_worker_snapshots()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .worker
+                    .session_id;
+                self.registry.fail_service_stops_for_test(&session, 1);
+                Err(agen::llm_client::ClientError::Api {
+                    status: Some(403),
+                    code: None,
+                    message: "private-provider-payload".into(),
+                    retry_after: None,
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = session_store::FsStore::new(dir.path().join("sessions")).unwrap();
+        let registry = crate::spawn::registry::SpawnedWorkerRegistry::new_for_internal_services();
+        let client = FailingClient {
+            registry: registry.clone(),
+        };
+        let mut worker = Worker::new(
+            minimal_manifest(),
+            Engine::<_, Mutable, SessionHistoryMetadata>::new_annotated(client),
+            store.clone(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+            Scope::empty(),
+        )
+        .await
+        .unwrap();
+        worker.internal_worker_registry = Some(registry);
+        worker.ensure_segment_head().await.unwrap();
+        let session = worker.session_id();
+        let error = worker.compact(0).await.unwrap_err();
+        assert!(matches!(
+            error,
+            WorkerError::CompactionCleanupPending { .. }
+        ));
+        assert!(worker.has_pending_compaction_cleanup());
+        let metrics = session_metrics::read_session_metrics(&store, session).unwrap();
+        let failure = &metrics
+            .iter()
+            .find(|record| record.metric.name == "compact.finish")
+            .unwrap()
+            .metric;
+        assert_eq!(failure.dimensions["failure_category"], "internal_worker");
+        assert_eq!(failure.dimensions["failure_cause"], "provider_api");
+        assert_eq!(failure.dimensions["http_status"], "403");
+        assert_eq!(failure.dimensions["cleanup_failed"], "true");
+        assert!(
+            !serde_json::to_string(failure)
+                .unwrap()
+                .contains("private-provider-payload")
+        );
+        worker.retry_pending_compaction_cleanup().await.unwrap();
+        assert!(!worker.has_pending_compaction_cleanup());
     }
 
     #[tokio::test]

@@ -58,6 +58,7 @@ struct AutomaticCompactRuntimeState {
     attempt_claimed: bool,
     cancelled_attempt: bool,
     pending_request_block: Option<AutomaticCompactBlock>,
+    failure_diagnostic: Option<String>,
 }
 
 /// Tracks automatic compaction thresholds and the current logical-run guard.
@@ -86,6 +87,7 @@ impl CompactState {
                 attempt_claimed: false,
                 cancelled_attempt: false,
                 pending_request_block: None,
+                failure_diagnostic: None,
             }),
         }
     }
@@ -151,6 +153,14 @@ impl CompactState {
 
     pub(crate) fn record_request_block(&self, block: AutomaticCompactBlock) {
         self.lock_runtime().pending_request_block = Some(block);
+    }
+
+    pub(crate) fn record_failure_diagnostic(&self, diagnostic: String) {
+        self.lock_runtime().failure_diagnostic = Some(diagnostic);
+    }
+
+    pub(crate) fn failure_diagnostic(&self) -> Option<String> {
+        self.lock_runtime().failure_diagnostic.clone()
     }
 
     /// Completes the currently claimed automatic attempt exactly once.
@@ -220,6 +230,7 @@ impl CompactState {
         runtime.attempt_claimed = false;
         runtime.cancelled_attempt = false;
         runtime.pending_request_block = None;
+        runtime.failure_diagnostic = None;
     }
 
     fn lock_runtime(&self) -> std::sync::MutexGuard<'_, AutomaticCompactRuntimeState> {
@@ -248,6 +259,7 @@ mod tests {
             AutomaticCompactDecision::Start(AutomaticCompactTrigger::PreRun)
         );
         assert!(state.complete_automatic(CompactionOutcome::Failed(FAILURE)));
+        state.record_failure_diagnostic("cause=provider_api http_status=403".into());
         assert_eq!(
             state.guard(),
             AutomaticCompactGuard::SuppressedForCurrentRun {
@@ -264,7 +276,12 @@ mod tests {
             AutomaticCompactDecision::Block(AutomaticCompactBlock::Failed(FAILURE))
         );
 
+        assert_eq!(
+            state.failure_diagnostic().as_deref(),
+            Some("cause=provider_api http_status=403")
+        );
         state.begin_logical_run();
+        assert!(state.failure_diagnostic().is_none());
         assert_eq!(state.guard(), AutomaticCompactGuard::Ready);
         assert_eq!(
             state.evaluate_pre_run(11),

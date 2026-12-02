@@ -386,6 +386,7 @@ pub(crate) struct CompactWorkerInterceptor {
     warning_sent: AtomicBool,
     last_remaining_tokens: AtomicU64,
     request_shape: Option<(String, agen::tool_server::ToolServerHandle)>,
+    failure_capture: super::diagnostic::CompactFailureCapture,
 }
 
 impl CompactWorkerInterceptor {
@@ -405,7 +406,16 @@ impl CompactWorkerInterceptor {
             warning_sent: AtomicBool::new(false),
             last_remaining_tokens: AtomicU64::new(max_input_tokens),
             request_shape: None,
+            failure_capture: Default::default(),
         }
+    }
+
+    pub(crate) fn with_failure_capture(
+        mut self,
+        capture: super::diagnostic::CompactFailureCapture,
+    ) -> Self {
+        self.failure_capture = capture;
+        self
     }
 
     pub(crate) fn with_request_shape(
@@ -472,6 +482,12 @@ impl<A: Send + Sync> Interceptor<A> for CompactWorkerInterceptor {
         };
         let input_tokens = estimate.tokens.saturating_add(shape_tokens);
         if input_tokens > self.max_input_tokens {
+            self.failure_capture
+                .record(super::diagnostic::CompactDiagnostic::budget(
+                    "input_budget_exceeded",
+                    input_tokens,
+                    self.max_input_tokens,
+                ));
             return Ok(PreRequestAction::Cancel(format!(
                 "compact worker input occupancy (including mandatory full initial summary) exceeded {} tokens; no summary was truncated",
                 self.max_input_tokens
@@ -485,6 +501,12 @@ impl<A: Send + Sync> Interceptor<A> for CompactWorkerInterceptor {
             let warning_tokens =
                 agen::token_counter::total_tokens(std::slice::from_ref(&item), &[]).tokens;
             if input_tokens.saturating_add(warning_tokens) > self.max_input_tokens {
+                self.failure_capture
+                    .record(super::diagnostic::CompactDiagnostic::budget(
+                        "budget_warning_does_not_fit",
+                        input_tokens.saturating_add(warning_tokens),
+                        self.max_input_tokens,
+                    ));
                 return Ok(PreRequestAction::Cancel(
                     "compact worker input occupancy cannot fit budget warning alongside mandatory full input; no summary was truncated".into(),
                 ));
