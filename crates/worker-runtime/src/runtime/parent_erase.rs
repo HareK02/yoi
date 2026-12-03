@@ -132,6 +132,97 @@ fn validate_plan(
     Ok(())
 }
 
+/// Cleanup evidence only, never admission to read, archive, publish or pin.
+/// Its constructor requires the caller's exclusive owner publication lock.
+pub(crate) struct ErasedParentCleanup {
+    primary: SessionId,
+    children: Vec<SessionId>,
+}
+
+impl ErasedParentCleanup {
+    pub(crate) fn is_independent(&self, session: SessionId) -> bool {
+        session != self.primary && !self.children.contains(&session)
+    }
+}
+
+/// None leaves live or pending admission to the ordinary guarded lookup.
+/// An erase fence alone is not cleanup ownership. Reuse the parent's one schema
+/// and validator, and require cleanup to have finished before selecting siblings.
+pub(crate) fn erased_parent_cleanup(
+    root: &Path,
+    workspace: &str,
+    worker: WorkerId,
+) -> Result<Option<ErasedParentCleanup>, RuntimeError> {
+    let original = root.join("workers").join(worker.to_string());
+    directory_route(root, &original).map_err(crate::retention::retention_error)?;
+    let Some(primary) = crate::retention::aggregate_session_id(&original)? else {
+        return Ok(None);
+    };
+    let retention = crate::retention::runtime_session_retention(root);
+    match retention.ensure_live(primary) {
+        Ok(()) => return Ok(None),
+        Err(StoreError::SessionErased(id)) if id == primary => (),
+        Err(error) => return Err(crate::retention::retention_error(error)),
+    }
+    regular_file(&original.join("metadata.json"))?;
+    if metadata_identity(&original, workspace)? != Some(primary) {
+        return Err(invalid("Parent cleanup identity changed"));
+    }
+    // Do not classify interrupted parent cleanup or replaced payload as empty.
+    // The parent erase operation must resume its own checkpoint first.
+    for path in [original.join("session"), original.join("external")] {
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(invalid(format!("Inspect parent cleanup: {error}"))),
+            Ok(_) => return Err(invalid("Parent erase cleanup is incomplete")),
+        }
+    }
+    if crate::retention::aggregate_session_id(&original)? != Some(primary) {
+        return Err(invalid("Parent cleanup identity changed"));
+    }
+    let path = checkpoint(root, worker, primary);
+    directory_route(
+        root,
+        path.parent()
+            .ok_or_else(|| invalid("Missing erase route"))?,
+    )
+    .map_err(crate::retention::retention_error)?;
+    regular_file(&path)?;
+    let plan = read_plan(&path)?
+        .ok_or_else(|| invalid("Erased parent has no cleanup ownership checkpoint"))?;
+    validate_plan(
+        &plan,
+        workspace,
+        worker,
+        primary,
+        &runtime_api::SessionPublicSource::Retained { worker_id: worker },
+    )?;
+    if !plan.original_owned {
+        return Err(invalid(
+            "Parent checkpoint does not own the retained source",
+        ));
+    }
+    for child in &plan.children {
+        match retention.ensure_live(*child) {
+            Err(StoreError::SessionErased(id)) if id == *child => (),
+            Err(error) => return Err(crate::retention::retention_error(error)),
+            Ok(()) => return Err(invalid("Parent erase descendant is still live")),
+        }
+    }
+    Ok(Some(ErasedParentCleanup {
+        primary,
+        children: plan.children,
+    }))
+}
+
+fn regular_file(path: &Path) -> Result<(), RuntimeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+        Ok(_) => Err(invalid("Parent cleanup identity is not a regular file")),
+        Err(error) => Err(invalid(format!("Read parent cleanup identity: {error}"))),
+    }
+}
+
 fn valid_component(value: &str) -> bool {
     !value.is_empty()
         && value != "."

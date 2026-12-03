@@ -627,6 +627,38 @@ struct AdditionalEraseRecord {
     route: AdditionalEraseRoute,
 }
 
+/// Independent retained identities after a completed, owned primary erase.
+/// Callers hold the owner publication lock; the proof does not authorize any
+/// sibling's erasure or erase its pins. Each sibling still needs its own guard.
+#[cfg(feature = "fs-store")]
+fn erased_parent_retained_bindings(
+    root: &Path,
+    workspace: &str,
+    worker: WorkerId,
+    proof: &crate::runtime::ErasedParentCleanup,
+) -> Result<Vec<session_store::worker_sources::RetainedSessionBinding>, RuntimeError> {
+    let worker_root = root.join("workers").join(worker.to_string());
+    let registry = worker_root.join("retained-session-bindings");
+    if external_directory(&registry)? {
+        for entry in external_entries(&registry)? {
+            external_file(&entry.path())?;
+        }
+    }
+    external_directory(&worker_root.join("retained-sessions"))?;
+    let bindings = retained_bindings(root, &worker_root, workspace)?;
+    let mut identities = BTreeSet::new();
+    for binding in &bindings {
+        if !proof.is_independent(binding.session_id) || !identities.insert(binding.session_id) {
+            return Err(external_corrupt(
+                &worker_root,
+                "retained cleanup identity aliases parent or child",
+            ));
+        }
+        AdditionalEraseRoute::Retained.path(&worker_root, binding.session_id)?;
+    }
+    Ok(bindings)
+}
+
 /// The caller holds the owner publication lock and rechecks current authority.
 /// Only an erased Session may resume from saved ownership instead of payload
 /// validation: partial removal can destroy the metadata which originally proved it.
@@ -687,13 +719,35 @@ pub(crate) fn live_additional_erase_path(
             Ok(()) => (),
         }
     }
-    let binding = crate::worker_backend::live_additional_session_material_binding(
-        root,
-        workspace,
-        &crate::identity::WorkerRef::new(worker),
-        session,
-    )
-    .map_err(|error| external_corrupt(&worker_root, &error.to_string()))?;
+    let binding = match crate::runtime::erased_parent_cleanup(root, workspace, worker)? {
+        Some(proof) => {
+            // Only a live, producer-bound independent sibling can start an erase.
+            // An already-erased sibling must use its own saved checkpoint above.
+            runtime_session_retention(root)
+                .ensure_live(session)
+                .map_err(retention_error)?;
+            let binding = erased_parent_retained_bindings(root, workspace, worker, &proof)?
+                .into_iter()
+                .find(|binding| binding.session_id == session)
+                .map(
+                    |binding| crate::worker_backend::AdditionalSessionMaterialBinding::Retained {
+                        root: worker_root.join("retained-sessions"),
+                        segment: binding.active_segment_id,
+                    },
+                );
+            if let Some(binding) = &binding {
+                binding.verify(session).map_err(retention_error)?;
+            }
+            binding
+        }
+        None => crate::worker_backend::live_additional_session_material_binding(
+            root,
+            workspace,
+            &crate::identity::WorkerRef::new(worker),
+            session,
+        )
+        .map_err(|error| external_corrupt(&worker_root, &error.to_string()))?,
+    };
     let Some(binding) = binding else {
         return Ok(None);
     };
@@ -1919,6 +1973,72 @@ impl FsWorkerRetentionProvider {
                 "Pending removal Worker generation changed".into(),
             ));
         }
+        // A pending Purge may finish after explicit primary/sibling erasures.
+        // This is not ordinary inventory or permission to create a new removal:
+        // request/generation/shutdown checks above still bind the original receipt.
+        #[cfg(feature = "fs-store")]
+        let _cleanup_publication = if pending.is_some()
+            && request.session_disposition == SessionDisposition::Purge
+        {
+            let owner = session_store::worker_sources::WorkerSessionSources::new(
+                &self.runtime_root,
+                session_store::worker_sources::WorkerSessionOwner {
+                    workspace_id: request.workspace_id.clone(),
+                    worker_id: request.worker_id.to_string(),
+                },
+            )
+            .map_err(retention_error)?;
+            let lock = owner.lock_exclusive().map_err(retention_error)?;
+            if let Some(proof) = crate::runtime::erased_parent_cleanup(
+                &self.runtime_root,
+                &request.workspace_id,
+                request.worker_id,
+            )? {
+                if pending
+                    .as_ref()
+                    .and_then(|receipt| receipt.shutdown.as_ref())
+                    .is_none()
+                {
+                    return Err(RuntimeError::InvalidRequest(
+                        "Erased-source continuation requires the original shutdown receipt".into(),
+                    ));
+                }
+                for binding in erased_parent_retained_bindings(
+                    &self.runtime_root,
+                    &request.workspace_id,
+                    request.worker_id,
+                    &proof,
+                )? {
+                    match runtime_session_retention(&self.runtime_root)
+                        .ensure_live(binding.session_id)
+                    {
+                        Ok(()) => (), // Ordinary aggregate deletion still checks this sibling's pins.
+                        Err(session_store::StoreError::SessionErased(id))
+                            if id == binding.session_id =>
+                        {
+                            // An erased sibling's own checkpoint, not the parent's,
+                            // must account for its possibly destroyed original.
+                            if live_additional_erase_path(
+                                &self.runtime_root,
+                                &request.workspace_id,
+                                request.worker_id,
+                                id,
+                            )? != Some(worker_dir.join("retained-sessions").join(id.to_string()))
+                            {
+                                return Err(external_corrupt(
+                                    &worker_dir,
+                                    "sibling cleanup ownership missing",
+                                ));
+                            }
+                        }
+                        Err(error) => return Err(retention_error(error)),
+                    }
+                }
+            }
+            Some(lock)
+        } else {
+            None
+        };
         // Transfer keeps the same Session pin/fence namespace. Hold its lock
         // across verified archive publication and aggregate removal. A policy
         // purge instead uses ordinary deletion and must reject outstanding pins.

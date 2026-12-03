@@ -840,6 +840,19 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
             SessionDeletionIntent::ErasePermanently,
         )
         .unwrap();
+    retention.ensure_live(sibling).unwrap();
+    assert!(owner.retained_root().join(sibling.to_string()).is_dir());
+    assert_eq!(
+        crate::retention::aggregate_session_id(&owner.worker_root()).unwrap(),
+        Some(primary)
+    );
+    assert!(
+        root.path()
+            .join("retention/parent-source-erases")
+            .join(worker.worker_id.to_string())
+            .join(format!("{primary}.json"))
+            .is_file()
+    );
     runtime
         .delete_session_public_source_scoped(
             &scope,
@@ -848,6 +861,17 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
             SessionDeletionIntent::ErasePermanently,
         )
         .unwrap();
+    assert!(
+        matches!(retention.ensure_live(sibling), Err(session_store::StoreError::SessionErased(id)) if id == sibling)
+    );
+    assert!(
+        root.path()
+            .join("retention/additional-erases")
+            .join(worker.worker_id.to_string())
+            .join(format!("{sibling}.json"))
+            .is_file()
+    );
+    assert!(!owner.retained_root().join(sibling.to_string()).exists());
     assert!(!owner.worker_root().join("session").exists());
     assert!(owner.worker_root().join("worker.json").exists());
     if !restart {
@@ -918,6 +942,176 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
     assert_eq!(
         reopened.execute_worker_retention(&request).unwrap(),
         completed
+    );
+}
+
+#[test]
+#[serial_test::serial(worker_allocation)]
+fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() {
+    use session_store::retention::{SessionDeletionIntent, SessionRetentionPin};
+
+    // Real Controller/Stop, producer, scoped deletion and pending provider receipt.
+    // Only corrupt ownership/residual layout is injected, never success evidence.
+    let (root, runtime, scope, worker) = stopped_source_with_queue(false);
+    let owner = WorkerSessionSources::new(
+        root.path(),
+        WorkerSessionOwner {
+            workspace_id: scope.workspace_id.clone(),
+            worker_id: worker.worker_id.to_string(),
+        },
+    )
+    .unwrap();
+    let retention = crate::retention::runtime_session_retention(root.path());
+    let producer =
+        session_store::FsStore::new_runtime_owned(owner.clone(), retention.clone()).unwrap();
+    let selected = session_store::new_session_id();
+    let other = session_store::new_session_id();
+    for session in [selected, other] {
+        producer
+            .create_segment(
+                session,
+                session_store::new_segment_id(),
+                &[seed(session, "independent retained source")],
+            )
+            .unwrap();
+    }
+    let source = runtime_api::SessionPublicSource::Retained {
+        worker_id: worker.worker_id,
+    };
+    let pin = SessionRetentionPin(uuid::Uuid::now_v7());
+    runtime
+        .pin_session_public_source_scoped(&scope, &source, &other.to_string(), pin)
+        .unwrap();
+    let request = removal_request(worker.worker_id);
+    runtime
+        .freeze_worker_removal_scoped(&scope, &request)
+        .unwrap();
+    let error = runtime.execute_worker_retention(&request).unwrap_err();
+    assert!(error.to_string().contains("durable consumer"), "{error}");
+    let receipt = root
+        .path()
+        .join("retention/operations")
+        .join(format!("{}.json", request.operation_id));
+    let pending = std::fs::read(&receipt).unwrap();
+    let primary = crate::retention::aggregate_session_id(&owner.worker_root())
+        .unwrap()
+        .unwrap();
+    runtime
+        .delete_session_public_source_scoped(
+            &scope,
+            &source,
+            &primary.to_string(),
+            SessionDeletionIntent::ErasePermanently,
+        )
+        .unwrap();
+    let checkpoint = root
+        .path()
+        .join("retention/parent-source-erases")
+        .join(worker.worker_id.to_string())
+        .join(format!("{primary}.json"));
+    let plan = std::fs::read(&checkpoint).unwrap();
+    let binding_path = owner
+        .worker_root()
+        .join("retained-session-bindings")
+        .join(format!("{selected}.json"));
+    let binding = std::fs::read(&binding_path).unwrap();
+    let selected_bytes = persisted_files(&owner.retained_root().join(selected.to_string()));
+    let other_bytes = persisted_files(&owner.retained_root().join(other.to_string()));
+    let selected_checkpoint = root
+        .path()
+        .join("retention/additional-erases")
+        .join(worker.worker_id.to_string())
+        .join(format!("{selected}.json"));
+    for fault in [
+        "missing_checkpoint",
+        "foreign_checkpoint",
+        "foreign_binding",
+        "residual_external",
+    ] {
+        match fault {
+            "missing_checkpoint" => std::fs::remove_file(&checkpoint).unwrap(),
+            "foreign_checkpoint" => {
+                let mut changed: serde_json::Value = serde_json::from_slice(&plan).unwrap();
+                changed["workspace_id"] = serde_json::json!("another-workspace");
+                std::fs::write(&checkpoint, serde_json::to_vec(&changed).unwrap()).unwrap();
+            }
+            "foreign_binding" => {
+                let mut changed: serde_json::Value = serde_json::from_slice(&binding).unwrap();
+                changed["owner"]["workspace_id"] = serde_json::json!("another-workspace");
+                std::fs::write(&binding_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            }
+            "residual_external" => {
+                std::fs::create_dir(owner.worker_root().join("external")).unwrap()
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            runtime
+                .delete_session_public_source_scoped(
+                    &scope,
+                    &source,
+                    &selected.to_string(),
+                    SessionDeletionIntent::ErasePermanently
+                )
+                .is_err(),
+            "{fault}"
+        );
+        assert!(
+            runtime.execute_worker_retention(&request).is_err(),
+            "{fault}"
+        );
+        assert_eq!(std::fs::read(&receipt).unwrap(), pending, "{fault}");
+        assert!(!selected_checkpoint.exists(), "{fault}");
+        retention.ensure_live(selected).unwrap();
+        retention.ensure_live(other).unwrap();
+        assert_eq!(retention.pins(other).unwrap(), [pin]);
+        assert_eq!(
+            persisted_files(&owner.retained_root().join(selected.to_string())),
+            selected_bytes
+        );
+        assert_eq!(
+            persisted_files(&owner.retained_root().join(other.to_string())),
+            other_bytes
+        );
+        std::fs::write(&checkpoint, &plan).unwrap();
+        std::fs::write(&binding_path, &binding).unwrap();
+        if fault == "residual_external" {
+            std::fs::remove_dir(owner.worker_root().join("external")).unwrap();
+        }
+    }
+    runtime
+        .delete_session_public_source_scoped(
+            &scope,
+            &source,
+            &selected.to_string(),
+            SessionDeletionIntent::ErasePermanently,
+        )
+        .unwrap();
+    assert!(selected_checkpoint.is_file());
+    assert!(
+        matches!(retention.ensure_live(selected), Err(session_store::StoreError::SessionErased(id)) if id == selected)
+    );
+    assert!(!owner.retained_root().join(selected.to_string()).exists());
+    // The parent's and selected sibling's fences cannot erase the other pin.
+    let error = runtime.execute_worker_retention(&request).unwrap_err();
+    assert!(error.to_string().contains("durable consumer"), "{error}");
+    assert_eq!(std::fs::read(&receipt).unwrap(), pending);
+    retention.ensure_live(other).unwrap();
+    assert_eq!(retention.pins(other).unwrap(), [pin]);
+    assert_eq!(
+        persisted_files(&owner.retained_root().join(other.to_string())),
+        other_bytes
+    );
+    assert!(!owner.worker_root().join("session").exists());
+    // Normal source admission is still fenced; cleanup is not a read lease.
+    assert!(
+        crate::worker_backend::live_additional_session_material_binding(
+            root.path(),
+            &scope.workspace_id,
+            &worker.worker_ref,
+            other
+        )
+        .is_err()
     );
 }
 

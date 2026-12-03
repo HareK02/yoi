@@ -1,6 +1,8 @@
 #[cfg(feature = "fs-store")]
 mod parent_erase;
 #[cfg(feature = "fs-store")]
+pub(crate) use parent_erase::{ErasedParentCleanup, erased_parent_cleanup};
+#[cfg(feature = "fs-store")]
 mod removal;
 mod subject_delete;
 pub(crate) use subject_delete::SubjectDeleteWorkerFence;
