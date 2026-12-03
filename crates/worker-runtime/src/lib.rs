@@ -1,5 +1,16 @@
 #![doc = include_str!("../README.md")]
 
+mod attached_workdir;
+/// Open the production Runtime adapter in cross-crate signed-endpoint integration fixtures.
+/// The supplied client still has to verify current inventory and authorize every operation.
+#[cfg(feature = "test-support")]
+pub fn open_workspace_workdir_attachment_for_test(
+    client: std::sync::Arc<dyn worker::WorkspaceClient>,
+    request: workdir::WorkdirAttachmentSessionRequest,
+) -> Result<workdir::WorkdirSessionHandle, workdir::WorkdirError> {
+    use workdir::WorkdirAttachmentSessionOpener;
+    attached_workdir::WorkspaceAttachmentOpener::new(client).open(request)
+}
 pub mod auth;
 pub mod catalog;
 pub mod config_bundle;

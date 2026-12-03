@@ -136,7 +136,7 @@ async fn external_session_open_logs_distinguish_unavailable_and_mismatched_conne
                 Some(&fixture.worker.worker_id),
                 "POST",
                 &path,
-                serde_json::to_vec(&json!({"target_workdir": "external", "operation": operation}))
+                serde_json::to_vec(&json!({"target_workdir": "external", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "external"), "operation": operation}))
                     .unwrap(),
             );
             let (status, body, events) = request_with_logs(app.clone(), request).await;

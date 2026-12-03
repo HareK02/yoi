@@ -163,8 +163,8 @@ use workdir::{
     WorkdirSessionHandle, WorkdirSessionRouter,
 };
 
+use crate::attached_workdir::WorkspaceAttachmentOpener;
 use worker::Worker;
-use worker::feature::builtin::manage_workdir::WorkspaceAttachedWorkdirSession;
 use worker::feature::contracts::{
     WorkerObservationError, WorkerObservationProvider, WorkerObservationSubject,
     WorkerObservationSubjectRef, WorkerSessionCapture,
@@ -2109,7 +2109,13 @@ fn runtime_local_workdir_router(
     authorization_client: Option<Arc<dyn WorkspaceClient>>,
     worker_scope: Option<manifest::SharedScope>,
 ) -> Result<Arc<WorkdirSessionRouter>, String> {
-    let router = Arc::new(WorkdirSessionRouter::new());
+    let router = WorkdirSessionRouter::new();
+    let router = Arc::new(match &authorization_client {
+        Some(client) => {
+            router.with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone()))
+        }
+        None => router,
+    });
     for (alias, binding) in attachments {
         let capabilities = capabilities
             .get(alias)
@@ -2185,14 +2191,23 @@ fn restored_workdir_router(
         Some(workspace_client.clone()),
         worker_scope,
     )?;
+    let standalone = !workspace_client.is_available()
+        && workspace_client.workspace_id().is_none()
+        && workspace_client.kind() == "unavailable";
     for (alias, session) in deferred_sessions {
         if let Some(attachment) = logical_attachments.iter().find(|item| &item.alias == alias) {
             if session.workdir().id().as_str() != attachment.working_directory_id {
                 return Err(format!("conflicting restored Workdir attachment {alias}"));
             }
-            // Workspace sessions reacquire live Repository access at operation time.
-            // A Runtime-local opener cannot renew Host-owned SSH credentials.
-            continue;
+            let workspace_owned = claims.iter().any(|claim| {
+                &claim.alias == alias
+                    && claim.provider == crate::catalog::WorkdirAttachmentProvider::Workspace
+            });
+            // Local status is also persisted as logical metadata. Only an explicit standalone
+            // binding may retain its deferred provider; a failed Workspace open never falls back.
+            if !standalone || workspace_owned {
+                continue;
+            }
         }
         if local_attachments.contains_key(alias) {
             return Err(format!("duplicate restored Workdir attachment {alias}"));
@@ -2225,12 +2240,15 @@ fn restored_workdir_router(
         router
             .attach(
                 attachment.alias.clone(),
-                WorkspaceAttachedWorkdirSession::handle_for_workdir_with_capabilities(
-                    workspace_client.clone(),
-                    attachment.alias.as_str(),
-                    &attachment.working_directory_id,
-                    attachment.capabilities,
-                ),
+                router
+                    .open_attachment(workdir::WorkdirAttachmentSessionRequest {
+                        alias: attachment.alias.clone(),
+                        working_directory_id: attachment.working_directory_id.clone(),
+                        expected_connection_id: None,
+                        capabilities: attachment.capabilities,
+                        environment: None,
+                    })
+                    .map_err(|error| format!("open logical Workdir attachment: {error}"))?,
             )
             .map_err(|error| {
                 format!(
@@ -11628,12 +11646,54 @@ mod tests {
         assert!(backend.workers.lock().unwrap().is_empty());
     }
 
+    #[derive(Debug)]
+    struct RestoreInventoryClient {
+        workdir_id: &'static str,
+        requests: Mutex<Vec<worker::WorkspaceRequest>>,
+        available: bool,
+    }
+
+    impl WorkspaceClient for RestoreInventoryClient {
+        fn workspace_id(&self) -> Option<&str> {
+            Some("workspace-a")
+        }
+        fn kind(&self) -> &str {
+            "restore-inventory-fixture"
+        }
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn execute(
+            &self,
+            request: worker::WorkspaceRequest,
+        ) -> Result<worker::WorkspaceResponse, worker::WorkspaceClientError> {
+            let inventory = request.path.contains("/workdir-attachments?");
+            self.requests.lock().unwrap().push(request);
+            if self.available && inventory {
+                return Ok(worker::WorkspaceResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: serde_json::json!({
+                        "workspace_id":"workspace-a", "items":[{
+                            "alias":"checkout", "working_directory_id":self.workdir_id,
+                            "connection_id":"fresh-connection", "capabilities":WorkdirSessionCapabilities::READ_ONLY,
+                        }], "next_offset":null, "digest":"inventory",
+                    }).to_string(),
+                });
+            }
+            Err(worker::WorkspaceClientError::Unavailable(
+                "provider offline".into(),
+            ))
+        }
+    }
+
     #[test]
     fn restored_router_uses_workspace_proxy_for_logical_only_attachment() {
-        let client = WorkerWorkspaceContext::local_filesystem(Some(
-            WorkspaceId::new("workspace-a").unwrap(),
-        ))
-        .client_handle();
+        let client = Arc::new(RestoreInventoryClient {
+            workdir_id: "remote-workdir",
+            requests: Mutex::default(),
+            available: true,
+        });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
 
         let router = restored_workdir_router(
@@ -11659,32 +11719,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restored_standalone_logical_metadata_retains_lazy_local_provider() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested/file.txt"), "standalone cwd\n").unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opening = opens.clone();
+        let provider_root = root.path().to_path_buf();
+        let capabilities = WorkdirSessionCapabilities::READ_ONLY;
+        let deferred = deferred_workdir::DeferredWorkdirSession::handle(
+            "local-workdir",
+            capabilities,
+            move || {
+                opening.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(LocalWorkdirSession::materialized_bound(
+                    Workdir::new("local-workdir"),
+                    provider_root.clone(),
+                    provider_root.clone(),
+                    runtime_attachment_scope(&provider_root, capabilities)?,
+                    capabilities,
+                )))
+            },
+        );
+        let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
+        let logical = [LogicalWorkdirAttachment {
+            alias: alias.clone(),
+            working_directory_id: "local-workdir".into(),
+            capabilities,
+        }];
+        let sessions = BTreeMap::from([(alias.clone(), deferred)]);
+        let mut claim = crate::catalog::WorkingDirectoryAttachmentClaim {
+            provider: crate::catalog::WorkdirAttachmentProvider::Runtime,
+            alias: alias.clone(),
+            working_directory_id: "local-workdir".into(),
+            relative_cwd: Some("nested".into()),
+            capabilities,
+        };
+        let client = WorkerWorkspaceContext::no_workspace().client_handle();
+        let router = restored_workdir_router(
+            &BTreeMap::new(),
+            &logical,
+            &sessions,
+            &[claim.clone()],
+            client.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "restore must stay lazy");
+        let session = router.session(&alias).unwrap();
+        let read = session
+            .read(workdir::ReadRequest {
+                path: workdir::WorkdirPath::new("file.txt").unwrap(),
+                offset: 0,
+                limit: 10,
+                max_bytes: 1024,
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.bytes, b"standalone cwd\n");
+        assert_eq!(session.capabilities(), capabilities);
+        assert!(
+            session
+                .write(workdir::WriteRequest {
+                    path: workdir::WorkdirPath::new("file.txt").unwrap(),
+                    content: "must not write".into(),
+                    expected_hash: None,
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        // Explicit Workspace ownership must not turn local even with a standalone client.
+        claim.provider = crate::catalog::WorkdirAttachmentProvider::Workspace;
+        assert!(
+            restored_workdir_router(
+                &BTreeMap::new(),
+                &logical,
+                &sessions,
+                &[claim],
+                client,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        router.close_all().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn restored_workspace_attachment_uses_host_operations_instead_of_local_opener() {
-        #[derive(Debug, Default)]
-        struct OfflineWorkspaceClient(Mutex<Vec<worker::WorkspaceRequest>>);
-
-        impl WorkspaceClient for OfflineWorkspaceClient {
-            fn workspace_id(&self) -> Option<&str> {
-                Some("workspace-a")
-            }
-            fn kind(&self) -> &str {
-                "offline-test"
-            }
-            fn is_available(&self) -> bool {
-                false
-            }
-            fn execute(
-                &self,
-                request: worker::WorkspaceRequest,
-            ) -> Result<worker::WorkspaceResponse, worker::WorkspaceClientError> {
-                self.0.lock().unwrap().push(request);
-                Err(worker::WorkspaceClientError::Unavailable(
-                    "provider offline".into(),
-                ))
-            }
-        }
-
-        let client = Arc::new(OfflineWorkspaceClient::default());
+        let client = Arc::new(RestoreInventoryClient {
+            workdir_id: "saved-ssh-workdir",
+            requests: Mutex::default(),
+            available: true,
+        });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
         let deferred = deferred_workdir::DeferredWorkdirSession::handle(
             "saved-ssh-workdir",
@@ -11704,8 +11832,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(client.0.lock().unwrap().is_empty());
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
         let session = router.session(&alias).unwrap();
+        assert_eq!(session.attachment_connection_id(), Some("fresh-connection"));
         assert_eq!(session.workdir().id().as_str(), "saved-ssh-workdir");
         assert_eq!(
             session.capabilities(),
@@ -11722,12 +11851,44 @@ mod tests {
                 .await
                 .is_err()
         );
-        let requests = client.0.lock().unwrap();
-        assert_eq!(requests.len(), 1);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
         assert_eq!(
-            requests[0].path,
+            requests[1].path,
             "/api/w/workspace-a/workers/self/workdir-session/operations"
         );
+        let operation: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
+            serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(operation.expected_connection_id, "fresh-connection");
+    }
+
+    #[test]
+    fn restore_does_not_rebuild_logical_handle_from_unverified_saved_attachment() {
+        let client = Arc::new(RestoreInventoryClient {
+            workdir_id: "saved-workdir",
+            requests: Mutex::default(),
+            available: false,
+        });
+        let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
+        let deferred = deferred_workdir::DeferredWorkdirSession::handle(
+            "saved-workdir",
+            WorkdirSessionCapabilities::READ_ONLY,
+            || panic!("unverified logical attachment must not fall back to local materialization"),
+        );
+        let result = restored_workdir_router(
+            &BTreeMap::new(),
+            &[LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "saved-workdir".into(),
+                capabilities: WorkdirSessionCapabilities::READ_ONLY,
+            }],
+            &BTreeMap::from([(alias, deferred)]),
+            &[],
+            client.clone(),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
 
     #[test]

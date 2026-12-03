@@ -4717,7 +4717,10 @@ mod tests {
         use crate::feature::builtin::manage_workdir::{
             ManageWorkdirFeature, wip::mount_workspace_workdir_wip,
         };
-        let feature = ManageWorkdirFeature::new(client);
+        let feature = ManageWorkdirFeature::new(
+            client,
+            crate::feature::builtin::manage_workdir::wip::tests::catalog_session_router(),
+        );
         let mut engine = Engine::<_, Mutable, ()>::new_annotated(DummyClient);
         let report = FeatureRegistryBuilder::new()
             .with_module(feature.clone())
