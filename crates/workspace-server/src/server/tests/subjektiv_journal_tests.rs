@@ -5005,27 +5005,51 @@ async fn explicitly_erased_subject_removal_purges_without_generating_or_archivin
 #[tokio::test]
 async fn erased_subject_removal_retries_interrupted_physical_erasure_under_the_permanent_fence() {
     let f = SubjectRemovalFixture::new().await;
-    // Fixture boundary: interrupt the real retention deletion after its durable fence,
-    // before physical removal. WorkerRemove below uses the real Backend/Runtime erase path.
-    f.store
-        .erase_journal_session(&f.host, "erase-interrupted")
-        .unwrap();
+    // Use the existing embedded adapter's real Runtime instance, not a bare
+    // retention fence: Runtime must prepare and save its own cleanup ownership.
+    let crate::observation::RuntimeObservationSource::Embedded(source) =
+        f.api.runtime.observation_source(&f.target).unwrap()
+    else {
+        panic!("expected the fixture's embedded Runtime");
+    };
+    let root = session_root(f.dir.path(), &f.target);
+    source.runtime.fail_next_physical_removal_for_test(&root);
+    let error = f
+        .api
+        .erase_subjektiv_journal_session(&f.attr.session_id, "erase-interrupted")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected physical directory removal failure"),
+        "{error}"
+    );
+    assert!(f.store.journal_session_erased(&f.host).unwrap());
     let retention = source_retention(f.dir.path());
     let session = f.attr.session_id.parse().unwrap();
+    assert!(matches!(
+        retention.ensure_live(session),
+        Err(session_store::StoreError::SessionErased(id)) if id == session
+    ));
+    let checkpoint = f
+        .api
+        .config
+        .embedded_runtime_store_root
+        .join("retention/parent-source-erases")
+        .join(&f.target.worker_id)
+        .join(format!("{session}.json"));
+    let ownership = std::fs::read(&checkpoint).expect("Runtime must save ownership before fencing");
+    let plan: serde_json::Value = serde_json::from_slice(&ownership).unwrap();
+    assert_eq!(plan["workspace_id"], TEST_WORKSPACE_ID);
+    assert_eq!(plan["worker_id"], f.target.worker_id);
+    assert_eq!(plan["session_id"], f.attr.session_id);
+    assert_eq!(plan["original_owned"], true);
     assert!(
-        retention
-            .delete(
-                session,
-                session_store::retention::SessionDeletionIntent::ErasePermanently,
-                || {
-                    Err::<(), _>(session_store::StoreError::Io(std::io::Error::other(
-                        "injected physical cleanup failure",
-                    )))
-                }
-            )
-            .is_err()
+        root.exists(),
+        "physical failure must leave original material to retry"
     );
-    assert!(session_root(f.dir.path(), &f.target).exists());
+    // WorkerRemove's real preflight resumes the saved erase intent. The one-shot
+    // physical fault is consumed; neither original bytes nor identity are restored.
     let response = f.remove();
     assert_eq!(
         response.status,
@@ -5033,6 +5057,12 @@ async fn erased_subject_removal_retries_interrupted_physical_erasure_under_the_p
         "{}",
         response.body
     );
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), ownership);
+    // The original domain erasure identity is replayable, not replaced by a new request.
+    f.store
+        .erase_journal_session(&f.host, "erase-interrupted")
+        .unwrap();
+    assert!(f.store.journal_session_erased(&f.host).unwrap());
     assert!(
         !session_root(f.dir.path(), &f.target)
             .parent()

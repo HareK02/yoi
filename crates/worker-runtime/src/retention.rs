@@ -433,6 +433,7 @@ fn erase_archived_diagnostics(
 fn erase_removal_session_copies(
     runtime_root: &Path,
     archive: &WorkerSessionArchiveManifest,
+    remove: &impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), session_store::StoreError> {
     let parent = runtime_root.join("archives/workers");
     let prefix = format!(".{}.tmp-", archive.archive_id);
@@ -457,7 +458,7 @@ fn erase_removal_session_copies(
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         // This helper is only for explicit whole-Subject erasure of the exact
         // completed removal, not erasure of the primary Session in isolation.
-        match fs::remove_dir_all(entry.path().join("session")) {
+        match remove(&entry.path().join("session")) {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
@@ -1358,9 +1359,18 @@ impl FsWorkerRetentionProvider {
     /// Caller holds the Worker operation lock and has verified the durable
     /// Subject deletion fence. Never execute/recover a missing or pending receipt
     /// here: the original canonical operation must have completed first.
+    #[cfg(test)]
     pub(crate) fn purge_subject_job_removal(
         &self,
         request: &WorkerRetentionExecutionRequest,
+    ) -> Result<(), RuntimeError> {
+        self.purge_subject_job_removal_with_cleanup(request, |path| fs::remove_dir_all(path))
+    }
+
+    pub(crate) fn purge_subject_job_removal_with_cleanup(
+        &self,
+        request: &WorkerRetentionExecutionRequest,
+        remove: impl Fn(&Path) -> std::io::Result<()>,
     ) -> Result<(), RuntimeError> {
         validate_request(request)?;
         let lock_path = self.runtime_root.join(RETENTION_LOCK);
@@ -1419,7 +1429,7 @@ impl FsWorkerRetentionProvider {
                 &request.input_fingerprint,
             )?;
             if let Some(manifest) = &result.archive {
-                erase_removal_session_copies(&self.runtime_root, manifest)?;
+                erase_removal_session_copies(&self.runtime_root, manifest, &remove)?;
             }
             Ok(())
         };

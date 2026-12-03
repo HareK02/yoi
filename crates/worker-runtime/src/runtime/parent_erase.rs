@@ -78,9 +78,13 @@ fn directory_route(root: &Path, path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn remove_directory(root: &Path, path: &Path) -> Result<(), StoreError> {
+fn remove_directory(
+    root: &Path,
+    path: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
     directory_route(root, path)?;
-    match std::fs::remove_dir_all(path) {
+    match remove(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -353,7 +357,11 @@ fn delete_descendants(
     }
 }
 
-fn execute_plan(root: &Path, plan: &ParentErase) -> Result<(), StoreError> {
+fn execute_plan(
+    root: &Path,
+    plan: &ParentErase,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), StoreError> {
     failpoint(FailurePoint::ParentFenced)?;
     let retention = crate::retention::runtime_session_retention(root);
     delete_descendants(&retention, &plan.children, || {
@@ -398,8 +406,10 @@ fn execute_plan(root: &Path, plan: &ParentErase) -> Result<(), StoreError> {
             crate::retention::erase_archive_primary(&archive.join("session"))?;
         }
         if original_owned {
-            remove_directory(root, &original.join("external"))?;
-            remove_directory(root, &original.join("session"))?;
+            remove_directory(root, &original.join("external"), |path| {
+                std::fs::remove_dir_all(path)
+            })?;
+            remove_directory(root, &original.join("session"), &remove)?;
         }
         Ok(())
     })
@@ -502,7 +512,7 @@ impl Runtime {
                     .map_err(as_store)?;
                     Ok(plan)
                 },
-                |plan| execute_plan(&root, &plan),
+                |plan| execute_plan(&root, &plan, |path| self.remove_erased_directory(path)),
             )
             .map_err(crate::retention::retention_error)?;
         Ok(true)

@@ -3,6 +3,8 @@ mod parent_erase;
 #[cfg(feature = "fs-store")]
 pub(crate) use parent_erase::{ErasedParentCleanup, erased_parent_cleanup};
 #[cfg(feature = "fs-store")]
+mod physical_removal;
+#[cfg(feature = "fs-store")]
 mod removal;
 mod subject_delete;
 pub(crate) use subject_delete::SubjectDeleteWorkerFence;
@@ -421,6 +423,8 @@ pub struct Runtime {
     inner: Arc<Mutex<RuntimeState>>,
     worker_operations: Arc<Mutex<BTreeMap<WorkerId, Arc<Mutex<()>>>>>,
     restore_continuations: Arc<restore_continuation::RestoreContinuations>,
+    #[cfg(all(feature = "fs-store", any(test, feature = "test-support")))]
+    physical_removal_fault: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 struct WorkerOperationLease {
@@ -604,6 +608,8 @@ impl Runtime {
             inner: Arc::new(Mutex::new(state)),
             worker_operations: Arc::new(Mutex::new(BTreeMap::new())),
             restore_continuations: Arc::default(),
+            #[cfg(all(feature = "fs-store", any(test, feature = "test-support")))]
+            physical_removal_fault: Arc::default(),
         }
     }
 
@@ -681,6 +687,8 @@ impl Runtime {
             inner: Arc::new(Mutex::new(state)),
             worker_operations: Arc::new(Mutex::new(BTreeMap::new())),
             restore_continuations: Arc::default(),
+            #[cfg(all(feature = "fs-store", any(test, feature = "test-support")))]
+            physical_removal_fault: Arc::default(),
         };
         runtime.restore_persisted_worker_executions()?;
         Ok(runtime)
