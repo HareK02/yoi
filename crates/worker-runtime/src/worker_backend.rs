@@ -14132,12 +14132,17 @@ mod tests {
             ));
         fs::create_dir_all(&another_worker).unwrap();
         fs::write(another_worker.join("keep.log"), "another Worker").unwrap();
-        fs::create_dir_all(aggregate.join("session")).unwrap();
-        fs::write(
-            aggregate.join("session").join("keep-authority"),
-            "saved Session authority",
-        )
-        .unwrap();
+        // Retained authority must have a real Session identity. Loose files in
+        // an otherwise uninitialized Session directory are correctly rejected
+        // by cold migration discovery, before artifact cleanup can be tested.
+        let (retained_session, _, _) =
+            write_retained_profile_worker(&runtime_store, &worker.worker_ref);
+        assert_eq!(
+            crate::retention::aggregate_session_id(&aggregate).unwrap(),
+            Some(retained_session)
+        );
+        let retained_material = persisted_files(&aggregate.join("session"));
+        let retained_metadata = fs::read(aggregate.join("metadata.json")).unwrap();
         drop(runtime);
         drop(backend);
 
@@ -14196,8 +14201,12 @@ mod tests {
         assert!(!artifact.exists());
         assert_retained_restore();
         assert_eq!(
-            fs::read_to_string(aggregate.join("session").join("keep-authority")).unwrap(),
-            "saved Session authority"
+            persisted_files(&aggregate.join("session")),
+            retained_material
+        );
+        assert_eq!(
+            fs::read(aggregate.join("metadata.json")).unwrap(),
+            retained_metadata
         );
         assert!(create_run.join("keep.log").is_file());
         assert!(another_worker.join("keep.log").is_file());
