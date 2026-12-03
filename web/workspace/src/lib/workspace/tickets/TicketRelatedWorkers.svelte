@@ -78,5 +78,5 @@
 <style>
   .related-worker-list { list-style: none; padding: 0; }
   .related-worker-list li { display: grid; gap: 0.25rem; padding-block: 0.75rem; overflow-wrap: anywhere; }
-  .related-worker-origin { color: var(--text-muted); font-size: 0.875rem; }
+  .related-worker-origin { color: var(--text-muted); font-size: var(--font-size-body); }
 </style>
