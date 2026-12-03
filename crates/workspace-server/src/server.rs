@@ -1096,6 +1096,7 @@ enum ExternalProviderCommand {
     Operation {
         operation_id: ExternalWorkdirOperationId,
         operation: WorkdirSessionOperation,
+        source_policy: Option<workdir::http::ProviderWorkdirSourcePolicy>,
         response: tokio::sync::oneshot::Sender<
             std::result::Result<WorkdirSessionOperationResult, WorkdirTransportError>,
         >,
@@ -1246,6 +1247,7 @@ struct ExternalProviderWorkdirSession {
     workdir: workdir::Workdir,
     connection: Arc<ExternalProviderConnection>,
     audit: Option<ExternalProviderAuditContext>,
+    source_policy: Option<workdir::http::ProviderWorkdirSourcePolicy>,
     closed: std::sync::atomic::AtomicBool,
     close_lock: tokio::sync::Mutex<()>,
     active_commands: tokio::sync::Mutex<HashMap<String, Arc<ExternalProviderCommandState>>>,
@@ -1291,10 +1293,16 @@ impl ExternalProviderWorkdirSession {
             workdir: workdir::Workdir::new(&connection.workdir_id),
             connection,
             audit,
+            source_policy: None,
             closed: std::sync::atomic::AtomicBool::new(false),
             close_lock: tokio::sync::Mutex::new(()),
             active_commands: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn with_source_policy(mut self, policy: workdir::http::ProviderWorkdirSourcePolicy) -> Self {
+        self.source_policy = Some(policy);
+        self
     }
 
     async fn audit_operation(
@@ -1437,6 +1445,7 @@ impl ExternalProviderWorkdirSession {
             .send(ExternalProviderCommand::Operation {
                 operation_id: operation_id.clone(),
                 operation,
+                source_policy: self.source_policy.clone(),
                 response,
             })
             .await
@@ -1712,7 +1721,18 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
         &self.workdir
     }
     fn capabilities(&self) -> workdir::WorkdirSessionCapabilities {
-        self.connection.capabilities
+        self.source_policy.as_ref().map_or(self.connection.capabilities, |policy| {
+            self.connection.capabilities.intersection(policy.capabilities)
+        })
+    }
+
+    fn environment(&self) -> workdir::WorkdirSessionEnvironment {
+        let mut environment = workdir::WorkdirSessionEnvironment::root(self.capabilities());
+        if let Some(policy) = &self.source_policy {
+            environment.scope = Some(policy.allow.clone());
+            environment.restrictions = policy.deny.iter().map(|rule| format!("Deny: {rule:?}")).collect();
+        }
+        environment
     }
 
     async fn authorize_scope_path(
@@ -22928,13 +22948,6 @@ async fn open_current_worker_workdir_session_locked(
             )?;
             let policy = provider_source_policy::current(&stage_api, &stage_worker, capabilities)
                 .map_err(|error| error.error)?;
-            if matches!(workdir.source, WorkdirRegistrySource::ExternalGrant { .. })
-                && !policy.deny.is_empty()
-            {
-                return Err(Error::WorkspacePermissionDenied(
-                    "External provider cannot enforce the current Profile path policy".into(),
-                ));
-            }
             Ok((
                 workdir,
                 capabilities.intersection(policy.capabilities),
@@ -23082,7 +23095,7 @@ async fn open_current_worker_workdir_session_locked(
                 actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
                 attachment_alias: link.alias.clone(),
             }),
-        ));
+        ).with_source_policy(source_policy));
         let session = workdir::WorkdirToolBroker::with_capabilities(source, effective_capabilities)
             .tool_session();
         let replaced = api
@@ -31054,7 +31067,7 @@ async fn serve_external_workdir_provider(
                 }
             }
             command = commands.recv() => match command {
-                Some(ExternalProviderCommand::Operation { operation_id, operation, response }) => {
+                Some(ExternalProviderCommand::Operation { operation_id, operation, source_policy, response }) => {
                     if revoking || (connection.access_fenced.load(Ordering::Acquire)
                         && !matches!(&operation, WorkdirSessionOperation::CommandCancel(_))) {
                         let _ = response.send(Err(WorkdirTransportError {
@@ -31096,6 +31109,7 @@ async fn serve_external_workdir_provider(
                         generation: connection.generation,
                         operation_id,
                         operation,
+                        source_policy,
                     });
                     pending.insert(id.clone(), response);
                     if let Err(error) = send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &frame).await {

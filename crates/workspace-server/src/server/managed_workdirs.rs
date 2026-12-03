@@ -1269,12 +1269,6 @@ async fn prepare_provider_source(
                 .map_err(RuntimeRegistryError::into_error)?
         }
         WorkdirRegistrySource::ExternalGrant { grant_id } => {
-            if !binding.source_policy.deny.is_empty() {
-                return Err(Error::WorkspacePermissionDenied(
-                    "External provider cannot enforce the current Profile path policy".into(),
-                )
-                .into());
-            }
             let grant = api
                 .store
                 .get_external_workdir_grant(api.workspace_id(), grant_id)?
@@ -1300,15 +1294,18 @@ async fn prepare_provider_source(
                 )
                 .into());
             }
-            Arc::new(ExternalProviderWorkdirSession::new(
-                connection,
-                Some(ExternalProviderAuditContext {
-                    store: api.store.clone(),
-                    workspace_id: api.workspace_id().to_owned(),
-                    actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
-                    attachment_alias: binding.alias.clone(),
-                }),
-            )) as WorkdirSessionHandle
+            Arc::new(
+                ExternalProviderWorkdirSession::new(
+                    connection,
+                    Some(ExternalProviderAuditContext {
+                        store: api.store.clone(),
+                        workspace_id: api.workspace_id().to_owned(),
+                        actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
+                        attachment_alias: binding.alias.clone(),
+                    }),
+                )
+                .with_source_policy(binding.source_policy.clone()),
+            ) as WorkdirSessionHandle
         }
         WorkdirRegistrySource::WorkspaceConfig { .. } => {
             return Err(Error::WorkspacePermissionDenied(

@@ -25832,7 +25832,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:8cea2e7897717c70f224b537643356ca4755a42047be5aeadb3eca817cabd9ff"
+    "x-yoi-source-digest": "sha256:033a49bf1a399aceb097d52f1b334850446775f62bcefc07b413af06b595df3d"
   },
   "openapi": "3.1.0",
   "paths": {

@@ -201,9 +201,49 @@ impl CommandTelemetry {
     }
 }
 
+/// Additional provider-relative limits, never a replacement for the live base
+/// scope. Keep these lexical: rebuilding Scope would re-resolve host identities
+/// through an ambient pathname that may no longer name the pinned directory.
+#[derive(Debug, Clone)]
+struct SourceScope {
+    permission: Option<Permission>,
+    deny: Vec<crate::WorkdirToolScopeRule>,
+}
+
+impl SourceScope {
+    fn permission_at_paths(
+        &self,
+        root: &Path,
+        logical: &Path,
+        resolved: &Path,
+    ) -> Option<Permission> {
+        let logical = logical.strip_prefix(root).ok()?;
+        let resolved = resolved.strip_prefix(root).ok()?;
+        let mut permission = self.permission?;
+        for rule in &self.deny {
+            let target = Path::new(rule.target.as_str());
+            let matches = |path: &Path| {
+                if rule.recursive {
+                    path.starts_with(target)
+                } else {
+                    path == target || path.parent() == Some(target)
+                }
+            };
+            if matches(logical) || matches(resolved) {
+                match rule.permission {
+                    WorkdirToolScopePermission::Read => return None,
+                    WorkdirToolScopePermission::Write => permission = Permission::Read,
+                }
+            }
+        }
+        Some(permission)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ScopeAccess {
     scope: Arc<Scope>,
+    source_scope: Option<Arc<SourceScope>>,
     root: PathBuf,
     pinned_root: Option<Arc<std::fs::File>>,
     reject_symlinks: bool,
@@ -265,6 +305,7 @@ impl ScopeAccess {
     ) -> Self {
         Self {
             scope,
+            source_scope: None,
             root: root.to_path_buf(),
             pinned_root,
             reject_symlinks,
@@ -288,6 +329,19 @@ impl ScopeAccess {
         fs_operation::open_beneath_no_symlinks_at(root, relative)
     }
 
+    fn permission_at_paths(&self, logical: &Path, resolved: &Path) -> Option<Permission> {
+        if !self.path_is_confined(logical, resolved) {
+            return None;
+        }
+        let base = self.scope.permission_at_paths(logical, resolved)?;
+        match &self.source_scope {
+            Some(source) => {
+                Some(base.min(source.permission_at_paths(&self.root, logical, resolved)?))
+            }
+            None => Some(base),
+        }
+    }
+
     fn path_is_confined(&self, logical: &Path, resolved: &Path) -> bool {
         !self.reject_symlinks
             || (logical.starts_with(&self.root) && resolved.starts_with(&self.root))
@@ -296,11 +350,13 @@ impl ScopeAccess {
 
 impl fs_operation::FsAccessPolicy for ScopeAccess {
     fn is_readable(&self, path: &Path) -> bool {
-        self.scope.is_readable(path)
+        self.resolve_access_path(path)
+            .is_ok_and(|resolved| self.is_readable_paths(path, &resolved))
     }
 
     fn is_writable(&self, path: &Path) -> bool {
-        self.scope.is_writable(path)
+        self.resolve_access_path(path)
+            .is_ok_and(|resolved| self.is_writable_paths(path, &resolved))
     }
 
     fn check_cancelled(&self) -> std::io::Result<()> {
@@ -471,16 +527,14 @@ impl fs_operation::FsAccessPolicy for ScopeAccess {
     }
 
     fn is_readable_paths(&self, logical: &Path, resolved: &Path) -> bool {
-        self.path_is_confined(logical, resolved)
-            && matches!(
-                self.scope.permission_at_paths(logical, resolved),
-                Some(Permission::Read | Permission::Write)
-            )
+        matches!(
+            self.permission_at_paths(logical, resolved),
+            Some(Permission::Read | Permission::Write)
+        )
     }
 
     fn is_writable_paths(&self, logical: &Path, resolved: &Path) -> bool {
-        self.path_is_confined(logical, resolved)
-            && self.scope.permission_at_paths(logical, resolved) == Some(Permission::Write)
+        self.permission_at_paths(logical, resolved) == Some(Permission::Write)
     }
 }
 
@@ -623,11 +677,14 @@ fn path_sets_overlap(
 }
 
 fn rule_targets(
+    access: &ScopeAccess,
     root: &Path,
     rule: &crate::WorkdirToolScopeRule,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
+    use fs_operation::FsAccessPolicy;
+
     let logical = root.join(rule.target.as_str());
-    let resolved = fs_operation::resolve_access_path(&logical)?;
+    let resolved = access.resolve_access_path(&logical)?;
     Ok((logical, resolved))
 }
 
@@ -777,6 +834,8 @@ struct OperationGuard {
 #[derive(Debug, Clone)]
 pub struct LocalWorkdirSession {
     inner: Arc<LocalWorkdirSessionInner>,
+    source_scope: Option<Arc<SourceScope>>,
+    effective_caps: WorkdirSessionCapabilities,
     operation_guard: Option<OperationGuard>,
 }
 
@@ -1009,16 +1068,71 @@ impl LocalWorkdirSession {
         ))
     }
 
+    /// Narrow one operation on an existing External session without reopening
+    /// its root or replacing shared command/resource ownership. Only the parent
+    /// compiler's recursive root allow (or explicit empty) is supported; deny
+    /// targets stay strictly provider-relative, never resolved host paths.
+    pub fn with_source_policy(
+        &self,
+        policy: &crate::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<Self, WorkdirError> {
+        self.ensure_open()?;
+        if self.inner.pinned_root.is_none() || !self.inner.reject_symlinks {
+            return Err(WorkdirError::InvalidArgument(
+                "source policy requires a pinned External Workdir session".into(),
+            ));
+        }
+        let root_relative = |rule: &crate::WorkdirToolScopeRule| {
+            let path = Path::new(rule.target.as_str());
+            !path.is_absolute()
+                && !path.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+        };
+        if policy.allow.len() > 1
+            || policy
+                .allow
+                .iter()
+                .any(|rule| !root_relative(rule) || !rule.target.is_root() || !rule.recursive)
+            || policy.deny.iter().any(|rule| !root_relative(rule))
+        {
+            return Err(WorkdirError::InvalidArgument(
+                "source policy requires a recursive root allow or empty, and root-relative denies"
+                    .into(),
+            ));
+        }
+        let mut permission = policy.allow.first().map(|rule| match rule.permission {
+            WorkdirToolScopePermission::Read => Permission::Read,
+            WorkdirToolScopePermission::Write => Permission::Write,
+        });
+        let mut deny = policy.deny.clone();
+        if let Some(previous) = &self.source_scope {
+            permission = permission.zip(previous.permission).map(|(a, b)| a.min(b));
+            deny.extend(previous.deny.iter().cloned());
+        }
+        let mut view = self.clone();
+        view.effective_caps = self.capabilities().intersection(policy.capabilities);
+        if permission.is_none() {
+            view.effective_caps = WorkdirSessionCapabilities::EMPTY;
+        }
+        view.source_scope = Some(Arc::new(SourceScope { permission, deny }));
+        Ok(view)
+    }
+
     /// Return an operation-local clone that cooperatively stops filesystem
     /// work when cancelled or when its provider-side deadline expires.
     pub fn with_operation_guard(&self, cancelled: Arc<AtomicBool>, deadline: Instant) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            operation_guard: Some(OperationGuard {
-                cancelled,
-                deadline,
-            }),
-        }
+        let mut view = self.clone();
+        view.operation_guard = Some(OperationGuard {
+            cancelled,
+            deadline,
+        });
+        view
     }
 
     fn materialized_bound_with_policy(
@@ -1054,6 +1168,8 @@ impl LocalWorkdirSession {
                 command_host: Arc::new(crate::CommandHost::default()),
                 resources: StdMutex::new(resources),
             }),
+            source_scope: None,
+            effective_caps: WorkdirSessionCapabilities::ALL,
             operation_guard: None,
         }
     }
@@ -1077,9 +1193,9 @@ impl LocalWorkdirSession {
         &self.inner.root
     }
 
-    /// Snapshot the current scope. Cheap; the returned `Arc<Scope>` is
-    /// a coherent point-in-time view that subsequent mutations do not
-    /// affect.
+    /// Snapshot the live base scope, not an operation's additional source-policy
+    /// filter. Provider operations always intersect both. Cheap; the returned
+    /// `Arc<Scope>` is a coherent point-in-time view unaffected by later mutations.
     pub fn scope(&self) -> Arc<Scope> {
         self.inner.scope.snapshot()
     }
@@ -1245,7 +1361,7 @@ impl LocalWorkdirSession {
 
     fn ensure_capability(&self, capability: WorkdirSessionCapability) -> Result<(), WorkdirError> {
         self.ensure_open()?;
-        if self.inner.capabilities.supports(capability) {
+        if self.capabilities().supports(capability) {
             Ok(())
         } else {
             Err(WorkdirError::Unsupported(capability))
@@ -1290,13 +1406,9 @@ impl LocalWorkdirSession {
                 cancelled: Arc::new(AtomicBool::new(false)),
                 deadline: Instant::now() + Duration::from_secs(30),
             });
-        ScopeAccess::new(
-            self.inner.scope.snapshot(),
-            &self.inner.root,
-            self.inner.pinned_root.clone(),
-            self.inner.reject_symlinks,
-            Some(guard),
-        )
+        let mut access = self.scope_access();
+        access.operation_guard = Some(guard);
+        access
     }
 
     fn checkout_root(&self) -> Result<Arc<std::fs::File>, WorkdirError> {
@@ -1325,7 +1437,8 @@ impl LocalWorkdirSession {
         }
         let access = self.scope_access();
         let absolute = self.resolve(&path);
-        let capabilities = if manifest::Scope::is_writable(&access.scope, &absolute) {
+        let writable = access.permission_at_paths(&absolute, &absolute) == Some(Permission::Write);
+        let capabilities = if writable {
             self.capabilities()
                 .intersection(WorkdirSessionCapabilities::READ_WRITE)
         } else {
@@ -1345,14 +1458,71 @@ impl LocalWorkdirSession {
         })
     }
 
+    fn command_cwd(
+        &self,
+        path: &WorkdirPath,
+    ) -> Result<(PathBuf, Option<Arc<std::fs::File>>), WorkdirError> {
+        use fs_operation::FsAccessPolicy;
+
+        self.validate_operation_path(path)?;
+        let cwd = self.resolve(path);
+        let access = self.scope_access();
+        access
+            .check_cancelled()
+            .map_err(|error| checkout_io(path, error))?;
+        let resolved = access
+            .resolve_access_path(&cwd)
+            .map_err(|error| checkout_io(path, error))?;
+        if !access.is_readable_paths(&cwd, &resolved) {
+            return Err(WorkdirError::OutOfScope(PathBuf::from(path.as_str())));
+        }
+        if self.inner.pinned_root.is_some() {
+            let directory = Arc::new(
+                access
+                    .open_confined(&cwd)
+                    .map_err(|error| checkout_io(path, error))?,
+            );
+            if !directory
+                .metadata()
+                .map_err(|error| checkout_io(path, error))?
+                .is_dir()
+            {
+                return Err(WorkdirError::OutOfScope(PathBuf::from(path.as_str())));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+
+                // The supervisor retains this descriptor as a resource. Use the
+                // provider's fd namespace even across command launcher execs.
+                let cwd = PathBuf::from(format!(
+                    "/proc/{}/fd/{}",
+                    std::process::id(),
+                    directory.as_raw_fd(),
+                ));
+                return Ok((cwd, Some(directory)));
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(WorkdirError::InvalidArgument(
+                "descriptor-rooted command cwd is unavailable on this platform".into(),
+            ));
+        }
+        if !std::fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(WorkdirError::OutOfScope(PathBuf::from(path.as_str())));
+        }
+        Ok((cwd, None))
+    }
+
     fn scope_access(&self) -> ScopeAccess {
-        ScopeAccess::new(
+        let mut access = ScopeAccess::new(
             self.inner.scope.snapshot(),
             &self.inner.root,
             self.inner.pinned_root.clone(),
             self.inner.reject_symlinks,
             self.operation_guard.clone(),
-        )
+        );
+        access.source_scope = self.source_scope.clone();
+        access
     }
 }
 
@@ -1363,7 +1533,7 @@ impl WorkdirSession for LocalWorkdirSession {
     }
 
     fn capabilities(&self) -> WorkdirSessionCapabilities {
-        self.inner.capabilities
+        self.inner.capabilities.intersection(self.effective_caps)
     }
 
     fn environment(&self) -> crate::WorkdirSessionEnvironment {
@@ -1388,7 +1558,7 @@ impl WorkdirSession for LocalWorkdirSession {
                 symlink_policy: rule.symlink_policy,
             })
         };
-        crate::WorkdirSessionEnvironment {
+        let mut environment = crate::WorkdirSessionEnvironment {
             cwd: WorkdirPath::root(),
             scope: Some(
                 scope
@@ -1409,29 +1579,43 @@ impl WorkdirSession for LocalWorkdirSession {
                         })
                 })
                 .collect(),
+        };
+        if let Some(source) = &self.source_scope {
+            if let Some(rules) = &mut environment.scope {
+                match source.permission {
+                    None => rules.clear(),
+                    Some(Permission::Read) => {
+                        for rule in rules {
+                            rule.permission = WorkdirToolScopePermission::Read;
+                        }
+                    }
+                    Some(Permission::Write) => {}
+                }
+            }
+            environment
+                .restrictions
+                .extend(source.deny.iter().map(|rule| format!("Deny: {rule:?}")));
         }
+        environment
     }
 
     async fn authorize_scope_path(
         &self,
         request: WorkdirScopeAuthorizationRequest,
     ) -> Result<(), WorkdirError> {
+        use fs_operation::FsAccessPolicy;
+
         self.ensure_open()?;
         self.validate_operation_path(&request.path)?;
-        let logical = self.inner.root.join(request.path.as_str());
-        if self.inner.reject_symlinks && fs_operation::first_symlink(&logical).is_some() {
-            return Err(WorkdirError::denied(
-                crate::WorkdirDenialReason::ExternalScopeSymlink,
-                "External Workdir scope cannot traverse symbolic links".to_string(),
-            ));
+        for rule in &request.rules {
+            self.validate_operation_path(&rule.target)?;
         }
-        let resolved = fs_operation::resolve_access_path(&logical)
-            .map_err(|error| WorkdirError::io(&logical, error))?;
-        let parent_permission = self
-            .inner
-            .scope
-            .load()
-            .permission_at_paths(&logical, &resolved);
+        let logical = self.inner.root.join(request.path.as_str());
+        let access = self.scope_access();
+        let resolved = access
+            .resolve_access_path(&logical)
+            .map_err(|error| checkout_io(&request.path, error))?;
+        let parent_permission = access.permission_at_paths(&logical, &resolved);
         let parent_allows = match request.permission {
             WorkdirToolScopePermission::Read => matches!(
                 parent_permission,
@@ -1448,6 +1632,13 @@ impl WorkdirSession for LocalWorkdirSession {
                 ),
             ));
         }
+        if self.inner.reject_symlinks {
+            match access.open_confined(&logical) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(checkout_io(&request.path, error)),
+            }
+        }
         let allowed = request.rules.iter().any(|rule| {
             if request.permission == WorkdirToolScopePermission::Write
                 && rule.permission != WorkdirToolScopePermission::Write
@@ -1458,7 +1649,7 @@ impl WorkdirSession for LocalWorkdirSession {
             let (candidate, target) = match rule.symlink_policy {
                 SymlinkPolicy::Logical => (logical.as_path(), logical_target),
                 SymlinkPolicy::Resolved => {
-                    let Ok(target) = fs_operation::resolve_access_path(&logical_target) else {
+                    let Ok(target) = access.resolve_access_path(&logical_target) else {
                         return false;
                     };
                     (resolved.as_path(), target)
@@ -1488,10 +1679,14 @@ impl WorkdirSession for LocalWorkdirSession {
         request: WorkdirScopeOverlapRequest,
     ) -> Result<bool, WorkdirError> {
         self.ensure_open()?;
-        let (left_logical, left_resolved) = rule_targets(&self.inner.root, &request.left)
+        self.validate_operation_path(&request.left.target)?;
+        self.validate_operation_path(&request.right.target)?;
+        let access = self.scope_access();
+        let (left_logical, left_resolved) = rule_targets(&access, &self.inner.root, &request.left)
             .map_err(|error| WorkdirError::io(&self.inner.root, error))?;
-        let (right_logical, right_resolved) = rule_targets(&self.inner.root, &request.right)
-            .map_err(|error| WorkdirError::io(&self.inner.root, error))?;
+        let (right_logical, right_resolved) =
+            rule_targets(&access, &self.inner.root, &request.right)
+                .map_err(|error| WorkdirError::io(&self.inner.root, error))?;
         Ok(path_sets_overlap(
             &left_logical,
             request.left.recursive,
@@ -1886,6 +2081,8 @@ impl WorkdirSession for LocalWorkdirSession {
         // with terminal close, which drains commands and releases resources.
         let _admission = self.inner.close_lock.lock().await;
         self.ensure_open()?;
+        request.validate()?;
+        let (cwd, pinned_cwd) = self.command_cwd(&request.cwd)?;
         {
             let starts = self.inner.command_starts.lock().unwrap();
             if let Some((previous, handle)) = starts.get(&request.start_id) {
@@ -1903,14 +2100,6 @@ impl WorkdirSession for LocalWorkdirSession {
                     "session command start identity capacity reached".into(),
                 ));
             }
-        }
-        request.validate()?;
-        let cwd = self.resolve(&request.cwd);
-        let scope = self.inner.scope.snapshot();
-        if !scope.is_readable(&cwd)
-            || !std::fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir())
-        {
-            return Err(WorkdirError::OutOfScope(cwd));
         }
         let id = self.inner.next_command_id.fetch_add(1, Ordering::Relaxed);
         let handle = CommandHandle(format!("command-{id}"));
@@ -1938,12 +2127,15 @@ impl WorkdirSession for LocalWorkdirSession {
                 ));
             }
         }
-        let resources = self
+        let mut resources = self
             .inner
             .resources
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        if let Some(directory) = pinned_cwd {
+            resources.push(directory);
+        }
         let permit = self.inner.command_host.admit()?;
         let retained_request = request.clone();
         let command = command_transport::start(
@@ -2016,16 +2208,14 @@ impl WorkdirSession for LocalWorkdirSession {
     }
 
     fn subscribe_command_events(&self) -> Option<broadcast::Receiver<CommandEvent>> {
-        self.inner
-            .capabilities
+        self.capabilities()
             .supports(WorkdirSessionCapability::Command)
             .then(|| self.inner.command_telemetry.subscribe())
     }
 
     fn command_snapshot(&self) -> Vec<CommandSnapshot> {
         if self
-            .inner
-            .capabilities
+            .capabilities()
             .supports(WorkdirSessionCapability::Command)
         {
             self.inner.command_telemetry.snapshot()

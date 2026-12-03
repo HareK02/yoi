@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::http::{WorkdirSessionOperation, WorkdirSessionOperationResult, WorkdirTransportError};
 use crate::{BoundedReadLimits, WorkdirId, WorkdirPath, WorkdirSessionCapabilities};
 
-pub const EXTERNAL_WORKDIR_PROVIDER_PROTOCOL_VERSION: u16 = 3;
+pub const EXTERNAL_WORKDIR_PROVIDER_PROTOCOL_VERSION: u16 = 4;
 /// A disconnected sharing process cannot extend this window by retrying.
 /// Two minutes permits recovery beyond the provider's lost-heartbeat detection
 /// and repeated short reconnect backoffs, without retaining unavailable shares
@@ -592,6 +592,9 @@ pub enum ExternalWorkdirServerMessage {
         generation: u64,
         operation_id: ExternalWorkdirOperationId,
         operation: ExternalWorkdirOperation,
+        /// Backend-authenticated attachment policy, applied inside the provider's
+        /// pinned root for this operation without replacing its grant/command owner.
+        source_policy: Option<crate::http::ProviderWorkdirSourcePolicy>,
     },
     Cancel {
         generation: u64,
@@ -725,6 +728,7 @@ mod tests {
             ExternalWorkdirServerFrame::current(ExternalWorkdirServerMessage::Operation {
                 generation: 7,
                 operation_id: ExternalWorkdirOperationId::new("operation-1").unwrap(),
+                source_policy: None,
                 operation: WorkdirSessionOperation::Read(ReadRequest {
                     path: WorkdirPath::new("sessions/events.jsonl").unwrap(),
                     offset: 0,
@@ -1069,7 +1073,7 @@ mod tests {
     #[test]
     fn protocol_rejects_unknown_nested_fields_and_unbounded_requests() {
         let unknown = r#"{
-            "version": 3,
+            "version": 4,
             "message": {
                 "kind": "heartbeat",
                 "generation": 1,
@@ -1083,6 +1087,7 @@ mod tests {
             ExternalWorkdirServerMessage::Operation {
                 generation: 1,
                 operation_id: ExternalWorkdirOperationId::new("operation-1").unwrap(),
+                source_policy: None,
                 operation: WorkdirSessionOperation::Read(ReadRequest {
                     path: WorkdirPath::new("events.jsonl").unwrap(),
                     offset: 0,

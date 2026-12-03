@@ -711,3 +711,158 @@ async fn signed_subject_new_alias_replacement_detach_all_and_reattach_use_real_p
     .await
     .expect("finite full production connected regression");
 }
+
+// Keep the provider protocol pump real: a synthetic command receiver would hide
+// dropped policy fields and would not prove enforcement at the pinned root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_subject_external_provider_enforces_current_profile_at_real_pinned_root() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use workdir::external::{
+        EXTERNAL_WORKDIR_SESSION_KEY_HEADER, ExternalWorkdirProviderFrame,
+        ExternalWorkdirProviderMessage, ExternalWorkdirProviderRegistration,
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let mut f = Fixture::new().await;
+        let secret = "b".repeat(64);
+        let (status, body) = public_request(
+            &f.api,
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants"
+                ))
+                .header("authorization", format!("Bearer {}", f.owner_token))
+                .header(EXTERNAL_WORKDIR_SESSION_KEY_HEADER, &secret)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&server_api::ExternalWorkdirGrantCreateRequest {
+                        provider_instance_id: "logical-policy-provider".into(),
+                        display_name: "Scoped external provider".into(),
+                        ttl_seconds: None,
+                        permissions: server_api::ExternalWorkdirPermissions::WRITE,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "public external grant: {body}");
+        let grant: server_api::ExternalWorkdirGrantResponse = serde_json::from_value(body).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let session = workdir::LocalWorkdirSession::external_read_write_pinned(
+            workdir::Workdir::new(&grant.working_directory_id),
+            workdir::ExternalWorkdirRoot::pin(root.path()).unwrap(),
+            workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
+        )
+        .unwrap();
+        let base = f.api.config.backend_base_url.as_ref().unwrap();
+        let url = format!(
+            "{}/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants/{}/provider",
+            base.replacen("http://", "ws://", 1),
+            grant.grant_id
+        );
+        let mut request = url.into_client_request().unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", f.owner_token).parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert(EXTERNAL_WORKDIR_SESSION_KEY_HEADER, secret.parse().unwrap());
+        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let registration =
+            ExternalWorkdirProviderFrame::current(ExternalWorkdirProviderMessage::Register {
+                registration: ExternalWorkdirProviderRegistration {
+                    provider_instance_id: workdir::external::ExternalProviderInstanceId::new(
+                        grant.provider_instance_id.clone(),
+                    )
+                    .unwrap(),
+                    grant_id: workdir::external::ExternalWorkdirGrantId::new(
+                        grant.grant_id.clone(),
+                    )
+                    .unwrap(),
+                    workdir_id: session.workdir().id().clone(),
+                    generation: grant.generation,
+                    capabilities: Caps::READ_WRITE,
+                    read_limits: workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
+                },
+            });
+        let generation = grant.generation;
+        f._servers.0.push(tokio::spawn(async move {
+            let _ = yoi::workdir_share::serve_external_workdir_provider_socket(
+                socket,
+                registration,
+                &session,
+                generation,
+                std::future::pending(),
+            )
+            .await;
+        }));
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                if f.api
+                    .external_workdir_providers
+                    .lock()
+                    .unwrap()
+                    .connection(&grant.grant_id)
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider registration readiness");
+        let connection = f
+            .change("external-new-alias", Some(&grant.working_directory_id))
+            .await
+            .unwrap();
+        let (status, body) = f.write(&connection, b"external source\n").await;
+        assert_eq!(status, StatusCode::OK, "external write: {body}");
+        assert_eq!(
+            fs::read(root.path().join("probe.txt")).unwrap(),
+            b"external source\n"
+        );
+        set_profile(
+            &f.api,
+            r#"{ intent = "workspace_write"; deny_write = ["probe.txt"]; }"#,
+        );
+        let (status, body) = f.write(&connection, b"forbidden\n").await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "external Profile deny: {body}"
+        );
+        let (status, body) = f.read(&connection).await;
+        assert_eq!(status, StatusCode::OK, "deny preserves read: {body}");
+        assert_eq!(read_bytes(&body), b"external source\n");
+        assert_eq!(
+            fs::read(root.path().join("probe.txt")).unwrap(),
+            b"external source\n"
+        );
+        set_profile(&f.api, "empty");
+        assert_ne!(
+            f.read(&connection).await.0,
+            StatusCode::OK,
+            "empty is not root authority"
+        );
+        set_profile(&f.api, "\"workspace_write\"");
+        let next = f.change("external-detach", None).await;
+        assert!(next.is_none());
+        assert_eq!(f.read(&connection).await.0, StatusCode::CONFLICT);
+        let next = f
+            .change("external-reattach", Some(&grant.working_directory_id))
+            .await
+            .unwrap();
+        assert_ne!(next.connection_id, connection.connection_id);
+        assert_eq!(f.read(&next).await.0, StatusCode::OK);
+        let mut revoked =
+            test_operation_assignment(&f.api, &["filesystem.read", "filesystem.write"]);
+        revoked.revoked = true;
+        set_test_subject_policy_as_owner(&f.api, &f.subject, manager_assignment(&f.api), revoked);
+        assert_eq!(f.read(&next).await.0, StatusCode::FORBIDDEN);
+    })
+    .await
+    .expect("finite production External provider test");
+}

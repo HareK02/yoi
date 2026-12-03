@@ -1,19 +1,542 @@
 #[cfg(test)]
 use crate::command_test_support::CollectCommand as _;
 use crate::http::{
-    WorkdirSessionOperation, WorkdirSessionOperationResult, dispatch_workdir_session_operation,
+    ProviderWorkdirSourcePolicy, WorkdirSessionOperation, WorkdirSessionOperationResult,
+    dispatch_workdir_session_operation,
 };
 
 use crate::{
     BoundedReadLimits, CommandOutputRequest, CommandRequest, EditRequest, ExternalWorkdirRoot,
     GlobRequest, GrepOutputMode, GrepRequest, LocalWorkdirSession, ReadRequest, Workdir,
     WorkdirError, WorkdirPath, WorkdirSession, WorkdirSessionCapabilities,
-    WorkdirSessionCapability, WriteRequest,
+    WorkdirSessionCapability, WorkdirToolScopePermission, WorkdirToolScopeRule, WriteRequest,
 };
 
 fn external_session(root: &tempfile::TempDir, limits: BoundedReadLimits) -> LocalWorkdirSession {
     LocalWorkdirSession::external_read_only(Workdir::new("external-workdir-1"), root.path(), limits)
         .unwrap()
+}
+
+fn source_rule(target: &str, permission: WorkdirToolScopePermission) -> WorkdirToolScopeRule {
+    WorkdirToolScopeRule {
+        target: WorkdirPath::new_scoped(target).unwrap(),
+        permission,
+        recursive: true,
+        symlink_policy: manifest::SymlinkPolicy::Resolved,
+    }
+}
+
+fn source_policy() -> ProviderWorkdirSourcePolicy {
+    ProviderWorkdirSourcePolicy {
+        authority_id: "current-profile".into(),
+        allow: vec![source_rule("", WorkdirToolScopePermission::Write)],
+        deny: Vec::new(),
+        capabilities: WorkdirSessionCapabilities::ALL,
+    }
+}
+
+fn policy_read(path: &str) -> ReadRequest {
+    ReadRequest {
+        path: WorkdirPath::new(path).unwrap(),
+        offset: 0,
+        limit: 10,
+        max_bytes: 1024,
+    }
+}
+
+fn policy_command(command: &str, cwd: &str) -> CommandRequest {
+    CommandRequest {
+        start_id: uuid::Uuid::now_v7().to_string(),
+        transport_byte_budget: crate::MAX_COMMAND_TRANSPORT_BYTES,
+        command: command.into(),
+        timeout_secs: 5,
+        cwd: WorkdirPath::new(cwd).unwrap(),
+        tool_call_id: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn source_policy_preserves_pinned_root_read_bounds_and_symlink_rejection() {
+    let parent = tempfile::tempdir().unwrap();
+    let approved = parent.path().join("shared");
+    let moved = parent.path().join("original");
+    std::fs::create_dir(&approved).unwrap();
+    std::fs::write(approved.join("item.txt"), "approved").unwrap();
+    std::fs::write(approved.join("large.txt"), vec![b'x'; 4097]).unwrap();
+    std::os::unix::fs::symlink("item.txt", approved.join("link.txt")).unwrap();
+    let session = LocalWorkdirSession::external_read_write(
+        Workdir::new("policy-pinned"),
+        &approved,
+        BoundedReadLimits::new(4096, 1024).unwrap(),
+    )
+    .unwrap();
+    let base = session.scope();
+    std::fs::rename(&approved, &moved).unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    std::fs::write(replacement.path().join("item.txt"), "replacement").unwrap();
+    std::os::unix::fs::symlink(replacement.path(), &approved).unwrap();
+
+    // Apply after the ambient root has changed, then use the CLI's guard order.
+    let view = session
+        .with_source_policy(&source_policy())
+        .unwrap()
+        .with_operation_guard(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+    assert!(std::sync::Arc::ptr_eq(&base, &view.scope()));
+    assert_eq!(view.workdir(), session.workdir());
+    let result = dispatch_workdir_session_operation(
+        &view,
+        WorkdirSessionOperation::Read(policy_read("item.txt")),
+    )
+    .await
+    .unwrap();
+    let WorkdirSessionOperationResult::Read(read) = result else {
+        panic!("expected Read")
+    };
+    assert_eq!(read.bytes, b"approved");
+    assert!(matches!(
+        WorkdirSession::read(&view, policy_read("large.txt")).await,
+        Err(WorkdirError::InvalidArgument(_))
+    ));
+    assert!(
+        WorkdirSession::read(&view, policy_read("link.txt"))
+            .await
+            .is_err()
+    );
+    WorkdirSession::write(
+        &view,
+        WriteRequest {
+            path: WorkdirPath::new("created.txt").unwrap(),
+            content: b"pinned".to_vec(),
+            expected_hash: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(moved.join("created.txt")).unwrap(), b"pinned");
+    assert!(!replacement.path().join("created.txt").exists());
+}
+
+#[tokio::test]
+async fn source_policy_deny_write_preserves_read_and_unrelated_write_without_mutating_siblings() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("protected")).unwrap();
+    std::fs::write(root.path().join("protected/item.txt"), "original").unwrap();
+    let session = LocalWorkdirSession::external_read_write(
+        Workdir::new("policy-deny"),
+        root.path(),
+        BoundedReadLimits::EXTERNAL_DEFAULT,
+    )
+    .unwrap();
+    let mut policy = source_policy();
+    policy
+        .deny
+        .push(source_rule("protected", WorkdirToolScopePermission::Write));
+    let view = session
+        .with_source_policy(&policy)
+        .unwrap()
+        .with_source_policy(&source_policy())
+        .unwrap()
+        .with_operation_guard(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+    let sibling = session.with_source_policy(&source_policy()).unwrap();
+    let observed = WorkdirSession::read(&view, policy_read("protected/item.txt"))
+        .await
+        .unwrap();
+    assert_eq!(observed.bytes, b"original");
+    let denied = WorkdirSession::write(
+        &view,
+        WriteRequest {
+            path: WorkdirPath::new("protected/item.txt").unwrap(),
+            content: b"denied".to_vec(),
+            expected_hash: Some(observed.content_hash),
+        },
+    )
+    .await;
+    assert!(denied.is_err());
+    assert!(
+        WorkdirSession::edit(
+            &view,
+            EditRequest {
+                path: WorkdirPath::new("protected/item.txt").unwrap(),
+                old_string: "original".into(),
+                new_string: "denied".into(),
+                replace_all: false,
+                expected_hash: observed.content_hash,
+            },
+        )
+        .await
+        .is_err()
+    );
+    let observation = view
+        .checkout_observe(WorkdirPath::new("protected/item.txt").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        observation.capabilities,
+        WorkdirSessionCapabilities::READ_ONLY
+    );
+    assert!(
+        view.checkout_execute(crate::CheckoutRequest {
+            target: observation.path,
+            validator: observation.validator,
+            operation: crate::CheckoutOperation::Write {
+                content: b"denied".to_vec(),
+                expected_hash: observed.content_hash,
+            },
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        view.authorize_scope_path(crate::WorkdirScopeAuthorizationRequest {
+            path: WorkdirPath::new("protected/item.txt").unwrap(),
+            permission: WorkdirToolScopePermission::Write,
+            rules: source_policy().allow,
+        })
+        .await
+        .is_err()
+    );
+    WorkdirSession::write(
+        &view,
+        WriteRequest {
+            path: WorkdirPath::new("unrelated.txt").unwrap(),
+            content: b"allowed".to_vec(),
+            expected_hash: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("protected/item.txt")).unwrap(),
+        b"original"
+    );
+    assert!(
+        view.environment()
+            .restrictions
+            .iter()
+            .any(|text| text.contains("protected"))
+    );
+    assert!(session.environment().restrictions.is_empty());
+    WorkdirSession::write(
+        &sibling,
+        WriteRequest {
+            path: WorkdirPath::new("protected/other.txt").unwrap(),
+            content: b"sibling".to_vec(),
+            expected_hash: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn source_policy_read_deny_filters_native_and_checkout_searches() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("visible.txt"), "visible").unwrap();
+    std::fs::write(root.path().join("secret.txt"), "secret").unwrap();
+    let session = external_session(&root, BoundedReadLimits::EXTERNAL_DEFAULT);
+    let mut policy = source_policy();
+    policy
+        .deny
+        .push(source_rule("secret.txt", WorkdirToolScopePermission::Read));
+    let view = session.with_source_policy(&policy).unwrap();
+    assert!(
+        WorkdirSession::read(&view, policy_read("secret.txt"))
+            .await
+            .is_err()
+    );
+    let request = GlobRequest {
+        pattern: "*.txt".into(),
+        path: WorkdirPath::root(),
+        limit: 10,
+    };
+    let native = view.glob(request.clone()).await.unwrap();
+    let checked = view
+        .checkout_search(crate::CheckoutSearchRequest::new(
+            crate::CheckoutSearchOperation::Glob(request),
+        ))
+        .await
+        .unwrap();
+    let crate::CheckoutSearchResult::Glob(checked) = checked else {
+        panic!("expected Glob")
+    };
+    assert_eq!(native.paths, vec![WorkdirPath::new("visible.txt").unwrap()]);
+    assert_eq!(checked.paths, native.paths);
+}
+
+#[tokio::test]
+async fn source_policy_empty_stays_empty_even_when_attenuated_again() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("item.txt"), "original").unwrap();
+    let session = LocalWorkdirSession::external_with_capabilities_pinned(
+        Workdir::new("policy-empty"),
+        ExternalWorkdirRoot::pin(root.path()).unwrap(),
+        BoundedReadLimits::EXTERNAL_DEFAULT,
+        WorkdirSessionCapabilities::ALL,
+    )
+    .unwrap();
+    let mut policy = source_policy();
+    policy.allow.clear();
+    let view = session
+        .with_source_policy(&policy)
+        .unwrap()
+        .with_source_policy(&source_policy())
+        .unwrap();
+    assert_eq!(view.capabilities(), WorkdirSessionCapabilities::EMPTY);
+    assert_eq!(view.environment().scope, Some(Vec::new()));
+    assert!(
+        WorkdirSession::read(&view, policy_read("item.txt"))
+            .await
+            .is_err()
+    );
+    assert!(view.checkout_observe(WorkdirPath::root()).await.is_err());
+    assert!(
+        view.authorize_scope_path(crate::WorkdirScopeAuthorizationRequest {
+            path: WorkdirPath::new("item.txt").unwrap(),
+            permission: WorkdirToolScopePermission::Read,
+            rules: source_policy().allow,
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        view.start_command(policy_command("printf forbidden", ""))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        WorkdirSession::read(&session, policy_read("item.txt"))
+            .await
+            .unwrap()
+            .bytes,
+        b"original",
+    );
+}
+
+#[tokio::test]
+async fn source_policy_cannot_widen_base_readonly_scope_or_capabilities() {
+    let root = tempfile::tempdir().unwrap();
+    let session = external_session(&root, BoundedReadLimits::EXTERNAL_DEFAULT);
+    let view = session.with_source_policy(&source_policy()).unwrap();
+    assert_eq!(view.capabilities(), WorkdirSessionCapabilities::READ_ONLY);
+    assert_eq!(
+        view.environment().scope.unwrap()[0].permission,
+        WorkdirToolScopePermission::Read,
+    );
+    assert!(matches!(
+        WorkdirSession::write(
+            &view,
+            WriteRequest {
+                path: WorkdirPath::new("created.txt").unwrap(),
+                content: b"denied".to_vec(),
+                expected_hash: None,
+            },
+        )
+        .await,
+        Err(WorkdirError::Unsupported(WorkdirSessionCapability::Write))
+    ));
+    assert!(!root.path().join("created.txt").exists());
+}
+
+#[tokio::test]
+async fn source_policy_intersects_caps_root_permission_and_live_base_scope() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("item.txt"), "original").unwrap();
+    let session = LocalWorkdirSession::external_read_write(
+        Workdir::new("policy-live-base"),
+        root.path(),
+        BoundedReadLimits::EXTERNAL_DEFAULT,
+    )
+    .unwrap();
+    let mut policy = source_policy();
+    policy.capabilities = WorkdirSessionCapabilities::READ_ONLY;
+    let view = session.with_source_policy(&policy).unwrap();
+    assert_eq!(view.capabilities(), WorkdirSessionCapabilities::READ_ONLY);
+    assert!(
+        WorkdirSession::read(&view, policy_read("item.txt"))
+            .await
+            .is_ok()
+    );
+
+    let mut readonly = source_policy();
+    readonly.allow[0].permission = WorkdirToolScopePermission::Read;
+    let readonly = session.with_source_policy(&readonly).unwrap();
+    let write = || WriteRequest {
+        path: WorkdirPath::new("created.txt").unwrap(),
+        content: b"denied".to_vec(),
+        expected_hash: None,
+    };
+    assert!(matches!(
+        WorkdirSession::write(&view, write()).await,
+        Err(WorkdirError::Unsupported(WorkdirSessionCapability::Write))
+    ));
+    assert!(WorkdirSession::write(&readonly, write()).await.is_err());
+    assert_eq!(
+        readonly.environment().scope.unwrap()[0].permission,
+        WorkdirToolScopePermission::Read,
+    );
+    let writer = session.with_source_policy(&source_policy()).unwrap();
+    session
+        .shared_scope()
+        .update(|scope| {
+            scope.with_added_deny_rules([manifest::ScopeRule {
+                target: root.path().to_path_buf(),
+                permission: manifest::Permission::Write,
+                recursive: true,
+                symlink_policy: manifest::SymlinkPolicy::Resolved,
+            }])
+        })
+        .unwrap();
+    assert!(WorkdirSession::write(&writer, write()).await.is_err());
+    assert!(
+        WorkdirSession::read(&writer, policy_read("item.txt"))
+            .await
+            .is_ok()
+    );
+
+    session
+        .shared_scope()
+        .update(|_| Ok(manifest::Scope::empty()))
+        .unwrap();
+    assert!(
+        WorkdirSession::read(&view, policy_read("item.txt"))
+            .await
+            .is_err()
+    );
+    assert!(view.environment().scope.unwrap().is_empty());
+    assert!(
+        WorkdirSession::read(
+            &session.with_source_policy(&source_policy()).unwrap(),
+            policy_read("item.txt"),
+        )
+        .await
+        .is_err()
+    );
+    assert!(!root.path().join("created.txt").exists());
+}
+
+#[test]
+fn source_policy_rejects_unsupported_shapes_without_changing_the_base() {
+    let root = tempfile::tempdir().unwrap();
+    let session = external_session(&root, BoundedReadLimits::EXTERNAL_DEFAULT);
+    let base = session.scope();
+    let valid = source_policy();
+    let mut invalid = Vec::new();
+    let mut policy = valid.clone();
+    policy.allow.push(policy.allow[0].clone());
+    invalid.push(policy);
+    let mut policy = valid.clone();
+    policy.allow[0].recursive = false;
+    invalid.push(policy);
+    let mut policy = valid.clone();
+    policy.allow[0].target = WorkdirPath::new("subtree").unwrap();
+    invalid.push(policy);
+    let mut policy = valid.clone();
+    policy.allow[0].target = WorkdirPath::new_scoped("/host/root").unwrap();
+    invalid.push(policy);
+    for target in ["../escape", "sub/../escape", "/host/secret"] {
+        // Some malformed paths can already be refused by the shared path type.
+        if let Ok(target) = WorkdirPath::new_scoped(target) {
+            let mut policy = valid.clone();
+            policy.deny.push(WorkdirToolScopeRule {
+                target,
+                permission: WorkdirToolScopePermission::Read,
+                recursive: true,
+                symlink_policy: manifest::SymlinkPolicy::Resolved,
+            });
+            invalid.push(policy);
+        }
+    }
+    for policy in invalid {
+        assert!(matches!(
+            session.with_source_policy(&policy),
+            Err(WorkdirError::InvalidArgument(_))
+        ));
+    }
+    assert!(std::sync::Arc::ptr_eq(&base, &session.scope()));
+    assert!(session.environment().restrictions.is_empty());
+    let unpinned = LocalWorkdirSession::new(
+        manifest::Scope::writable(root.path()).unwrap(),
+        root.path().to_path_buf(),
+    );
+    assert!(unpinned.with_source_policy(&valid).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn source_policy_siblings_share_command_handles_and_keep_pinned_cwd() {
+    let parent = tempfile::tempdir().unwrap();
+    let approved = parent.path().join("shared");
+    std::fs::create_dir_all(approved.join("blocked")).unwrap();
+    std::fs::write(approved.join("item.txt"), "approved").unwrap();
+    let session = LocalWorkdirSession::external_with_capabilities_pinned(
+        Workdir::new("policy-command"),
+        ExternalWorkdirRoot::pin(&approved).unwrap(),
+        BoundedReadLimits::EXTERNAL_DEFAULT,
+        WorkdirSessionCapabilities::ALL,
+    )
+    .unwrap();
+    let mut policy = source_policy();
+    policy
+        .deny
+        .push(source_rule("blocked", WorkdirToolScopePermission::Read));
+    let first = session.with_source_policy(&policy).unwrap();
+    let second = session.with_source_policy(&source_policy()).unwrap();
+    assert!(
+        first
+            .start_command(policy_command("touch forbidden", "blocked"))
+            .await
+            .is_err()
+    );
+    assert!(!approved.join("blocked/forbidden").exists());
+    std::fs::rename(&approved, parent.path().join("original")).unwrap();
+    std::fs::create_dir(&approved).unwrap();
+    std::fs::write(approved.join("item.txt"), "replacement").unwrap();
+    let request = policy_command("cat item.txt", "");
+    let handle = first.start_command(request.clone()).await.unwrap();
+    assert_eq!(second.start_command(request).await.unwrap(), handle);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        second.collect_command_output(CommandOutputRequest {
+            handle: handle.clone(),
+            cursor: 0,
+            limit: 1024,
+            wait: true,
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.content, "approved");
+    assert_eq!(output.status, crate::CommandStatus::Completed);
+    let mut no_command = source_policy();
+    no_command.capabilities = WorkdirSessionCapabilities::READ_ONLY;
+    let attenuated = session.with_source_policy(&no_command).unwrap();
+    assert!(matches!(
+        attenuated.command_status(handle.clone()).await,
+        Err(WorkdirError::Unsupported(WorkdirSessionCapability::Command))
+    ));
+    assert!(attenuated.subscribe_command_events().is_none());
+    assert!(attenuated.command_snapshot().is_empty());
+    session
+        .shared_scope()
+        .update(|_| Ok(manifest::Scope::empty()))
+        .unwrap();
+    assert!(
+        first
+            .start_command(policy_command("printf forbidden", ""))
+            .await
+            .is_err()
+    );
+    // Policy changes never discard the original command owner or its cleanup path.
+    session.cancel_command(handle).await.unwrap();
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

@@ -448,6 +448,22 @@ fn validate_ticket_browser_operations(
     let operations = [
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/related-workers/query",
+            method: "post",
+            operation_id: "ticket_related_workers_query",
+            request: Some("TicketRelatedWorkersQuery"),
+            successes: &[("200", "TicketRelatedWorkersResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/related-workers",
+            method: "post",
+            operation_id: "ticket_related_worker_add",
+            request: Some("TicketRelatedWorkerAddRequest"),
+            successes: &[("200", "TicketRelatedWorkerResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/tickets/{id}/link-summary",
             method: "get",
             operation_id: "ticket_link_summary_get",

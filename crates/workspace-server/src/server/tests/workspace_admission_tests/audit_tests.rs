@@ -64,6 +64,7 @@ impl ProviderProbe {
             operation_id,
             operation,
             response,
+            ..
         } = command
         else {
             panic!("expected write dispatch, received cancellation")
