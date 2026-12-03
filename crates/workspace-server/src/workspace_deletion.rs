@@ -43,6 +43,11 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "backend_job_execution_fences",
     "backend_job_recovery_probes",
     "backend_job_attempts",
+    // The deferred current-child FK closes a cycle between inputs and children.
+    // Remove the recording extension before its owning Jobs.
+    "backend_job_recording_chunks",
+    "backend_job_recording_children",
+    "backend_job_recording_inputs",
     "backend_jobs",
     "backend_job_reference_migration_jobs",
     "backend_job_reference_migration_targets",
@@ -173,6 +178,13 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "workspace_runtime_bindings",
     "workspace_runtime_binding_verification_archive",
     "workspace_runtime_verification_archive",
+    "runtime_enrollments",
+    // The high-water clock survives ordinary receipt pruning, not destruction
+    // of its owning Workspace (the schema also cascades it on Workspace deletion).
+    "runtime_enrollment_clock",
+    "workspace_members",
+    "workspace_membership_changes",
+    "workspace_membership_operations",
     "workspace_signing_identities",
     "workspace_signing_identity_audit",
     "workspace_signing_identity_provisioning_operations",
@@ -1185,6 +1197,176 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn workspace_purge_erases_recording_membership_and_enrollment_data_atomically() {
+        let (store, owner, workspace_id) = setup();
+        let tables = [
+            "backend_job_recording_children",
+            "backend_job_recording_chunks",
+            "backend_job_recording_inputs",
+            "runtime_enrollment_clock",
+            "runtime_enrollments",
+            "workspace_members",
+            "workspace_membership_changes",
+            "workspace_membership_operations",
+        ];
+        // Schema-valid payloads exercise the real purge/FK boundary, not enrollment
+        // admission or Job execution. The current-child link closes the recording cycle.
+        store.with_conn(|conn| {
+            conn.execute("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('member','user','member','Member','1','1')", [])?;
+            for (workspace, clock) in [("workspace-a", 2000000000_i64), ("workspace-b", 2100000000_i64)] {
+                for job in ["host", "child"] {
+                    conn.execute("INSERT INTO backend_jobs(workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,state,current_attempt,created_at,updated_at) VALUES(?1,?2,'finite_recording','digest','saved:input','{}','fingerprint','failed',1,'1','1')", params![workspace,job])?;
+                }
+                conn.execute("INSERT INTO backend_job_recording_inputs VALUES(?1,'host','{}',?2,1,2,NULL)", params![workspace,"a".repeat(64)])?;
+                conn.execute("INSERT INTO backend_job_recording_chunks VALUES(?1,'host',0,'{}',?2)", params![workspace,"b".repeat(64)])?;
+                conn.execute("INSERT INTO backend_job_recording_children VALUES(?1,'host','child')", [workspace])?;
+                conn.execute("UPDATE backend_job_recording_inputs SET current_child_job_id='child' WHERE workspace_id=?1", [workspace])?;
+                conn.execute("INSERT INTO runtime_enrollment_clock VALUES(?1,?2)", params![workspace,clock])?;
+                for (id, state, binding) in [("pending", "pending", None), ("terminal", "approved", Some("retained-binding"))] {
+                    conn.execute("INSERT INTO runtime_enrollments VALUES(?1,?2,?3,'{}',?4,?5)", params![workspace,id,clock+60,state,binding])?;
+                }
+                conn.execute("INSERT INTO workspace_members VALUES(?1,'member','membership')", [workspace])?;
+                conn.execute("INSERT INTO workspace_membership_changes VALUES(?1,'membership')", [workspace])?;
+                conn.execute("INSERT INTO workspace_membership_operations VALUES(?1,'membership','owner','{}','{}','1')", [workspace])?;
+            }
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_,i64>(0))?, 0);
+            Ok(())
+        }).unwrap();
+        let rows = |workspace: &str| {
+            store
+                .with_conn(|conn| {
+                    tables
+                        .iter()
+                        .map(|table| {
+                            let mut statement = conn.prepare(&format!(
+                                "SELECT * FROM {table} WHERE workspace_id=?1 ORDER BY rowid"
+                            ))?;
+                            Ok(statement
+                                .query_map([workspace], |row| {
+                                    (0..row.as_ref().column_count())
+                                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                                        .collect::<rusqlite::Result<Vec<_>>>()
+                                })?
+                                .collect::<rusqlite::Result<Vec<_>>>()?)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        let guards = || {
+            store
+                .with_conn(|conn| {
+                    Ok(conn
+                        .prepare(
+                            "SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name",
+                        )?
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        };
+        let shared_accounts = || {
+            store
+                .with_conn(|conn| {
+                    Ok(conn
+                        .prepare("SELECT * FROM accounts ORDER BY account_id")?
+                        .query_map([], |row| {
+                            (0..row.as_ref().column_count())
+                                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        };
+        let accounts_before = shared_accounts();
+        let before = rows(&workspace_id);
+        let other = rows("workspace-b");
+        let original_guards = guards();
+        assert!(before.iter().all(|rows| !rows.is_empty()));
+        let preflight = store
+            .workspace_deletion_preflight(&owner, &workspace_id)
+            .unwrap();
+        let request = WorkspaceDeletionRequest {
+            operation_id: "delete-recording-membership-enrollment".into(),
+            expected_workspace_updated_at: preflight.expected_workspace_updated_at,
+            confirmation: "Alpha".into(),
+        };
+        assert!(matches!(
+            store.reserve_workspace_deletion("member", &workspace_id, &request),
+            Err(Error::WorkspacePermissionDenied(_))
+        ));
+        assert_eq!(rows(&workspace_id), before);
+        let reserved = store
+            .reserve_workspace_deletion(&owner, &workspace_id, &request)
+            .unwrap()
+            .operation;
+        store.with_conn(|conn| {
+            conn.execute_batch("CREATE TRIGGER fail_scoped_extension_purge BEFORE DELETE ON workspaces BEGIN SELECT RAISE(ABORT,'injected scoped extension purge failure'); END;")?;
+            Ok(())
+        }).unwrap();
+        assert!(
+            store
+                .finalize_workspace_deletion(&reserved.operation_id)
+                .unwrap_err()
+                .to_string()
+                .contains("injected scoped extension purge failure")
+        );
+        assert_eq!(rows(&workspace_id), before);
+        assert_eq!(rows("workspace-b"), other);
+        assert_eq!(shared_accounts(), accounts_before);
+        assert_eq!(
+            store
+                .workspace_deletion_operation(&owner, &reserved.operation_id)
+                .unwrap(),
+            Some(reserved.clone())
+        );
+        store
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER fail_scoped_extension_purge;")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(guards(), original_guards);
+        let completed = store
+            .finalize_workspace_deletion(&reserved.operation_id)
+            .unwrap();
+        assert_eq!(completed.state, WorkspaceDeletionState::Succeeded);
+        assert!(rows(&workspace_id).iter().all(Vec::is_empty));
+        assert_eq!(rows("workspace-b"), other);
+        assert_eq!(shared_accounts(), accounts_before);
+        assert_eq!(guards(), original_guards);
+        assert_eq!(
+            store
+                .finalize_workspace_deletion(&reserved.operation_id)
+                .unwrap(),
+            completed
+        );
+        assert_eq!(
+            store
+                .workspace_deletion_operation(&owner, &reserved.operation_id)
+                .unwrap(),
+            Some(completed)
+        );
+        assert!(matches!(
+            store.workspace_deletion_operation("member", &reserved.operation_id),
+            Err(Error::WorkspacePermissionDenied(_))
+        ));
+        store.with_conn(|conn| {
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM workspaces WHERE workspace_id=?1", [&workspace_id], |row| row.get::<_,i64>(0))?, 0);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM accounts WHERE account_id IN ('owner','member')", [], |row| row.get::<_,i64>(0))?, 2);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM backend_jobs WHERE workspace_id=?1", [&workspace_id], |row| row.get::<_,i64>(0))?, 0);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM backend_jobs WHERE workspace_id='workspace-b'", [], |row| row.get::<_,i64>(0))?, 2);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_,i64>(0))?, 0);
+            assert!(conn.execute("UPDATE backend_job_recording_chunks SET capture_json='[]' WHERE workspace_id='workspace-b'", []).is_err());
+            assert!(conn.execute("UPDATE runtime_enrollments SET state='rejected',binding_id=NULL WHERE workspace_id='workspace-b' AND state='approved'", []).is_err());
+            Ok(())
+        }).unwrap();
     }
 
     #[test]
