@@ -1057,6 +1057,7 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
                 &format!("/api/w/{TEST_WORKSPACE_ID}/workers"),
                 json!({
                     "runtime_id": WorkdirlessFixtureRuntime::RUNTIME_ID, "display_name": "callback parent",
+                    "control_operation_id": "admission-callback-parent",
                     "profile": "builtin:companion", "initial_submit": [],
                     "feature_connections": [{"feature_id":"builtin:subjektiv","version":1,"payload":{"subject_id":subject.id}}],
                 }),
@@ -1079,11 +1080,27 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
             )
         };
         let app = f.app.clone();
-        let parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
-        worker_id = tokio::time::timeout(BOUND, entries.recv())
-            .await
-            .expect("create/restore did not reach Runtime")
-            .unwrap();
+        let mut parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+        worker_id = tokio::time::timeout(BOUND, async {
+            tokio::select! {
+                entry = entries.recv() => entry.expect("Runtime callback channel closed"),
+                response = &mut parent => {
+                    // An early HTTP rejection is not evidence of a blocked Runtime callback.
+                    let response = response.expect("create/restore task failed before callback");
+                    let status = response.status();
+                    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+                    panic!("create/restore returned before Runtime callback (restore={restore}): HTTP {status}: {body:?}");
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let _ = release.send(());
+            panic!(
+                "create/restore did not reach Runtime or return a response (restore={restore}, parent_finished={})",
+                parent.is_finished()
+            );
+        });
         // Use the actual deletion start route, not just the admission helper.
         // Cancel it before preflight: this fixture keeps its Workspace assets.
         let request = owner_request(

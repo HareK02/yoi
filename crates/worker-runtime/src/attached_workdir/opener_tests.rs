@@ -198,20 +198,16 @@ impl agen::llm_client::LlmClient for NoModel {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registered_attach_uses_host_opener_for_routed_read_with_provider_cwd_and_capability_ceiling()
- {
-    let root = tempfile::tempdir().unwrap();
-    let client = endpoint(root.path());
-    let router = Arc::new(
-        WorkdirSessionRouter::new()
-            .with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone())),
-    );
-    *client.current.lock().unwrap() = None;
-    let feature = worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(
-        client.clone(),
-        router.clone(),
-    );
+#[path = "compensation_tests.rs"]
+mod compensation_tests;
+
+async fn registered_worker(
+    root: &std::path::Path,
+    client: Arc<dyn WorkspaceClient>,
+    router: Arc<WorkdirSessionRouter>,
+) -> worker::Worker<NoModel, session_store::FsStore> {
+    let feature =
+        worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(client, router.clone());
     let manifest = manifest::WorkerManifest::from_toml(
         r#"
 [worker]
@@ -233,7 +229,7 @@ max_tokens = 100
         agen::Engine::<_, agen::state::Mutable, worker::SessionHistoryMetadata>::new_annotated(
             NoModel,
         ),
-        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsStore::new(root.join("sessions")).unwrap(),
         worker::WorkerWorkspaceContext::no_workspace(),
         worker::WorkerFilesystemAuthority::None,
         manifest::Scope::empty(),
@@ -249,8 +245,22 @@ max_tokens = 100
         tools::routed_read_tool(router.clone(), tracker.clone()),
         tools::routed_write_tool(router.clone(), tracker),
     ]);
+    worker.engine().tool_server_handle().flush_pending();
+    worker
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_attach_uses_host_opener_for_routed_read_with_provider_cwd_and_capability_ceiling()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let client = endpoint(root.path());
+    let router = Arc::new(
+        WorkdirSessionRouter::new()
+            .with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone())),
+    );
+    *client.current.lock().unwrap() = None;
+    let worker = registered_worker(root.path(), client.clone(), router.clone()).await;
     let tools = worker.engine().tool_server_handle();
-    tools.flush_pending();
     tools
         .call_tool(
             "WorkdirAttach",
