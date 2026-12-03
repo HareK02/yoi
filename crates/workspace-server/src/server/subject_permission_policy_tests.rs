@@ -349,6 +349,24 @@ mod subject_permission_policy_tests {
         assert_eq!(owner["can_manage"], true);
         assert!(owner["policy"].is_object());
         let other = seed_test_api_token(f.api.store.as_ref(), "policy-nonowner");
+        // A valid account is not a Workspace member until the owner admits it.
+        for method in ["GET", "PUT"] {
+            let (status, body) = send(
+                &f.api,
+                human(
+                    &other,
+                    method,
+                    &f.path(),
+                    (method == "PUT").then(|| remove(&owner, "outsider-remove")),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["message"], "Workspace membership required");
+            assert!(body.get("policy").is_none(), "{body}");
+            f.assert_current(&owner["policy"]);
+        }
+        seed_test_workspace_member(&f.api, "policy-nonowner").await;
         let (status, screen) = send(&f.api, human(&other, "GET", &f.path(), None)).await;
         assert_eq!(status, StatusCode::OK, "{screen}");
         assert_eq!(screen["can_manage"], false);
