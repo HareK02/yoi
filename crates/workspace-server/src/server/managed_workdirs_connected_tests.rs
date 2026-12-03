@@ -638,9 +638,9 @@ impl Fixture {
     ) -> (StatusCode, Value) {
         request(
             &self.api,
-            runtime_source_request(
+            worker_source_request(
                 &self.identity,
-                Some(&caller.worker_id),
+                caller,
                 "POST",
                 &format!(
                     "/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-attachments/managed-source"
@@ -735,6 +735,23 @@ impl Fixture {
             capabilities: link.capabilities,
         }
     }
+}
+
+fn worker_source_request(
+    identity: &RuntimeIdentityMaterial,
+    worker: &RuntimeWorkerRef,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Request<Body> {
+    let mut request = runtime_source_request(identity, Some(&worker.worker_id), method, path, body);
+    request
+        .headers_mut()
+        .insert("x-yoi-runtime-id", worker.runtime_id.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-yoi-worker-id", worker.worker_id.parse().unwrap());
+    request
 }
 
 async fn request(api: &WorkspaceApi, request: Request<Body>) -> (StatusCode, Value) {
@@ -1084,7 +1101,30 @@ async fn another_subject_cannot_inspect_change_or_read_status_and_former_body_ca
         );
     }
     assert_eq!(f.runtime.calls(), calls);
-    // Component setup of a removed body, not a claim to exercise Journal release.
+    // Component setup of a released body, not a claim to exercise Journal release.
+    // Registry deletion alone deliberately does not release Subject ownership.
+    let lease = f
+        .api
+        .store
+        .current_worker_singleton_owner(
+            TEST_WORKSPACE_ID,
+            &crate::subjektiv::subject_worker_singleton_key(&f.subject).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let (binding, operation) = ("fixture-released-binding", "fixture-former-body");
+    f.api
+        .config_store
+        .reserve_subject_release(TEST_WORKSPACE_ID, &lease, binding, operation)
+        .unwrap();
+    f.api
+        .config_store
+        .confirm_subject_release_proof(TEST_WORKSPACE_ID, &lease, binding, operation, false)
+        .unwrap();
+    f.api
+        .config_store
+        .release_subject_singleton(TEST_WORKSPACE_ID, &lease, binding, operation)
+        .unwrap();
     // Retained request/control evidence must not restore the removed source's rights.
     f.api
         .store
@@ -1150,9 +1190,9 @@ async fn prepared_source_requires_exact_pending_child_and_is_inert_until_connect
         assert_eq!(status, StatusCode::CONFLICT);
     }
     let dispatch = |connection: String| {
-        runtime_source_request(
+        worker_source_request(
             &f.identity,
-            Some(&f.child.worker_id),
+            &f.child,
             "POST",
             &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations"),
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
