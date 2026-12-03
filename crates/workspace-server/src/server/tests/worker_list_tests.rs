@@ -160,24 +160,67 @@ async fn known_list_projects_live_state_without_launch_or_workdir_details() {
             assert!(json.get(hidden).is_none(), "{hidden}: {json}");
         }
     }
+    let mut summary = f
+        .runtime
+        .workers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|worker| worker.worker == f.worker)
+        .unwrap()
+        .clone();
     f.runtime
         .workers
         .lock()
         .unwrap()
         .retain(|w| w.worker != f.worker);
-    let error = list_known_workers(
-        State(f.api.clone()),
-        AxumPath(ScopedWorkspacePath {
+    // A missing detail is per-target Unavailable, not a synthetic live state or
+    // a whole-list failure. Another granted Worker must remain visible.
+    let other = RuntimeWorkerRef::new(&f.worker.runtime_id, "other-available");
+    summary.worker = other.clone();
+    summary.lifecycle = Some(L::Active);
+    let snapshot: protocol::WorkerStateSnapshot = WorkerStatus::Idle.into();
+    summary.observation = runtime_api::WorkerObservationState::Current {
+        state_sequence: snapshot.state_sequence,
+    };
+    summary.worker_state = Some(snapshot);
+    summary.availability = protocol::subscription::SubscriptionWorkerAvailability::Observed;
+    f.runtime.workers.lock().unwrap().push(summary);
+    seed_worker_source_member(&f.api, &other.runtime_id, &other.worker_id);
+    f.api
+        .store
+        .create_worker_control_grant(&WorkerControlGrantRecord {
             workspace_id: TEST_WORKSPACE_ID.into(),
-        }),
-        ticket_check_headers(&controller),
-    )
-    .await
-    .unwrap_err();
+            grant_id: "available-control".into(),
+            controller: controller.clone(),
+            subject: other.clone(),
+            relation: "spawned".into(),
+            origin: "fixture".into(),
+            permissions: vec!["observe".into()],
+            operation_id: "available-control".into(),
+            created_at: now_registry_timestamp(),
+            revoked_at: None,
+        })
+        .unwrap();
+    let listed = list(&f, &controller).await;
+    assert_eq!(listed.items.len(), 2);
     assert_eq!(
-        error.into_response().status(),
-        StatusCode::NOT_FOUND,
-        "a missing Runtime detail must fail the list, not produce Idle"
+        listed
+            .items
+            .iter()
+            .find(|item| item.subject.worker_id == f.worker.worker_id)
+            .unwrap()
+            .state,
+        WorkerListState::Unavailable
+    );
+    assert_eq!(
+        listed
+            .items
+            .iter()
+            .find(|item| item.subject.worker_id == other.worker_id)
+            .unwrap()
+            .state,
+        WorkerListState::Idle
     );
 }
 

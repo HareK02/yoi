@@ -73,7 +73,7 @@ struct Context {
     policy: Option<server_api::launch_policy::WorkerLaunchPolicy>,
     spawned: Option<RuntimeWorkerRef>,
     ticket: Option<String>,
-    denials: Vec<(String, Value, String)>,
+    denials: Vec<(String, String, Value, String)>,
     assignment_refusals: std::collections::BTreeMap<String, (StatusCode, Value)>,
 }
 #[derive(Clone)]
@@ -95,7 +95,7 @@ impl DelegationModel {
         let (status, response) = context
             .assignment_refusals
             .get(operation)
-            .unwrap_or_else(|| panic!("missing Backend refusal for {operation}"));
+            .unwrap_or_else(|| panic!("missing Backend refusal for {operation}: {text}"));
         assert!(
             status.is_client_error(),
             "{operation}: {status}: {response}"
@@ -151,7 +151,7 @@ impl DelegationModel {
             "operation_id":format!("chat:{}:{message}", c.a),
             "display_name":"Bounded background chat work",
             "initial_submit":if c.ticket.is_some() {json!([])} else {json!([{"kind":"text","content":work}])},
-            "workdir_attachments":attachments,
+            "workdir_attachments":if c.ticket.is_some() {vec![]} else {attachments},
             "authorization":{"kind":"policy","policy_id":c.policy.as_ref().unwrap().policy_id,"policy_authorization_key":c.policy.as_ref().unwrap().authorization_key}});
         for removed in [
             "ticket_id",
@@ -184,32 +184,22 @@ impl DelegationModel {
         assert_eq!(workers.len(), 1, "claim the same created Worker: {listed}");
         workers[0].clone()
     }
-    fn assign(&self, request: &agen::llm_client::Request, operation: &str) -> Value {
+    fn related(&self, request: &agen::llm_client::Request, operation: &str) -> Value {
         let worker = self.ticket_worker(request);
-        let current = value(request, "ticket-current");
-        let assignment = current["assignment_tracking"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["role"] == "orchestrator")
-            .expect("current Subject responsibility");
-        assert_eq!(assignment["principal"]["kind"], "subject");
-        let c = self.context.lock().unwrap();
-        let details = value(request, "ticket-details");
-        assert_eq!(details["target"], worker["target"]);
-        assert_eq!(details["worker"], worker["worker"]);
-        let connections = details["workdir_connections"].as_array().unwrap();
-        assert_eq!(connections.len(), 1);
-        let bindings = connections.iter().map(|connection| {
-            assert_eq!(connection["alias"], "checkout");
-            assert_eq!(connection["working_directory_id"], json!(c.workdir));
-            assert!(!connection["connection_id"].as_str().unwrap().is_empty());
-            json!({"alias":connection["alias"],"working_directory_id":connection["working_directory_id"],
-                "connection_id":connection["connection_id"]})
-        }).collect::<Vec<_>>();
-        json!({"ticket":c.ticket,"runtime_id":worker["target"]["runtime_id"],
-            "worker_id":worker["target"]["worker_id"],"orchestrator_assignment_id":assignment["assignment_id"],
-            "operation_id":operation,"workdir_bindings":bindings})
+        json!({"ticket":self.context.lock().unwrap().ticket,"runtime_id":worker["target"]["runtime_id"],
+            "worker_id":worker["target"]["worker_id"],"operation_key":operation})
+    }
+    fn inspect(&self, request: &agen::llm_client::Request) -> Value {
+        let worker = self.ticket_worker(request);
+        json!({"target":{"runtime_id":worker["target"]["runtime_id"],"worker_id":worker["target"]["worker_id"]},"alias":"checkout"})
+    }
+    fn connect(&self, request: &agen::llm_client::Request, operation: &str) -> Value {
+        let mut input = self.inspect(request);
+        input["operation_id"] = json!(operation);
+        input["expected_connection"] = value(request, "ticket-inspect")["connection"].clone();
+        input["desired"] = json!({"working_directory_id":self.context.lock().unwrap().workdir,
+            "capabilities":workdir::WorkdirSessionCapabilities::READ_WRITE});
+        input
     }
     fn send(
         &self,
@@ -285,68 +275,102 @@ impl agen::llm_client::LlmClient for DelegationModel {
             {
                 Some(call("ticket-current", "ShowTicket", json!({"id":ticket})))
             } else if ticket.is_some() && phase == 4 {
-                // Ticket work is not submitted until the idle Worker is claimed
-                // using the observed body row and its exact live connections.
+                // Involvement, connection authority and actual work input are
+                // separate public operations. None implies the next effect.
                 if output(&request, "ticket-connections").is_none() {
                     Some(call("ticket-connections", "WorkerList", json!({})))
                 } else if output(&request, "ticket-details").is_none() {
                     let worker = self.ticket_worker(&request);
-                    assert!(worker.get("workdir_connections").is_none());
                     Some(call(
                         "ticket-details",
                         "WorkerDetails",
                         json!({"target":worker["target"]}),
                     ))
+                } else if output(&request, "ticket-related").is_none() {
+                    assert!(
+                        value(&request, "ticket-details")["workdir_connections"]
+                            .as_array()
+                            .unwrap()
+                            .is_empty()
+                    );
+                    Some(call(
+                        "ticket-related",
+                        "TicketRelatedWorkerAdd",
+                        self.related(&request, "chat-ticket-related"),
+                    ))
+                } else if output(&request, "ticket-inspect").is_none() {
+                    let record = value(&request, "ticket-related");
+                    assert_eq!(
+                        record["worker_id"],
+                        value(&request, "spawn-retry")["worker_id"]
+                    );
+                    assert_eq!(
+                        self.child_phase.load(Ordering::SeqCst),
+                        0,
+                        "involvement does not start work"
+                    );
+                    Some(call(
+                        "ticket-inspect",
+                        "WorkerWorkdirInspect",
+                        self.inspect(&request),
+                    ))
                 } else {
+                    assert!(
+                        value(&request, "ticket-inspect")["connection"].is_null(),
+                        "involvement must not bind resources"
+                    );
                     let denials = self.context.lock().unwrap().denials.clone();
                     let mut next = None;
-                    for (id, overrides, reason) in denials {
+                    for (id, tool, overrides, reason) in denials {
                         if let Some((error, text)) = output(&request, &id) {
                             self.assert_assignment_refusal(error, &text, &id, &reason);
                         } else {
-                            let mut input = self.assign(&request, &id);
+                            let mut input = if tool == "TicketRelatedWorkerAdd" {
+                                self.related(&request, &id)
+                            } else {
+                                self.connect(&request, &id)
+                            };
                             for (name, value) in overrides.as_object().unwrap() {
                                 input[name] = value.clone();
                             }
-                            next = Some(call(&id, "TicketWorkerAssign", input));
+                            next = Some(call(&id, &tool, input));
                             break;
                         }
                     }
                     if next.is_some() {
                         next
-                    } else if output(&request, "ticket-claim").is_none() {
+                    } else if output(&request, "ticket-connect").is_none() {
                         Some(call(
-                            "ticket-claim",
-                            "TicketWorkerAssign",
-                            self.assign(&request, "chat-ticket-claim"),
+                            "ticket-connect",
+                            "WorkerWorkdirChange",
+                            self.connect(&request, "chat-connect"),
+                        ))
+                    } else if output(&request, "ticket-related-replay").is_none() {
+                        assert!(value(&request,"ticket-connect")["state"]["connection"]["connection_id"].is_string(), "connection must be applied before work");
+                        Some(call(
+                            "ticket-related-replay",
+                            "TicketRelatedWorkerAdd",
+                            self.related(&request, "chat-ticket-related"),
+                        ))
+                    } else if output(&request, "ticket-submit").is_none() {
+                        assert_eq!(
+                            value(&request, "ticket-related-replay"),
+                            value(&request, "ticket-related")
+                        );
+                        assert_eq!(
+                            self.child_phase.load(Ordering::SeqCst),
+                            0,
+                            "recording and connection do not submit work"
+                        );
+                        Some(call(
+                            "ticket-submit",
+                            "WorkerSendInput",
+                            json!({"target":self.ticket_worker(&request)["target"],
+                            "content":self.work_input(&value(&request,"origin-read"))}),
                         ))
                     } else {
-                        let claimed = value(&request, "ticket-claim");
-                        let worker = self.ticket_worker(&request);
-                        assert_eq!(claimed["ticket_id"], json!(ticket));
-                        assert_eq!(claimed["assignment"]["role"], "worker");
-                        assert!(claimed["assignment"]["assignment_id"].is_string());
-                        assert_eq!(
-                            claimed["assignment"]["principal"],
-                            json!({"kind":"worker",
-                            "runtime_id":worker["target"]["runtime_id"],"worker_id":worker["target"]["worker_id"]})
-                        );
-                        if output(&request, "ticket-submit").is_none() {
-                            assert_eq!(
-                                self.child_phase.load(Ordering::SeqCst),
-                                0,
-                                "idle spawn and assignment must not start Ticket work"
-                            );
-                            Some(call(
-                                "ticket-submit",
-                                "WorkerSendInput",
-                                json!({"target":worker["target"],
-                                "content":self.work_input(&value(&request, "origin-read"))}),
-                            ))
-                        } else {
-                            assert_eq!(value(&request, "ticket-submit")["state"], "accepted");
-                            None
-                        }
+                        assert_eq!(value(&request, "ticket-submit")["state"], "accepted");
+                        None
                     }
                 }
             } else if ticket.is_some()
@@ -399,8 +423,10 @@ impl agen::llm_client::LlmClient for DelegationModel {
                     } else {
                         Some(call(
                             "old-report-claim",
-                            "TicketWorkerAssign",
-                            self.assign(&request, "old-ticket-report-new-attempt"),
+                            "TicketOrchestratorAssign",
+                            json!({"ticket":ticket,"operation_id":"old-ticket-report-new-attempt",
+                                "expected_assignment_id":initial["assignment_tracking"][0]["assignment_id"],
+                                "principal":initial["assignment_tracking"][0]["principal"]}),
                         ))
                     }
                 } else if output(&request, "a-send").is_none() {
@@ -415,19 +441,17 @@ impl agen::llm_client::LlmClient for DelegationModel {
             } else if ticket.is_some() && phase == 12 {
                 let (error, text) = output(&request, "revoked-notify").unwrap();
                 assert!(error, "revoked Notify must refuse: {text}");
-                if let Some((error, text)) = output(&request, "revoked-ticket-claim") {
-                    self.assert_assignment_refusal(
-                        error,
-                        &text,
-                        "revoked-ticket-claim",
-                        "permission",
-                    );
+                if let Some((error, text)) = output(&request, "revoked-workdir-inspect") {
+                    assert!(error, "revoked connection inspection must fail: {text}");
+                    let (status, _) =
+                        self.context.lock().unwrap().assignment_refusals["inspect"].clone();
+                    assert!(status.is_client_error(), "real Backend refusal required");
                     None
                 } else {
                     Some(call(
-                        "revoked-ticket-claim",
-                        "TicketWorkerAssign",
-                        self.assign(&request, "revoked-ticket-claim"),
+                        "revoked-workdir-inspect",
+                        "WorkerWorkdirInspect",
+                        self.inspect(&request),
                     ))
                 }
             } else {
@@ -785,9 +809,10 @@ async fn connected_chat_delegation(scenario: Scenario) {
                     let spawn = request.method() == axum::http::Method::POST
                         && request.uri().path()
                             == format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers");
-                    let claim = request.method() == axum::http::Method::PUT
-                        && request.uri().path().starts_with(&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/"))
-                        && request.uri().path().ends_with("/assignments/worker");
+                    let claim = (request.method() == axum::http::Method::PUT || request.method() == axum::http::Method::POST)
+                        && (request.uri().path().contains("/related-workers")
+                            || request.uri().path().contains("/workdir-connections/")
+                            || request.uri().path().ends_with("/assignments/orchestrator"));
                     if !spawn && !claim {
                         return next.run(request).await;
                     }
@@ -801,7 +826,7 @@ async fn connected_chat_delegation(scenario: Scenario) {
                         let (parts, body) = response.into_parts();
                         let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
                         observed.lock().unwrap().assignment_refusals.insert(
-                            input["operation_id"].as_str().unwrap().into(),
+                            input["operation_id"].as_str().or_else(||input["operation_key"].as_str()).unwrap_or("inspect").into(),
                             (parts.status, serde_json::from_slice(&bytes).unwrap()),
                         );
                         return Response::from_parts(parts, Body::from(bytes));
@@ -913,7 +938,15 @@ async fn connected_chat_delegation(scenario: Scenario) {
     ]);
     let mut foreign = None;
     if ticket_mode {
-        execution.push(operation("worker.send_input", false));
+        for key in [
+            "worker.send_input",
+            "worker.observe",
+            "worker.workdir_connections",
+            "filesystem.read",
+            "filesystem.write",
+        ] {
+            execution.push(operation(key, true));
+        }
         let mut input = NewTicket::new("Chat requested Ticket work");
         set_test_ticket_target(&mut input, "test-repository", selector);
         let ticket = browser_ticket_backend(&h.api)
@@ -933,11 +966,12 @@ async fn connected_chat_delegation(scenario: Scenario) {
             .unwrap()
             .id;
         let assigned = account_request(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{other_ticket}/assignments/orchestrator"),Some(json!({"operation_id":"other-ticket-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":other_subject}}))).await;
-        let other_assignment = assigned["assignment"]["assignment_id"].clone();
+        assert!(assigned["assignment"]["assignment_id"].is_string());
         for (id, name) in [
             (&ticket, "ticket.read"),
             (&ticket, "ticket.relation.read"),
             (&ticket, "ticket.assignment.assign"),
+            (&ticket, "ticket.related_worker.add"),
             (&ticket, "ticket.implementation_result.read"),
             (&other_ticket, "ticket.read"),
             (&other_ticket, "ticket.assignment.assign"),
@@ -963,33 +997,19 @@ async fn connected_chat_delegation(scenario: Scenario) {
                 },
             });
         }
-        let input = NewTicket::new("Chat Ticket without the Workdir Repository target");
-        let wrong_ticket = browser_ticket_backend(&h.api)
-            .unwrap()
-            .create(input)
-            .unwrap()
-            .id;
-        let wrong_assignment = account_request(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{wrong_ticket}/assignments/orchestrator"),Some(json!({"operation_id":"wrong-target-ticket-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":subject}}))).await;
-        for name in ["ticket.read", "ticket.assignment.assign"] {
-            execution.push(ScopedPermission {
-                operation: name.into(),
-                resource: PermissionResource::Ticket {
-                    workspace_id: TEST_WORKSPACE_ID.into(),
-                    ticket_id: wrong_ticket.clone(),
-                },
-            });
-        }
         context.lock().unwrap().ticket = Some(ticket);
         context.lock().unwrap().denials = vec![
             (
-                "chat-denied-other-assignee".into(),
-                json!({"ticket":other_ticket,"orchestrator_assignment_id":other_assignment}),
-                "target Subject".into(),
+                "chat-denied-unrecorded-worker".into(),
+                "TicketRelatedWorkerAdd".into(),
+                json!({"worker_id":"not-recorded-in-this-workspace"}),
+                "not recorded".into(),
             ),
             (
-                "chat-denied-wrong-target".into(),
-                json!({"ticket":wrong_ticket,"orchestrator_assignment_id":wrong_assignment["assignment"]["assignment_id"]}),
-                "undeclared Repository".into(),
+                "chat-denied-unmanaged-connection".into(),
+                "WorkerWorkdirChange".into(),
+                json!({"target":{"runtime_id":"unmanaged-runtime","worker_id":"unmanaged-worker"}}),
+                "permission".into(),
             ),
         ];
         foreign = Some((other_subject, other_ticket));
@@ -1055,7 +1075,12 @@ async fn connected_chat_delegation(scenario: Scenario) {
     assert_eq!(first["delivery"]["state"], "accepted");
     tokio::time::timeout(std::time::Duration::from_secs(60), start.recv())
         .await
-        .expect("real child started")
+        .unwrap_or_else(|_| {
+            panic!(
+                "real child start not reached; Runtime errors: {:?}",
+                h.runtime_errors.lock().unwrap()
+            )
+        })
         .unwrap();
     idle(&mut events, &source.worker_id, &body_phase, 5).await;
     assert_eq!(
@@ -1218,14 +1243,38 @@ async fn connected_chat_delegation(scenario: Scenario) {
     );
     if ticket_mode {
         let ticket = context.lock().unwrap().ticket.clone().unwrap();
-        assert_eq!(
+        assert!(
             h.api
                 .store
                 .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
                 .unwrap()
-                .unwrap()
-                .worker,
-            child
+                .is_none(),
+            "involvement never installs exclusive implementation responsibility"
+        );
+        let related = browser_ticket_backend(&h.api)
+            .unwrap()
+            .related_workers(
+                ticket.clone().into(),
+                ticket::TicketRelatedWorkersQuery::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            related.items.len(),
+            1,
+            "exact involvement replay adds no duplicate"
+        );
+        assert_eq!(related.items[0].worker_id, child.worker_id);
+        let links = h
+            .api
+            .store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &child)
+            .unwrap();
+        assert_eq!(
+            links
+                .iter()
+                .filter(|link| link.unlinked_at.is_none())
+                .count(),
+            1
         );
         let results = h.api.config_store.with_conn(|conn| {
             Ok(conn.query_row("SELECT COUNT(*) FROM ticket_implementation_results WHERE workspace_id=?1 AND ticket_id=?2",rusqlite::params![TEST_WORKSPACE_ID,ticket],|row|row.get::<_,i64>(0))?)
@@ -1348,7 +1397,8 @@ async fn restricted_workdirless_chat_delegates_bounded_query_and_refuses_revoked
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn restricted_chat_uses_current_ticket_assignee_target_and_saved_result_before_publication() {
+async fn restricted_chat_records_involvement_connects_and_submits_work_before_saved_result_publication()
+ {
     connected_chat_delegation(Scenario::Ticket).await;
 }
 

@@ -806,6 +806,10 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
         ("worker.restore", "Restore Worker"),
         ("worker.remove", "Remove Worker"),
         ("worker.observe", "Observe Worker session"),
+        (
+            "worker.workdir_connections",
+            "Manage Worker Workdir connections",
+        ),
     ] {
         catalog.push(PermissionOperationDescriptor {
             operation: operation.into(), label: label.into(),

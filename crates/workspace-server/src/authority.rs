@@ -2470,7 +2470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unfinished_dependencies_remain_diagnostic_without_disabling_manual_start() {
+    async fn unfinished_dependencies_remain_diagnostic_with_retired_ticket_worker_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -2508,7 +2508,7 @@ mod tests {
         let authority = SqliteWorkspaceAuthority::new(&path, "w").unwrap();
         let detail = authority.ticket(&dependent.id).unwrap();
         assert!(detail.targets.is_empty());
-        assert!(detail.action_eligibility.can_start_manual_worker);
+        assert!(!detail.action_eligibility.can_start_manual_worker);
         assert!(detail.action_eligibility.blockers.is_empty());
         assert_eq!(detail.relations.blockers.len(), 1);
         assert_eq!(
@@ -2545,7 +2545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_worker_eligibility_accepts_explicit_states_without_reviving_released_work() {
+    async fn retired_ticket_worker_start_stays_disabled_without_discarding_involvement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -2582,7 +2582,7 @@ mod tests {
             .create(ticket::NewTicket::new("Explicit work"))
             .unwrap();
         let authority = SqliteWorkspaceAuthority::new(&path, "w").unwrap();
-        for (state, allowed) in [("open", true), ("closed", false)] {
+        for state in ["open", "closed"] {
             conn.execute(
                 "UPDATE typed_tickets SET workflow_state=?1 WHERE ticket_id=?2",
                 rusqlite::params![state, ticket.id],
@@ -2594,7 +2594,7 @@ mod tests {
                     .unwrap()
                     .action_eligibility
                     .can_start_manual_worker,
-                allowed,
+                false,
                 "{state}"
             );
         }
@@ -2633,7 +2633,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            authority
+            !authority
                 .ticket(&ticket.id)
                 .unwrap()
                 .action_eligibility
@@ -2660,14 +2660,13 @@ mod tests {
         )
         .unwrap();
         let detail = authority.ticket(&ticket.id).unwrap();
-        assert!(detail.action_eligibility.can_start_manual_worker);
-        assert_eq!(detail.assignments.len(), 2);
-        let worker = detail
-            .assignments
-            .iter()
-            .find(|a| a.role == "worker")
-            .unwrap();
-        assert_eq!(worker.assignment_id, record.assignment_id);
+        assert!(!detail.action_eligibility.can_start_manual_worker);
+        assert_eq!(detail.assignments.len(), 1);
+        assert_eq!(
+            detail.assignments[0].assignment_id,
+            orchestrator.assignment_id
+        );
+        assert_eq!(detail.assignments[0].role, "orchestrator");
         assert!(detail.related_workers.items.iter().any(|related|
             matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == &record.assignment_id)
         ));

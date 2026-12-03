@@ -4626,6 +4626,7 @@ impl ConnectedWorkerHarness {
         let mut factory = worker_runtime::worker_backend::ProfileRuntimeWorkerFactory::new(
             dir.path().join("connected-profiles"),
         )
+        .with_runtime_id(RUNTIME)
         .with_remote_worker_mutation_identity(identity.clone())
         .with_workspace_request_client(workspace_client.clone())
         .with_runtime_store_dir(&runtime_root)
@@ -4678,6 +4679,7 @@ impl ConnectedWorkerHarness {
             Arc::new(execution),
         )
         .unwrap();
+        runtime.bind_runtime_identity(RUNTIME).unwrap();
         let runtime_errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let captured_errors = runtime_errors.clone();
         let runtime_startup_failures = Arc::new(Mutex::new(Vec::new()));

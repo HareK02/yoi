@@ -51483,7 +51483,7 @@ mod tests {
     // SQLite and Controller. The shared Recording backend substitutes execution;
     // legacy test headers are not signed Runtime/HTTP authentication coverage.
     #[tokio::test]
-    async fn management_continuity_public_spawn_connects_and_current_policy_denies_replay() {
+    async fn management_continuity_owner_receipt_replay_does_not_restore_subject_authority() {
         let workspace = tempfile::tempdir().unwrap();
         init_clean_git_workspace(workspace.path());
         let (api, _) = test_api_with_recording_backend(workspace.path()).await;
@@ -51575,7 +51575,7 @@ mod tests {
                 workspace_id: api.workspace_id().into(),
             }),
             ticket_check_headers(&parent),
-            Json(child_request),
+            Json(child_request.clone()),
         )
         .await
         .unwrap()
@@ -51631,14 +51631,84 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
-        assert!(
-            create_workspace_worker_as_owner(
-                State(api.clone()),
-                HeaderMap::new(),
-                Json(parent_request)
-            )
-            .await
-            .is_err()
+        // The actor here is the authenticated Workspace owner, not the revoked
+        // Subject body. Current owner admission runs before saved launch lookup;
+        // the receipt is historical evidence, never a new Subject delegation.
+        let workers_before: i64 = api
+            .config_store
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM worker_registry WHERE workspace_id=?1",
+                    [api.workspace_id()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let owner_replay = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(owner_replay.worker_id, first.worker_id);
+        let workers_after: i64 = api
+            .config_store
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM worker_registry WHERE workspace_id=?1",
+                    [api.workspace_id()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            workers_before, workers_after,
+            "receipt replay cannot create a Worker"
+        );
+        let mut foreign = test_owner_actor();
+        foreign.account_id = "unprivileged-account".into();
+        let foreign_context =
+            server_request_context(Some(foreign), None, None, None, &HeaderMap::new());
+        let refused = create_workspace_worker_authenticated(
+            api.clone(),
+            HeaderMap::new(),
+            parent_request,
+            None,
+            Some(&foreign_context),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.into_response().status(), StatusCode::FORBIDDEN);
+        let refused = spawn_known_worker(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+            Json(child_request),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::FORBIDDEN,
+            "Subject-origin exact retry still requires current worker.create authority"
+        );
+        let refused = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::FORBIDDEN,
+            "owner receipt did not resurrect the Subject operation grant"
         );
         let after = api
             .store

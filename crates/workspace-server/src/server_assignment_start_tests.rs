@@ -262,7 +262,10 @@ fn assert_start_dependency_diagnostic_only(api: &WorkspaceApi, ticket: &str, dep
     assert_eq!(detail.relations.blockers.len(), 1);
     assert_eq!(detail.relations.blockers[0].blocking_ticket, dependency);
     assert!(!detail.action_eligibility.can_start_manual_worker);
-    assert!(!detail.related_workers.items.is_empty());
+    assert!(
+        detail.related_workers.items.is_empty(),
+        "rejected compound assignment records no involvement"
+    );
     let Json(prerequisite) = browser_ticket_detail(api, dependency).unwrap();
     assert_eq!(prerequisite.state.as_str(), "open");
     assert!(prerequisite.assignments.is_empty());
@@ -270,164 +273,84 @@ fn assert_start_dependency_diagnostic_only(api: &WorkspaceApi, ticket: &str, dep
 }
 
 #[tokio::test]
-async fn ticket_assignment_rechecks_changed_target_at_admission_and_finalization() {
-    for (phase, change) in [
-        ("admission", "remove_repository"),
-        ("finalization", "access='read_only'"),
-        ("finalization", "ref_selector='different-branch'"),
-    ] {
-        let fixture = guarded_spawn_fixture().await;
-        let api = &fixture.api;
-        // Selector values are provenance, not attachment eligibility. Target
-        // edits during a claim still participate in its current-content fence.
-        browser_ticket_backend(api)
-            .unwrap()
-            .edit_item(
-                fixture.ticket_id.clone().into(),
-                ticket::TicketItemEdit {
-                    targets: Some(ticket::TicketTargetsEdit::Set {
-                        targets: vec![
-                            test_ticket_target(
-                                "test-repository",
-                                "HEAD",
-                                TicketTargetAccess::ReadWrite,
-                            ),
-                            test_ticket_target("docs", "HEAD", TicketTargetAccess::ReadOnly),
-                        ],
-                    }),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let token = seed_test_workspace_owner_token(api.store.as_ref(), "target-guard-owner").await;
-        let worker = spawn_start_worker(
-            api,
+async fn retired_ticket_assignment_never_mutates_worker_when_targets_change() {
+    let fixture = guarded_spawn_fixture().await;
+    let api = &fixture.api;
+    let token = seed_test_workspace_owner_token(api.store.as_ref(), "retired-target-owner").await;
+    let worker = spawn_start_worker(
+        api,
+        None,
+        &token,
+        start_worker_body(serde_json::json!([
+            {"alias":"checkout", "working_directory_id":fixture.workdir_id},
+            {"alias":"docs", "working_directory_id":fixture.read_only_workdir_id}
+        ])),
+    )
+    .await;
+    let links = api
+        .store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+        .unwrap();
+    let attachments = fixture.runtime.logical_attachments(&worker.worker_id);
+    let spawns = fixture.runtime.spawn_requests().len();
+    let restores = *fixture.runtime.restore_attempts.lock().unwrap();
+    let path = format!(
+        "/api/w/{TEST_WORKSPACE_ID}/tickets/{}/assignments/worker",
+        fixture.ticket_id
+    );
+    browser_ticket_backend(api)
+        .unwrap()
+        .edit_item(
+            fixture.ticket_id.clone().into(),
+            ticket::TicketItemEdit {
+                targets: Some(ticket::TicketTargetsEdit::Clear),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let denied = start_http_response(
+        api,
+        start_http_request(
             None,
             &token,
-            start_worker_body(serde_json::json!([
-                {"alias": "checkout", "working_directory_id": fixture.workdir_id},
-                {"alias": "docs", "working_directory_id": fixture.read_only_workdir_id}
-            ])),
-        )
-        .await;
-        // Ordinary spawn does not inspect or claim Ticket work. The claim names
-        // its live connections, with no initial work submitted.
-        assert!(
-            api.store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_none()
-        );
-        // Prepare an already-narrowed candidate so claim finalization needs no
-        // stop/rebind/restore. Ordinary spawn no longer narrows by Ticket targets.
-        let mut links = api
-            .store
-            .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
-            .unwrap();
-        assert_eq!(links.len(), 2);
-        for link in &mut links {
-            link.capabilities = workdir::WorkdirSessionCapabilities::READ_ONLY;
-        }
+            "PUT",
+            &path,
+            start_assignment_body(api, &worker, "retired-target-claim", None),
+        ),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(denied["message"].as_str().unwrap().contains("retired"));
+    assert!(
         api.store
-            .replace_worker_workdir_link_capabilities(TEST_WORKSPACE_ID, &worker, &links)
-            .unwrap();
-        sync_runtime_worker_workdir_attachments(api, &worker).unwrap();
-        let body = start_assignment_body(api, &worker, "target-changed-claim", None);
-        let attachments = fixture.runtime.logical_attachments(&worker.worker_id);
-        let spawns = fixture.runtime.spawn_requests().len();
-        let restores = *fixture.runtime.restore_attempts.lock().unwrap();
-        let mut runtime = fixture.runtime.clone();
-        runtime.stop_callback = Some(Arc::new(|| {
-            panic!("target guard must reject before stopping the Worker")
-        }));
-        api.runtime.register_or_replace(runtime);
-        let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
-        if phase == "admission" {
-            conn.execute_batch(&format!(
-                "DELETE FROM typed_ticket_targets
-                 WHERE ticket_id='{}' AND repository_key='test-repository';",
-                fixture.ticket_id,
-            ))
-            .unwrap();
-        } else {
-            // Interleave after resource validation and claim admission, before
-            // unchanged-binding finalization; no Runtime mutation is needed.
-            conn.execute_batch(&format!(
-                "CREATE TRIGGER change_target_after_claim AFTER INSERT ON ticket_assignment_operations
-                 WHEN NEW.operation_id='target-changed-claim'
-                 BEGIN UPDATE typed_ticket_targets SET {change}
-                   WHERE ticket_id='{}' AND repository_key='test-repository'; END;",
-                fixture.ticket_id,
-            )).unwrap();
-        }
-        let path = format!(
-            "/api/w/{TEST_WORKSPACE_ID}/tickets/{}/assignments/worker",
-            fixture.ticket_id
-        );
-        let denied = start_http_response(
-            api,
-            start_http_request(None, &token, "PUT", &path, body),
-            if phase == "admission" {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::CONFLICT
-            },
-        )
-        .await;
-        let message = denied["message"].as_str().unwrap();
-        assert!(
-            if phase == "admission" {
-                message.contains("undeclared Repository")
-            } else {
-                message.contains("changed")
-            },
-            "{phase}: {change}: {denied}"
-        );
-        assert!(
-            api.store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_none()
-        );
-        let operation = api
-            .store
-            .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "target-changed-claim")
-            .unwrap();
-        if phase == "admission" {
-            assert!(operation.is_none());
-        } else {
-            let operation = operation.unwrap();
-            assert_eq!(operation.claim_state, "failed");
-            assert!(operation.assignment_id.is_none());
-        }
-        assert_eq!(fixture.runtime.spawn_requests().len(), spawns);
-        assert_eq!(*fixture.runtime.restore_attempts.lock().unwrap(), restores);
-        assert!(fixture.runtime.input_requests.lock().unwrap().is_empty());
-        assert_eq!(
-            api.store
-                .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
-                .unwrap(),
-            links
-        );
-        assert_eq!(api.runtime.worker(&worker).unwrap().state, "idle");
-        assert_eq!(
-            fixture.runtime.logical_attachments(&worker.worker_id),
-            attachments
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM worker_workdir_attachment_reservations",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
+            .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        api.store
+            .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "retired-target-claim")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        api.store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
             .unwrap(),
-            0
-        );
-    }
+        links
+    );
+    assert_eq!(
+        fixture.runtime.logical_attachments(&worker.worker_id),
+        attachments
+    );
+    assert_eq!(fixture.runtime.spawn_requests().len(), spawns);
+    assert_eq!(*fixture.runtime.restore_attempts.lock().unwrap(), restores);
+    assert!(fixture.runtime.input_requests.lock().unwrap().is_empty());
+    assert_eq!(api.runtime.worker(&worker).unwrap().state, "idle");
 }
 
 #[tokio::test]
-async fn unfinished_dependencies_allow_manual_and_orchestrator_resource_free_spawn_then_assign() {
+async fn unfinished_dependencies_allow_resource_free_spawn_without_reviving_ticket_assignment() {
     for orchestrator in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let mut api = test_api(directory.path()).await;
@@ -469,7 +392,7 @@ async fn unfinished_dependencies_allow_manual_and_orchestrator_resource_free_spa
         }
         let delegation = observed_start_delegation(&api, &ticket.id, source.as_ref());
         assert!(
-            browser_ticket_detail(&api, &ticket.id)
+            !browser_ticket_detail(&api, &ticket.id)
                 .unwrap()
                 .0
                 .action_eligibility
@@ -501,22 +424,23 @@ async fn unfinished_dependencies_allow_manual_and_orchestrator_resource_free_spa
         let assigned = start_http_response(
             &api,
             start_http_request(source.as_ref(), &token, "PUT", &path, body.clone()),
-            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
         )
         .await;
         let replay = start_http_response(
             &api,
             start_http_request(source.as_ref(), &token, "PUT", &path, body),
-            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
         )
         .await;
         assert_eq!(assigned, replay);
-        let assignment = api
-            .store
-            .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(assignment.worker, worker);
+        assert!(assigned["message"].as_str().unwrap().contains("retired"));
+        assert!(
+            api.store
+                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             api.store
                 .get_current_ticket_role_assignment(
@@ -534,7 +458,7 @@ async fn unfinished_dependencies_allow_manual_and_orchestrator_resource_free_spa
                 .is_empty()
         );
         assert_start_dependency_diagnostic_only(&api, &ticket.id, &dependency);
-        // A competing ordinary spawn is valid; only its Ticket claim conflicts.
+        // A second ordinary spawn is valid; the retired claim is never admitted.
         // Keep the created Worker addressable without dispatching any work.
         let mut competing_body = start_worker_body(serde_json::json!([]));
         competing_body["control_operation_id"] = Value::String("competing-control-start".into());
@@ -545,7 +469,7 @@ async fn unfinished_dependencies_allow_manual_and_orchestrator_resource_free_spa
         start_http_response(
             &api,
             start_http_request(source.as_ref(), &token, "PUT", &path, claim),
-            StatusCode::CONFLICT,
+            StatusCode::BAD_REQUEST,
         )
         .await;
         assert_eq!(runtime.spawn_requests().len(), spawns);
@@ -556,21 +480,18 @@ async fn unfinished_dependencies_allow_manual_and_orchestrator_resource_free_spa
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
+        assert!(
             api.store
                 .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
                 .unwrap()
-                .unwrap()
-                .assignment_id,
-            assignment.assignment_id
+                .is_none()
         );
         assert!(runtime.input_requests.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
-async fn unfinished_dependencies_allow_read_only_spawn_then_assign_without_write_or_command_grants()
-{
+async fn unfinished_dependencies_allow_independent_spawn_without_compound_assignment_effects() {
     for orchestrator in [false, true] {
         for existing in [false, true] {
             let mut fixture = manual_worker_assignment_fixture().await;
@@ -662,8 +583,7 @@ async fn unfinished_dependencies_allow_read_only_spawn_then_assign_without_write
                 )
                 .await
             };
-            // Both an existing fixture Worker and an ordinary newly spawned
-            // Worker are claimed through the same existing-Worker PUT contract.
+            // Neither an existing nor a newly spawned Worker is claimed by the retired PUT.
             assert!(
                 api.store
                     .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
@@ -677,12 +597,17 @@ async fn unfinished_dependencies_allow_read_only_spawn_then_assign_without_write
             if existing && let Some(source) = &source {
                 grant_start_candidate_control(api, source, &worker);
             }
+            let before_links = api
+                .store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+                .unwrap();
+            let before_attachments = fixture.runtime.logical_attachments(&worker.worker_id);
             let body =
                 start_assignment_body(api, &worker, "read-only-existing", delegation.as_deref());
             start_http_response(
                 api,
                 start_http_request(source.as_ref(), &token, "PUT", &path, body),
-                StatusCode::OK,
+                StatusCode::BAD_REQUEST,
             )
             .await;
             let links = api
@@ -695,18 +620,15 @@ async fn unfinished_dependencies_allow_read_only_spawn_then_assign_without_write
             assert_eq!(links.len(), 1);
             assert_eq!(links[0].workdir_id, fixture.docs_workdir_id);
             assert_eq!(
-                links[0].capabilities,
-                workdir::WorkdirSessionCapabilities::READ_ONLY
+                api.store
+                    .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+                    .unwrap(),
+                before_links
             );
-            // Assignment, not spawn, enforces the Ticket reference ceiling on
-            // both the persisted links and the live Runtime attachment set.
+            // Ticket reference targets do not choose connection capabilities.
+            // Retired assignment preserves the full pre-request resource state.
             let attachments = fixture.runtime.logical_attachments(&worker.worker_id);
-            assert_eq!(attachments.len(), 1);
-            assert_eq!(attachments[0].working_directory_id, fixture.docs_workdir_id);
-            assert_eq!(
-                attachments[0].capabilities,
-                workdir::WorkdirSessionCapabilities::READ_ONLY
-            );
+            assert_eq!(attachments, before_attachments);
             assert!(fixture.runtime.input_requests.lock().unwrap().is_empty());
             if !existing {
                 let request = fixture.runtime.spawn_requests().last().unwrap().clone();
@@ -723,7 +645,7 @@ async fn unfinished_dependencies_allow_read_only_spawn_then_assign_without_write
 }
 
 #[tokio::test]
-async fn unfinished_dependencies_do_not_bypass_http_auth_closed_or_resource_binding_guards() {
+async fn retired_ticket_assignment_still_requires_auth_and_never_admits_stale_or_closed_requests() {
     let fixture = manual_worker_assignment_fixture().await;
     let api = &fixture.api;
     add_unfinished_start_dependency(api, &fixture.ticket_id);
@@ -745,10 +667,10 @@ async fn unfinished_dependencies_do_not_bypass_http_auth_closed_or_resource_bind
     let denied = start_http_response(
         api,
         start_http_request(None, &token, "PUT", &path, stale),
-        StatusCode::CONFLICT,
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert!(denied["message"].as_str().unwrap().contains("connection"));
+    assert!(denied["message"].as_str().unwrap().contains("retired"));
     assert!(
         api.store
             .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
@@ -763,13 +685,10 @@ async fn unfinished_dependencies_do_not_bypass_http_auth_closed_or_resource_bind
     let denied = start_http_response(
         api,
         start_http_request(None, &token, "PUT", &path, valid),
-        StatusCode::CONFLICT,
+        StatusCode::BAD_REQUEST,
     )
     .await;
-    assert!(
-        denied["message"].as_str().unwrap().contains("open")
-            || denied["message"].as_str().unwrap().contains("closed")
-    );
+    assert!(denied["message"].as_str().unwrap().contains("retired"));
     assert!(
         api.store
             .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
@@ -779,7 +698,7 @@ async fn unfinished_dependencies_do_not_bypass_http_auth_closed_or_resource_bind
 }
 
 #[tokio::test]
-async fn orchestrator_assignment_rejects_missing_stale_cleared_or_reissued_delegation() {
+async fn retired_worker_assignment_rejects_missing_stale_cleared_or_reissued_delegation() {
     for owner_spawned in [false, true] {
         for invalidation in ["missing", "stale", "clear", "reissue"] {
             let directory = tempfile::tempdir().unwrap();
@@ -853,12 +772,11 @@ async fn orchestrator_assignment_rejects_missing_stale_cleared_or_reissued_deleg
             let denied = start_http_response(
                 &api,
                 start_http_request(Some(&source), &token, "PUT", &path, body),
-                StatusCode::CONFLICT,
+                StatusCode::BAD_REQUEST,
             )
             .await;
             assert!(
-                denied["message"].as_str().unwrap().contains("assignment")
-                    || denied["message"].as_str().unwrap().contains("delegation"),
+                denied["message"].as_str().unwrap().contains("retired"),
                 "{invalidation}: {denied}"
             );
             assert_eq!(runtime.spawn_requests().len(), spawns);
