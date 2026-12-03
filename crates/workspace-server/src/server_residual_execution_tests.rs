@@ -661,10 +661,10 @@ async fn worker_control_source_lookup_waits_off_tokio_and_retains_finite_host_ow
     headers.insert("x-yoi-worker-id", source.worker_id.parse().unwrap());
     let leases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let request = || {
-        Json(server_api::RuntimeWorkerLifecycleRequest {
-            stop_intent: None,
+        Json(server_api::WorkerCancelRequest {
+            request_id: "source-lookup-cancel".into(),
+            expected_observation_token: "observed".into(),
             reason: None,
-            ticket_assignment: None,
         })
     };
     let path = || {

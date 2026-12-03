@@ -320,7 +320,7 @@ fn generated_control_error_preserves_command_observation_in_problem() {
             assert_eq!(received.facts().cause().cause, cause);
             assert_eq!(received.facts().cause().command.as_ref(), Some(&command));
         }
-        other => panic!("command observation was lost: {other:?}"),
+        _ => panic!("command observation was lost at the Problem boundary"),
     }
 }
 

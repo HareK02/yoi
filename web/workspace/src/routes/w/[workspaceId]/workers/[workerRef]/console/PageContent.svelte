@@ -277,13 +277,12 @@
     let cancellations = $state.raw<Record<string, CancelAttempt>>({});
     let cancellationHistory = $state.raw<Record<string, CancelAttempt[]>>({});
     let preparingCancellation = $state.raw<string[]>([]);
-    const cancellationKey = $derived(consoleTarget ? cancelTargetKey(consoleTarget) : "");
-    const cancellation = $derived(cancellations[cancellationKey] ?? null);
-    const cancellationPreparing = $derived(preparingCancellation.includes(cancellationKey));
-
     const consoleTarget = $derived(
         resolveWorkerSessionTarget(workspaceId, runtimeId, workerId),
     );
+    const cancellationKey = $derived(consoleTarget ? cancelTargetKey(consoleTarget) : "");
+    const cancellation = $derived(cancellations[cancellationKey] ?? null);
+    const cancellationPreparing = $derived(preparingCancellation.includes(cancellationKey));
     const controlAlertId = $derived(
         `worker-console-control:${runtimeId ?? "unresolved"}:${workerId ?? "unresolved"}`,
     );

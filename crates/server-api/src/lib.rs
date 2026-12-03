@@ -712,8 +712,6 @@ impl_openapi_schema!(
     RuntimeWorkerInputRequest,
     RuntimeWorkerInputResult,
     RuntimeWorkerLifecycleRequest,
-    WorkerCancelRequest,
-    WorkerCancelResult,
     RuntimeWorkerLifecycleResult,
     RuntimeWorkerCompletionsRequest,
     RuntimeWorkerCompletionsResult,

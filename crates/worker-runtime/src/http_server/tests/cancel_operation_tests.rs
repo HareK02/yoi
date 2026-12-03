@@ -34,6 +34,10 @@ impl WorkerExecutionBackend for CancelBackend {
         AcceptingBackend.spawn_worker(request)
     }
 
+    fn dispatch_input(&self, worker_ref: &WorkerRef, input: WorkerInput) -> WorkerExecutionResult {
+        AcceptingBackend.dispatch_input(worker_ref, input)
+    }
+
     fn worker_snapshot(&self, _worker_ref: &WorkerRef) -> Option<protocol::Event> {
         Some(protocol::Event::WorkerState {
             snapshot: protocol::WorkerStateSnapshot::initial(),

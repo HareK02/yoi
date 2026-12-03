@@ -851,6 +851,8 @@ struct WorkerCancelRequestWire {
     reason: Option<String>,
 }
 
+impl api_macros::openapi::OpenApiSchema for WorkerCancelRequest {}
+
 impl WorkerCancelRequest {
     /// Shared input contract for direct Runtime callers and the HTTP boundary.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -984,6 +986,8 @@ pub struct WorkerCancelResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_failure: Option<control_failure::RuntimeControlCause>,
 }
+
+impl api_macros::openapi::OpenApiSchema for WorkerCancelResult {}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

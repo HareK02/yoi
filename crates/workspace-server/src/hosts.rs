@@ -8566,6 +8566,13 @@ fn sanitize_embedded_execution_detail(summary: &str, message: &str) -> String {
 
 fn embedded_runtime_diagnostic(error: &EmbeddedRuntimeError) -> RuntimeDiagnostic {
     let mut projection = match error {
+        EmbeddedRuntimeError::CancelObservationStale { .. }
+        | EmbeddedRuntimeError::CancelRequestConflict { .. }
+        | EmbeddedRuntimeError::CancelResultCapacity { .. } => diagnostic(
+            error.control_cause().reason(),
+            HostDiagnosticSeverity::Warning,
+            error.control_cause().explanation(),
+        ),
         EmbeddedRuntimeError::WorkdirAttachmentsRequestConflict { .. } => diagnostic(
             "attachment_request_conflict",
             HostDiagnosticSeverity::Warning,
