@@ -6556,12 +6556,10 @@ mod immutable {
                 .request
                 .worker_input(&current.attempt.attempt_id)
                 .unwrap();
-            assert!(
-                f.execution
-                    .take_inputs()
-                    .iter()
-                    .any(|(_, text)| text == &encoded)
-            );
+            // The DB attempt may already be Dispatched while its callback is
+            // still arriving. Match this Worker and encoded Job/attempt, and do
+            // not drain a later generation's input as a side effect of observing.
+            f.execution.wait_for_input(worker, &encoded).await;
             // Host delivery is not a processing checkpoint.
             assert_eq!(
                 f.store.read_journal(&f.host, &f.id).unwrap().process_order,
@@ -6642,6 +6640,11 @@ mod immutable {
                 panic!("production drain stalled after {generations} generations at {}/{}, next capture={probe:?}", state.process_order, state.process_byte);
             });
         }
+        assert_eq!(
+            f.execution.take_inputs().len(),
+            generations,
+            "one exact Runtime input per observed generation; no duplicate or foreign inputs"
+        );
         assert!(generations > 3);
         assert!(
             split_tool > 1,

@@ -54586,6 +54586,7 @@ mod tests {
             >,
         >,
         inputs: std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, String)>>,
+        inputs_changed: tokio::sync::Notify,
         protocol_methods:
             Arc<std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, protocol::Method)>>>,
         stops: std::sync::Mutex<Vec<worker_runtime::identity::WorkerRef>>,
@@ -54629,6 +54630,7 @@ mod tests {
                 reconcile_operations: std::sync::Mutex::new(Vec::new()),
                 restore_owners: Default::default(),
                 inputs: std::sync::Mutex::new(Vec::new()),
+                inputs_changed: tokio::sync::Notify::new(),
                 protocol_methods: Arc::new(std::sync::Mutex::new(Vec::new())),
                 stops: std::sync::Mutex::new(Vec::new()),
             }
@@ -54704,6 +54706,42 @@ mod tests {
             )
         }
 
+        fn record_input(&self, worker: &worker_runtime::identity::WorkerRef, content: &str) {
+            self.inputs
+                .lock()
+                .expect("inputs lock")
+                .push((worker.clone(), content.into()));
+            self.inputs_changed.notify_waiters();
+        }
+
+        // A durable Dispatched attempt can precede this Runtime callback. Observe
+        // the exact Worker and encoded Job/attempt input without consuming other
+        // generations, and register before inspecting to avoid a lost wakeup.
+        async fn wait_for_input(&self, worker: &RuntimeWorkerRef, expected: &str) {
+            let worker_ref = worker_runtime::identity::WorkerRef::try_from(worker).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let changed = self.inputs_changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    let count = self
+                        .inputs
+                        .lock()
+                        .expect("inputs lock")
+                        .iter()
+                        .filter(|(observed, text)| observed == &worker_ref && text == expected)
+                        .count();
+                    if count != 0 {
+                        assert_eq!(count, 1, "duplicate input for {worker:?}");
+                        return;
+                    }
+                    changed.await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("exact Job input did not reach Runtime for {worker:?}"));
+        }
+
         fn take_inputs(&self) -> Vec<(worker_runtime::identity::WorkerRef, String)> {
             std::mem::take(&mut *self.inputs.lock().expect("inputs lock"))
         }
@@ -54717,6 +54755,46 @@ mod tests {
             *backend.spawn_failure.lock().unwrap() = Some(message.into());
             backend
         }
+    }
+
+    #[tokio::test]
+    async fn deterministic_input_observation_waits_for_exact_worker_and_job_without_draining() {
+        let execution = DeterministicExecutionBackend::default();
+        let worker = RuntimeWorkerRef {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            worker_id: protocol::WorkerId::now_v7().to_string(),
+        };
+        let worker_ref = worker_runtime::identity::WorkerRef::try_from(&worker).unwrap();
+        let other = worker_runtime::identity::WorkerRef::new(protocol::WorkerId::now_v7());
+        let expected = "job=current;attempt=current;generation=current;input=digest";
+        execution.record_input(&other, expected);
+        execution.record_input(
+            &worker_ref,
+            "job=previous;attempt=previous;input=old-digest",
+        );
+        let waiting = execution.wait_for_input(&worker, expected);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        execution.inputs_changed.notify_waiters();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        execution.record_input(&worker_ref, expected);
+        waiting.await;
+        // Already-arrived input also satisfies a later observer. Neither observer
+        // may drain a different Worker, old attempt, or next generation.
+        execution.record_input(&worker_ref, "job=next;attempt=next;input=next-digest");
+        execution.wait_for_input(&worker, expected).await;
+        assert_eq!(
+            execution.take_inputs(),
+            vec![
+                (other, expected.into()),
+                (
+                    worker_ref.clone(),
+                    "job=previous;attempt=previous;input=old-digest".into(),
+                ),
+                (worker_ref.clone(), expected.into()),
+                (worker_ref, "job=next;attempt=next;input=next-digest".into()),
+            ]
+        );
     }
 
     impl worker_runtime::execution::WorkerExecutionBackend for DeterministicExecutionBackend {
@@ -55350,10 +55428,7 @@ mod tests {
                 .lock()
                 .expect("input request ids lock")
                 .push(input.submission_request_id.clone());
-            self.inputs
-                .lock()
-                .expect("inputs lock")
-                .push((worker_ref.clone(), input.content.clone()));
+            self.record_input(worker_ref, &input.content);
             let execution = self.contexts.lock().unwrap().get(worker_ref).cloned();
             let Some(execution) = execution else {
                 return worker_runtime::execution::WorkerExecutionResult::rejected(
