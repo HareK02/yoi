@@ -56961,6 +56961,55 @@ mod tests {
             StatusCode::OK,
         )
         .await;
+        // Authentication alone must not disclose even a repository-free Workspace.
+        for resource in ["workspace", "repositories"] {
+            let denied = request_json_authenticated(
+                app.clone(),
+                "GET",
+                &format!("{scoped}/{resource}"),
+                None,
+                &foreign,
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert_eq!(denied["message"], "Workspace membership required");
+            assert!(denied.get("workspace_id").is_none());
+            assert!(denied.get("permissions").is_none());
+            assert!(denied.get("items").is_none());
+        }
+        let foreign_catalog = request_json_authenticated(
+            app.clone(),
+            "GET",
+            "/api/workspaces",
+            None,
+            &foreign,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(foreign_catalog, json!([]));
+        // Membership permits viewing, not owner-only repository or deletion actions.
+        let members = request_json_authenticated(
+            app.clone(),
+            "GET",
+            &format!("{scoped}/members"),
+            None,
+            &owner,
+            StatusCode::OK,
+        )
+        .await;
+        request_json_authenticated(
+            app.clone(),
+            "POST",
+            &format!("{scoped}/members"),
+            Some(json!({
+                "operation_key": "admit-empty-foreign",
+                "account_handle": "user-empty-foreign",
+                "expected_membership_change_key": members["membership_change_key"],
+            })),
+            &owner,
+            StatusCode::OK,
+        )
+        .await;
         let non_owner_workspace = request_json_authenticated(
             app.clone(),
             "GET",
@@ -56986,16 +57035,6 @@ mod tests {
             StatusCode::UNAUTHORIZED,
         )
         .await;
-        let foreign_catalog = request_json_authenticated(
-            app.clone(),
-            "GET",
-            "/api/workspaces",
-            None,
-            &foreign,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(foreign_catalog, json!([]));
         let deletion = request_json_authenticated(
             app.clone(),
             "GET",
