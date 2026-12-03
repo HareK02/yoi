@@ -1081,16 +1081,14 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
         };
         let app = f.app.clone();
         let mut parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
-        worker_id = tokio::time::timeout(BOUND, async {
+        let entry_or_response = tokio::time::timeout(BOUND, async {
             tokio::select! {
-                entry = entries.recv() => entry.expect("Runtime callback channel closed"),
-                response = &mut parent => {
-                    // An early HTTP rejection is not evidence of a blocked Runtime callback.
-                    let response = response.expect("create/restore task failed before callback");
-                    let status = response.status();
-                    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-                    panic!("create/restore returned before Runtime callback (restore={restore}): HTTP {status}: {body:?}");
-                }
+                entry = entries.recv() => Ok(entry.unwrap_or_else(|| {
+                    panic!("Runtime callback channel closed (restore={restore})")
+                })),
+                response = &mut parent => Err(response.unwrap_or_else(|error| {
+                    panic!("create/restore task failed before callback (restore={restore}): {error}")
+                })),
             }
         })
         .await
@@ -1101,6 +1099,24 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
                 parent.is_finished()
             );
         });
+        worker_id = match entry_or_response {
+            Ok(worker_id) => worker_id,
+            Err(response) => {
+                // Keep response headers distinct from bounded body collection failures.
+                let status = response.status();
+                let body =
+                    match tokio::time::timeout(BOUND, to_bytes(response.into_body(), 64 * 1024))
+                        .await
+                    {
+                        Ok(Ok(bytes)) => format!("{bytes:?}"),
+                        Ok(Err(error)) => format!("body unavailable or over 64KiB: {error}"),
+                        Err(_) => "body collection timed out after response headers".into(),
+                    };
+                panic!(
+                    "create/restore returned before Runtime callback (restore={restore}): HTTP {status}: {body}"
+                );
+            }
+        };
         // Use the actual deletion start route, not just the admission helper.
         // Cancel it before preflight: this fixture keeps its Workspace assets.
         let request = owner_request(
