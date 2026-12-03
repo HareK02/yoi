@@ -1087,11 +1087,22 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
                 )
             })?;
         let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
-        self.state
-            .runtime
-            .reserve_source_bound_workdir_change_scoped(&scope, &worker_ref, reservation)
-            .map_err(RuntimeHttpRestError::runtime_control)
-            .map_err(api_error)
+        let runtime = self.state.runtime.clone();
+        // This may synchronously call back into the Backend/provider. Keep the
+        // HTTP reactor available, including for callbacks served by this Runtime.
+        tokio::task::spawn_blocking(move || {
+            runtime.reserve_source_bound_workdir_change_scoped(&scope, &worker_ref, reservation)
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                500,
+                "runtime_route_reservation_task_failed",
+                "Route reservation outcome is unknown",
+            )
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)
     }
 
     async fn apply_reserved_worker_workdir_change(

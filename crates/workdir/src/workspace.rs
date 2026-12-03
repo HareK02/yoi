@@ -268,6 +268,13 @@ mod tests {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct WorkspaceWorkdirSessionOpenRequest {
+    pub target_workdir: String,
+    pub expected_connection_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceWorkdirSessionOperationRequest {
     /// Worker-local attachment alias selected by the calling tool router.
     pub target_workdir: String,

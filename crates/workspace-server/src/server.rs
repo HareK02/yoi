@@ -42,6 +42,8 @@ mod launch_policy_registry;
 mod managed_workdirs;
 mod mr_open;
 mod mr_publication;
+mod provider_source_environment;
+mod provider_source_policy;
 mod service_authority;
 mod session_registration;
 mod subject_authorization;
@@ -16252,6 +16254,10 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
         get(scoped_worker_session_attachment),
     )
     .route(
+        "/api/w/{workspace_id}/workers/self/workdir-session/open",
+        post(provider_source_environment::open_environment),
+    )
+    .route(
         "/api/w/{workspace_id}/workers/self/workdir-attachments/managed-source",
         post(managed_workdirs::prepare_runtime_source),
     )
@@ -22884,7 +22890,7 @@ async fn open_current_worker_workdir_session_locked(
     let stage_api = api.clone();
     let stage_worker = worker.clone();
     let stage_link = link.clone();
-    let (workdir, effective_capabilities) = api
+    let (workdir, effective_capabilities, source_policy) = api
         .store
         .db_executor()
         .run(move || {
@@ -22920,9 +22926,43 @@ async fn open_current_worker_workdir_session_locked(
                 &workdir,
                 stage_link.capabilities,
             )?;
-            Ok((workdir, capabilities))
+            let policy = provider_source_policy::current(&stage_api, &stage_worker, capabilities)
+                .map_err(|error| error.error)?;
+            if matches!(workdir.source, WorkdirRegistrySource::ExternalGrant { .. })
+                && !policy.deny.is_empty()
+            {
+                return Err(Error::WorkspacePermissionDenied(
+                    "External provider cannot enforce the current Profile path policy".into(),
+                ));
+            }
+            Ok((
+                workdir,
+                capabilities.intersection(policy.capabilities),
+                policy,
+            ))
         })
         .await?;
+    {
+        let mut sessions = api.workdir_sessions.lock().expect("session registry");
+        let key = (worker.clone(), link.connection_id.clone());
+        if sessions
+            .prepared
+            .get(&key)
+            .is_some_and(|(binding, _)| binding.source_policy != source_policy)
+        {
+            let (_, source) = sessions
+                .prepared
+                .remove(&key)
+                .expect("checked prepared source");
+            // Keep old resources for connection-scoped cleanup, but never dispatch
+            // through a policy that no longer matches the current Profile ceiling.
+            sessions.retired.push(RegisteredWorkdirSession::Retired {
+                worker: worker.clone(),
+                attachment_alias: Some(link.alias.clone()),
+                source,
+            });
+        }
+    }
     let prepared = api
         .workdir_sessions
         .lock()
@@ -23139,17 +23179,16 @@ async fn open_current_worker_workdir_session_locked(
         // attachment so multiple aliases can never share one provider namespace.
         close_current_worker_attachment_session_locked(api, worker).await?;
     }
-    let owner_worker_id = runtime_local_owner_worker_id(worker, runtime_id);
     let source = tracing::Instrument::instrument(
-        api.runtime.open_owned_workdir_session(
+        api.runtime.open_profile_workdir_session(
             runtime_id,
             &workdir.workdir_id,
-            owner_worker_id,
             workdir::http::RemoteWorkdirSessionOwner {
                 worker_runtime_id: worker.runtime_id.clone(),
                 worker_id: worker.worker_id.clone(),
                 attachment_connection_id: link.connection_id.clone(),
             },
+            source_policy,
         ),
         tracing::info_span!("backend_workdir_session", runtime_id = %runtime_id,
             worker_runtime_id = %worker.runtime_id, worker_id = %worker.worker_id,
@@ -42165,6 +42204,8 @@ mod db_execution_tests;
 
 #[cfg(test)]
 mod tests {
+    #[path = "../logical_provider_factory_tests.rs"]
+    mod logical_provider_factory_tests;
     #[path = "../managed_workdirs_connected_tests.rs"]
     mod managed_workdirs_connected_tests;
 

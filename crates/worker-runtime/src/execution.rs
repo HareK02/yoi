@@ -1363,6 +1363,17 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         ))
     }
 
+    fn open_profile_workdir_session(
+        &self,
+        _working_directory_id: &str,
+        _policy: &workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
+        Err(WorkingDirectoryDiagnostic::rejected(
+            "provider_policy_unsupported",
+            "provider has no policy-bearing source factory",
+        ))
+    }
+
     fn open_workdir_session(
         &self,
         working_directory_id: &str,
@@ -1833,6 +1844,14 @@ impl WorkerExecutionBackendRef {
         binding: &workdir::http::PreparedWorkdirSessionBinding,
     ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
         self.backend.open_prepared_workdir_session(binding)
+    }
+
+    pub(crate) fn open_profile_workdir_session(
+        &self,
+        id: &str,
+        policy: &workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
+        self.backend.open_profile_workdir_session(id, policy)
     }
 
     pub(crate) fn open_workdir_session(

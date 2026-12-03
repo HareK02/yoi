@@ -54,6 +54,21 @@ pub struct OpenWorkdirSessionRequest {
     /// management child. It changes binding admission, never provider policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_binding: Option<PreparedWorkdirSessionBinding>,
+    /// Server-authored current launch/Profile ceiling. Never accepted from model input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<ProviderWorkdirSourcePolicy>,
+}
+
+/// Attachment-relative policy compiled by the authenticated Backend from both
+/// the bound launch and current registered Profile. These are authority inputs,
+/// not a session environment projection or a physical checkout's permissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWorkdirSourcePolicy {
+    pub authority_id: String,
+    pub allow: Vec<crate::WorkdirToolScopeRule>,
+    pub deny: Vec<crate::WorkdirToolScopeRule>,
+    pub capabilities: WorkdirSessionCapabilities,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -68,6 +83,7 @@ pub struct PreparedWorkdirSessionBinding {
     pub connection_id: String,
     pub working_directory_id: String,
     pub capabilities: WorkdirSessionCapabilities,
+    pub source_policy: ProviderWorkdirSourcePolicy,
 }
 
 // Admission deadlines bound close-before-open receipts without expiring live sessions.
@@ -80,6 +96,7 @@ impl Default for OpenWorkdirSessionRequest {
             session_id: WorkdirSessionId(format!("{deadline}.{}", uuid::Uuid::now_v7())),
             owner_worker_id: None,
             prepared_binding: None,
+            source_policy: None,
         }
     }
 }

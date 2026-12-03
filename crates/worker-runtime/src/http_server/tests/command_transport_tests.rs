@@ -167,6 +167,7 @@ impl Harness {
                     session: session.clone(),
                     owner_worker_id: None,
                     prepared_binding: None,
+                    source_policy: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },
@@ -229,6 +230,7 @@ impl Harness {
                 session_id: WorkdirSessionId::new("session-transport").unwrap(),
                 owner_worker_id: None,
                 prepared_binding: None,
+                source_policy: None,
             },
         )
         .await
@@ -475,6 +477,7 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
                     session_id: WorkdirSessionId::new("session-transport").unwrap(),
                     owner_worker_id: None,
                     prepared_binding: None,
+                    source_policy: None,
                 },
             )
             .await

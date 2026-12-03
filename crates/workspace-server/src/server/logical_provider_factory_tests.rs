@@ -1,0 +1,713 @@
+//! T928 decision A: signed Subject management reaches the production Controller,
+//! Runtime HTTP provider factory, Git materializer, SharedScope and resource leases.
+//! Declared by the parent under server::tests. No model input is submitted.
+use super::*;
+use server_api::worker_workdirs::{
+    ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirDesired as Desired,
+    ManagedWorkerWorkdirInspectRequest as Inspect, ManagedWorkerWorkdirInspection as Inspection,
+    ManagedWorkerWorkdirMutationRequest as Mutation, ManagedWorkerWorkdirOperation as Operation,
+    ManagedWorkerWorkdirOperationState as OperationState, ManagedWorkerWorkdirTarget as Target,
+};
+use std::time::Duration;
+use workdir::WorkdirSessionCapabilities as Caps;
+use worker_runtime::worker_backend::{ProfileRuntimeWorkerFactory, WorkerRuntimeExecutionBackend};
+use worker_runtime::workspace_issuer::{
+    InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
+    WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
+};
+use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
+
+const LIMIT: Duration = Duration::from_secs(20);
+const RUNTIME: &str = "logical-provider-real-http";
+const PROFILE: &str = "project:logical-provider";
+const ALIAS: &str = "new-checkout";
+
+#[derive(Clone)]
+struct UnusedModel;
+
+#[async_trait::async_trait]
+impl agen::llm_client::LlmClient for UnusedModel {
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+        Box::new(self.clone())
+    }
+
+    async fn stream(
+        &self,
+        _: agen::llm_client::Request,
+    ) -> std::result::Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError> {
+        panic!("provider factory regression must not submit to a model")
+    }
+}
+
+#[derive(Default)]
+struct Servers(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+struct Fixture {
+    _servers: Servers,
+    api: WorkspaceApi,
+    identity: RuntimeIdentityMaterial,
+    source: RuntimeWorkerRef,
+    child: RuntimeWorkerRef,
+    subject: String,
+    owner_token: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        // The ordinary shared fixture creates only the source Git repository.
+        // All target Workdirs below are created by the public Backend handler.
+        init_clean_git_workspace(dir.path());
+        let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_url = format!("http://{}", backend_listener.local_addr().unwrap());
+        let mut config = test_server_config(dir.path());
+        config.backend_base_url = Some(backend_url.clone());
+        // new_api_fixture owns canonical Workspace/config initialization. Only
+        // this unused embedded executor is deterministic, never the managed target.
+        let api = WorkspaceApi::new_api_fixture(
+            config,
+            Arc::new(DeterministicExecutionBackend::default()),
+        )
+        .await
+        .unwrap();
+        set_profile(&api, "\"workspace_write\"");
+        let owner_token =
+            seed_test_workspace_owner_token(api.store.as_ref(), "logical-provider-owner").await;
+        let identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
+        let workspace_identity = api
+            .signing_identities
+            .provision_existing(TEST_WORKSPACE_ID, &test_owner_actor().account_id)
+            .unwrap();
+        let verifier = WorkspaceCapabilityVerifier::new(
+            vec![WorkspaceIssuerTrustRecord {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                backend_url: backend_url.clone(),
+                key_id: workspace_identity.key_id.clone(),
+                algorithm: workspace_identity.algorithm.clone(),
+                public_key: workspace_identity.public_key.clone().unwrap(),
+                public_key_fingerprint: workspace_identity.public_key_fingerprint.clone().unwrap(),
+                trust_id: "trust-logical-provider".into(),
+                state: WorkspaceIssuerTrustState::Active,
+                registered_at_unix: 1,
+                updated_at_unix: 1,
+            }],
+            Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
+        )
+        .unwrap();
+        let runtime_root = dir
+            .path()
+            .join(".test-embedded-runtime-store/provider-runtime");
+        let factory = ProfileRuntimeWorkerFactory::new(dir.path())
+            .with_runtime_id(RUNTIME)
+            .with_runtime_store_dir(&runtime_root)
+            .with_remote_worker_mutation_identity(identity.clone())
+            .with_spawn_model_client_factory(|| Box::new(UnusedModel))
+            .with_workspace_request_client(
+                RuntimeWorkspaceRequestClient::new(TEST_WORKSPACE_ID, &backend_url, RUNTIME)
+                    .with_runtime_request_source(&identity, &backend_url),
+            );
+        let execution = Arc::new(
+            WorkerRuntimeExecutionBackend::new(factory)
+                .unwrap()
+                .with_working_directory_materializer(
+                    worker_runtime::working_directory::RuntimeGitMaterializer::new(
+                        dir.path()
+                            .join(".test-embedded-runtime-store/provider-workdirs"),
+                    ),
+                ),
+        );
+        let runtime = worker_runtime::Runtime::with_fs_store_and_execution_backend(
+            worker_runtime::fs_store::FsRuntimeStoreOptions {
+                root: runtime_root,
+                runtime_id: RUNTIME.into(),
+                display_name: None,
+            },
+            execution,
+        )
+        .unwrap();
+        runtime.bind_runtime_identity(RUNTIME).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        api.store
+            .upsert_workspace_runtime_binding_record(
+                WorkspaceRuntimeBinding {
+                    workspace_id: TEST_WORKSPACE_ID.into(),
+                    runtime_id: RUNTIME.into(),
+                    display_name: "Production logical provider Runtime".into(),
+                    base_url: endpoint.clone(),
+                    public_key: identity.public_key.clone(),
+                    public_key_fingerprint: String::new(),
+                    binding_id: "binding-logical-provider".into(),
+                    authentication_mode: StoredRuntimeAuthenticationMode::WorkspaceIdentity,
+                    created_at: TEST_CREATED_AT.into(),
+                    updated_at: TEST_CREATED_AT.into(),
+                    revoked_at: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let binding = api
+            .store
+            .get_workspace_runtime_binding(TEST_WORKSPACE_ID, RUNTIME)
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime_router = worker_runtime::http_server::runtime_http_router_with_workspace_auth(
+            runtime,
+            None,
+            worker_runtime::http_server::WorkspaceRuntimeHttpAuth {
+                verifier,
+                runtime_id: RUNTIME.into(),
+            },
+        );
+        let mut servers = Servers::default();
+        servers.0.push(tokio::spawn(async move {
+            axum::serve(listener, runtime_router).await.unwrap();
+        }));
+        api.runtime.register_or_replace(
+            RemoteWorkerRuntime::new(
+                RemoteRuntimeConfig {
+                    runtime_id: RUNTIME.into(),
+                    workspace_id: Some(TEST_WORKSPACE_ID.into()),
+                    display_name: binding.display_name.clone(),
+                    base_url: endpoint,
+                    bearer_token: None,
+                    workspace_authorization: Some(
+                        crate::hosts::WorkspaceRuntimeAuthorization::new(
+                            api.store.clone(),
+                            api.signing_identities.clone(),
+                            backend_url.clone(),
+                            binding,
+                        ),
+                    ),
+                    strict_public_egress: false,
+                    cached_worker_creation_available: true,
+                    cached_os: "linux".into(),
+                    cached_arch: "x86_64".into(),
+                    cached_status: "active".into(),
+                    timeout: Duration::from_secs(10),
+                },
+                TEST_WORKSPACE_ID.to_string(),
+                backend_url,
+            )
+            .unwrap(),
+        );
+        // A real listening Backend is essential: production Runtime clients fetch
+        // bootstrap permissions, current Config and managed-source proofs here.
+        let router = build_router(api.clone());
+        servers.0.push(tokio::spawn(async move {
+            axum::serve(backend_listener, router).await.unwrap();
+        }));
+        let subject = open_subjektiv_store(&api)
+            .unwrap()
+            .create_subject(crate::subjektiv::SubjectRole::new("provider-manager").unwrap())
+            .unwrap()
+            .id;
+        let child_assignment = test_operation_assignment(
+            &api,
+            &["session.record", "filesystem.read", "filesystem.write"],
+        );
+        set_test_subject_policy_as_owner(
+            &api,
+            &subject,
+            manager_assignment(&api),
+            child_assignment.clone(),
+        );
+        // Production Subject Feature initialization installs the canonical body;
+        // neither a forged source/control row nor ConnectionRuntime is involved.
+        let context = server_request_context(
+            Some(test_owner_actor()),
+            None,
+            None,
+            None,
+            &HeaderMap::new(),
+        );
+        let Json(body) = create_workspace_worker_authenticated(
+            api.clone(),
+            HeaderMap::new(),
+            CreateWorkspaceWorkerRequest {
+                runtime_id: RUNTIME.into(),
+                display_name: "Provider manager body".into(),
+                singleton_key: None,
+                profile: Some("builtin:async-chat".into()),
+                initial_submit: vec![],
+                workdir_attachments: vec![],
+                feature_connections:
+                    crate::server::subjektiv_worker_initialization::subject_connection(
+                        subject.clone(),
+                    )
+                    .unwrap(),
+                control_operation_id: Some("provider-manager-body".into()),
+                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                    assignment: None,
+                },
+            },
+            None,
+            Some(&context),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            if let Error::WorkerCreateFailed { failure, .. } = &error.error {
+                panic!(
+                    "production manager startup: {}",
+                    serde_json::to_string(failure.startup()).unwrap()
+                );
+            }
+            panic!("production manager create: {error:?}")
+        });
+        let source = RuntimeWorkerRef::new(body.runtime_id, body.worker_id);
+        let (status, body) = public_request(&api, signed_request(
+            &api, &identity, &source, "/worker-control/workers",
+            json!({"runtime_id":RUNTIME,"display_name":"Real managed provider child","profile":PROFILE,
+                "initial_submit":[],"workdir_attachments":[],"feature_connections":[],
+                "control_operation_id":"provider-child-spawn",
+                "authorization":{"kind":"assignment","assignment":child_assignment}}),
+        )).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "signed Subject child creation: {body}"
+        );
+        let child = RuntimeWorkerRef::new(
+            body["runtime_id"].as_str().unwrap(),
+            body["worker_id"].as_str().unwrap(),
+        );
+        assert!(
+            api.store
+                .get_active_worker_control_grant(TEST_WORKSPACE_ID, &source, &child)
+                .unwrap()
+                .unwrap()
+                .permissions
+                .iter()
+                .any(|key| key == "workdir_connections")
+        );
+        assert!(
+            api.store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &child)
+                .unwrap()
+                .is_empty()
+        );
+        Self {
+            _servers: servers,
+            api,
+            identity,
+            source,
+            child,
+            subject,
+            owner_token,
+            _dir: dir,
+        }
+    }
+
+    async fn inspect(&self) -> Inspection {
+        let (status, body) = self
+            .manage(
+                "inspect",
+                serde_json::to_value(Inspect {
+                    target: self.target(),
+                    alias: ALIAS.into(),
+                })
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn target(&self) -> Target {
+        Target {
+            runtime_id: self.child.runtime_id.clone(),
+            worker_id: self.child.worker_id.clone(),
+        }
+    }
+
+    async fn manage(&self, action: &str, body: Value) -> (StatusCode, Value) {
+        public_request(
+            &self.api,
+            signed_request(
+                &self.api,
+                &self.identity,
+                &self.source,
+                &format!("/worker-control/workdir-connections/{action}"),
+                body,
+            ),
+        )
+        .await
+    }
+
+    async fn change(&self, operation: &str, workdir: Option<&str>) -> Option<Connection> {
+        let mutation = Mutation {
+            operation_id: operation.into(),
+            target: self.target(),
+            alias: ALIAS.into(),
+            expected_connection: self.inspect().await.connection,
+            desired: workdir.map(|id| Desired {
+                working_directory_id: id.into(),
+                capabilities: Caps::READ_WRITE,
+            }),
+        };
+        let (status, body) = self
+            .manage("change", serde_json::to_value(&mutation).unwrap())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{operation}: {body}");
+        let result: Operation = serde_json::from_value(body).unwrap();
+        let OperationState::Applied { connection } = &result.state else {
+            panic!("real Runtime must finish {operation}: {result:?}")
+        };
+        assert_eq!(&self.inspect().await.connection, connection);
+        connection.clone()
+    }
+
+    async fn dispatch(
+        &self,
+        connection: &Connection,
+        operation: WorkdirSessionOperation,
+    ) -> (StatusCode, Value) {
+        public_request(
+            &self.api,
+            signed_request(
+                &self.api,
+                &self.identity,
+                &self.child,
+                "/workers/self/workdir-session/operations",
+                serde_json::to_value(server_api::CurrentWorkerWorkdirOperationRequest {
+                    target_workdir: ALIAS.into(),
+                    expected_connection_id: connection.connection_id.clone(),
+                    operation,
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+    }
+
+    async fn write(&self, connection: &Connection, content: &[u8]) -> (StatusCode, Value) {
+        self.dispatch(
+            connection,
+            WorkdirSessionOperation::Write(workdir::WriteRequest {
+                path: workdir::WorkdirPath::new("probe.txt").unwrap(),
+                content: content.to_vec(),
+                expected_hash: None,
+            }),
+        )
+        .await
+    }
+
+    async fn read(&self, connection: &Connection) -> (StatusCode, Value) {
+        self.dispatch(
+            connection,
+            WorkdirSessionOperation::Read(workdir::ReadRequest {
+                path: workdir::WorkdirPath::new("probe.txt").unwrap(),
+                offset: 0,
+                limit: 10,
+                max_bytes: 1024,
+            }),
+        )
+        .await
+    }
+}
+
+fn manager_assignment(api: &WorkspaceApi) -> feature_permissions::PermissionAssignment {
+    test_operation_assignment(
+        api,
+        &[
+            "session.record",
+            "memory.resident.read",
+            "memory.resident.supply",
+            "journal.startup.read",
+            "journal.startup.supply",
+            "worker.create",
+            "worker.list",
+            "worker.observe",
+            "worker.workdir_connections",
+        ],
+    )
+}
+
+// Change registered source Config, not the DTO/policy passed to Runtime. Both
+// launch and current Profile archives are compiled by production Backend code.
+fn set_profile(api: &WorkspaceApi, scope: &str) {
+    let state = api
+        .config_store
+        .load_workspace_config(TEST_WORKSPACE_ID)
+        .unwrap()
+        .unwrap();
+    let main = state
+        .snapshot
+        .get(&config_source::VirtualPath::parse("main.dcdl").unwrap())
+        .unwrap();
+    let profile = if scope == "empty" {
+        r#"{ model = { ref = "codex-oauth/gpt-6.1-sol"; }; engine = { instruction = "role.coder"; }; }"#.to_owned()
+    } else {
+        format!(r#"(import "$builtin/profiles/coder.dcdl") // {{ scope = {scope}; }}"#)
+    };
+    let content = format!(
+        r#"{{ profile = {{ default_profile = "builtin:companion"; entries = [{{
+        selector = "{PROFILE}"; label = "Logical provider"; description = "Production connected test";
+        profile = {profile};
+    }}]; }}; }}"#
+    );
+    commit_workspace_config_tree(
+        api,
+        TEST_WORKSPACE_ID,
+        &ConfigCommitRequest {
+            base_digest: state.snapshot.digest.clone(),
+            entrypoints: state.contract.entrypoints.clone(),
+            changes: vec![config_source::ConfigTreeChange::Update {
+                path: main.path.clone(),
+                expected_digest: main.content_digest.clone(),
+                content,
+            }],
+        },
+    )
+    .unwrap();
+}
+
+fn signed_request(
+    api: &WorkspaceApi,
+    identity: &RuntimeIdentityMaterial,
+    worker: &RuntimeWorkerRef,
+    suffix: &str,
+    body: Value,
+) -> Request<Body> {
+    use worker_runtime::auth::{
+        RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeRequestSourceSigner,
+        WORKSPACE_REQUEST_PERMISSION,
+    };
+    let path = format!("/api/w/{TEST_WORKSPACE_ID}{suffix}");
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let proof = RuntimeRequestSourceSigner::from_identity(identity)
+        .issue(
+            api.config.backend_base_url.as_deref().unwrap(),
+            TEST_WORKSPACE_ID,
+            Some(&worker.worker_id),
+            WORKSPACE_REQUEST_PERMISSION,
+            "POST",
+            &path,
+            &bytes,
+            Utc::now().timestamp(),
+            60,
+        )
+        .unwrap();
+    Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json")
+        .header("x-yoi-runtime-id", worker.runtime_id.as_str())
+        .header("x-yoi-worker-id", worker.worker_id.as_str())
+        .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+async fn public_request(api: &WorkspaceApi, request: Request<Body>) -> (StatusCode, Value) {
+    tokio::time::timeout(LIMIT, async {
+        let response = build_router(api.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"text":String::from_utf8_lossy(&bytes)}));
+        (status, body)
+    })
+    .await
+    .expect("finite public Backend request")
+}
+
+fn read_bytes(body: &Value) -> Vec<u8> {
+    let response: workdir::http::WorkdirSessionOperationResponse =
+        serde_json::from_value(body.clone()).unwrap();
+    assert!(
+        response.audit_failures.is_empty(),
+        "healthy fixture audit store"
+    );
+    let WorkdirSessionOperationResult::Read(read) = response.result else {
+        panic!("expected a typed provider read result: {body}")
+    };
+    read.bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_subject_new_alias_replacement_detach_all_and_reattach_use_real_profile_provider() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let f = Fixture::new().await;
+        let mut workdirs = Vec::new();
+        for operation in ["provider-first-workdir", "provider-second-workdir"] {
+            let input = BrowserWorkingDirectoryCreateRequest {
+                runtime_id: Some(RUNTIME.into()),
+                display_name: None,
+                repository_key: "test-repository".into(),
+                selector: Some("HEAD".into()),
+                operation_id: Some(operation.into()),
+            };
+            let (status, body) = public_request(
+                &f.api,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/w/{TEST_WORKSPACE_ID}/working-directories"))
+                    .header("authorization", format!("Bearer {}", f.owner_token))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&input).unwrap()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "public Git Workdir creation: {body}"
+            );
+            let created: BrowserWorkingDirectoryCreateResponse =
+                serde_json::from_value(body).unwrap();
+            assert_eq!(created.runtime_id, RUNTIME);
+            workdirs.push(created.item.working_directory_id);
+        }
+        assert_ne!(workdirs[0], workdirs[1]);
+        assert!(
+            f.inspect().await.connection.is_none(),
+            "alias did not exist at launch"
+        );
+        let first = f
+            .change("attach-new-alias", Some(&workdirs[0]))
+            .await
+            .unwrap();
+        let (status, environment) = public_request(
+            &f.api,
+            signed_request(
+                &f.api,
+                &f.identity,
+                &f.child,
+                "/workers/self/workdir-session/open",
+                json!({"target_workdir": ALIAS, "expected_connection_id": first.connection_id}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "actual provider metadata: {environment}"
+        );
+        let environment: workdir::WorkdirSessionEnvironment =
+            serde_json::from_value(environment).unwrap();
+        assert!(
+            environment
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.is_empty()),
+            "the production factory exports its real scoped environment"
+        );
+        let (status, body) = f.write(&first, b"first checkout\n").await;
+        assert_eq!(status, StatusCode::OK, "real provider write: {body}");
+        let (status, first_read) = f.read(&first).await;
+        assert_eq!(status, StatusCode::OK, "real provider read: {first_read}");
+        assert_eq!(read_bytes(&first_read), b"first checkout\n");
+
+        let second = f
+            .change("replace-with-different-workdir", Some(&workdirs[1]))
+            .await
+            .unwrap();
+        assert_ne!(second.connection_id, first.connection_id);
+        assert_eq!(second.working_directory_id, workdirs[1]);
+        assert_eq!(f.write(&first, b"stale\n").await.0, StatusCode::CONFLICT);
+        let (status, body) = f.write(&second, b"second checkout\n").await;
+        assert_eq!(status, StatusCode::OK, "replacement provider write: {body}");
+        let (status, second_read) = f.read(&second).await;
+        assert_eq!(status, StatusCode::OK, "{second_read}");
+        assert_eq!(read_bytes(&second_read), b"second checkout\n");
+        assert_ne!(
+            first_read, second_read,
+            "distinct physical Workdir contents"
+        );
+
+        assert!(f.change("detach-all", None).await.is_none());
+        assert!(
+            f.api
+                .store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &f.child)
+                .unwrap()
+                .iter()
+                .all(|link| link.unlinked_at.is_some())
+        );
+        assert_eq!(f.read(&second).await.0, StatusCode::CONFLICT);
+        let reattached = f
+            .change("reattach-after-empty-plan", Some(&workdirs[0]))
+            .await
+            .unwrap();
+        assert_ne!(reattached.connection_id, first.connection_id);
+        assert_eq!(reattached.working_directory_id, workdirs[0]);
+        let (status, body) = f.read(&reattached).await;
+        assert_eq!(status, StatusCode::OK, "reattached provider read: {body}");
+        assert_eq!(
+            body, first_read,
+            "reattach preserves the first checkout, not the second source"
+        );
+        assert_eq!(f.read(&first).await.0, StatusCode::CONFLICT);
+
+        // A previously successful normal-open session must not bypass current
+        // Profile policy on its next dispatch, nor borrow the physical root grant.
+        set_profile(
+            &f.api,
+            r#"{ intent = "workspace_write"; deny_write = ["probe.txt"]; }"#,
+        );
+        let (status, body) = f
+            .write(&reattached, b"forbidden by current Profile\n")
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "current Profile deny: {body}"
+        );
+        let (status, body) = f.read(&reattached).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "write deny must preserve reads: {body}"
+        );
+        assert_eq!(body, first_read, "denied write had no effect");
+        set_profile(&f.api, "empty");
+        let (status, body) = f.read(&reattached).await;
+        if status == StatusCode::BAD_REQUEST {
+            // An empty Profile compiles to EMPTY provider capabilities; this is
+            // the typed unsupported-operation response, not a malformed request.
+            let details: workdir::failure::WorkdirFailureDetails =
+                serde_json::from_value(body["yoi_failure"]["details"].clone()).unwrap();
+            assert_eq!(
+                details.classification,
+                workdir::http::WorkdirTransportErrorCode::Unsupported
+            );
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "empty current Profile scope is not unrestricted: {body}"
+            );
+        }
+        set_profile(&f.api, "\"workspace_write\"");
+        let (status, body) = f.read(&reattached).await;
+        assert_eq!(status, StatusCode::OK, "restored current scope: {body}");
+        assert_eq!(body, first_read);
+
+        let mut revoked =
+            test_operation_assignment(&f.api, &["filesystem.read", "filesystem.write"]);
+        revoked.revoked = true;
+        set_test_subject_policy_as_owner(&f.api, &f.subject, manager_assignment(&f.api), revoked);
+        let (status, body) = f.read(&reattached).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "revoked current child ceiling cannot reuse a source: {body}"
+        );
+    })
+    .await
+    .expect("finite full production connected regression");
+}

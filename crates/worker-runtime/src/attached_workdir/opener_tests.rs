@@ -99,6 +99,22 @@ impl WorkspaceClient for LocalEndpoint {
             ));
         }
         assert_eq!(request.method, WorkspaceRequestMethod::Post);
+        if request.path.ends_with("/workdir-session/open") {
+            let request: workdir::workspace::WorkspaceWorkdirSessionOpenRequest =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(request.target_workdir, "checkout");
+            if current.is_none_or(|(connection, _)| connection != request.expected_connection_id) {
+                return Ok(error_response(
+                    409,
+                    workdir::http::WorkdirTransportErrorCode::Conflict,
+                    "stale attachment",
+                ));
+            }
+            return Ok(response(
+                serde_json::to_value(self.source.environment()).unwrap(),
+            ));
+        }
+        assert!(request.path.ends_with("/workdir-session/operations"));
         let request: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(request.target_workdir, "checkout");
@@ -137,13 +153,13 @@ impl WorkspaceClient for LocalEndpoint {
     }
 }
 
-fn opening_request(client: &LocalEndpoint) -> WorkdirAttachmentSessionRequest {
+fn opening_request() -> WorkdirAttachmentSessionRequest {
     WorkdirAttachmentSessionRequest {
         alias: WorkdirAttachmentAlias::new("checkout").unwrap(),
         working_directory_id: "workdir".into(),
         expected_connection_id: Some("first-connection".into()),
         capabilities: WorkdirSessionCapabilities::ALL,
-        environment: Some(client.source.environment()),
+        environment: None,
     }
 }
 
@@ -263,9 +279,14 @@ max_tokens = 100
         .session(&WorkdirAttachmentAlias::new("checkout").unwrap())
         .unwrap();
     assert_eq!(session.attachment_connection_id(), Some("first-connection"));
+    let environment = session.environment();
+    let provider_environment = client.source.environment();
+    assert_eq!(environment.cwd, WorkdirPath::new("nested").unwrap());
+    assert_eq!(environment.scope, provider_environment.scope);
+    assert_eq!(environment.restrictions, provider_environment.restrictions);
     assert_eq!(
-        session.environment().cwd,
-        WorkdirPath::new("nested").unwrap()
+        environment.capabilities,
+        WorkdirSessionCapabilities::READ_ONLY
     );
     assert_eq!(
         session.capabilities(),
@@ -407,7 +428,7 @@ async fn host_opened_routed_write_and_command_use_provider_coordinates_and_rejec
         WorkdirSessionRouter::new()
             .with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone())),
     );
-    let session = router.open_attachment(opening_request(&client)).unwrap();
+    let session = router.open_attachment(opening_request()).unwrap();
     router
         .attach(
             WorkdirAttachmentAlias::new("checkout").unwrap(),
@@ -466,7 +487,7 @@ async fn opener_does_not_supply_missing_mismatched_or_replaced_attachments() {
     let root = tempfile::tempdir().unwrap();
     let client = endpoint(root.path());
     let opener = WorkspaceAttachmentOpener::new(client.clone());
-    let request = opening_request(&client);
+    let request = opening_request();
     let mut wrong_worker_resource = request.clone();
     wrong_worker_resource.working_directory_id = "different-workdir".into();
     assert!(opener.open(wrong_worker_resource).is_err());

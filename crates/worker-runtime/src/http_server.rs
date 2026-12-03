@@ -394,6 +394,7 @@ struct RuntimeHttpWorkdirSession {
     session: WorkdirSessionHandle,
     owner_worker_id: Option<String>,
     prepared_binding: Option<workdir::http::PreparedWorkdirSessionBinding>,
+    source_policy: Option<workdir::http::ProviderWorkdirSourcePolicy>,
     operations: Arc<tokio::sync::RwLock<()>>,
     close_attempt: Option<tokio::sync::watch::Receiver<Option<RuntimeHttpWorkdirCloseResult>>>,
 }
@@ -996,6 +997,7 @@ async fn open_workdir_session(
     if let Some(binding) = &request.prepared_binding {
         if binding.working_directory_id != working_directory_id
             || request.owner_worker_id.as_deref() != Some(binding.worker_id.as_str())
+            || request.source_policy.as_ref() != Some(&binding.source_policy)
         {
             return Err(RuntimeHttpWorkdirError::invalid_request());
         }
@@ -1023,6 +1025,7 @@ async fn open_workdir_session(
             || record.session.workdir().id().as_str() != working_directory_id
             || record.owner_worker_id != request.owner_worker_id
             || record.prepared_binding != request.prepared_binding
+            || record.source_policy != request.source_policy
             || record.close_attempt.is_some()
         {
             return Err(RuntimeHttpWorkdirError::not_found());
@@ -1039,6 +1042,13 @@ async fn open_workdir_session(
         Some(binding) => state
             .runtime
             .open_prepared_workdir_session_scoped(&owner, binding),
+        None if request.source_policy.is_some() => {
+            state.runtime.open_profile_workdir_session_scoped(
+                &owner,
+                &working_directory_id,
+                request.source_policy.as_ref().expect("checked policy"),
+            )
+        }
         None => state.runtime.open_workdir_session_scoped(
             &owner,
             &working_directory_id,
@@ -1062,6 +1072,7 @@ async fn open_workdir_session(
             session,
             owner_worker_id: request.owner_worker_id,
             prepared_binding: request.prepared_binding,
+            source_policy: request.source_policy,
             operations: Default::default(),
             close_attempt: None,
         },
@@ -3606,6 +3617,7 @@ mod tests {
                     session,
                     owner_worker_id: None,
                     prepared_binding: None,
+                    source_policy: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },
@@ -3930,6 +3942,7 @@ mod tests {
                     session: session.clone(),
                     owner_worker_id: None,
                     prepared_binding: None,
+                    source_policy: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },

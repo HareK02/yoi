@@ -1122,6 +1122,31 @@ impl Runtime {
         Ok(workdir_session::retain_operation(session, operation))
     }
 
+    /// Open a source with a Backend-authenticated current Profile ceiling.
+    /// Physical binding is only the coordinate/lease source, never authority.
+    pub fn open_profile_workdir_session_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        id: &str,
+        policy: &workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<workdir::WorkdirSessionHandle, RuntimeError> {
+        let operation = self.reserve_workdir_use([id])?;
+        let backend = {
+            let mut state = self.lock()?;
+            state.ensure_running()?;
+            state.ensure_workspace_owner(scope, false)?;
+            state.execution_backend.clone().ok_or_else(|| {
+                RuntimeError::ExecutionBackendUnavailable {
+                    message: "provider source factory unavailable".into(),
+                }
+            })?
+        };
+        let source = backend
+            .open_profile_workdir_session(id, policy)
+            .map_err(RuntimeError::WorkingDirectory)?;
+        Ok(workdir_session::retain_operation(source, operation))
+    }
+
     /// Open under a pending binding authenticated by the Workspace Backend.
     /// Unlike owner=None this names its exact target and generation. Provider
     /// policy and resources remain in the real provider session, not a DTO.
@@ -1155,12 +1180,7 @@ impl Runtime {
             let runtime_id = state.runtime_identity.as_deref().ok_or_else(|| {
                 RuntimeError::InvalidRequest("provider Runtime identity is unavailable".into())
             })?;
-            if runtime_id != binding.worker_runtime_id {
-                return Err(RuntimeError::InvalidRequest(
-                    "prepared source requires a policy owner on this provider Runtime".into(),
-                ));
-            }
-            {
+            if runtime_id == binding.worker_runtime_id {
                 let worker_id = WorkerId::parse(&binding.worker_id).ok_or_else(|| {
                     RuntimeError::InvalidRequest("invalid prepared Worker".into())
                 })?;

@@ -468,6 +468,7 @@ async fn duplicate_open_reuses_one_session_and_closed_open_cannot_resurrect_use(
         session_id,
         owner_worker_id: None,
         prepared_binding: None,
+        source_policy: None,
     };
     for _ in 0..2 {
         let response = fixture

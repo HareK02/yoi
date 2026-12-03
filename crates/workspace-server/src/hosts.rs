@@ -1626,6 +1626,19 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         self.open_workdir_session(workdir_id, owner_worker_id)
     }
 
+    fn open_profile_workdir_session<'a>(
+        &'a self,
+        _id: &'a str,
+        _owner: workdir::http::RemoteWorkdirSessionOwner,
+        _policy: workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(WorkdirError::Unavailable(
+                "provider has no current Profile source factory".into(),
+            ))
+        })
+    }
+
     fn open_prepared_workdir_session<'a>(
         &'a self,
         _binding: workdir::http::PreparedWorkdirSessionBinding,
@@ -2778,6 +2791,22 @@ impl RuntimeRegistry {
             .await
             .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
                 runtime_id: runtime_id.into(),
+                transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
+            })
+    }
+
+    pub async fn open_profile_workdir_session(
+        &self,
+        runtime_id: &str,
+        id: &str,
+        owner: workdir::http::RemoteWorkdirSessionOwner,
+        policy: workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<WorkdirSessionHandle, RuntimeRegistryError> {
+        self.runtime(runtime_id)?
+            .open_profile_workdir_session(id, owner, policy)
+            .await
+            .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
+                runtime_id: runtime_id.to_owned(),
                 transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
             })
     }
@@ -6082,7 +6111,7 @@ impl RemoteWorkerRuntime {
         working_directory_id: &str,
         owner_worker_id: Option<&str>,
     ) -> Result<RemoteWorkdirSession, WorkdirError> {
-        self.open_owned_session(working_directory_id, owner_worker_id, None, None)
+        self.open_owned_session(working_directory_id, owner_worker_id, None, None, None)
             .await
     }
 
@@ -6092,6 +6121,7 @@ impl RemoteWorkerRuntime {
         owner_worker_id: Option<&str>,
         owner: Option<workdir::http::RemoteWorkdirSessionOwner>,
         prepared_binding: Option<workdir::http::PreparedWorkdirSessionBinding>,
+        source_policy: Option<workdir::http::ProviderWorkdirSourcePolicy>,
     ) -> Result<RemoteWorkdirSession, WorkdirError> {
         let base_url = Url::parse(&self.base_url)
             .map_err(|error| WorkdirError::InvalidArgument(error.to_string()))?;
@@ -6110,6 +6140,7 @@ impl RemoteWorkerRuntime {
                 OpenWorkdirSessionRequest {
                     owner_worker_id: owner_worker_id.map(str::to_string),
                     prepared_binding,
+                    source_policy,
                     ..Default::default()
                 },
                 self.request_timeout,
@@ -7527,8 +7558,30 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
         Box::pin(async move {
             Ok(Arc::new(
-                self.open_owned_session(workdir_id, owner_worker_id, Some(owner), None)
+                self.open_owned_session(workdir_id, owner_worker_id, Some(owner), None, None)
                     .await?,
+            ) as WorkdirSessionHandle)
+        })
+    }
+
+    fn open_profile_workdir_session<'a>(
+        &'a self,
+        id: &'a str,
+        owner: workdir::http::RemoteWorkdirSessionOwner,
+        policy: workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async move {
+            let owner_worker_id =
+                (owner.worker_runtime_id == self.runtime_id).then_some(owner.worker_id.as_str());
+            Ok(Arc::new(
+                self.open_owned_session(
+                    id,
+                    owner_worker_id,
+                    Some(owner.clone()),
+                    None,
+                    Some(policy),
+                )
+                .await?,
             ) as WorkdirSessionHandle)
         })
     }
@@ -7549,6 +7602,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
                     Some(&binding.worker_id),
                     Some(owner),
                     Some(binding.clone()),
+                    Some(binding.source_policy.clone()),
                 )
                 .await?,
             ) as WorkdirSessionHandle)

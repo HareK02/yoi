@@ -3,6 +3,33 @@ use super::*;
 use server_api::authorization::CoreWorkerExecutionGrant;
 
 impl SqliteWorkspaceStore {
+    /// Read only the immutable launch bound to this exact grant/Worker. The
+    /// caller must validate current lineage and current Profile before use.
+    pub(crate) fn bound_core_worker_profile(
+        &self,
+        workspace: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<
+        Option<(
+            CoreWorkerExecutionGrant,
+            worker_runtime::config_bundle::ConfigBundle,
+        )>,
+    > {
+        self.with_conn(|conn| {
+            let Some(grant) = crate::launch_policy::core_grant(conn, workspace, &worker.runtime_id, &worker.worker_id)? else { return Ok(None); };
+            let raw: Option<String> = conn.query_row(
+                "SELECT config_bundle_json FROM core_worker_launch_bindings WHERE workspace_id=?1 AND operation_id=?2 AND runtime_id=?3 AND worker_id=?4",
+                params![workspace, grant.creation_operation_id, worker.runtime_id, worker.worker_id], |row| row.get(0),
+            ).optional()?;
+            let Some(raw) = raw else { return Ok(None); };
+            let bundle: worker_runtime::config_bundle::ConfigBundle = serde_json::from_str(&raw).map_err(|e| Error::Store(e.to_string()))?;
+            if grant.profile_digest != bundle.computed_digest() || bundle.metadata.workspace_id != workspace {
+                return Err(Error::Store("bound provider Profile does not match launch".into()));
+            }
+            Ok(Some((grant, bundle)))
+        })
+    }
+
     pub(crate) fn saved_core_worker_launch(
         &self,
         workspace: &str,

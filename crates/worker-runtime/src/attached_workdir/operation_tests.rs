@@ -21,10 +21,41 @@ fn workspace_unavailable_remains_a_session_error() {
 
 #[tokio::test]
 async fn attached_session_proxies_operations_without_runtime_or_session_arguments() {
-    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-        "operation":"stat", "result":{"path":"visible.txt", "kind":"file", "size":8}
-    }))]));
-    let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "workdir");
+    let environment: workdir::WorkdirSessionEnvironment = serde_json::from_value(json!({
+        "cwd":"nested",
+        "scope":[{"target":"nested", "permission":"read", "recursive":true}],
+        "capabilities":WorkdirSessionCapabilities::ALL,
+        "restrictions":["provider retains its deny rules"],
+    }))
+    .unwrap();
+    let client = Arc::new(RecordingWorkspaceClient::new(vec![
+        response(json!({
+            "workspace_id":"workspace/test", "digest":"snapshot", "next_offset":null,
+            "items":[{"alias":"workdir", "working_directory_id":"fixture-workdir",
+                "connection_id":"fixture-connection", "capabilities":WorkdirSessionCapabilities::READ_ONLY}],
+        })),
+        response(serde_json::to_value(&environment).unwrap()),
+        response(json!({
+            "operation":"stat", "result":{"path":"visible.txt", "kind":"file", "size":8}
+        })),
+    ]));
+    let session = WorkspaceAttachmentOpener::new(client.clone())
+        .open(WorkdirAttachmentSessionRequest {
+            alias: workdir::WorkdirAttachmentAlias::new("workdir").unwrap(),
+            working_directory_id: "fixture-workdir".into(),
+            expected_connection_id: Some("fixture-connection".into()),
+            capabilities: WorkdirSessionCapabilities::ALL,
+            // A caller-supplied root projection must not replace the provider's coordinates.
+            environment: Some(workdir::WorkdirSessionEnvironment::root(
+                WorkdirSessionCapabilities::ALL,
+            )),
+        })
+        .unwrap();
+    let observed = session.environment();
+    assert_eq!(observed.cwd, workdir::WorkdirPath::new("nested").unwrap());
+    assert_eq!(observed.scope, environment.scope);
+    assert_eq!(observed.restrictions, environment.restrictions);
+    assert_eq!(observed.capabilities, WorkdirSessionCapabilities::READ_ONLY);
     let result = session
         .stat(StatRequest {
             path: workdir::WorkdirPath::new("visible.txt").unwrap(),
@@ -33,13 +64,32 @@ async fn attached_session_proxies_operations_without_runtime_or_session_argument
         .unwrap();
     assert_eq!(result.size, 8);
     let requests = client.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, WorkspaceRequestMethod::Get);
     assert_eq!(
         requests[0].path,
+        "/api/w/workspace%2Ftest/workers/self/workdir-attachments?limit=100&offset=0"
+    );
+    assert_eq!(requests[1].method, WorkspaceRequestMethod::Post);
+    assert_eq!(
+        requests[1].path,
+        "/api/w/workspace%2Ftest/workers/self/workdir-session/open"
+    );
+    let open: workdir::workspace::WorkspaceWorkdirSessionOpenRequest =
+        serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
+    assert_eq!(open.target_workdir, "workdir");
+    assert_eq!(open.expected_connection_id, "fixture-connection");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(requests[1].body.as_deref().unwrap()).unwrap(),
+        json!({"target_workdir":"workdir", "expected_connection_id":"fixture-connection"})
+    );
+    assert_eq!(requests[2].method, WorkspaceRequestMethod::Post);
+    assert_eq!(
+        requests[2].path,
         "/api/w/workspace%2Ftest/workers/self/workdir-session/operations"
     );
     let body: serde_json::Value =
-        serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        serde_json::from_str(requests[2].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["target_workdir"], "workdir");
     assert_eq!(body["expected_connection_id"], "fixture-connection");
     assert_eq!(body["operation"]["operation"], "stat");

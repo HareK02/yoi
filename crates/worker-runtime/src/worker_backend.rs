@@ -7370,46 +7370,58 @@ where
         &self,
         prepared: &workdir::http::PreparedWorkdirSessionBinding,
     ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
+        self.open_profile_workdir_session(&prepared.working_directory_id, &prepared.source_policy)
+    }
+
+    fn open_profile_workdir_session(
+        &self,
+        id: &str,
+        policy: &workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
         let reject = |message: &str| {
-            WorkingDirectoryDiagnostic::rejected("prepared_workdir_policy_unavailable", message)
+            WorkingDirectoryDiagnostic::rejected("provider_source_policy_invalid", message)
         };
-        let worker_id = crate::identity::WorkerId::parse(&prepared.worker_id)
-            .ok_or_else(|| reject("invalid prepared Worker identity"))?;
-        // The route reservation may already own the per-Worker lock. Opening a
-        // source is passive: clone its live policy without reacquiring that lock.
-        let execution = self
-            .workers
-            .lock()
-            .map_err(|_| reject("Worker registry is unavailable"))?
-            .get(&WorkerRef { worker_id })
-            .cloned()
-            .ok_or_else(|| reject("prepared target has no live policy owner"))?;
-        if execution.shutdown_requested.load(Ordering::Acquire)
-            || execution.handle.protocol_is_closed()
-        {
-            return Err(reject("prepared target policy owner is closing"));
+        if policy.authority_id.trim().is_empty() {
+            return Err(reject("source authority is missing"));
         }
-        let Some(RuntimeWorkdirSourcePolicy::Local { scope, cwds }) =
-            execution.workdir_source_policy.as_ref()
-        else {
-            return Err(reject(
-                "logical provider has no transferable local policy; unowned open is forbidden",
-            ));
-        };
         let materializer = self
             .working_directory_materializer
             .as_ref()
-            .ok_or_else(|| reject("prepared Workdir provider is unavailable"))?;
-        let binding = materializer.bind_working_directory(
-            &prepared.working_directory_id,
-            cwds.get(&prepared.working_directory_id).map(String::as_str),
-        )?;
+            .ok_or_else(|| reject("provider materializer is unavailable"))?;
+        let binding = materializer.bind_working_directory(id, None)?;
+        let resolve = |rules: &[workdir::WorkdirToolScopeRule]| -> Result<Vec<manifest::ScopeRule>, WorkingDirectoryDiagnostic> {
+            rules.iter().map(|rule| {
+                // FsPath may express host paths elsewhere. This boundary accepts
+                // only normalized attachment-relative Profile intent coordinates.
+                if Path::new(rule.target.as_str()).is_absolute() || Path::new(rule.target.as_str()).components().any(|part| matches!(part, std::path::Component::ParentDir)) { return Err(reject("Profile rule escapes Workdir coordinates")); }
+                let relative = workdir::WorkdirPath::new(rule.target.as_str()).map_err(|_| reject("Profile rule is not Workdir-relative"))?;
+                Ok(manifest::ScopeRule {
+                    target: binding.root().join(relative.as_str()),
+                    permission: match rule.permission { workdir::WorkdirToolScopePermission::Read => manifest::Permission::Read, workdir::WorkdirToolScopePermission::Write => manifest::Permission::Write },
+                    recursive: rule.recursive,
+                    symlink_policy: rule.symlink_policy,
+                })
+            }).collect()
+        };
+        let config = manifest::ScopeConfig {
+            allow: resolve(&policy.allow)?,
+            deny: resolve(&policy.deny)?,
+        };
+        let scope = if config.allow.is_empty() {
+            manifest::Scope::empty()
+        } else {
+            manifest::Scope::from_config(&config)
+                .map_err(|_| reject("provider cannot resolve Profile scope"))?
+        };
+        // This factory owns the real policy and materializer leases. Worker-facing
+        // local filesystem authority remains absent for logical attachments.
+        let scope = manifest::SharedScope::new(scope);
         Ok(runtime_local_workdir_session(
-            &prepared.working_directory_id,
+            id,
             binding.root(),
             binding.cwd(),
-            scope.clone(),
-            prepared.capabilities,
+            scope,
+            policy.capabilities,
             binding.command_host(),
             binding.command_environment(),
             binding.session_resources()?,

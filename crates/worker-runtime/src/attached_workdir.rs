@@ -186,16 +186,52 @@ impl WorkdirAttachmentSessionOpener for WorkspaceAttachmentOpener {
                         "Workdir attachment connection changed before opening".into(),
                     ));
                 }
-                let capabilities = request.capabilities.intersection(item.capabilities);
+                let response = self
+                    .client
+                    .execute(WorkspaceRequest::json(
+                        WorkspaceRequestMethod::Post,
+                        format!(
+                            "/api/w/{}/workers/self/workdir-session/open",
+                            encode_path_segment(workspace)
+                        ),
+                        serde_json::to_string(
+                            &workdir::workspace::WorkspaceWorkdirSessionOpenRequest {
+                                target_workdir: request.alias.to_string(),
+                                expected_connection_id: item.connection_id.clone(),
+                            },
+                        )
+                        .map_err(|error| WorkdirError::InvalidArgument(error.to_string()))?,
+                    ))
+                    .map_err(workspace_workdir_error)?;
+                if !response.is_success() {
+                    return Err(match response.status {
+                        401 | 403 => {
+                            WorkdirError::Denied("Current provider source is unavailable".into())
+                        }
+                        409 => WorkdirError::Conflict("Current provider connection changed".into()),
+                        _ => WorkdirError::Unavailable(
+                            "Current provider source could not be opened".into(),
+                        ),
+                    });
+                }
+                let mut environment: workdir::WorkdirSessionEnvironment =
+                    serde_json::from_str(&response.body).map_err(|_| {
+                        WorkdirError::Transport(
+                            "Current provider environment could not be verified".into(),
+                        )
+                    })?;
+                let capabilities = request
+                    .capabilities
+                    .intersection(item.capabilities)
+                    .intersection(environment.capabilities);
+                environment.capabilities = capabilities;
                 return Ok(Arc::new(WorkspaceAttachedWorkdirSession {
                     client: self.client.clone(),
                     target_workdir: request.alias.to_string(),
                     connection_id: item.connection_id,
                     workdir: Workdir::new(request.working_directory_id),
                     capabilities,
-                    environment: request
-                        .environment
-                        .unwrap_or_else(|| workdir::WorkdirSessionEnvironment::root(capabilities)),
+                    environment,
                 }));
             }
             match page.next_offset {

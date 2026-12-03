@@ -390,6 +390,13 @@ fn check_desired_authority(
             &registry.workdir_id,
             source_ceiling,
         )?;
+        let profile = provider_source_policy::current(api, worker, desired.capabilities)?;
+        if profile.capabilities != desired.capabilities {
+            return Err(Error::WorkspacePermissionDenied(
+                "desired capabilities exceed current launch/Profile ceiling".into(),
+            )
+            .into());
+        }
         // This checks current target/source authority, not old link
         // capabilities. The Host also checks issued/delegated ceilings.
         if desired.capabilities.intersection(ceiling) != desired.capabilities {
@@ -1109,6 +1116,11 @@ pub(super) async fn prepare_runtime_source(
                 connection_id: connection.connection_id,
                 working_directory_id: connection.working_directory_id,
                 capabilities: connection.capabilities,
+                source_policy: provider_source_policy::current(
+                    &stage,
+                    &target,
+                    connection.capabilities,
+                )?,
             };
             Ok::<_, ApiError>((saved, registry, binding))
         })
@@ -1156,6 +1168,7 @@ pub(super) async fn prepare_runtime_source(
     let stage = api.clone();
     let target = worker.clone();
     let child = saved.runtime_request.clone();
+    let expected_policy = binding.source_policy.clone();
     api.store
         .db_executor()
         .run(move || {
@@ -1164,7 +1177,16 @@ pub(super) async fn prepare_runtime_source(
                 &target,
                 &child,
             )?;
-            check_desired_authority(&stage, &target, &current.operation.request)
+            check_desired_authority(&stage, &target, &current.operation.request)?;
+            let now =
+                provider_source_policy::current(&stage, &target, expected_policy.capabilities)?;
+            if now != expected_policy {
+                return Err(Error::WorkspacePermissionDenied(
+                    "prepared Profile changed during source open".into(),
+                )
+                .into());
+            }
+            Ok::<(), ApiError>(())
         })
         .await?;
     Ok(Json(
@@ -1247,6 +1269,12 @@ async fn prepare_provider_source(
                 .map_err(RuntimeRegistryError::into_error)?
         }
         WorkdirRegistrySource::ExternalGrant { grant_id } => {
+            if !binding.source_policy.deny.is_empty() {
+                return Err(Error::WorkspacePermissionDenied(
+                    "External provider cannot enforce the current Profile path policy".into(),
+                )
+                .into());
+            }
             let grant = api
                 .store
                 .get_external_workdir_grant(api.workspace_id(), grant_id)?
@@ -1289,7 +1317,13 @@ async fn prepare_provider_source(
             .into());
         }
     };
-    Ok(workdir::WorkdirToolBroker::with_capabilities(source, binding.capabilities).tool_session())
+    Ok(workdir::WorkdirToolBroker::with_capabilities(
+        source,
+        binding
+            .capabilities
+            .intersection(binding.source_policy.capabilities),
+    )
+    .tool_session())
 }
 
 async fn public_context(
