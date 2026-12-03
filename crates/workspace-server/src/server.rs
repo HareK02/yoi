@@ -50761,15 +50761,14 @@ mod tests {
                     Some(serde_json::json!({"force":true})),
                 ),
             ] {
-                // Missing GET routes reach the unchanged GET-only fallback;
-                // owner writes receive 405, while nonowner writes are denied
-                // by the existing mutation middleware before route dispatch.
-                let expected_status = if method == "GET" {
-                    StatusCode::NOT_FOUND
-                } else if owner {
-                    StatusCode::METHOD_NOT_ALLOWED
-                } else {
+                // Current membership is required for reads as well as writes.
+                // Only an authorized owner reaches the retired-route fallback.
+                let expected_status = if !owner {
                     StatusCode::FORBIDDEN
+                } else if method == "GET" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED
                 };
                 request_json_authenticated(
                     app.clone(),
@@ -60272,6 +60271,7 @@ mod tests {
         template.static_assets_dir = Some(static_dir);
         let store = Arc::new(SqliteWorkspaceStore::open_for_test(&template.database_path).unwrap());
         let token = seed_test_api_token(store.as_ref(), "two-workspaces");
+        let outsider_token = seed_test_api_token(store.as_ref(), "two-workspaces-outsider");
         let catalog = WorkspaceCatalogService::new(
             store.clone(),
             Arc::new(FsWorkspaceSigningMaterialStore::new(
@@ -60392,17 +60392,39 @@ mod tests {
             .unwrap();
         assert_eq!(resource_response.status(), StatusCode::UNAUTHORIZED);
 
-        let missing = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/w/00000000-0000-0000-0000-000000000001/workspace")
-                    .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        // Membership is checked before Workspace dispatch. A valid outsider token
+        // must not distinguish an existing Workspace from an unknown one.
+        let missing_uri = "/api/w/00000000-0000-0000-0000-000000000001/workspace";
+        for (uri, denied_token) in [
+            (uri_a.as_str(), outsider_token.as_str()),
+            (missing_uri, outsider_token.as_str()),
+            (missing_uri, token.as_str()),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(
+                            axum::http::header::AUTHORIZATION,
+                            format!("Bearer {denied_token}"),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], "Forbidden", "{uri}: {body}");
+            assert_eq!(
+                body["message"], "Workspace membership required",
+                "{uri}: {body}"
+            );
+            assert!(body.get("workspace_id").is_none(), "{uri}: {body}");
+        }
     }
 
     #[tokio::test]

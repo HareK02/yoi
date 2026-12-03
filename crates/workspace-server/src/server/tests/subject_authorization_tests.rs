@@ -2328,6 +2328,22 @@ async fn only_owner_account_can_assign_shrink_and_revoke_subject_permissions() {
     let update = json!({"operation_id":"untrusted-admin", "expected_change_id":original["change_id"],
         "action":{"kind":"replace", "execution":standalone_assignment("{}"), "delegation":standalone_assignment("{}")}});
     for method in ["GET", "PUT"] {
+        let (status, body) = response(
+            &f.api,
+            human_request(
+                &foreign,
+                method,
+                &path,
+                (method == "PUT").then(|| update.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "outsider {method}: {body}");
+        assert_eq!(body["message"], "Workspace membership required");
+        assert!(body.get("policy").is_none(), "{body}");
+    }
+    seed_test_workspace_member(&f.api, "foreign-policy-account").await;
+    for method in ["GET", "PUT"] {
         let bytes = if method == "PUT" {
             serde_json::to_vec(&update).unwrap()
         } else {
