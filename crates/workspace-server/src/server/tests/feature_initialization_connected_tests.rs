@@ -62,6 +62,7 @@ struct Probe {
     spawned: tokio::sync::Notify,
     release: tokio::sync::Notify,
     restored: AtomicUsize,
+    restored_handles: Mutex<Vec<worker::WorkerHandle>>,
 }
 
 struct ObservedFactory {
@@ -242,6 +243,11 @@ impl RuntimeRestoreCandidate for ObservedCandidate {
             .unwrap()
             .push(controller.controller_task.abort_handle());
         self.probe.restored.fetch_add(1, AtomicOrdering::SeqCst);
+        self.probe
+            .restored_handles
+            .lock()
+            .unwrap()
+            .push(controller.handle.clone());
         Ok(controller)
     }
 
@@ -624,7 +630,7 @@ impl ConnectedJob {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn new_job_initializes_without_active_grant_get_but_same_id_restore_checks_it() {
+async fn new_job_and_same_id_restore_recheck_current_host_at_protected_dispatch() {
     let mut fixture = ConnectedJob::new().await;
     let (created, reservation) = fixture.running().await;
     assert!(fixture.connection_checks().is_empty());
@@ -640,6 +646,7 @@ async fn new_job_initializes_without_active_grant_get_but_same_id_restore_checks
             .unwrap()
             .is_some()
     );
+    fixture.requests.lock().unwrap().clear();
     let restored = fixture.restore(&created.worker).await.unwrap();
     assert_eq!(
         restored.state,
@@ -647,19 +654,44 @@ async fn new_job_initializes_without_active_grant_get_but_same_id_restore_checks
         "{restored:?}"
     );
     assert!(
-        !fixture.connection_checks().is_empty(),
-        "Restore must contact the current signed Host"
-    );
-    assert!(
-        fixture
-            .connection_checks()
-            .iter()
-            .all(|status| *status == StatusCode::OK)
+        fixture.connection_checks().is_empty(),
+        "saved-state reconstruction must not fetch Host state"
     );
     assert_eq!(fixture.probe.restored.load(AtomicOrdering::SeqCst), 1);
-    // Activation may resume saved input according to the production restore
-    // contract. This test supplies no second Submit and does not forbid that
-    // behavior; the refused-restore cases below require no additional model call.
+    let runtime = fixture.api.runtime.clone();
+    let worker = created.worker.clone();
+    let accepted = bounded(tokio::task::spawn_blocking(move || {
+        runtime.send_input(
+            &worker,
+            WorkerInputRequest {
+                source: None,
+                kind: WorkerInputKind::UserIfIdle,
+                content: "Continue the retained Job input".into(),
+                submission_request_id: Some("allowed-restored-job".into()),
+                segments: None,
+            },
+        )
+    }))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(accepted.disposition, WorkerInputDisposition::Accepted);
+    bounded(fixture.models.recv())
+        .await
+        .expect("current Host permits retained Job input");
+    assert_eq!(fixture.calls.load(AtomicOrdering::SeqCst), 2);
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(
+                |(path, status)| path.ends_with("/authorization/bound-check")
+                    && *status == StatusCode::OK
+            ),
+        "protected dispatch must contact the real signed Host"
+    );
     let saved = fixture
         .api
         .store
@@ -675,7 +707,7 @@ async fn new_job_initializes_without_active_grant_get_but_same_id_restore_checks
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn stopped_job_restore_rejects_revoked_policy_or_terminal_attempt_before_publication() {
+async fn restored_job_rejects_revoked_policy_or_terminal_attempt_before_model_dispatch() {
     for terminal_attempt in [false, true] {
         let mut fixture = ConnectedJob::new().await;
         let (created, reservation) = fixture.running().await;
@@ -713,28 +745,71 @@ async fn stopped_job_restore_rejects_revoked_policy_or_terminal_attempt_before_p
             );
         }
         fixture.requests.lock().unwrap().clear();
-        let restored = fixture.restore(&created.worker).await;
-        assert!(
-            !restored
-                .as_ref()
-                .is_ok_and(|result| result.state == server_api::WorkerRestoreState::Accepted),
-            "revoked Job unexpectedly restored: {restored:?}"
+        let restored = fixture.restore(&created.worker).await.unwrap();
+        assert_eq!(
+            restored.state,
+            server_api::WorkerRestoreState::Accepted,
+            "{restored:?}"
         );
         assert!(
-            fixture.connection_checks().contains(&StatusCode::FORBIDDEN),
-            "the real current-connection endpoint must refuse restore, not a fixture preflight"
+            fixture.connection_checks().is_empty(),
+            "restore only reconstructs saved local state"
         );
-        assert_eq!(fixture.probe.restored.load(AtomicOrdering::SeqCst), 0);
-        assert_eq!(fixture.calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(fixture.probe.restored.load(AtomicOrdering::SeqCst), 1);
+        let handle = fixture
+            .probe
+            .restored_handles
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let mut events = handle.subscribe();
+        let runtime = fixture.api.runtime.clone();
+        let worker = created.worker.clone();
+        let submission = "denied-restored-job";
+        let accepted = bounded(tokio::task::spawn_blocking(move || {
+            runtime.send_input(
+                &worker,
+                WorkerInputRequest {
+                    source: None,
+                    kind: WorkerInputKind::UserIfIdle,
+                    content: "Continue the retained Job input".into(),
+                    submission_request_id: Some(submission.into()),
+                    segments: None,
+                },
+            )
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(accepted.disposition, WorkerInputDisposition::Accepted);
+        // Runtime acceptance is not protected supply. Wait for this submission's
+        // terminal state rather than assuming no model call from a short delay.
+        bounded(async {
+            loop {
+                if let protocol::Event::WorkerState { snapshot } = events.recv().await.unwrap()
+                    && snapshot.state == protocol::WorkerState::Idle
+                    && snapshot.last_finished_submission_request_id.as_deref() == Some(submission)
+                {
+                    break;
+                }
+            }
+        })
+        .await;
         assert!(
             fixture
-                .api
-                .runtime
-                .worker(&created.worker)
+                .requests
+                .lock()
                 .unwrap()
-                .state
-                .eq_ignore_ascii_case("stopped")
+                .iter()
+                .any(
+                    |(path, status)| path.ends_with("/authorization/bound-check")
+                        && *status == StatusCode::FORBIDDEN
+                ),
+            "current signed Host must reject protected input before model dispatch"
         );
+        assert_eq!(fixture.calls.load(AtomicOrdering::SeqCst), 1);
         fixture.close().await;
     }
 }

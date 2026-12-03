@@ -383,7 +383,7 @@ fn check_desired_authority(
                 }
             }
         }
-        let source_ceiling = ticket_target_capabilities_for_workdir(api, worker, &registry)?;
+        let source_ceiling = worker_workdir_source_capabilities(api, worker, &registry)?;
         let ceiling = subject_authorization::workdir_connection_capabilities(
             api,
             worker,

@@ -4213,12 +4213,12 @@ async fn connected_worker_request(
 // The Runtime HTTP boundary owns synchronous lifecycle handlers. Give it an
 // independent scheduler, matching separate product processes: a blocked Runtime
 // request must not pin the Backend callback's Tokio local scheduling queue.
-struct ConnectedRuntimeServer {
+pub(super) struct ConnectedRuntimeServer {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl ConnectedRuntimeServer {
-    fn start(listener: tokio::net::TcpListener, router: Router) -> Self {
+    pub(super) fn start(listener: tokio::net::TcpListener, router: Router) -> Self {
         let listener = listener.into_std().unwrap();
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {

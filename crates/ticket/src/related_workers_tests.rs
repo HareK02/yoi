@@ -63,7 +63,13 @@ fn additions_are_multiple_immutable_evidence_and_exact_replay_survives_reopen() 
     let second = backend
         .add_related_worker(ticket.clone().into(), request("two"), &source(), "actor")
         .unwrap();
+    let mut other_worker = request("three");
+    other_worker.worker_id = "another-worker".into();
+    let third = backend
+        .add_related_worker(ticket.clone().into(), other_worker, &source(), "actor")
+        .unwrap();
     assert_ne!(first.record_id, second.record_id);
+    assert_ne!(first.worker_id, third.worker_id);
     assert_eq!(first.runtime_id, "removed-runtime");
     assert_eq!(first.worker_id, "removed-worker");
     assert_eq!(first.actor, "actor");
@@ -75,7 +81,11 @@ fn additions_are_multiple_immutable_evidence_and_exact_replay_survives_reopen() 
             .unwrap(),
         first
     );
-    assert_eq!(page(&reopened, &ticket, None, 100).unwrap().items.len(), 2);
+    let records = page(&reopened, &ticket, None, 100).unwrap().items;
+    assert_eq!(records.len(), 3);
+    for record in [&first, &second, &third] {
+        assert!(records.contains(record));
+    }
     let after = reopened.show(ticket.clone().into()).unwrap();
     assert_eq!(before.document, after.document);
     assert_eq!(before.meta, after.meta);
@@ -91,7 +101,49 @@ fn additions_are_multiple_immutable_evidence_and_exact_replay_survives_reopen() 
     ] {
         assert!(conn.execute(sql, []).is_err(), "{sql}");
     }
-    assert_eq!(page(&reopened, &ticket, None, 100).unwrap().items.len(), 2);
+    assert_eq!(page(&reopened, &ticket, None, 100).unwrap().items, records);
+}
+
+#[test]
+fn same_worker_can_be_related_to_two_tickets_without_moving_either_record() {
+    let dir = tempdir().unwrap();
+    let backend = SqliteTicketBackend::open(dir.path().join("relations.db"), "w").unwrap();
+    let first_ticket = backend.create(NewTicket::new("First")).unwrap().id;
+    let second_ticket = backend.create(NewTicket::new("Second")).unwrap().id;
+    let first = backend
+        .add_related_worker(
+            first_ticket.clone().into(),
+            request("first"),
+            &source(),
+            "actor",
+        )
+        .unwrap();
+    let second = backend
+        .add_related_worker(
+            second_ticket.clone().into(),
+            request("second"),
+            &source(),
+            "actor",
+        )
+        .unwrap();
+    assert_eq!(first.runtime_id, second.runtime_id);
+    assert_eq!(first.worker_id, second.worker_id);
+    assert_eq!(first.ticket_id, first_ticket);
+    assert_eq!(second.ticket_id, second_ticket);
+    assert_ne!(first.record_id, second.record_id);
+
+    let reopened = SqliteTicketBackend::open_verified(backend.db_path(), "w").unwrap();
+    assert_eq!(
+        page(&reopened, &first_ticket, None, 100).unwrap().items,
+        vec![first]
+    );
+    assert_eq!(
+        page(&reopened, &second_ticket, None, 100).unwrap().items,
+        vec![second]
+    );
+    let conn = reopened.open_connection().unwrap();
+    assert!(rows(&conn, "ticket_worker_assignments").is_empty());
+    assert!(rows(&conn, "ticket_current_worker_assignments").is_empty());
 }
 
 #[test]

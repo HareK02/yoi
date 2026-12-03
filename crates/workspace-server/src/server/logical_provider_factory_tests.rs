@@ -39,6 +39,108 @@ impl agen::llm_client::LlmClient for UnusedModel {
     }
 }
 
+struct ObservedFactory {
+    inner: ProfileRuntimeWorkerFactory,
+    config_observations: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl worker_runtime::worker_backend::RuntimeWorkerFactory for ObservedFactory {
+    fn observe_workspace_prompt_projection(
+        &self,
+        projection: worker::WorkspacePromptProjection,
+    ) -> std::result::Result<(), String> {
+        self.inner.observe_workspace_prompt_projection(projection)
+    }
+    async fn fetch_workspace_config(
+        &self,
+        request: worker_runtime::execution::WorkspaceConfigFetchRequest,
+    ) -> std::result::Result<worker_runtime::execution::WorkspaceConfigFetchResult, String> {
+        use worker_runtime::execution::WorkspaceConfigFetchResult;
+        let expected = request.expected.clone();
+        let result = self.inner.fetch_workspace_config(request).await;
+        let observation = match &result {
+            Ok(WorkspaceConfigFetchResult::Modified(bundle)) => format!(
+                "expected={expected:?} received_id={} received_digest={}",
+                bundle.metadata.id, bundle.metadata.digest
+            ),
+            Ok(WorkspaceConfigFetchResult::NotModified) => "not_modified".into(),
+            Err(error) => {
+                let category = if let Some(status) =
+                    error.strip_prefix("latest Workspace Config fetch failed with HTTP ")
+                {
+                    if status.len() <= 64
+                        && status
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+                    {
+                        status
+                    } else {
+                        "http"
+                    }
+                } else if error.contains("decode") {
+                    "decode"
+                } else if error.contains("ETag") {
+                    "etag"
+                } else {
+                    "transport"
+                };
+                let terms = [
+                    "timed out",
+                    "timeout",
+                    "connection refused",
+                    "Connection refused",
+                    "connection closed",
+                    "connection reset",
+                    "channel closed",
+                    "shutting down",
+                    "dispatch task is gone",
+                    "sign",
+                    "invalid Workspace request",
+                    "error sending request",
+                    "failed to fetch latest Workspace Config",
+                    "certificate",
+                    "builder error",
+                ]
+                .into_iter()
+                .filter(|term| error.contains(term))
+                .collect::<Vec<_>>();
+                format!("fetch_failed:{category}:{terms:?}")
+            }
+        };
+        self.config_observations.lock().unwrap().push(observation);
+        result
+    }
+    async fn spawn_controller(
+        &self,
+        request: worker_runtime::execution::WorkerExecutionSpawnRequest,
+    ) -> std::result::Result<
+        worker_runtime::worker_backend::RuntimeWorkerController,
+        worker_runtime::worker_backend::RuntimeRestoreFailure,
+    > {
+        self.config_observations
+            .lock()
+            .unwrap()
+            .push("controller_entered".into());
+        self.inner.spawn_controller(request).await
+    }
+    async fn cleanup_failed_spawn(
+        &self,
+        worker: &worker_runtime::identity::WorkerRef,
+    ) -> std::result::Result<(), worker_runtime::worker_backend::RuntimeRestoreCleanupFailure> {
+        self.inner.cleanup_failed_spawn(worker).await
+    }
+    async fn prepare_restore(
+        &self,
+        request: worker_runtime::execution::WorkerExecutionRestoreRequest,
+    ) -> std::result::Result<
+        Box<dyn worker_runtime::worker_backend::RuntimeRestoreCandidate>,
+        worker_runtime::worker_backend::RuntimeRestoreFailure,
+    > {
+        self.inner.prepare_restore(request).await
+    }
+}
+
 #[derive(Default)]
 struct Servers(Vec<tokio::task::JoinHandle<()>>);
 
@@ -52,6 +154,7 @@ impl Drop for Servers {
 
 struct Fixture {
     _servers: Servers,
+    _runtime_server: super::subject_authorization_tests::ConnectedRuntimeServer,
     api: WorkspaceApi,
     identity: RuntimeIdentityMaterial,
     source: RuntimeWorkerRef,
@@ -115,15 +218,19 @@ impl Fixture {
                 RuntimeWorkspaceRequestClient::new(TEST_WORKSPACE_ID, &backend_url, RUNTIME)
                     .with_runtime_request_source(&identity, &backend_url),
             );
+        let config_observations = Arc::new(Mutex::new(Vec::new()));
         let execution = Arc::new(
-            WorkerRuntimeExecutionBackend::new(factory)
-                .unwrap()
-                .with_working_directory_materializer(
-                    worker_runtime::working_directory::RuntimeGitMaterializer::new(
-                        dir.path()
-                            .join(".test-embedded-runtime-store/provider-workdirs"),
-                    ),
+            WorkerRuntimeExecutionBackend::new(ObservedFactory {
+                inner: factory,
+                config_observations: config_observations.clone(),
+            })
+            .unwrap()
+            .with_working_directory_materializer(
+                worker_runtime::working_directory::RuntimeGitMaterializer::new(
+                    dir.path()
+                        .join(".test-embedded-runtime-store/provider-workdirs"),
                 ),
+            ),
         );
         let runtime = worker_runtime::Runtime::with_fs_store_and_execution_backend(
             worker_runtime::fs_store::FsRuntimeStoreOptions {
@@ -170,10 +277,11 @@ impl Fixture {
                 runtime_id: RUNTIME.into(),
             },
         );
+        let runtime_server = super::subject_authorization_tests::ConnectedRuntimeServer::start(
+            listener,
+            runtime_router,
+        );
         let mut servers = Servers::default();
-        servers.0.push(tokio::spawn(async move {
-            axum::serve(listener, runtime_router).await.unwrap();
-        }));
         api.runtime.register_or_replace(
             RemoteWorkerRuntime::new(
                 RemoteRuntimeConfig {
@@ -204,7 +312,31 @@ impl Fixture {
         );
         // A real listening Backend is essential: production Runtime clients fetch
         // bootstrap permissions, current Config and managed-source proofs here.
-        let router = build_router(api.clone());
+        let config_http = config_observations.clone();
+        let router = build_router(api.clone()).layer(axum::middleware::from_fn(
+            move |request: Request<Body>, next: axum::middleware::Next| {
+                let observations = config_http.clone();
+                async move {
+                    let config = request.uri().path().ends_with("/runtime-config");
+                    let start = std::time::Instant::now();
+                    if config {
+                        observations
+                            .lock()
+                            .unwrap()
+                            .push("config_http_entered".into());
+                    }
+                    let response = next.run(request).await;
+                    if config {
+                        observations.lock().unwrap().push(format!(
+                            "config_http_completed:{}:{}ms",
+                            response.status(),
+                            start.elapsed().as_millis()
+                        ));
+                    }
+                    response
+                }
+            },
+        ));
         servers.0.push(tokio::spawn(async move {
             axum::serve(backend_listener, router).await.unwrap();
         }));
@@ -257,10 +389,10 @@ impl Fixture {
         )
         .await
         .unwrap_or_else(|error| {
-            if let Error::WorkerCreateFailed { failure, .. } = &error.error {
+            if let Error::WorkerCreateFailed { failure, source } = &error.error {
                 panic!(
-                    "production manager startup: {}",
-                    serde_json::to_string(failure.startup()).unwrap()
+                    "production manager startup: {}; boundary source: {source:?}; diagnostics: {:?}; config refresh: {:?}",
+                    serde_json::to_string(failure.startup()).unwrap(), error.diagnostics, config_observations.lock().unwrap()
                 );
             }
             panic!("production manager create: {error:?}")
@@ -276,7 +408,8 @@ impl Fixture {
         assert_eq!(
             status,
             StatusCode::OK,
-            "signed Subject child creation: {body}"
+            "signed Subject child creation: {body}; config refresh: {:?}",
+            config_observations.lock().unwrap()
         );
         let child = RuntimeWorkerRef::new(
             body["runtime_id"].as_str().unwrap(),
@@ -299,6 +432,7 @@ impl Fixture {
         );
         Self {
             _servers: servers,
+            _runtime_server: runtime_server,
             api,
             identity,
             source,
@@ -712,112 +846,122 @@ async fn signed_subject_new_alias_replacement_detach_all_and_reattach_use_real_p
     .expect("finite full production connected regression");
 }
 
-// Keep the provider protocol pump real: a synthetic command receiver would hide
-// dropped policy fields and would not prove enforcement at the pinned root.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn signed_subject_external_provider_enforces_current_profile_at_real_pinned_root() {
+// Keep the provider protocol pump real: a synthetic receiver would not prove
+// enforcement at the pinned root. Isolate revocation from expiry: replacing the
+// Subject policy cannot resurrect an already revoked launch grant.
+async fn external_fixture() -> (
+    Fixture,
+    tempfile::TempDir,
+    server_api::ExternalWorkdirGrantResponse,
+    Connection,
+) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use workdir::external::{
         EXTERNAL_WORKDIR_SESSION_KEY_HEADER, ExternalWorkdirProviderFrame,
         ExternalWorkdirProviderMessage, ExternalWorkdirProviderRegistration,
     };
-    tokio::time::timeout(Duration::from_secs(120), async {
-        let mut f = Fixture::new().await;
-        let secret = "b".repeat(64);
-        let (status, body) = public_request(
-            &f.api,
-            Request::builder()
-                .method("POST")
-                .uri(format!(
-                    "/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants"
-                ))
-                .header("authorization", format!("Bearer {}", f.owner_token))
-                .header(EXTERNAL_WORKDIR_SESSION_KEY_HEADER, &secret)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&server_api::ExternalWorkdirGrantCreateRequest {
-                        provider_instance_id: "logical-policy-provider".into(),
-                        display_name: "Scoped external provider".into(),
-                        ttl_seconds: None,
-                        permissions: server_api::ExternalWorkdirPermissions::WRITE,
-                    })
-                    .unwrap(),
-                ))
+    let mut f = Fixture::new().await;
+    let secret = "b".repeat(64);
+    let (status, body) = public_request(
+        &f.api,
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants"
+            ))
+            .header("authorization", format!("Bearer {}", f.owner_token))
+            .header(EXTERNAL_WORKDIR_SESSION_KEY_HEADER, &secret)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&server_api::ExternalWorkdirGrantCreateRequest {
+                    provider_instance_id: "logical-policy-provider".into(),
+                    display_name: "Scoped external provider".into(),
+                    ttl_seconds: None,
+                    permissions: server_api::ExternalWorkdirPermissions::WRITE,
+                })
                 .unwrap(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "public external grant: {body}");
+    let grant: server_api::ExternalWorkdirGrantResponse = serde_json::from_value(body).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let session = workdir::LocalWorkdirSession::external_read_write_pinned(
+        workdir::Workdir::new(&grant.working_directory_id),
+        workdir::ExternalWorkdirRoot::pin(root.path()).unwrap(),
+        workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
+    )
+    .unwrap();
+    let base = f.api.config.backend_base_url.as_ref().unwrap();
+    let url = format!(
+        "{}/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants/{}/provider",
+        base.replacen("http://", "ws://", 1),
+        grant.grant_id
+    );
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", f.owner_token).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert(EXTERNAL_WORKDIR_SESSION_KEY_HEADER, secret.parse().unwrap());
+    let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let registration =
+        ExternalWorkdirProviderFrame::current(ExternalWorkdirProviderMessage::Register {
+            registration: ExternalWorkdirProviderRegistration {
+                provider_instance_id: workdir::external::ExternalProviderInstanceId::new(
+                    grant.provider_instance_id.clone(),
+                )
+                .unwrap(),
+                grant_id: workdir::external::ExternalWorkdirGrantId::new(grant.grant_id.clone())
+                    .unwrap(),
+                workdir_id: session.workdir().id().clone(),
+                generation: grant.generation,
+                capabilities: Caps::READ_WRITE,
+                read_limits: workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
+            },
+        });
+    let generation = grant.generation;
+    f._servers.0.push(tokio::spawn(async move {
+        let _ = yoi::workdir_share::serve_external_workdir_provider_socket(
+            socket,
+            registration,
+            &session,
+            generation,
+            std::future::pending(),
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "public external grant: {body}");
-        let grant: server_api::ExternalWorkdirGrantResponse = serde_json::from_value(body).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let session = workdir::LocalWorkdirSession::external_read_write_pinned(
-            workdir::Workdir::new(&grant.working_directory_id),
-            workdir::ExternalWorkdirRoot::pin(root.path()).unwrap(),
-            workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
-        )
-        .unwrap();
-        let base = f.api.config.backend_base_url.as_ref().unwrap();
-        let url = format!(
-            "{}/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants/{}/provider",
-            base.replacen("http://", "ws://", 1),
-            grant.grant_id
-        );
-        let mut request = url.into_client_request().unwrap();
-        request.headers_mut().insert(
-            "authorization",
-            format!("Bearer {}", f.owner_token).parse().unwrap(),
-        );
-        request
-            .headers_mut()
-            .insert(EXTERNAL_WORKDIR_SESSION_KEY_HEADER, secret.parse().unwrap());
-        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let registration =
-            ExternalWorkdirProviderFrame::current(ExternalWorkdirProviderMessage::Register {
-                registration: ExternalWorkdirProviderRegistration {
-                    provider_instance_id: workdir::external::ExternalProviderInstanceId::new(
-                        grant.provider_instance_id.clone(),
-                    )
-                    .unwrap(),
-                    grant_id: workdir::external::ExternalWorkdirGrantId::new(
-                        grant.grant_id.clone(),
-                    )
-                    .unwrap(),
-                    workdir_id: session.workdir().id().clone(),
-                    generation: grant.generation,
-                    capabilities: Caps::READ_WRITE,
-                    read_limits: workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
-                },
-            });
-        let generation = grant.generation;
-        f._servers.0.push(tokio::spawn(async move {
-            let _ = yoi::workdir_share::serve_external_workdir_provider_socket(
-                socket,
-                registration,
-                &session,
-                generation,
-                std::future::pending(),
-            )
-            .await;
-        }));
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                if f.api
-                    .external_workdir_providers
-                    .lock()
-                    .unwrap()
-                    .connection(&grant.grant_id)
-                    .is_some()
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
+    }));
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if f.api
+                .external_workdir_providers
+                .lock()
+                .unwrap()
+                .connection(&grant.grant_id)
+                .is_some()
+            {
+                break;
             }
-        })
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider registration readiness");
+    let connection = f
+        .change("external-new-alias", Some(&grant.working_directory_id))
         .await
-        .expect("provider registration readiness");
-        let connection = f
-            .change("external-new-alias", Some(&grant.working_directory_id))
-            .await
-            .unwrap();
+        .unwrap();
+
+    (f, root, grant, connection)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_subject_external_provider_enforces_current_profile_at_real_pinned_root() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let (f, root, grant, connection) = external_fixture().await;
         let (status, body) = f.write(&connection, b"external source\n").await;
         assert_eq!(status, StatusCode::OK, "external write: {body}");
         assert_eq!(
@@ -864,5 +1008,40 @@ async fn signed_subject_external_provider_enforces_current_profile_at_real_pinne
         assert_eq!(f.read(&next).await.0, StatusCode::FORBIDDEN);
     })
     .await
-    .expect("finite production External provider test");
+    .expect("finite production External provider policy test");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_external_provider_recovers_same_cleanup_after_durable_release() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let (f, _root, grant, next) = external_fixture().await;
+        let (status, body) = f.write(&next, b"expiry source\n").await;
+        assert_eq!(status, StatusCode::OK, "live source before expiry: {body}");
+        // Expiry enters from a signed operation, freezes the real Controller's
+        // generation, then fails after durable link release. Recovery must settle
+        // that same operation and revoke its live route, not recreate authority.
+        f.api.config_store.with_conn(|conn| {
+            conn.execute("UPDATE external_workdir_grants SET expires_at=?1 WHERE workspace_id=?2 AND grant_id=?3",
+                rusqlite::params![(Utc::now()-chrono::Duration::seconds(1)).to_rfc3339(), TEST_WORKSPACE_ID, grant.grant_id])?;
+            Ok(())
+        }).unwrap();
+        inject_external_workdir_cleanup_failure(&grant.working_directory_id);
+        assert_ne!(f.read(&next).await.0, StatusCode::OK);
+        let owner = f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().expect("real Runtime generation permits cleanup admission");
+        assert!(owner.operation().release_confirmed);
+        assert!(!owner.operation().runtime_dispatched);
+        assert!(!owner.operation().failures().is_empty());
+        assert!(f.api.store.list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().iter().all(|link| link.unlinked_at.is_some()));
+        assert!(expire_external_workdir_grant(&f.api, &grant.grant_id).await.unwrap());
+        cancel_external_workdir_expiry(&f.api, &grant.grant_id);
+        let settled = f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap();
+        assert!(settled.operation().settled);
+        assert_eq!(settled.operation().request, owner.operation().request);
+        assert_eq!(settled.operation().failures(), owner.operation().failures());
+        assert_eq!(external_workdir_cleanup_reconciliation_count(&grant.working_directory_id), 1);
+        assert!(f.api.runtime.worker(&f.child).unwrap().workdir_attachments.is_empty());
+        assert_ne!(f.read(&next).await.0, StatusCode::OK);
+    })
+    .await
+    .expect("finite production External expiry test");
 }

@@ -241,7 +241,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
                 "{text}"
             );
             assert!(
-                text.contains("commit pending Worker retention receipt"),
+                text.contains("runtime store read Worker retention receipt"),
                 "{text}"
             );
             assert!(text.contains("os error"), "{text}");

@@ -21353,11 +21353,46 @@ mod tests {
             .unwrap();
         assert_eq!(events[0].previous_assignment_id.as_deref(), Some("a1"));
         assert_eq!(events[0].action, "reassigned");
+        let before_removal = backend.show(first.id.clone().into()).unwrap();
+        let related = backend
+            .related_workers(
+                first.id.clone().into(),
+                ticket::TicketRelatedWorkersQuery::default(),
+            )
+            .unwrap();
+        assert_eq!(related.items.len(), 2);
+        assert!(
+            !store
+                .delete_worker_registry("w", &assignment.worker)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
         assert!(
             store
-                .delete_worker_registry("w", &assignment.worker)
-                .is_err()
+                .get_worker_registry("w", &assignment.worker)
+                .unwrap()
+                .is_none()
         );
+        assert_eq!(
+            store
+                .list_ticket_worker_assignment_events("w", &first.id, 10)
+                .unwrap(),
+            events
+        );
+        assert_eq!(
+            backend
+                .related_workers(
+                    first.id.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap(),
+            related
+        );
+        let after_removal = backend.show(first.id.clone().into()).unwrap();
+        assert_eq!(after_removal.document, before_removal.document);
+        assert_eq!(after_removal.meta, before_removal.meta);
+        assert_eq!(after_removal.events, before_removal.events);
     }
 
     #[tokio::test]
@@ -21857,12 +21892,50 @@ INSERT INTO worker_registry (
                 .unwrap(),
             Some(coder.clone())
         );
+        let related = backend
+            .related_workers(
+                ticket.meta.id.clone().into(),
+                ticket::TicketRelatedWorkersQuery::default(),
+            )
+            .unwrap();
+        assert_eq!(related.items.len(), 1);
+        assert!(
+            !store
+                .delete_worker_registry("workspace-role", &worker.worker)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
         assert!(
             store
-                .delete_worker_registry("workspace-role", &worker.worker)
-                .is_err(),
-            "active role assignment must prevent Worker removal"
+                .get_worker_registry("workspace-role", &worker.worker)
+                .unwrap()
+                .is_none()
         );
+        assert_eq!(
+            store
+                .get_current_ticket_role_assignment(
+                    "workspace-role",
+                    &ticket.meta.id,
+                    TicketAssignmentRole::Worker
+                )
+                .unwrap(),
+            Some(coder.clone())
+        );
+        assert_eq!(
+            backend
+                .related_workers(
+                    ticket.meta.id.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap(),
+            related
+        );
+        let after_removal =
+            ticket::TicketBackend::show(&backend, ticket.meta.id.clone().into()).unwrap();
+        assert_eq!(after_removal.document, ticket.document);
+        assert_eq!(after_removal.meta, ticket.meta);
+        assert_eq!(after_removal.events, ticket.events);
         assert!(
             store
                 .cancel_current_ticket_worker_assignment(
@@ -21918,12 +21991,14 @@ INSERT INTO worker_registry (
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            !store
-                .delete_worker_registry("workspace-role", &worker.worker)
-                .unwrap()
-                .changes
-                .is_empty()
+        assert_eq!(
+            backend
+                .related_workers(
+                    ticket.meta.id.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap(),
+            related
         );
         let removed_worker_assignment = TicketRoleAssignmentRecord {
             assignment_id: "contributor-removed-worker".to_string(),
@@ -22046,8 +22121,6 @@ INSERT INTO ticket_worker_assignments (
 );
 DELETE FROM worker_registry
 WHERE workspace_id = 'workspace-a' AND worker_id = '00000000-0000-7000-8000-000000000001';
-DELETE FROM typed_tickets
-WHERE workspace_id = 'workspace-a' AND ticket_id = 'ticket-a';
 INSERT INTO workspaces (workspace_id, owner_account_id, display_name, state, created_at, updated_at)
 VALUES ('workspace-b', 'owner-account', 'B', 'active', '2026-01-01', '2026-01-01');
 INSERT INTO workspace_signing_identities (
@@ -22086,6 +22159,12 @@ INSERT INTO worker_registry (
                     |row| row.get(0),
                 )?;
                 assert_eq!(retained, 1);
+                let retained_ticket: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM typed_tickets WHERE workspace_id = 'workspace-a' AND ticket_id = 'ticket-a' AND workflow_state = 'open'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(retained_ticket, 1);
                 let ticket_tombstones: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM ticket_assignment_ticket_tombstones WHERE workspace_id = 'workspace-a' AND ticket_id = 'ticket-a'",
                     [],
@@ -22096,11 +22175,57 @@ INSERT INTO worker_registry (
                     [],
                     |row| row.get(0),
                 )?;
-                assert_eq!(ticket_tombstones, 1);
+                assert_eq!(ticket_tombstones, 0);
                 assert_eq!(worker_tombstones, 1);
                 Ok(())
             })
             .unwrap();
+        let removed_worker =
+            RuntimeWorkerRef::new("runtime-a", "00000000-0000-7000-8000-000000000001");
+        assert!(
+            reopened
+                .get_worker_registry("workspace-a", &removed_worker)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get_worker_registry(
+                    "workspace-b",
+                    &RuntimeWorkerRef::new("runtime-b", &removed_worker.worker_id)
+                )
+                .unwrap()
+                .is_some()
+        );
+        let backend = ticket::SqliteTicketBackend::open_verified(&path, "workspace-a").unwrap();
+        let retained_ticket = ticket::TicketBackend::show(&backend, "ticket-a".into()).unwrap();
+        assert_eq!(
+            retained_ticket.meta.workflow_state,
+            ticket::TicketState::Open
+        );
+        assert_eq!(retained_ticket.events.len(), 1);
+        assert_eq!(
+            backend
+                .related_workers(
+                    "ticket-a".into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap()
+                .items,
+            vec![ticket::TicketRelatedWorkerRecord {
+                workspace_id: "workspace-a".into(),
+                ticket_id: "ticket-a".into(),
+                record_id: "legacy-assignment:assignment-a".into(),
+                runtime_id: removed_worker.runtime_id,
+                worker_id: removed_worker.worker_id,
+                actor: "tester".into(),
+                at: "2026-01-01".into(),
+                provenance: ticket::TicketRelatedWorkerProvenance::LegacyAssignment {
+                    assignment_id: "assignment-a".into(),
+                    role: "worker".into(),
+                },
+            }]
+        );
     }
 
     #[tokio::test]

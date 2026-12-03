@@ -210,6 +210,29 @@ fn evidence_time() -> chrono::DateTime<Utc> {
     "2000-01-01T00:00:00Z".parse().unwrap()
 }
 
+// Evidence projection is the boundary under test, not OPEN authorization. Pin
+// fixture admission to its exact caller/Ticket/repository; a legacy Ticket
+// assignment by itself must not authorize this synthetic offline Worker.
+struct EvidenceOpenAdmission {
+    ticket: String,
+    caller: MergeRequestAuth,
+}
+impl merge_request::OpenAdmission for EvidenceOpenAdmission {
+    fn authorize_open(
+        &self,
+        workspace: &str,
+        ticket: &str,
+        repository: &str,
+        worker: &merge_request::WorkerIdentity,
+    ) -> std::result::Result<bool, String> {
+        Ok(workspace == self.caller.workspace_id
+            && ticket == self.ticket
+            && repository == self.caller.repository_id
+            && worker.runtime_id == self.caller.runtime_id
+            && worker.worker_id == self.caller.worker_id)
+    }
+}
+
 struct EvidenceApiFixture {
     _temp: tempfile::TempDir,
     api: WorkspaceApi,
@@ -281,7 +304,18 @@ impl EvidenceApiFixture {
             worker_id: worker.worker_id,
             assignment_id,
         };
-        let store = merge_request_store(&api, TEST_WORKSPACE_ID).unwrap();
+        let store = MergeRequestStore::open(
+            api.config.database_path.clone(),
+            Arc::new(EvidenceOpenAdmission {
+                ticket: ticket_id.clone(),
+                caller: auth.clone(),
+            }),
+            Arc::new(MergeRequestRepositorySource {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                reader: api.repository_reader(),
+            }),
+        )
+        .unwrap();
         store
             .open_merge_request(OpenMergeRequest {
                 merge_request_id: EVIDENCE_MR.into(),
@@ -381,7 +415,7 @@ impl EvidenceApiFixture {
                 target_ref_after: EVIDENCE_TARGET.into(),
                 strategy: MergeStrategy::FastForward,
                 resolution: ConflictResolution::None,
-                auth: self.auth.clone(),
+                auth: self.review_auth(),
                 now: evidence_time(),
             })
             .unwrap()

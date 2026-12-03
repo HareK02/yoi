@@ -7788,59 +7788,21 @@ fn require_ticket_read_write_target(
     Ok(write_target)
 }
 
-enum TicketWorkdirTargetMismatch {
-    RepositoryUndeclared,
-}
-
-impl TicketWorkdirTargetMismatch {
-    fn error(self, ticket_id: &str, workdir_id: &str) -> Error {
-        Error::InvalidInput(match self {
-            Self::RepositoryUndeclared => format!(
-                "Workdir `{workdir_id}` Repository is not declared by assigned Ticket `{ticket_id}`"
-            ),
-        })
-    }
-}
-
-enum TicketWorkdirAccess {
-    Granted(workdir::WorkdirSessionCapabilities),
-    Denied {
-        ticket_id: String,
-        mismatch: TicketWorkdirTargetMismatch,
-    },
-}
-
-fn ticket_target_capabilities_for_workdir(
+// Participation is historical evidence, not a resource grant or ceiling.
+// Worker/core delegation and provider permissions are checked independently.
+fn worker_workdir_source_capabilities(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
     workdir: &WorkdirRegistryRecord,
 ) -> Result<workdir::WorkdirSessionCapabilities> {
-    match ticket_workdir_access(api, worker, workdir)? {
-        TicketWorkdirAccess::Granted(capabilities) => Ok(capabilities),
-        TicketWorkdirAccess::Denied {
-            ticket_id,
-            mismatch,
-        } => Err(mismatch.error(&ticket_id, &workdir.workdir_id)),
+    if let WorkdirRegistrySource::WorkspaceConfig { grant_id } = &workdir.source
+        && !workspace_config::granted_to(api, worker, grant_id)
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "Workspace config grant unavailable".into(),
+        ));
     }
-}
-
-fn ticket_workdir_access(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    workdir: &WorkdirRegistryRecord,
-) -> Result<TicketWorkdirAccess> {
-    let source_capabilities = workdir_source_capabilities(api, workdir)?;
-    if let WorkdirRegistrySource::WorkspaceConfig { grant_id } = &workdir.source {
-        if !workspace_config::granted_to(api, worker, grant_id) {
-            return Err(Error::WorkspacePermissionDenied(
-                "Workspace config grant unavailable".into(),
-            ));
-        }
-        return Ok(TicketWorkdirAccess::Granted(source_capabilities));
-    }
-    // Participation is historical evidence, not a resource grant or a ceiling.
-    // Worker/core delegation and provider permissions are checked independently.
-    Ok(TicketWorkdirAccess::Granted(source_capabilities))
+    workdir_source_capabilities(api, workdir)
 }
 
 fn effective_worker_workdir_capabilities(
@@ -7851,9 +7813,7 @@ fn effective_worker_workdir_capabilities(
 ) -> Result<workdir::WorkdirSessionCapabilities> {
     Ok(link_capabilities
         .intersection(workdir_source_capabilities(api, workdir)?)
-        .intersection(ticket_target_capabilities_for_workdir(
-            api, worker, workdir,
-        )?))
+        .intersection(worker_workdir_source_capabilities(api, worker, workdir)?))
 }
 
 #[derive(Clone, Debug)]
@@ -22983,52 +22943,10 @@ async fn open_current_worker_workdir_session_locked(
             ))
         })
         .await?;
+    // Prepared sources are resources, not current External grant authority.
+    let external_connection = if let WorkdirRegistrySource::ExternalGrant { grant_id } =
+        &workdir.source
     {
-        let mut sessions = api.workdir_sessions.lock().expect("session registry");
-        let key = (worker.clone(), link.connection_id.clone());
-        if sessions
-            .prepared
-            .get(&key)
-            .is_some_and(|(binding, _)| binding.source_policy != source_policy)
-        {
-            let (_, source) = sessions
-                .prepared
-                .remove(&key)
-                .expect("checked prepared source");
-            // Keep old resources for connection-scoped cleanup, but never dispatch
-            // through a policy that no longer matches the current Profile ceiling.
-            sessions.retired.push(RegisteredWorkdirSession::Retired {
-                worker: worker.clone(),
-                attachment_alias: Some(link.alias.clone()),
-                source,
-            });
-        }
-    }
-    let prepared = api
-        .workdir_sessions
-        .lock()
-        .expect("Workdir session registry lock poisoned")
-        .prepared
-        .get(&(worker.clone(), link.connection_id.clone()))
-        .filter(|(binding, source)| {
-            binding.alias == link.alias
-                && binding.working_directory_id == link.workdir_id
-                && source.workdir().id().as_str() == link.workdir_id
-        })
-        .map(|(_, source)| source.clone());
-    if let Some(source) = prepared {
-        let session =
-            workdir::WorkdirToolBroker::borrowed_with_capabilities(source, effective_capabilities)
-                .tool_session();
-        close_current_worker_attachment_session_locked(api, worker).await?;
-        api.workdir_sessions
-            .lock()
-            .expect("Workdir session registry lock poisoned")
-            .insert_attachment(worker.clone(), session.clone());
-        return Ok(session);
-    }
-    if let WorkdirRegistrySource::ExternalGrant { grant_id } = &workdir.source {
-        close_current_worker_attachment_session_locked(api, worker).await?;
         let stage_api = api.clone();
         let stage_grant_id = grant_id.clone();
         let mut grant = api
@@ -23115,6 +23033,56 @@ async fn open_current_worker_workdir_session_locked(
                     .to_string(),
             });
         }
+        Some(connection)
+    } else {
+        None
+    };
+    {
+        let mut sessions = api.workdir_sessions.lock().expect("session registry");
+        let key = (worker.clone(), link.connection_id.clone());
+        if sessions
+            .prepared
+            .get(&key)
+            .is_some_and(|(binding, _)| binding.source_policy != source_policy)
+        {
+            let (_, source) = sessions
+                .prepared
+                .remove(&key)
+                .expect("checked prepared source");
+            // Keep old resources for connection-scoped cleanup, but never dispatch
+            // through a policy that no longer matches the current Profile ceiling.
+            sessions.retired.push(RegisteredWorkdirSession::Retired {
+                worker: worker.clone(),
+                attachment_alias: Some(link.alias.clone()),
+                source,
+            });
+        }
+    }
+    let prepared = api
+        .workdir_sessions
+        .lock()
+        .expect("Workdir session registry lock poisoned")
+        .prepared
+        .get(&(worker.clone(), link.connection_id.clone()))
+        .filter(|(binding, source)| {
+            binding.alias == link.alias
+                && binding.working_directory_id == link.workdir_id
+                && source.workdir().id().as_str() == link.workdir_id
+        })
+        .map(|(_, source)| source.clone());
+    if let Some(source) = prepared {
+        let session =
+            workdir::WorkdirToolBroker::borrowed_with_capabilities(source, effective_capabilities)
+                .tool_session();
+        close_current_worker_attachment_session_locked(api, worker).await?;
+        api.workdir_sessions
+            .lock()
+            .expect("Workdir session registry lock poisoned")
+            .insert_attachment(worker.clone(), session.clone());
+        return Ok(session);
+    }
+    if let Some(connection) = external_connection {
+        close_current_worker_attachment_session_locked(api, worker).await?;
         let source: WorkdirSessionHandle = Arc::new(
             ExternalProviderWorkdirSession::new(
                 connection,
@@ -23384,9 +23352,7 @@ fn prepare_runtime_worker_workdir_attachments_excluding(
             let capabilities = link
                 .capabilities
                 .intersection(workdir_source_capabilities(api, &workdir)?)
-                .intersection(ticket_target_capabilities_for_workdir(
-                    api, worker, &workdir,
-                )?);
+                .intersection(worker_workdir_source_capabilities(api, worker, &workdir)?);
             if capabilities != link.capabilities {
                 link.capabilities = capabilities;
                 api.store.attach_worker_workdir(&link)?;
@@ -23768,9 +23734,7 @@ async fn scoped_attach_current_worker_workdir(
                     }
                 }
             }
-            Ok(ticket_target_capabilities_for_workdir(
-                &api, &worker, &workdir,
-            )?)
+            Ok(worker_workdir_source_capabilities(&api, &worker, &workdir)?)
         })
         .await?;
     let session_lock = current_worker_session_lock(&api, &worker);
@@ -39848,24 +39812,13 @@ fn project_worker_registry_projection(
             });
             continue;
         }
-        // Observing a retained attachment must not authorize its use or prevent
-        // access to the Worker itself when the Ticket's targets have changed.
-        let capabilities = match ticket_workdir_access(api, &record.worker, workdir)? {
-            TicketWorkdirAccess::Granted(capabilities) => {
-                link.capabilities.intersection(capabilities)
-            }
-            TicketWorkdirAccess::Denied {
-                ticket_id,
-                mismatch,
-            } => {
-                summary.diagnostics.push(RuntimeDiagnostic::new(
-                    "worker_workdir_ticket_target_mismatch",
-                    "warning",
-                    mismatch.error(&ticket_id, &workdir.workdir_id).to_string(),
-                ));
-                workdir::WorkdirSessionCapabilities::EMPTY
-            }
-        };
+        let capabilities = link
+            .capabilities
+            .intersection(worker_workdir_source_capabilities(
+                api,
+                &record.worker,
+                workdir,
+            )?);
         let effective_permissions = workdir_permission_summary(capabilities);
         workdir_attachments.push(server_api::WorkerWorkdirAttachmentSummary {
             alias: workdir::WorkdirAttachmentAlias::new(link.alias)
@@ -39918,7 +39871,7 @@ fn sync_worker_observation(
                 && link.workdir_id == working_directory.working_directory_id
         }) {
             let capabilities =
-                ticket_target_capabilities_for_workdir(api, &record.worker, &workdir_record)?;
+                worker_workdir_source_capabilities(api, &record.worker, &workdir_record)?;
             link_worker_to_workdir(
                 api,
                 &record,
@@ -43850,7 +43803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_open_expiry_persists_cleanup_retry_without_deadlocking() {
+    async fn session_open_expiry_retains_unknown_runtime_observation_without_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         init_clean_git_workspace(dir.path());
         let api = test_api(dir.path()).await;
@@ -43959,7 +43912,6 @@ mod tests {
             })
             .unwrap();
 
-        inject_external_workdir_cleanup_failure(&grant.workdir_id);
         let session_lock = current_worker_session_lock(&api, &worker);
         let session_guard = Arc::new(session_lock.lock_owned().await);
         let error = tokio::time::timeout(
@@ -43968,7 +43920,7 @@ mod tests {
         )
         .await
         .expect("session-open expiry cleanup must not reacquire its Worker lock")
-        .expect_err("injected attachment cleanup must surface");
+        .expect_err("unconfirmed live route observation must surface");
         let refusal = ApiError::from(error).into_workdir_attachment_api_error(
             workdir::management_failure::WorkdirManagementOperation::Attach,
         );
@@ -43995,114 +43947,45 @@ mod tests {
         assert_eq!(status, "expired");
         assert_eq!(cleanup_state, "pending");
         assert!(cleanup_error.is_some());
-        let owner = api
+        // This fixture has no live route observer. Unknown is not proof of
+        // absence and cannot authorize a detach; real release is tested through
+        // the production factory/Controller in logical_provider_factory_tests.
+        assert!(
+            api.store
+                .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .is_none()
+        );
+        let intent = api
             .store
-            .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
+            .external_workdir_cleanup_intent(TEST_WORKSPACE_ID, &grant.grant_id)
             .unwrap()
             .unwrap();
-        assert!(owner.operation().release_confirmed);
-        assert!(!owner.operation().runtime_dispatched);
-        let saved = owner.operation().failures()[0].clone();
-        let projected = saved.project_for::<error_contract::Tool, workdir::management_failure::WorkdirManagementFailure>(
+        assert_eq!(intent.resource_target().unwrap().worker, worker);
+        assert!(!intent.failures().is_empty());
+        let projected = intent.failures()[0].project_for::<error_contract::Tool, workdir::management_failure::WorkdirManagementFailure>(
             &workdir::management_failure::WorkdirManagementVisibility { can_view_cause: true },
         ).unwrap();
+        assert_eq!(projected.details().reason, workdir::management_failure::WorkdirManagementReason::AttachmentRuntimeResultUnavailable);
+        assert!(
+            api.store
+                .list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.workdir_id)
+                .unwrap()
+                .iter()
+                .any(|link| link.unlinked_at.is_none())
+        );
         assert_eq!(
-            projected.details().reason,
-            workdir::management_failure::WorkdirManagementReason::GrantAttachmentReleaseFailed
+            external_workdir_cleanup_reconciliation_count(&grant.workdir_id),
+            0
         );
         assert!(
             api.external_workdir_expiry_tasks
                 .lock()
                 .unwrap()
-                .contains_key(&grant.grant_id),
-            "retry ownership must remain until cleanup completes"
-        );
-        assert!(
-            api.store
-                .list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.workdir_id)
-                .unwrap()
-                .iter()
-                .all(|current| current.unlinked_at.is_some()),
-            "durable detach commits before the injected Runtime reconciliation failure"
-        );
-        assert_eq!(
-            external_workdir_cleanup_reconciliation_count(&grant.workdir_id),
-            0,
-            "injected failure occurs after durable detach but before Runtime reconciliation"
+                .contains_key(&grant.grant_id)
         );
         drop(session_guard);
-
-        assert!(
-            expire_external_workdir_grant(&api, &grant.grant_id)
-                .await
-                .unwrap()
-        );
         cancel_external_workdir_expiry(&api, &grant.grant_id);
-        let (cleanup_state, cleanup_error): (String, Option<String>) = api
-            .config_store
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT cleanup_state, cleanup_error FROM external_workdir_grants WHERE workspace_id = ?1 AND grant_id = ?2",
-                    rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(Error::from)
-            })
-            .unwrap();
-        assert_eq!(cleanup_state, "completed");
-        assert!(
-            cleanup_error.is_some(),
-            "settlement retains the frozen request and historical diagnostics"
-        );
-        let settled = api
-            .store
-            .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
-            .unwrap()
-            .unwrap();
-        assert!(settled.operation().settled);
-        assert_eq!(settled.operation().request, owner.operation().request);
-        assert_eq!(settled.operation().failures(), owner.operation().failures());
-        assert!(
-            api.store
-                .list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.workdir_id)
-                .unwrap()
-                .iter()
-                .all(|current| current.unlinked_at.is_some())
-        );
-        assert_eq!(
-            external_workdir_cleanup_reconciliation_count(&grant.workdir_id),
-            1,
-            "retry must reconcile an already-unlinked durable attachment"
-        );
-        assert!(
-            api.runtime
-                .worker(&worker)
-                .unwrap()
-                .workdir_attachments
-                .iter()
-                .all(
-                    |attachment| attachment.working_directory.summary.working_directory_id
-                        != grant.workdir_id
-                ),
-            "retry must reconcile Runtime state for an already-unlinked durable attachment"
-        );
-        let audit_actions: Vec<String> = api
-            .config_store
-            .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "SELECT action FROM audit_events WHERE workspace_id = ?1 AND target_kind = 'external_workdir_grant' AND target_id = ?2 ORDER BY created_at",
-                )?;
-                statement
-                    .query_map(rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id], |row| {
-                        row.get(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(Error::from)
-            })
-            .unwrap();
-        assert!(audit_actions.contains(&"external_workdir_grant_expired".to_string()));
-        assert!(audit_actions.contains(&"external_workdir_cleanup_attention_required".to_string()));
-        assert!(audit_actions.contains(&"external_workdir_cleanup_completed".to_string()));
     }
 
     #[tokio::test]
@@ -45330,9 +45213,23 @@ mod tests {
             .into_iter()
             .filter(|link| link.unlinked_at.is_none())
             .collect::<Vec<_>>();
-        assert_eq!(active_links.len(), 1);
-        assert_eq!(active_links[0].alias, "repository");
-        assert_eq!(active_links[0].workdir_id, "analysis-repository");
+        // The CLI pump is real, but this test's execution backend has no live
+        // route observer. Provider acknowledgement cannot certify Worker detach.
+        assert_eq!(revoked.cleanup_state, "pending");
+        assert!(!revoked.cleanup_failures.is_empty());
+        assert_eq!(active_links, links);
+        assert!(
+            api.store
+                .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            api.store
+                .external_workdir_cleanup_intent(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .is_some()
+        );
         let provider_end = tokio::time::timeout(std::time::Duration::from_secs(2), provider)
             .await
             .expect("production CLI provider pump did not acknowledge revocation")
@@ -45552,6 +45449,31 @@ mod tests {
     }
 
     impl crate::hosts::WorkspaceWorkerRuntime for WorkdirlessFixtureRuntime {
+        fn open_profile_workdir_session<'a>(
+            &'a self,
+            id: &'a str,
+            _owner: workdir::http::RemoteWorkdirSessionOwner,
+            policy: workdir::http::ProviderWorkdirSourcePolicy,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<WorkdirSessionHandle, workdir::WorkdirError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            // This fixture replaces provider I/O, not Backend current-policy
+            // admission. Production Profile/SharedScope enforcement is covered
+            // by logical_provider_factory_tests, never by this adapter.
+            Box::pin(async move {
+                let source = self.open_workdir_session(id, None).await?;
+                Ok(
+                    workdir::WorkdirToolBroker::with_capabilities(source, policy.capabilities)
+                        .tool_session(),
+                )
+            })
+        }
+
         fn open_workdir_session<'a>(
             &'a self,
             working_directory_id: &'a str,
@@ -69549,51 +69471,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_blocks_unfinished_work_before_runtime_deletion() {
+    async fn cleanup_preview_does_not_turn_open_ticket_involvement_into_execution_hold() {
         let workspace = tempfile::tempdir().unwrap();
         init_clean_git_workspace(workspace.path());
         let api = test_api(workspace.path()).await;
         let worker_id = seed_cleanup_worker(&api, 3, "normal");
-        seed_cleanup_worker_assignment(&api, &worker_id, "ticket-assigned");
-
-        let plan = build_runtime_cleanup_plan(&api, "runtime-test")
-            .unwrap_or_else(|err| panic!("cleanup plan: {}", err.error));
-        let candidate = plan
+        let before = build_runtime_cleanup_plan(&api, "runtime-test").unwrap();
+        let previous = before
             .workers
             .iter()
-            .find(|candidate| candidate.worker_id == worker_id)
+            .find(|item| item.worker_id == worker_id)
+            .unwrap();
+        seed_cleanup_worker_assignment(&api, &worker_id, "ticket-assigned");
+        let after = build_runtime_cleanup_plan(&api, "runtime-test").unwrap();
+        let candidate = after
+            .workers
+            .iter()
+            .find(|item| item.worker_id == worker_id)
             .unwrap();
         assert_eq!(
-            candidate.blocking_reason.as_deref(),
-            Some("worker has unfinished work for Ticket `ticket-assigned` (`worker`)")
+            candidate.blocking_reason, previous.blocking_reason,
+            "Ticket-only history must not add a hold or remove a real resource hold"
         );
-        let request = ExecuteRuntimeCleanupRequest {
-            expected_plan_digest: plan.digest.clone(),
-            worker_target_ids: vec![candidate.target_id.clone()],
-            workdir_target_ids: Vec::new(),
-            confirm_dirty_discard_target_ids: Vec::new(),
-        };
-
-        let error = execute_runtime_cleanup(&api, "runtime-test", request)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                error.error,
-                Error::RuntimeOperationFailed { ref code, .. }
-                    if code == "workspace_cleanup_worker_assigned"
-            ),
-            "unexpected cleanup error: {:?}",
-            error.error
-        );
-        assert!(
-            api.store
-                .get_worker_registry(
-                    &api.config.workspace_id,
-                    &RuntimeWorkerRef::new("runtime-test", worker_id),
-                )
-                .unwrap()
-                .is_some()
+        let assignment = api
+            .store
+            .get_current_ticket_role_assignment(
+                TEST_WORKSPACE_ID,
+                "ticket-assigned",
+                TicketAssignmentRole::Worker,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            assignment.principal,
+            TicketAssignmentPrincipal::Worker {
+                runtime_id: "runtime-test".into(),
+                worker_id
+            }
         );
     }
 
