@@ -5706,6 +5706,14 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
     {
         return "workers:input";
     }
+    if path.starts_with("/v1/workers/") && method == "POST" {
+        if path.ends_with("/cancel/operations") {
+            return "workers:stop";
+        }
+        if path.ends_with("/cancel/outcome") {
+            return "workers:read";
+        }
+    }
     if path.ends_with("/stop")
         || path.ends_with("/stop/admit")
         || path.ends_with("/stop/outcome")
@@ -12099,12 +12107,22 @@ mod tests {
             ),
             "workers:read"
         );
-        for suffix in ["stop", "stop/admit", "stop/outcome"] {
+        for suffix in [
+            "stop",
+            "stop/admit",
+            "stop/outcome",
+            "cancel",
+            "cancel/operations",
+        ] {
             assert_eq!(
                 workspace_runtime_operation("POST", &format!("/v1/workers/{worker_id}/{suffix}")),
                 "workers:stop"
             );
         }
+        assert_eq!(
+            workspace_runtime_operation("POST", &format!("/v1/workers/{worker_id}/cancel/outcome")),
+            "workers:read"
+        );
         assert_eq!(
             workspace_runtime_operation("POST", "/v1/session-public/material/retention/erase"),
             "workers:delete"
