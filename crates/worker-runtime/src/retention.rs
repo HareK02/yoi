@@ -1818,6 +1818,102 @@ impl WorkerRetentionProvider for FsWorkerRetentionProvider {
         }
         let retention = runtime_session_retention(&self.runtime_root);
         let primary = aggregate_session_id(&worker_dir)?;
+        #[cfg(feature = "fs-store")]
+        if let Some(primary) = primary {
+            match retention.ensure_live(primary) {
+                Ok(()) => (),
+                Err(session_store::StoreError::SessionErased(id)) if id == primary => {
+                    // Removal planning still needs the erased identity and remaining
+                    // costs. This is cleanup metadata, never live read/Archive admission.
+                    let owner = session_store::worker_sources::WorkerSessionSources::new(
+                        &self.runtime_root,
+                        session_store::worker_sources::WorkerSessionOwner {
+                            workspace_id: workspace_id.into(),
+                            worker_id: worker_id.to_string(),
+                        },
+                    )
+                    .map_err(retention_error)?;
+                    let _publication = owner.lock_exclusive().map_err(retention_error)?;
+                    if aggregate_session_id(&worker_dir)? != Some(primary) {
+                        return Err(external_corrupt(
+                            &worker_dir,
+                            "erased cleanup identity changed",
+                        ));
+                    }
+                    let proof = crate::runtime::erased_parent_cleanup(
+                        &self.runtime_root,
+                        workspace_id,
+                        worker_id,
+                    )?
+                    .ok_or_else(|| {
+                        external_corrupt(&worker_dir, "erased cleanup identity changed")
+                    })?;
+                    let mut guards = Vec::new();
+                    let mut bytes = 0_u64;
+                    for binding in erased_parent_retained_bindings(
+                        &self.runtime_root,
+                        workspace_id,
+                        worker_id,
+                        &proof,
+                    )? {
+                        let path = worker_dir
+                            .join("retained-sessions")
+                            .join(binding.session_id.to_string());
+                        match retention.lock_live(binding.session_id) {
+                            Ok(guard) => {
+                                guards.push(guard);
+                                crate::worker_backend::AdditionalSessionMaterialBinding::Retained {
+                                    root: worker_dir.join("retained-sessions"),
+                                    segment: binding.active_segment_id,
+                                }
+                                .verify(binding.session_id)
+                                .map_err(retention_error)?;
+                            }
+                            Err(session_store::StoreError::SessionErased(id))
+                                if id == binding.session_id =>
+                            {
+                                if live_additional_erase_path(
+                                    &self.runtime_root,
+                                    workspace_id,
+                                    worker_id,
+                                    id,
+                                )? != Some(path.clone())
+                                {
+                                    return Err(external_corrupt(
+                                        &path,
+                                        "sibling cleanup ownership missing",
+                                    ));
+                                }
+                            }
+                            Err(error) => return Err(retention_error(error)),
+                        }
+                        for (_, file) in collect_files(&path, "inventory erased Worker cleanup")? {
+                            bytes = bytes.saturating_add(file_len(
+                                &file,
+                                "inventory erased Worker cleanup",
+                            )?);
+                        }
+                    }
+                    let diagnostics_bytes =
+                        diagnostics_files(&worker_dir, "inventory Worker retention")?
+                            .into_iter()
+                            .try_fold(0_u64, |total, path| {
+                                file_len(&path, "inventory Worker retention")
+                                    .map(|size| total.saturating_add(size))
+                            })?;
+                    return Ok(WorkerRetentionInventory {
+                        workspace_id: workspace_id.into(),
+                        runtime_id: runtime_id.into(),
+                        worker_id,
+                        session_id: Some(primary.to_string()),
+                        segment_ids: Vec::new(),
+                        session_bytes: bytes,
+                        diagnostics_bytes,
+                    });
+                }
+                Err(error) => return Err(retention_error(error)),
+            }
+        }
         let _parent = primary
             .map(|session| retention.lock_live(session))
             .transpose()

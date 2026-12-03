@@ -1010,6 +1010,7 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
         .join(worker.worker_id.to_string())
         .join(format!("{primary}.json"));
     let plan = std::fs::read(&checkpoint).unwrap();
+    let inventory = || runtime.worker_retention_inventory(&scope.workspace_id, &worker.worker_ref);
     let binding_path = owner
         .worker_root()
         .join("retained-session-bindings")
@@ -1017,6 +1018,16 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
     let binding = std::fs::read(&binding_path).unwrap();
     let selected_bytes = persisted_files(&owner.retained_root().join(selected.to_string()));
     let other_bytes = persisted_files(&owner.retained_root().join(other.to_string()));
+    let expected_bytes = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+        files.values().map(|bytes| bytes.len() as u64).sum::<u64>()
+    };
+    let remaining = inventory().unwrap();
+    assert_eq!(remaining.session_id, Some(primary.to_string()));
+    assert_eq!(
+        remaining.session_bytes,
+        expected_bytes(&selected_bytes) + expected_bytes(&other_bytes)
+    );
+    assert_eq!(retention.pins(other).unwrap(), [pin]);
     let selected_checkpoint = root
         .path()
         .join("retention/additional-erases")
@@ -1027,6 +1038,10 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
         "foreign_checkpoint",
         "foreign_binding",
         "residual_external",
+        "residual_session",
+        "alias_binding",
+        "unregistered_material",
+        "replaced_retained",
     ] {
         match fault {
             "missing_checkpoint" => std::fs::remove_file(&checkpoint).unwrap(),
@@ -1043,8 +1058,23 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
             "residual_external" => {
                 std::fs::create_dir(owner.worker_root().join("external")).unwrap()
             }
+            "residual_session" => std::fs::create_dir(owner.worker_root().join("session")).unwrap(),
+            "alias_binding" => {
+                let mut changed: serde_json::Value = serde_json::from_slice(&binding).unwrap();
+                changed["session_id"] = serde_json::json!(primary);
+                std::fs::write(&binding_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            }
+            "unregistered_material" => {
+                std::fs::create_dir(owner.retained_root().join(primary.to_string())).unwrap()
+            }
+            "replaced_retained" => {
+                let path = owner.retained_root().join(selected.to_string());
+                std::fs::rename(&path, root.path().join("saved-selected")).unwrap();
+                std::fs::write(path, b"not a retained directory").unwrap();
+            }
             _ => unreachable!(),
         }
+        assert!(inventory().is_err(), "inventory must reject {fault}");
         assert!(
             runtime
                 .delete_session_public_source_scoped(
@@ -1065,6 +1095,20 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
         retention.ensure_live(selected).unwrap();
         retention.ensure_live(other).unwrap();
         assert_eq!(retention.pins(other).unwrap(), [pin]);
+        if fault == "replaced_retained" {
+            let path = owner.retained_root().join(selected.to_string());
+            assert_eq!(std::fs::read(&path).unwrap(), b"not a retained directory");
+            assert_eq!(
+                persisted_files(&root.path().join("saved-selected")),
+                selected_bytes
+            );
+            std::fs::remove_file(path).unwrap();
+            std::fs::rename(
+                root.path().join("saved-selected"),
+                owner.retained_root().join(selected.to_string()),
+            )
+            .unwrap();
+        }
         assert_eq!(
             persisted_files(&owner.retained_root().join(selected.to_string())),
             selected_bytes
@@ -1077,6 +1121,12 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
         std::fs::write(&binding_path, &binding).unwrap();
         if fault == "residual_external" {
             std::fs::remove_dir(owner.worker_root().join("external")).unwrap();
+        }
+        if fault == "residual_session" {
+            std::fs::remove_dir(owner.worker_root().join("session")).unwrap();
+        }
+        if fault == "unregistered_material" {
+            std::fs::remove_dir(owner.retained_root().join(primary.to_string())).unwrap();
         }
     }
     runtime
@@ -1092,6 +1142,20 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
         matches!(retention.ensure_live(selected), Err(session_store::StoreError::SessionErased(id)) if id == selected)
     );
     assert!(!owner.retained_root().join(selected.to_string()).exists());
+    let selected_plan = std::fs::read(&selected_checkpoint).unwrap();
+    assert_eq!(
+        inventory().unwrap().session_bytes,
+        expected_bytes(&other_bytes)
+    );
+    std::fs::remove_file(&selected_checkpoint).unwrap();
+    assert!(inventory().is_err(), "erased sibling must own its cleanup");
+    assert!(!selected_checkpoint.exists());
+    assert_eq!(retention.pins(other).unwrap(), [pin]);
+    std::fs::write(&selected_checkpoint, &selected_plan).unwrap();
+    assert_eq!(
+        inventory().unwrap().session_bytes,
+        expected_bytes(&other_bytes)
+    );
     // The parent's and selected sibling's fences cannot erase the other pin.
     let error = runtime.execute_worker_retention(&request).unwrap_err();
     assert!(error.to_string().contains("durable consumer"), "{error}");
