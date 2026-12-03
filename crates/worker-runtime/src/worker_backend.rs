@@ -12891,14 +12891,36 @@ mod tests {
                     .await
                     .map_err(|error| format!("{error:?}"))?;
                 let streams = subscribe_worker_protocol_session(&controller.handle);
+                let mut state_events = controller.handle.subscribe();
                 controller
                     .handle
                     .send(Method::submit_text("bridge-run", "start"))
                     .await
                     .map_err(|error| error.to_string())?;
-                tokio::time::timeout(Duration::from_secs(5), started.notified())
-                    .await
-                    .map_err(|_| "Controller did not start the Run".to_string())?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    started.notified().await;
+                    // Model entry can precede the Controller's commit-fence branch.
+                    // Observe its publication without draining the retained bridge
+                    // subscription, whose stale snapshot and overflow are under test.
+                    loop {
+                        let event = state_events
+                            .recv()
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if let Event::WorkerState { snapshot } = event {
+                            if snapshot.catalog_status() == WorkerStatus::Running {
+                                return Ok::<(), String>(());
+                            }
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    format!(
+                        "Controller did not publish Running: {:?}",
+                        controller.handle.shared_state.snapshot()
+                    )
+                })??;
                 // The initial Idle snapshot is retained while the real source
                 // advances to Running, before bridge admission or connection return.
                 // The overflow case additionally drops its last state event.
