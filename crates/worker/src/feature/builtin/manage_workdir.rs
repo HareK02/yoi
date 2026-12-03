@@ -2,8 +2,9 @@
 //!
 //! The model-visible contract contains only stable Workspace, Runtime,
 //! repository, selector, and Workdir identities. Repository paths, Runtime
-//! endpoints, credentials, materializer handles, and operation sessions stay
-//! behind [`WorkspaceClient`].
+//! endpoints, credentials and materializer handles stay behind [`WorkspaceClient`].
+//! Operation handles come from the Host's opener on the injected session router;
+//! attachment management never constructs a Workspace execution transport.
 
 mod lifecycle_error;
 pub(crate) mod permission_declaration;
@@ -21,15 +22,10 @@ use agen::tool::{Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolMeta
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use workdir::http::{WorkdirSessionOperation, WorkdirSessionOperationResult};
-use workdir::workspace::WorkspaceWorkdirSessionOperationRequest;
-use workdir::{
-    CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest, CommandStatus, EditRequest,
-    EditResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest, ListResult,
-    ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult, Workdir,
-    WorkdirError, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
-    WorkdirSessionCapabilities, WorkdirSessionHandle, WriteRequest, WriteResult,
-};
+use workdir::{WorkdirError, WorkdirSessionCapabilities};
+
+#[cfg(test)]
+use workdir::{CommandHandle, CommandRequest, StatRequest};
 
 use server_api::authorization::PermissionResource;
 use server_api::{
@@ -44,10 +40,7 @@ use crate::feature::{
     FeatureDescriptor, FeatureInstallContext, FeatureInstallError, FeatureModule, ToolContribution,
     ToolDeclaration,
 };
-use crate::worker::{
-    WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceRequestMethod,
-    WorkspaceResponse,
-};
+use crate::worker::{WorkspaceClient, WorkspaceRequest, WorkspaceRequestMethod, WorkspaceResponse};
 
 const FEATURE_ID: &str = "manage-workdir";
 const FEATURE_NAME: &str = "Manage Workdir";
@@ -90,10 +83,13 @@ impl std::fmt::Debug for ManageWorkdirFeature {
 }
 
 impl ManageWorkdirFeature {
-    pub fn new(client: Arc<dyn WorkspaceClient>) -> Self {
+    pub fn new(
+        client: Arc<dyn WorkspaceClient>,
+        session_router: Arc<workdir::WorkdirSessionRouter>,
+    ) -> Self {
         Self {
             client,
-            session_router: Arc::new(workdir::WorkdirSessionRouter::new()),
+            session_router,
             before_workdir_release: None,
             after_workdir_attach: None,
             attachment_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -126,8 +122,11 @@ impl ManageWorkdirFeature {
     }
 }
 
-pub fn manage_workdir_feature(client: Arc<dyn WorkspaceClient>) -> ManageWorkdirFeature {
-    ManageWorkdirFeature::new(client)
+pub fn manage_workdir_feature(
+    client: Arc<dyn WorkspaceClient>,
+    session_router: Arc<workdir::WorkdirSessionRouter>,
+) -> ManageWorkdirFeature {
+    ManageWorkdirFeature::new(client, session_router)
 }
 
 impl FeatureModule for ManageWorkdirFeature {
@@ -226,431 +225,6 @@ impl std::fmt::Debug for WorkspaceHttpWorkdirBackend {
             .field("client_kind", &self.client.kind())
             .field("release_guard", &self.before_workdir_release.is_some())
             .finish()
-    }
-}
-
-/// Worker-local Workdir handle whose operation authority remains in the Workspace Backend.
-///
-/// The Backend resolves the caller from the identity-bound [`WorkspaceClient`] and routes each
-/// operation to that Worker's active attachment. Runtime endpoints, credentials, and ephemeral
-/// session ids remain outside model-visible tool contracts.
-#[derive(Debug)]
-pub struct WorkspaceAttachedWorkdirSession {
-    client: Arc<dyn WorkspaceClient>,
-    target_workdir: String,
-    workdir: Workdir,
-    capabilities: WorkdirSessionCapabilities,
-    environment: workdir::WorkdirSessionEnvironment,
-}
-
-impl WorkspaceAttachedWorkdirSession {
-    pub fn handle(
-        client: Arc<dyn WorkspaceClient>,
-        target_workdir: impl Into<String>,
-    ) -> WorkdirSessionHandle {
-        Self::handle_for_workdir(client, target_workdir, "workspace-attachment")
-    }
-
-    pub fn handle_for_workdir(
-        client: Arc<dyn WorkspaceClient>,
-        target_workdir: impl Into<String>,
-        workdir_id: impl Into<String>,
-    ) -> WorkdirSessionHandle {
-        Self::handle_for_workdir_with_capabilities(
-            client,
-            target_workdir,
-            workdir_id,
-            WorkdirSessionCapabilities::ALL,
-        )
-    }
-
-    /// Bind a known root-coordinate attachment. Opened provider sessions must
-    /// instead pass their metadata to [`Self::handle_for_workdir_with_environment`].
-    pub fn handle_for_workdir_with_capabilities(
-        client: Arc<dyn WorkspaceClient>,
-        target_workdir: impl Into<String>,
-        workdir_id: impl Into<String>,
-        capabilities: WorkdirSessionCapabilities,
-    ) -> WorkdirSessionHandle {
-        Self::handle_for_workdir_with_environment(
-            client,
-            target_workdir,
-            workdir_id,
-            capabilities,
-            workdir::WorkdirSessionEnvironment::root(capabilities),
-        )
-    }
-
-    /// Bind provider-authored coordinates without allowing metadata to expand
-    /// the Backend attachment capability ceiling.
-    pub fn handle_for_workdir_with_environment(
-        client: Arc<dyn WorkspaceClient>,
-        target_workdir: impl Into<String>,
-        workdir_id: impl Into<String>,
-        capabilities: WorkdirSessionCapabilities,
-        environment: workdir::WorkdirSessionEnvironment,
-    ) -> WorkdirSessionHandle {
-        Arc::new(Self {
-            client,
-            target_workdir: target_workdir.into(),
-            workdir: Workdir::new(workdir_id),
-            capabilities: capabilities.intersection(environment.capabilities),
-            environment,
-        })
-    }
-
-    fn operate(
-        &self,
-        operation: WorkdirSessionOperation,
-    ) -> Result<WorkdirSessionOperationResult, WorkdirError> {
-        let workspace_id = self.client.workspace_id().ok_or_else(|| {
-            WorkdirError::Unavailable("Workspace identity is unavailable".to_string())
-        })?;
-        let expected_operation = workdir::failure::WorkdirFailureOperation::from(&operation);
-        let request = WorkspaceRequest::json(
-            WorkspaceRequestMethod::Post,
-            format!(
-                "/api/w/{}/workers/self/workdir-session/operations",
-                encode_path_segment(workspace_id)
-            ),
-            serde_json::to_string(&WorkspaceWorkdirSessionOperationRequest {
-                target_workdir: self.target_workdir.clone(),
-                operation,
-            })
-            .map_err(|error| {
-                WorkdirError::Transport(format!(
-                    "failed to encode Workspace Workdir operation: {error}"
-                ))
-            })?,
-        );
-        let response = self
-            .client
-            .execute(request)
-            .map_err(workspace_workdir_error)?;
-        if !response.is_success() {
-            let error = server_api::WorkdirHttpApiError::decode_received(
-                response.status,
-                response.content_type.as_deref().unwrap_or(""),
-                response.body.as_bytes(),
-            )
-            .map_err(|_| {
-                WorkdirError::Transport(format!(
-                    "Workspace Workdir failure response could not be verified (HTTP {})",
-                    response.status,
-                ))
-                .with_failure_reason(workdir::WorkdirFailureReason::HttpResponseInvalid)
-            })?;
-            if error.details().is_some_and(|details| {
-                details.operation != expected_operation
-                    && details.operation != workdir::failure::WorkdirFailureOperation::SessionOpen
-            }) {
-                return Err(WorkdirError::Transport(
-                    "Workspace Workdir failure operation did not match".into(),
-                )
-                .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
-            }
-            let legacy = error.legacy();
-            notify_workdir_audit_failures(&legacy.audit_failures);
-            if let Some(details) = error.details() {
-                return Err(workdir::http::WorkdirTransportError {
-                    code: details.classification,
-                    message: "Workspace Workdir operation failed".into(),
-                    denial_reason: details.denial_reason,
-                    failure_reason: details.failure_reason,
-                }
-                .into_workdir_error());
-            }
-            return Err(match legacy.code {
-                Some(code) => workdir::http::WorkdirTransportError {
-                    code,
-                    message: "Workspace Workdir operation failed".into(),
-                    denial_reason: legacy.denial_reason,
-                    failure_reason: legacy.failure_reason,
-                }
-                .into_workdir_error(),
-                None => WorkdirError::Transport(format!(
-                    "Workspace Workdir operation failed with HTTP {}",
-                    response.status,
-                )),
-            });
-        }
-        let response: workdir::http::WorkdirSessionOperationResponse =
-            serde_json::from_str(&response.body).map_err(|_| {
-                WorkdirError::Transport(
-                    "failed to decode Workspace Workdir operation result".into(),
-                )
-            })?;
-        notify_workdir_audit_failures(&response.audit_failures);
-        Ok(response.result)
-    }
-
-    fn mismatch(expected: &str) -> WorkdirError {
-        WorkdirError::Transport(format!(
-            "Workspace Backend returned a mismatched Workdir operation result; expected {expected}"
-        ))
-    }
-}
-
-// Notification is separate from the operation return: callers retain successful command
-// handles, checkout observations and original failures, and must not resend for audit loss.
-fn notify_workdir_audit_failures(failures: &[workdir::http::WorkdirAuditFailure]) {
-    use sha2::Digest;
-    for failure in failures {
-        workdir::audit::notify(failure.clone());
-        // Response strings are untrusted. Never copy them into the receiving process log.
-        let operation_id_hash = sha2::Sha256::digest(failure.operation_id.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        tracing::error!(
-            event = "external_workdir_audit_failed",
-            operation_id_hash,
-            audit_stage = ?failure.stage,
-            audit_reason = ?failure.reason,
-            operation_outcome = ?failure.operation_outcome,
-            "External Workdir audit persistence failed; operation result is independent; do not resend"
-        );
-    }
-}
-
-fn workspace_workdir_error(error: WorkspaceClientError) -> WorkdirError {
-    match error {
-        WorkspaceClientError::Unavailable(message) => WorkdirError::Unavailable(message),
-        other => WorkdirError::Transport(other.to_string()),
-    }
-}
-
-#[async_trait]
-impl WorkdirSession for WorkspaceAttachedWorkdirSession {
-    fn workdir(&self) -> &Workdir {
-        &self.workdir
-    }
-
-    fn capabilities(&self) -> WorkdirSessionCapabilities {
-        self.capabilities
-    }
-
-    fn environment(&self) -> workdir::WorkdirSessionEnvironment {
-        let mut environment = self.environment.clone();
-        environment.capabilities = environment.capabilities.intersection(self.capabilities());
-        environment
-    }
-
-    async fn authorize_scope_path(
-        &self,
-        request: WorkdirScopeAuthorizationRequest,
-    ) -> Result<(), WorkdirError> {
-        match self.operate(WorkdirSessionOperation::AuthorizeScope(request))? {
-            WorkdirSessionOperationResult::AuthorizeScope => Ok(()),
-            _ => Err(Self::mismatch("authorize_scope")),
-        }
-    }
-
-    async fn scope_rules_overlap(
-        &self,
-        request: WorkdirScopeOverlapRequest,
-    ) -> Result<bool, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::ScopeRulesOverlap(request))? {
-            WorkdirSessionOperationResult::ScopeRulesOverlap { overlaps } => Ok(overlaps),
-            _ => Err(Self::mismatch("scope_rules_overlap")),
-        }
-    }
-
-    async fn checkout_observe(
-        &self,
-        path: workdir::WorkdirPath,
-    ) -> Result<workdir::CheckoutObservation, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::CheckoutObserve(path.clone()))? {
-            WorkdirSessionOperationResult::CheckoutObserve(mut result)
-                if result.path == path
-                    && !result.validator.is_empty()
-                    && result.validator.len() <= 256 =>
-            {
-                result.capabilities = result.capabilities.intersection(self.capabilities);
-                Ok(result)
-            }
-            _ => Err(Self::mismatch("checkout_observe")),
-        }
-    }
-
-    async fn checkout_execute(
-        &self,
-        request: workdir::CheckoutRequest,
-    ) -> Result<workdir::CheckoutResult, WorkdirError> {
-        let cap = request.operation.capability();
-        if !self.capabilities.supports(cap) {
-            return Err(WorkdirError::Unsupported(cap));
-        }
-        let target = request.target.clone();
-        let mutation = cap != workdir::WorkdirSessionCapability::Read;
-        match self.operate(WorkdirSessionOperation::CheckoutExecute(request)) {
-            Ok(WorkdirSessionOperationResult::CheckoutExecute(mut result))
-                if result.observation.path == target
-                    && !result.observation.validator.is_empty()
-                    && result.observation.validator.len() <= 256
-                    && matches!(
-                        (&result.output, cap),
-                        (
-                            workdir::CheckoutOutput::Read(_),
-                            workdir::WorkdirSessionCapability::Read
-                        ) | (
-                            workdir::CheckoutOutput::Write(_),
-                            workdir::WorkdirSessionCapability::Write
-                        ) | (
-                            workdir::CheckoutOutput::Edit(_),
-                            workdir::WorkdirSessionCapability::Edit
-                        )
-                    ) =>
-            {
-                result.observation.capabilities = result
-                    .observation
-                    .capabilities
-                    .intersection(self.capabilities);
-                Ok(result)
-            }
-            Ok(_) if mutation => Err(WorkdirError::OutcomeUnknown(
-                "mismatched checkout mutation response".into(),
-            )),
-            Ok(_) => Err(Self::mismatch("checkout_execute")),
-            Err(error)
-                if mutation
-                    && matches!(
-                        error.classification_source(),
-                        WorkdirError::Transport(_) | WorkdirError::Unavailable(_)
-                    ) =>
-            {
-                let outcome = WorkdirError::OutcomeUnknown(
-                    "checkout mutation response lost; inspect effects before retry".into(),
-                );
-                Err(match error.failure_reason() {
-                    Some(reason) => outcome.with_failure_reason(reason),
-                    None => outcome,
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn checkout_search(
-        &self,
-        request: workdir::CheckoutSearchRequest,
-    ) -> Result<workdir::CheckoutSearchResult, WorkdirError> {
-        use workdir::{
-            CheckoutSearchOperation as Op, CheckoutSearchResult as SearchResult,
-            WorkdirSessionCapability as Cap,
-        };
-        let cap = match &request.operation {
-            Op::List(_) => Cap::Read,
-            Op::Glob(_) => Cap::Glob,
-            Op::Grep(_) => Cap::Grep,
-        };
-        if !self.capabilities.supports(cap) {
-            return Err(WorkdirError::Unsupported(cap));
-        }
-        match self.operate(WorkdirSessionOperation::CheckoutSearch(request))? {
-            WorkdirSessionOperationResult::CheckoutSearch(result)
-                if matches!(
-                    (&result, cap),
-                    (SearchResult::List(_), Cap::Read)
-                        | (SearchResult::Glob(_), Cap::Glob)
-                        | (SearchResult::Grep(_), Cap::Grep)
-                ) =>
-            {
-                Ok(result)
-            }
-            _ => Err(Self::mismatch("checkout_search")),
-        }
-    }
-
-    async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::Stat(request))? {
-            WorkdirSessionOperationResult::Stat(result) => Ok(result),
-            _ => Err(Self::mismatch("stat")),
-        }
-    }
-
-    async fn read(&self, request: ReadRequest) -> Result<ReadResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::Read(request))? {
-            WorkdirSessionOperationResult::Read(result) => Ok(result),
-            _ => Err(Self::mismatch("read")),
-        }
-    }
-
-    async fn read_bytes(&self, request: ReadBytesRequest) -> Result<ReadBytesResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::ReadBytes(request))? {
-            WorkdirSessionOperationResult::ReadBytes(result) => Ok(result),
-            _ => Err(Self::mismatch("read_bytes")),
-        }
-    }
-
-    async fn write(&self, request: WriteRequest) -> Result<WriteResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::Write(request))? {
-            WorkdirSessionOperationResult::Write(result) => Ok(result),
-            _ => Err(Self::mismatch("write")),
-        }
-    }
-
-    async fn edit(&self, request: EditRequest) -> Result<EditResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::Edit(request))? {
-            WorkdirSessionOperationResult::Edit(result) => Ok(result),
-            _ => Err(Self::mismatch("edit")),
-        }
-    }
-
-    async fn list(&self, request: ListRequest) -> Result<ListResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::List(request))? {
-            WorkdirSessionOperationResult::List(result) => Ok(result),
-            _ => Err(Self::mismatch("list")),
-        }
-    }
-
-    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::Glob(request))? {
-            WorkdirSessionOperationResult::Glob(result) => Ok(result),
-            _ => Err(Self::mismatch("glob")),
-        }
-    }
-
-    async fn grep(&self, request: GrepRequest) -> Result<GrepResult, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::Grep(request))? {
-            WorkdirSessionOperationResult::Grep(result) => Ok(result),
-            _ => Err(Self::mismatch("grep")),
-        }
-    }
-
-    async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::CommandStart(request))? {
-            WorkdirSessionOperationResult::CommandStart(result) => Ok(result),
-            _ => Err(Self::mismatch("command_start")),
-        }
-    }
-
-    async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::CommandStatus(handle))? {
-            WorkdirSessionOperationResult::CommandStatus(result) => Ok(result),
-            _ => Err(Self::mismatch("command_status")),
-        }
-    }
-
-    async fn command_output(
-        &self,
-        request: CommandOutputRequest,
-    ) -> Result<CommandOutput, WorkdirError> {
-        match self.operate(WorkdirSessionOperation::CommandOutput(request))? {
-            WorkdirSessionOperationResult::CommandOutput(result) => Ok(result),
-            _ => Err(Self::mismatch("command_output")),
-        }
-    }
-
-    async fn cancel_command(&self, handle: CommandHandle) -> Result<(), WorkdirError> {
-        match self.operate(WorkdirSessionOperation::CommandCancel(handle))? {
-            WorkdirSessionOperationResult::CommandCancel => Ok(()),
-            _ => Err(Self::mismatch("command_cancel")),
-        }
-    }
-
-    async fn close(&self) -> Result<(), WorkdirError> {
-        Ok(())
     }
 }
 
@@ -856,23 +430,30 @@ impl WorkspaceHttpWorkdirBackend {
         let alias_key = workdir::WorkdirAttachmentAlias::new(attached_alias.clone())
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
         if let Some(session) = self.session_router.session(&alias_key) {
-            if session.workdir().id().as_str() != working_directory_id {
+            if session.workdir().id().as_str() != working_directory_id
+                || session.attachment_connection_id()
+                    != Some(response.attachment.connection_id.as_str())
+                || !response.attachment.already_attached
+            {
                 return Err(ToolError::ExecutionFailed("Local Workdir attachment differs from Backend; refresh attachments before retrying".into()).into());
             }
-        } else if let Err(error) = self.session_router.attach(
-            alias_key,
-            WorkspaceAttachedWorkdirSession::handle_for_workdir_with_environment(
-                self.client.clone(),
-                attached_alias,
-                working_directory_id,
-                response.attachment.capabilities,
-                response.environment.clone(),
-            ),
-        ) {
+        } else if let Err(error) = (|| {
+            let session =
+                self.session_router
+                    .open_attachment(workdir::WorkdirAttachmentSessionRequest {
+                        alias: alias_key.clone(),
+                        working_directory_id: working_directory_id.into(),
+                        expected_connection_id: Some(response.attachment.connection_id.clone()),
+                        capabilities: response.attachment.capabilities,
+                        environment: Some(response.environment.clone()),
+                    })?;
+            self.session_router.attach(alias_key, session)
+        })() {
             if response.attachment.already_attached {
                 return Err(LifecycleError::route(error, "existing_preserved", None));
             }
-            let rollback = self.detach(attached_alias);
+            let rollback =
+                self.detach_expected(attached_alias, Some(&response.attachment.connection_id));
             return Err(match rollback {
                 Ok(_) => LifecycleError::route(error, "rolled_back", None),
                 Err(rollback_error) => {
@@ -924,10 +505,6 @@ impl WorkspaceHttpWorkdirBackend {
             .into());
         }
         decode_response(response, Some(WorkdirManagementOperation::Attach))
-    }
-
-    fn detach(&self, alias: &str) -> Result<ToolOutput, LifecycleError> {
-        self.detach_expected(alias, None)
     }
 
     fn detach_expected(
@@ -1539,6 +1116,7 @@ struct WorkdirAttachmentResponse {
     workspace_id: String,
     alias: String,
     working_directory_id: String,
+    connection_id: String,
     capabilities: WorkdirSessionCapabilities,
     attached: bool,
     #[serde(default)]
@@ -1561,8 +1139,19 @@ struct WorkdirDeleteInput {
 
 #[cfg(test)]
 mod tests {
-    mod audit_tool_tests;
     mod http_failure_tests;
+    pub(super) mod local_session;
+
+    use local_session::{router as local_router, session as local_session};
+    use workdir::{
+        CommandOutput, CommandOutputRequest, CommandStatus, EditRequest, EditResult, GlobRequest,
+        GlobResult, GrepRequest, GrepResult, ListRequest, ListResult, ReadRequest, ReadResult,
+        Workdir, WorkdirSession, WorkdirSessionHandle, WriteRequest, WriteResult,
+    };
+
+    fn backend_with_local_opener(client: Arc<dyn WorkspaceClient>) -> WorkspaceHttpWorkdirBackend {
+        WorkspaceHttpWorkdirBackend::new(client).with_session_router(local_router())
+    }
 
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1664,24 +1253,6 @@ mod tests {
         }
     }
 
-    fn error_response(
-        status: u16,
-        code: workdir::http::WorkdirTransportErrorCode,
-        message: &str,
-    ) -> WorkspaceResponse {
-        WorkspaceResponse {
-            content_type: Some("application/json".into()),
-            status,
-            body: serde_json::to_string(&workdir::http::WorkdirTransportError {
-                failure_reason: None,
-                denial_reason: None,
-                code,
-                message: message.to_string(),
-            })
-            .unwrap(),
-        }
-    }
-
     fn workdir_json(id: &str) -> serde_json::Value {
         json!({
             "working_directory_id": id,
@@ -1720,7 +1291,7 @@ mod tests {
                 .collect(),
         ));
         let tool = WorkspaceHttpWorkdirTool {
-            backend: WorkspaceHttpWorkdirBackend::new(client.clone()),
+            backend: backend_with_local_opener(client.clone()),
             operation: WorkdirOperation::Delete,
         };
         let input = r#"{"working_directory_id":"wd-request","reason":"remove unused Workdir"}"#;
@@ -1749,7 +1320,7 @@ mod tests {
             "retryable": true,
             "failure_category": "mount_present"
         }))]));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
         let output = backend
             .delete(
                 WorkdirDeleteInput {
@@ -1788,27 +1359,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_request_failure_is_not_reported_as_session_unavailable() {
-        let error = workspace_workdir_error(WorkspaceClientError::Request(
-            "Workspace API POST /workdir timed out".to_string(),
-        ));
-        assert!(matches!(error, WorkdirError::Transport(_)));
-        let message = error.to_string();
-        assert!(message.contains("timed out"), "{message}");
-        assert!(!message.contains("session is unavailable"), "{message}");
-    }
-
-    #[test]
-    fn workspace_unavailable_remains_a_session_error() {
-        let error = workspace_workdir_error(WorkspaceClientError::Unavailable(
-            "Workspace API could not connect".to_string(),
-        ));
-        assert!(matches!(error, WorkdirError::Unavailable(_)));
-    }
-
-    #[test]
     fn descriptor_declares_only_workdir_lifecycle_tools() {
-        let feature = manage_workdir_feature(Arc::new(RecordingWorkspaceClient::new(Vec::new())));
+        let feature = manage_workdir_feature(
+            Arc::new(RecordingWorkspaceClient::new(Vec::new())),
+            local_router(),
+        );
         let descriptor = feature.descriptor();
         let names = descriptor
             .tools
@@ -1831,7 +1386,10 @@ mod tests {
 
     #[test]
     fn feature_installs_all_declared_tools_through_registry() {
-        let feature = manage_workdir_feature(Arc::new(RecordingWorkspaceClient::new(Vec::new())));
+        let feature = manage_workdir_feature(
+            Arc::new(RecordingWorkspaceClient::new(Vec::new())),
+            local_router(),
+        );
         let mut pending_tools = Vec::new();
         let mut hook_builder = HookRegistryBuilder::default();
         let report = FeatureRegistryBuilder::new()
@@ -1950,14 +1508,14 @@ mod tests {
                 "working_directory_id": "wd-created",
                 "capabilities": {"bits": 63},
                 "environment": workdir::WorkdirSessionEnvironment::root(WorkdirSessionCapabilities::ALL),
-                "attached": true
+                "connection_id": "fixture-connection", "attached": true
             })),
             response(json!({
                 "workspace_id": "workspace/test",
                 "alias": "checkout",
                 "working_directory_id": "wd-created",
                 "capabilities": {"bits": 63},
-                "attached": false
+                "connection_id": "fixture-connection", "attached": false
             })),
             response(json!({
                 "working_directory_id": "wd-created",
@@ -1965,7 +1523,7 @@ mod tests {
                 "retryable": false
             })),
         ]));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
 
         let listed = backend.list().unwrap();
         let listed: serde_json::Value =
@@ -2005,7 +1563,7 @@ mod tests {
                 working_directory_id: "wd-created".to_string(),
             })
             .unwrap();
-        backend.detach("checkout").unwrap();
+        backend.detach_expected("checkout", None).unwrap();
         backend
             .delete(
                 WorkdirDeleteInput {
@@ -2070,7 +1628,7 @@ mod tests {
             ))
             .unwrap(),
         }]));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
         let error = backend
             .attach(WorkdirAttachInput {
                 alias: "work".into(),
@@ -2084,23 +1642,107 @@ mod tests {
     }
 
     #[test]
+    fn attach_without_host_opener_rolls_back_only_the_new_receipt_connection() {
+        for already_attached in [false, true] {
+            let mut responses = vec![response(json!({
+                "workspace_id": "workspace/test", "alias": "checkout", "working_directory_id": "wd",
+                "connection_id": "receipt-connection", "capabilities": {"bits": 25},
+                "environment": workdir::WorkdirSessionEnvironment::root(WorkdirSessionCapabilities::READ_ONLY),
+                "attached": true, "already_attached": already_attached
+            }))];
+            if !already_attached {
+                responses.push(response(json!({
+                    "workspace_id": "workspace/test", "alias": "checkout", "working_directory_id": "wd",
+                    "connection_id": "receipt-connection", "capabilities": {"bits": 25}, "attached": false
+                })));
+            }
+            let client = Arc::new(RecordingWorkspaceClient::new(responses));
+            let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+            let error = backend
+                .attach(WorkdirAttachInput {
+                    alias: "checkout".into(),
+                    working_directory_id: "wd".into(),
+                })
+                .unwrap_err();
+            let report = error.report.unwrap().content.unwrap();
+            assert!(report.contains(if already_attached {
+                "existing_preserved"
+            } else {
+                "rolled_back"
+            }));
+            let requests = client.requests();
+            assert_eq!(requests.len(), if already_attached { 1 } else { 2 });
+            if !already_attached {
+                assert_eq!(requests[1].method, WorkspaceRequestMethod::Delete);
+                assert_eq!(
+                    requests[1].path,
+                    "/api/w/workspace%2Ftest/workers/self/workdir-attachments/checkout?expected_connection_id=receipt-connection"
+                );
+            }
+            assert!(backend.session_router.aliases().is_empty());
+        }
+    }
+
+    #[test]
+    fn attach_rejects_alias_only_or_replaced_local_connections_without_detaching() {
+        for connection in [None, Some("old-connection")] {
+            let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
+                "workspace_id": "workspace/test", "alias": "checkout", "working_directory_id": "wd",
+                "connection_id": "receipt-connection", "capabilities": {"bits": 25},
+                "environment": workdir::WorkdirSessionEnvironment::root(WorkdirSessionCapabilities::READ_ONLY),
+                "attached": true, "already_attached": true
+            }))]));
+            let backend = backend_with_local_opener(client.clone());
+            let alias = workdir::WorkdirAttachmentAlias::new("checkout").unwrap();
+            let session = Arc::new(local_session::ManagementSession::new(
+                workdir::WorkdirAttachmentSessionRequest {
+                    alias: alias.clone(),
+                    working_directory_id: "wd".into(),
+                    expected_connection_id: connection.map(str::to_string),
+                    capabilities: WorkdirSessionCapabilities::READ_ONLY,
+                    environment: Some(workdir::WorkdirSessionEnvironment::root(
+                        WorkdirSessionCapabilities::READ_ONLY,
+                    )),
+                },
+            ));
+            backend
+                .session_router
+                .attach(alias.clone(), session)
+                .unwrap();
+            assert!(
+                backend
+                    .attach(WorkdirAttachInput {
+                        alias: "checkout".into(),
+                        working_directory_id: "wd".into(),
+                    })
+                    .is_err()
+            );
+            assert_eq!(client.requests().len(), 1);
+            assert_eq!(
+                backend
+                    .session_router
+                    .session(&alias)
+                    .unwrap()
+                    .attachment_connection_id(),
+                connection
+            );
+        }
+    }
+
+    #[test]
     fn attach_reuses_backend_alias_without_duplicate_routes_or_detach() {
         let client = Arc::new(RecordingWorkspaceClient::new((0..3).map(|_| response(json!({
             "workspace_id": "workspace/test", "alias": "existing", "working_directory_id": "wd-existing",
-            "capabilities": {"bits": 63}, "attached": true, "already_attached": true,
+            "capabilities": {"bits": 63}, "connection_id": "fixture-connection", "attached": true, "already_attached": true,
             "environment": workdir::WorkdirSessionEnvironment::root(WorkdirSessionCapabilities::ALL)
         }))).collect()));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
         let occupied_alias = workdir::WorkdirAttachmentAlias::new("other").unwrap();
         backend
             .session_router
             .attach(
                 occupied_alias.clone(),
-                WorkspaceAttachedWorkdirSession::handle_for_workdir(
-                    client.clone(),
-                    "other",
-                    "wd-other",
-                ),
+                local_session("wd-other", WorkdirSessionCapabilities::ALL),
             )
             .unwrap();
         for alias in ["new-name", "existing", "other"] {
@@ -2150,302 +1792,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn attached_session_proxies_operations_without_runtime_or_session_arguments() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "operation": "stat",
-            "result": {"path": "visible.txt", "kind": "file", "size": 8}
-        }))]));
-        let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "workdir");
-        let result = session
-            .stat(StatRequest {
-                path: workdir::WorkdirPath::new("visible.txt").unwrap(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.size, 8);
-        let requests = client.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].path,
-            "/api/w/workspace%2Ftest/workers/self/workdir-session/operations"
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["target_workdir"], "workdir");
-        assert_eq!(body["operation"]["operation"], "stat");
-        assert!(body.get("expected_session_fence").is_none());
-        assert!(body.get("runtime_id").is_none());
-        assert!(body.get("session_id").is_none());
-    }
-
-    #[tokio::test]
-    async fn attached_checkout_mutations_preserve_known_rejection_and_lost_outcomes() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![
-            response(json!({"operation":"write","result":{"bytes_written":3,"created":false}})),
-            WorkspaceResponse {
-                content_type: None,
-                status: 200,
-                body: "invalid payload".into(),
-            },
-            error_response(
-                409,
-                workdir::http::WorkdirTransportErrorCode::Conflict,
-                "stale",
-            ),
-        ]));
-        let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "checkout");
-        let request = workdir::CheckoutRequest {
-            target: workdir::WorkdirPath::new("file.txt").unwrap(),
-            validator: vec![1],
-            operation: workdir::CheckoutOperation::Write {
-                content: b"new".to_vec(),
-                expected_hash: [0; 32],
-            },
-        };
-        for _ in 0..2 {
-            assert!(matches!(
-                session.checkout_execute(request.clone()).await,
-                Err(WorkdirError::OutcomeUnknown(_))
-            ));
-        }
-        assert!(matches!(
-            session.checkout_execute(request.clone()).await,
-            Err(WorkdirError::Conflict(_))
-        ));
-        // Missing response simulates the Workspace client losing the provider result.
-        assert!(matches!(
-            session.checkout_execute(request).await,
-            Err(WorkdirError::OutcomeUnknown(_))
-        ));
-        let calls = client.requests();
-        assert_eq!(calls.len(), 4);
-        for call in calls {
-            let body: serde_json::Value =
-                serde_json::from_str(call.body.as_deref().unwrap()).unwrap();
-            assert_eq!(body["target_workdir"], "checkout");
-            assert_eq!(body["operation"]["operation"], "checkout_execute");
-            assert_eq!(body["operation"]["request"]["target"], "file.txt");
-            assert!(body.get("runtime_id").is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn attached_session_keeps_operation_results_when_audit_persistence_failed() {
-        let failure = json!({
-            "operation_id":"op-safe-id", "stage":"response_received",
-            "reason":"audit_store_unavailable", "operation_outcome":{"kind":"succeeded"}
-        });
-        let mut responses = vec![response(json!({
-            "operation":"command_start", "result":"retained-command",
-            "audit_failures":[failure]
-        }))];
-        for (code, status, outcome) in [
-            ("denied", 403, json!({"kind":"failed","code":"denied"})),
-            ("outcome_unknown", 500, json!({"kind":"unknown"})),
-            ("not_dispatched", 503, json!({"kind":"not_dispatched"})),
-        ] {
-            let mut failure = failure.clone();
-            failure["operation_outcome"] = outcome;
-            responses.push(WorkspaceResponse { content_type: Some("application/json".into()), status, body: json!({
-                "code":code, "message":"safe provider classification", "audit_failures":[failure]
-            }).to_string() });
-        }
-        let client = Arc::new(RecordingWorkspaceClient::new(responses));
-        let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "checkout");
-        let (handle, notices) = workdir::audit::capture(session.start_command(CommandRequest {
-            start_id: uuid::Uuid::now_v7().to_string(),
-            command: "true".into(),
-            timeout_secs: 1,
-            transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
-            cwd: workdir::WorkdirPath::root(),
-            tool_call_id: None,
-        }))
-        .await;
-        assert_eq!(handle.unwrap().0, "retained-command");
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].operation_id, "op-safe-id");
-        assert_eq!(
-            notices[0].operation_outcome,
-            workdir::http::WorkdirAuditOperationOutcome::Succeeded
-        );
-        let request = workdir::CheckoutRequest {
-            target: workdir::WorkdirPath::new("file.txt").unwrap(),
-            validator: vec![1],
-            operation: workdir::CheckoutOperation::Write {
-                content: b"new".to_vec(),
-                expected_hash: [0; 32],
-            },
-        };
-        for expected_outcome in [
-            workdir::http::WorkdirAuditOperationOutcome::Failed {
-                code: workdir::http::WorkdirTransportErrorCode::Denied,
-            },
-            workdir::http::WorkdirAuditOperationOutcome::Unknown,
-            workdir::http::WorkdirAuditOperationOutcome::NotDispatched,
-        ] {
-            let (result, notices) =
-                workdir::audit::capture(session.checkout_execute(request.clone())).await;
-            match expected_outcome {
-                workdir::http::WorkdirAuditOperationOutcome::Failed { .. } => {
-                    assert!(matches!(result, Err(WorkdirError::Denied(_))))
-                }
-                workdir::http::WorkdirAuditOperationOutcome::Unknown => {
-                    assert!(matches!(result, Err(WorkdirError::OutcomeUnknown(_))))
-                }
-                workdir::http::WorkdirAuditOperationOutcome::NotDispatched => {
-                    assert!(matches!(result, Err(WorkdirError::NotDispatched)))
-                }
-                workdir::http::WorkdirAuditOperationOutcome::Succeeded => unreachable!(),
-            }
-            assert_eq!(notices.len(), 1);
-            assert_eq!(notices[0].operation_outcome, expected_outcome);
-        }
-        assert_eq!(
-            client.requests().len(),
-            4,
-            "audit loss must not trigger a resend"
-        );
-    }
-
-    #[tokio::test]
-    async fn attached_session_does_not_send_worker_local_bash_spill_path() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "operation": "command_start",
-            "result": "command-1"
-        }))]));
-        let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "workdir");
-
-        let handle = session
-            .start_command(CommandRequest {
-                start_id: uuid::Uuid::now_v7().to_string(),
-                command: "true".to_string(),
-                timeout_secs: 120,
-
-                transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
-                cwd: workdir::WorkdirPath::root(),
-                tool_call_id: Some("call-1".to_string()),
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(handle, CommandHandle("command-1".to_string()));
-        let requests = client.requests();
-        let body: serde_json::Value =
-            serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["operation"]["operation"], "command_start");
-        assert_eq!(body["operation"]["request"]["command"], "true");
-        assert_eq!(body["operation"]["request"]["cwd"], "");
-        assert!(body["operation"]["request"].get("spill_dir").is_none());
-        assert_eq!(body["operation"]["request"]["tool_call_id"], "call-1");
-        assert!(
-            !requests[0]
-                .body
-                .as_deref()
-                .unwrap()
-                .contains("/worker-local/bash-output")
-        );
-    }
-
-    #[tokio::test]
-    async fn attached_session_preserves_typed_provider_validation_error() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![error_response(
-            400,
-            workdir::http::WorkdirTransportErrorCode::InvalidRequest,
-            "Workdir operation request is invalid",
-        )]));
-        let session = WorkspaceAttachedWorkdirSession::handle(client, "workdir");
-
-        let error = session
-            .glob(workdir::GlobRequest {
-                pattern: "[".to_string(),
-                path: workdir::WorkdirPath::root(),
-                limit: 10,
-            })
-            .await
-            .unwrap_err();
-
-        assert!(matches!(error, WorkdirError::InvalidArgument(_)));
-    }
-
-    #[tokio::test]
-    async fn attached_session_does_not_expose_untyped_workspace_error_body() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![WorkspaceResponse {
-            content_type: None,
-            status: 502,
-            body: "secret token and /host/private/path".to_string(),
-        }]));
-        let session = WorkspaceAttachedWorkdirSession::handle(client, "workdir");
-
-        let error = session
-            .stat(StatRequest {
-                path: workdir::WorkdirPath::root(),
-            })
-            .await
-            .unwrap_err();
-        let message = error.to_string();
-        assert!(matches!(
-            error.classification_source(),
-            WorkdirError::Transport(_)
-        ));
-        assert_eq!(
-            error.failure_reason(),
-            Some(workdir::WorkdirFailureReason::HttpResponseInvalid)
-        );
-        assert!(!message.contains("secret token"));
-        assert!(!message.contains("/host/private/path"));
-        assert!(message.contains("HTTP 502"));
-    }
-
-    #[tokio::test]
-    async fn scoped_broker_operations_carry_no_child_context() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![
-            response(json!({ "operation": "authorize_scope" })),
-            response(json!({ "operation": "authorize_scope" })),
-            response(json!({
-                "operation": "stat",
-                "result": {"path": "visible.txt", "kind": "file", "size": 8}
-            })),
-        ]));
-        let broker = workdir::WorkdirToolBroker::new(WorkspaceAttachedWorkdirSession::handle(
-            client.clone(),
-            "workdir",
-        ));
-        let scoped = broker
-            .scope(workdir::WorkdirToolScope {
-                rules: vec![workdir::WorkdirToolScopeRule {
-                    target: workdir::WorkdirPath::new("").unwrap(),
-                    permission: workdir::WorkdirToolScopePermission::Read,
-                    recursive: true,
-                    symlink_policy: Default::default(),
-                }],
-                cwd: workdir::WorkdirPath::new("").unwrap(),
-                command: false,
-            })
-            .await
-            .unwrap();
-        scoped
-            .stat(StatRequest {
-                path: workdir::WorkdirPath::new("visible.txt").unwrap(),
-            })
-            .await
-            .unwrap();
-
-        let requests = client.requests();
-        assert_eq!(requests.len(), 3);
-        for request in requests {
-            assert_eq!(
-                request.path,
-                "/api/w/workspace%2Ftest/workers/self/workdir-session/operations"
-            );
-            let body: serde_json::Value =
-                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert!(body.get("delegations").is_none());
-            assert!(body.get("child").is_none());
-            assert!(body.get("expected_session_fence").is_none());
-        }
-    }
-
     #[test]
     fn create_omits_runtime_for_backend_default_resolution() {
         let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
@@ -2454,7 +1800,7 @@ mod tests {
             "item": workdir_json("wd-default"),
             "diagnostics": []
         }))]));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
 
         let created = backend
             .create(
@@ -2481,7 +1827,7 @@ mod tests {
     #[test]
     fn invalid_or_extra_inputs_are_rejected_before_workspace_request() {
         let client = Arc::new(RecordingWorkspaceClient::new(Vec::new()));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
         let error = backend
             .create(
                 WorkdirCreateInput {
@@ -2505,13 +1851,13 @@ mod tests {
             "alias": "checkout",
             "working_directory_id": "wd-attached",
             "capabilities": {"bits": 63},
-            "attached": false
+            "connection_id": "fixture-connection", "attached": false
         }))]));
         let router = Arc::new(workdir::WorkdirSessionRouter::new());
         router
             .attach(
                 workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
-                WorkspaceAttachedWorkdirSession::handle(client.clone(), "workdir"),
+                local_session("wd-attached", WorkdirSessionCapabilities::ALL),
             )
             .unwrap();
         let cleanup_calls = Arc::new(AtomicUsize::new(0));
@@ -2524,7 +1870,7 @@ mod tests {
             })
         });
         let tool = WorkspaceHttpWorkdirTool {
-            backend: WorkspaceHttpWorkdirBackend::new(client.clone())
+            backend: backend_with_local_opener(client.clone())
                 .with_session_router(router)
                 .with_child_lifecycle(Some(before_release), None),
             operation: WorkdirOperation::Detach,
@@ -2549,13 +1895,13 @@ mod tests {
         router
             .attach(
                 workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
-                WorkspaceAttachedWorkdirSession::handle(client.clone(), "workdir"),
+                local_session("wd-attached", WorkdirSessionCapabilities::ALL),
             )
             .unwrap();
         let before_release: BeforeWorkdirRelease =
             Arc::new(|| Box::pin(async { Err(std::io::Error::other("child cleanup failed")) }));
         let tool = WorkspaceHttpWorkdirTool {
-            backend: WorkspaceHttpWorkdirBackend::new(client.clone())
+            backend: backend_with_local_opener(client.clone())
                 .with_session_router(router)
                 .with_child_lifecycle(Some(before_release), None),
             operation: WorkdirOperation::Detach,
@@ -2571,7 +1917,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detach_reconciles_naturally_completed_workspace_command() {
+    async fn detach_reconciles_naturally_completed_provider_command() {
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
             response(json!({
                 "workspace_id": "workspace/test",
@@ -2579,25 +1925,17 @@ mod tests {
                 "working_directory_id": "wd-attached",
                 "capabilities": {"bits": 63},
                 "environment": workdir::WorkdirSessionEnvironment::root(WorkdirSessionCapabilities::ALL),
-                "attached": true
-            })),
-            response(json!({
-                "operation": "command_start",
-                "result": "command-1"
-            })),
-            response(json!({
-                "operation": "command_status",
-                "result": "completed"
+                "connection_id": "fixture-connection", "attached": true
             })),
             response(json!({
                 "workspace_id": "workspace/test",
                 "alias": "checkout",
                 "working_directory_id": "wd-attached",
                 "capabilities": {"bits": 63},
-                "attached": false
+                "connection_id": "fixture-connection", "attached": false
             })),
         ]));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
         backend
             .attach(WorkdirAttachInput {
                 alias: "checkout".to_string(),
@@ -2630,12 +1968,12 @@ mod tests {
             .unwrap();
 
         let requests = client.requests();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, WorkspaceRequestMethod::Delete);
         assert!(
-            requests[2]
-                .body
-                .as_deref()
-                .is_some_and(|body| body.contains("command_status"))
+            requests
+                .iter()
+                .all(|request| !request.path.contains("workdir-session/operations"))
         );
     }
 
@@ -2659,9 +1997,9 @@ mod tests {
             "working_directory_id": "external-workdir",
             "capabilities": {"bits": 25},
             "environment": environment,
-            "attached": true
+            "connection_id": "fixture-connection", "attached": true
         }))]));
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone());
+        let backend = backend_with_local_opener(client.clone());
         backend
             .attach(WorkdirAttachInput {
                 alias: "external".to_string(),
@@ -2675,6 +2013,10 @@ mod tests {
             .unwrap();
         environment.capabilities = WorkdirSessionCapabilities::READ_ONLY;
         assert_eq!(session.environment(), environment);
+        assert_eq!(
+            session.attachment_connection_id(),
+            Some("fixture-connection")
+        );
         assert_eq!(
             session.capabilities(),
             WorkdirSessionCapabilities::READ_ONLY
@@ -2710,7 +2052,7 @@ mod tests {
             "working_directory_id": "wd-attached",
             "capabilities": {"bits": 63},
             "environment": workdir::WorkdirSessionEnvironment::root(WorkdirSessionCapabilities::ALL),
-            "attached": true
+            "connection_id": "fixture-connection", "attached": true
         }))]));
         let reopen_calls = Arc::new(AtomicUsize::new(0));
         let reopen_calls_for_hook = reopen_calls.clone();
@@ -2718,7 +2060,7 @@ mod tests {
             reopen_calls_for_hook.fetch_add(1, Ordering::SeqCst);
         });
         let tool = WorkspaceHttpWorkdirTool {
-            backend: WorkspaceHttpWorkdirBackend::new(client)
+            backend: backend_with_local_opener(client)
                 .with_child_lifecycle(None, Some(after_attach)),
             operation: WorkdirOperation::Attach,
         };
@@ -2740,16 +2082,12 @@ mod tests {
         router
             .attach(
                 workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
-                WorkspaceAttachedWorkdirSession::handle_for_workdir(
-                    client.clone(),
-                    "checkout",
-                    "wd",
-                ),
+                local_session("wd", WorkdirSessionCapabilities::ALL),
             )
             .unwrap();
         let cleanup = Arc::new(AtomicUsize::new(0));
         let observed = cleanup.clone();
-        let backend = WorkspaceHttpWorkdirBackend::new(client.clone())
+        let backend = backend_with_local_opener(client.clone())
             .with_session_router(router.clone())
             .with_child_lifecycle(
                 Some(Arc::new(move || {

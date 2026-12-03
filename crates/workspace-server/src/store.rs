@@ -2971,6 +2971,20 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         created_at: &str,
     ) -> Result<()>;
 
+    /// Snapshot admission before opening providers or dispatching Restore/restart.
+    /// Callers retain Worker/Workdir use guards through activation and dispatch.
+    fn require_worker_workdir_binding_admission(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+        planned_workdir_ids: &[&str],
+    ) -> Result<()>;
+    /// Fenced binding reader; inspection/history readers remain unfenced.
+    fn list_worker_workdir_links_for_binding(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirLinkRecord>>;
     fn reserve_worker_workdir_attachment(
         &self,
         workspace_id: &str,
@@ -9498,6 +9512,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
     ) -> Result<WorkerRegistryProjectionCommit> {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(worker), &[], None,
+            )?;
             tx.execute(
                 r#"UPDATE worker_workdir_links
                    SET unlinked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -11103,6 +11120,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                workspace_id,
+                None,
+                &[workdir_id],
+                None,
+            )?;
             let blocked: bool = tx.query_row(
                 r#"SELECT EXISTS(
                     SELECT 1 FROM worker_workdir_links
@@ -11806,6 +11830,32 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn require_worker_workdir_binding_admission(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+        planned_workdir_ids: &[&str],
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            managed_workdirs::require_worker_workdir_binding_admission_on(
+                conn,
+                workspace_id,
+                worker,
+                planned_workdir_ids,
+            )
+        })
+    }
+
+    fn list_worker_workdir_links_for_binding(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirLinkRecord>> {
+        self.with_conn(|conn| {
+            managed_workdirs::list_worker_workdir_links_for_binding_on(conn, workspace_id, worker)
+        })
+    }
+
     fn reserve_worker_workdir_attachment(
         &self,
         workspace_id: &str,
@@ -11817,6 +11867,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, None, &[workdir_id], None,
             )?;
             let registered: bool = tx.query_row(
                 r#"SELECT EXISTS(
@@ -11885,11 +11938,33 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         reservation_id: &str,
     ) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute(
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let owns_reservation: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations
+                 WHERE workspace_id=?1 AND workdir_id=?2 AND reservation_id=?3)",
+                params![workspace_id, workdir_id, reservation_id],
+                |row| row.get(0),
+            )?;
+            if !owns_reservation {
+                tx.commit()?;
+                return Ok(());
+            }
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                workspace_id,
+                None,
+                &[workdir_id],
+                None,
+            )?;
+            tx.execute(
                 r#"DELETE FROM worker_workdir_attachment_reservations
                    WHERE workspace_id = ?1 AND workdir_id = ?2 AND reservation_id = ?3"#,
                 params![workspace_id, workdir_id, reservation_id],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -11916,6 +11991,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                &record.workspace_id,
+                Some(&record.worker),
+                &[record.workdir_id.as_str()],
+                None,
             )?;
             let owns_reservation: bool = tx.query_row(
                 r#"SELECT EXISTS(
@@ -11992,6 +12074,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                &record.workspace_id,
+                Some(&record.worker),
+                &[record.workdir_id.as_str()],
+                None,
             )?;
             let terminal: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM external_workdir_grants WHERE workspace_id=?1 AND workdir_id=?2 AND status IN ('revoked','expired'))",
@@ -12136,6 +12225,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let planned_workdir_ids = active_links
+                .iter()
+                .map(|link| link.workdir_id.as_str())
+                .collect::<Vec<_>>();
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(worker), &planned_workdir_ids, None,
+            )?;
             let mut stmt = tx.prepare(
                 r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id
                    FROM worker_workdir_links
@@ -12223,6 +12319,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(worker), &[], None,
+            )?;
             let active = tx
                 .query_row(
                     r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id
@@ -12277,6 +12376,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                workspace_id,
+                Some(worker),
+                &[],
+                None,
+            )?;
             let active = tx
                 .query_row(
                     r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities,
@@ -12327,8 +12433,19 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
 
     fn restore_worker_workdir_connection(&self, record: &WorkerWorkdirLinkRecord) -> Result<()> {
         self.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                &record.workspace_id,
+                Some(&record.worker),
+                &[record.workdir_id.as_str()],
+                None,
+            )?;
             // Compensation reactivates only the same lifetime, never an intervening attach.
-            let changed = conn.execute(
+            let changed = tx.execute(
                 r#"UPDATE worker_workdir_links SET unlinked_at = NULL
                    WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3
                      AND workdir_id = ?4 AND alias = ?5 AND connection_id = ?6
@@ -12351,6 +12468,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     "Workdir attachment connection changed during compensation".to_string(),
                 ));
             }
+            tx.commit()?;
             Ok(())
         })
     }

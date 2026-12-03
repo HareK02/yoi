@@ -163,8 +163,8 @@ use workdir::{
     WorkdirSessionHandle, WorkdirSessionRouter,
 };
 
+use crate::attached_workdir::WorkspaceAttachmentOpener;
 use worker::Worker;
-use worker::feature::builtin::manage_workdir::WorkspaceAttachedWorkdirSession;
 use worker::feature::contracts::{
     WorkerObservationError, WorkerObservationProvider, WorkerObservationSubject,
     WorkerObservationSubjectRef, WorkerSessionCapture,
@@ -202,12 +202,62 @@ const WORKSPACE_HTTP_TRANSPORT_UNAVAILABLE: &str =
 // Leave adapter cancellation margin after the durable submission deadline.
 const USER_INPUT_COMMIT_TIMEOUT: Duration = Duration::from_secs(9);
 
+/// Captured from the actual prepared Worker, not from Host/model fields. The
+/// SharedScope remains live so subsequent delegation narrowing/deny rules apply.
+#[derive(Clone)]
+pub enum RuntimeWorkdirSourcePolicy {
+    Local {
+        scope: manifest::SharedScope,
+        cwds: BTreeMap<String, String>,
+    },
+    /// Only top-level Host-created Workspace routers have this source authority.
+    /// Internal delegated routers retain supplied narrower handles, not an opener.
+    Workspace { runtime_id: String },
+}
+
+impl RuntimeWorkdirSourcePolicy {
+    fn capture(
+        scope: manifest::SharedScope,
+        attachments: &BTreeMap<WorkdirAttachmentAlias, WorkingDirectoryBinding>,
+        claims: &[crate::catalog::WorkingDirectoryAttachmentClaim],
+    ) -> Result<Self, String> {
+        let mut cwds = BTreeMap::new();
+        for binding in attachments.values() {
+            let cwd = binding
+                .cwd()
+                .strip_prefix(binding.root())
+                .map_err(|_| "Worker cwd is outside its Workdir")?
+                .to_str()
+                .ok_or("Worker cwd is not UTF-8")?;
+            cwds.insert(binding.working_directory.id.clone(), cwd.to_string());
+        }
+        for claim in claims {
+            cwds.entry(claim.working_directory_id.clone())
+                .or_insert_with(|| claim.relative_cwd.clone().unwrap_or_default());
+        }
+        Ok(Self::Local { scope, cwds })
+    }
+}
+
+#[derive(Default)]
+struct SourceBoundWorkdirReservations {
+    // Keep exact source handles even across a timeout or known busy rejection.
+    changes: BTreeMap<
+        String,
+        (
+            runtime_api::WorkerWorkdirRouteReservationRequest,
+            crate::execution::WorkerWorkdirRouteChange,
+        ),
+    >,
+}
+
 pub struct RuntimeWorkerController {
     pub handle: WorkerHandle,
     pub shutdown: Arc<tokio::sync::Mutex<Option<worker::ShutdownReceiver>>>,
     pub controller_task: tokio::task::JoinHandle<()>,
     pub workspace_client: Arc<dyn WorkspaceClient>,
     pub restore_streams: Option<worker::ipc::protocol_session::WorkerProtocolSessionStreams>,
+    pub workdir_source_policy: Option<RuntimeWorkdirSourcePolicy>,
 }
 
 /// An unpublished restore resource owner. No protocol endpoint is available
@@ -2109,7 +2159,13 @@ fn runtime_local_workdir_router(
     authorization_client: Option<Arc<dyn WorkspaceClient>>,
     worker_scope: Option<manifest::SharedScope>,
 ) -> Result<Arc<WorkdirSessionRouter>, String> {
-    let router = Arc::new(WorkdirSessionRouter::new());
+    let router = WorkdirSessionRouter::new();
+    let router = Arc::new(match &authorization_client {
+        Some(client) => {
+            router.with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone()))
+        }
+        None => router,
+    });
     for (alias, binding) in attachments {
         let capabilities = capabilities
             .get(alias)
@@ -2225,12 +2281,15 @@ fn restored_workdir_router(
         router
             .attach(
                 attachment.alias.clone(),
-                WorkspaceAttachedWorkdirSession::handle_for_workdir_with_capabilities(
-                    workspace_client.clone(),
-                    attachment.alias.as_str(),
-                    &attachment.working_directory_id,
-                    attachment.capabilities,
-                ),
+                router
+                    .open_attachment(workdir::WorkdirAttachmentSessionRequest {
+                        alias: attachment.alias.clone(),
+                        working_directory_id: attachment.working_directory_id.clone(),
+                        expected_connection_id: None,
+                        capabilities: attachment.capabilities,
+                        environment: None,
+                    })
+                    .map_err(|error| format!("open logical Workdir attachment: {error}"))?,
             )
             .map_err(|error| {
                 format!(
@@ -2837,6 +2896,19 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             }
         }
 
+        let workdir_source_policy = if has_local_filesystem {
+            Some(RuntimeWorkdirSourcePolicy::capture(
+                worker.scope().clone(),
+                &request.workdir_attachments,
+                &request.request.workdir_attachments,
+            )?)
+        } else if request.request.workspace_api.is_some() {
+            self.runtime_id
+                .clone()
+                .map(|runtime_id| RuntimeWorkdirSourcePolicy::Workspace { runtime_id })
+        } else {
+            None
+        };
         let workspace_client = worker.workspace_client_handle();
         let started = prepared.start().await.map_err(|error| {
             if let WorkerBootstrapError::Worker(source) = &error {
@@ -2863,6 +2935,7 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             controller_task,
             workspace_client,
             restore_streams: None,
+            workdir_source_policy,
         })
     }
 
@@ -3343,6 +3416,7 @@ type ProfileRestoreStore = CombinedStore<WorkerSessionStore, WorkerAggregateStor
 
 struct ProfileRestoreCandidate {
     prepared: Option<worker::bootstrap::UnpublishedRestoredController<ProfileRestoreStore>>,
+    workdir_source_policy: Option<RuntimeWorkdirSourcePolicy>,
     workspace_client: Arc<dyn WorkspaceClient>,
     factory: ProfileRuntimeWorkerFactory,
     request: WorkerExecutionRestoreRequest,
@@ -3520,6 +3594,7 @@ impl RuntimeRestoreCandidate for ProfileRestoreCandidate {
             controller_task: started.controller.controller_task,
             workspace_client: self.workspace_client.clone(),
             restore_streams: Some(started.streams),
+            workdir_source_policy: self.workdir_source_policy.clone(),
         })
     }
 
@@ -3581,6 +3656,26 @@ impl ProfileRuntimeWorkerFactory {
                 .deferred_workdir_scope
                 .set(worker_scope.clone())
                 .map_err(|_| "restore Worker scope is already bound")?;
+            let workdir_source_policy = worker_scope
+                .clone()
+                .filter(|_| request.logical_workdir_attachments.is_empty())
+                .map(|scope| {
+                    RuntimeWorkdirSourcePolicy::capture(
+                        scope,
+                        &request.workdir_attachments,
+                        &request.request.workdir_attachments,
+                    )
+                })
+                .transpose()
+                .map_err(|_| "restore source policy unavailable")?
+                .or_else(|| {
+                    request
+                        .request
+                        .workspace_api
+                        .as_ref()
+                        .and_then(|_| self.runtime_id.clone())
+                        .map(|runtime_id| RuntimeWorkdirSourcePolicy::Workspace { runtime_id })
+                });
             let workdir_sessions = restored_workdir_router(
                 &request.workdir_attachments,
                 &request.logical_workdir_attachments,
@@ -3726,6 +3821,7 @@ impl ProfileRuntimeWorkerFactory {
             }
             Ok(ProfileRestoreCandidate {
                 prepared: Some(prepared),
+                workdir_source_policy,
                 workspace_client,
                 factory: self.clone(),
                 request: request.clone(),
@@ -4242,6 +4338,9 @@ struct RuntimeWorkerExecution {
     workspace_id: Option<String>,
     restore_operation_id: Option<crate::execution::WorkerLifecycleOperationId>,
     workdir_attachments: Vec<crate::catalog::WorkingDirectoryAttachmentStatus>,
+    workdir_source_policy: Option<RuntimeWorkdirSourcePolicy>,
+    workdir_runtime_owner: String,
+    workdir_reservations: Arc<Mutex<SourceBoundWorkdirReservations>>,
 }
 
 // The fresh factory future and its late result stay with the admitting backend.
@@ -5401,6 +5500,10 @@ where
             workspace_id,
             restore_operation_id,
             workdir_attachments,
+            // A cleanup-only endpoint is deliberately not a source authority.
+            workdir_source_policy: None,
+            workdir_runtime_owner: uuid::Uuid::now_v7().to_string(),
+            workdir_reservations: Arc::new(Mutex::new(SourceBoundWorkdirReservations::default())),
         };
         if let Some(existing) = workers.get(worker_ref) {
             // Keep the actual endpoint, admission waiter, shutdown receiver and
@@ -5450,6 +5553,7 @@ where
         workdir_attachment_statuses: Vec<WorkingDirectoryAttachmentStatus>,
         workspace_client: Option<Arc<dyn WorkspaceClient>>,
         restore_streams: Option<worker::ipc::protocol_session::WorkerProtocolSessionStreams>,
+        workdir_source_policy: Option<RuntimeWorkdirSourcePolicy>,
     ) -> WorkerExecutionSpawnResult {
         self.connect_controller_scope(
             operation,
@@ -5463,6 +5567,7 @@ where
             workdir_attachment_statuses,
             workspace_client,
             restore_streams,
+            workdir_source_policy,
         )
     }
 
@@ -5563,6 +5668,7 @@ where
         workdir_attachment_statuses: Vec<WorkingDirectoryAttachmentStatus>,
         workspace_client: Option<Arc<dyn WorkspaceClient>>,
         restore_streams: Option<worker::ipc::protocol_session::WorkerProtocolSessionStreams>,
+        workdir_source_policy: Option<RuntimeWorkdirSourcePolicy>,
     ) -> WorkerExecutionSpawnResult {
         #[cfg(feature = "ws-server")]
         let streams = restore_streams.unwrap_or_else(|| subscribe_worker_protocol_session(&handle));
@@ -5699,6 +5805,11 @@ where
                 workspace_id,
                 restore_operation_id,
                 workdir_attachments: workdir_attachment_statuses.clone(),
+                workdir_source_policy,
+                workdir_runtime_owner: uuid::Uuid::now_v7().to_string(),
+                workdir_reservations: Arc::new(Mutex::new(
+                    SourceBoundWorkdirReservations::default(),
+                )),
             },
         );
 
@@ -7255,6 +7366,56 @@ where
         materializer.working_directory_status(working_directory_id)
     }
 
+    fn open_prepared_workdir_session(
+        &self,
+        prepared: &workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
+        let reject = |message: &str| {
+            WorkingDirectoryDiagnostic::rejected("prepared_workdir_policy_unavailable", message)
+        };
+        let worker_id = crate::identity::WorkerId::parse(&prepared.worker_id)
+            .ok_or_else(|| reject("invalid prepared Worker identity"))?;
+        // The route reservation may already own the per-Worker lock. Opening a
+        // source is passive: clone its live policy without reacquiring that lock.
+        let execution = self
+            .workers
+            .lock()
+            .map_err(|_| reject("Worker registry is unavailable"))?
+            .get(&WorkerRef { worker_id })
+            .cloned()
+            .ok_or_else(|| reject("prepared target has no live policy owner"))?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+        {
+            return Err(reject("prepared target policy owner is closing"));
+        }
+        let Some(RuntimeWorkdirSourcePolicy::Local { scope, cwds }) =
+            execution.workdir_source_policy.as_ref()
+        else {
+            return Err(reject(
+                "logical provider has no transferable local policy; unowned open is forbidden",
+            ));
+        };
+        let materializer = self
+            .working_directory_materializer
+            .as_ref()
+            .ok_or_else(|| reject("prepared Workdir provider is unavailable"))?;
+        let binding = materializer.bind_working_directory(
+            &prepared.working_directory_id,
+            cwds.get(&prepared.working_directory_id).map(String::as_str),
+        )?;
+        Ok(runtime_local_workdir_session(
+            &prepared.working_directory_id,
+            binding.root(),
+            binding.cwd(),
+            scope.clone(),
+            prepared.capabilities,
+            binding.command_host(),
+            binding.command_environment(),
+            binding.session_resources()?,
+        ))
+    }
+
     fn open_workdir_session(
         &self,
         working_directory_id: &str,
@@ -7401,6 +7562,7 @@ where
                     Vec::new(),
                     Some(controller.workspace_client),
                     controller.restore_streams,
+                    controller.workdir_source_policy,
                 );
             }
             return WorkerExecutionSpawnResult::Rejected(WorkerExecutionResult::rejected(
@@ -7514,6 +7676,7 @@ where
             workdir_attachment_statuses(&workdir_attachments),
             Some(controller.workspace_client),
             controller.restore_streams,
+            controller.workdir_source_policy,
         )
     }
 
@@ -8452,6 +8615,7 @@ where
                 pending.request.previous_workdir_attachments.clone(),
                 Some(controller.workspace_client),
                 controller.restore_streams,
+                controller.workdir_source_policy,
             ) {
                 WorkerExecutionSpawnResult::Connected { .. } => {
                     self.remove_pending_restore(worker_ref)?
@@ -9212,6 +9376,193 @@ where
             WorkerProtocolTransport::new(worker_ref.clone(), snapshot, events, dispatch, validate)
                 .with_stop_dispatch(stop),
         )
+    }
+
+    fn observe_workdir_route(
+        &self,
+        worker_ref: &WorkerRef,
+        alias: &WorkdirAttachmentAlias,
+    ) -> Result<runtime_api::WorkerWorkdirRouteObservation, String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        let execution = workers
+            .get(worker_ref)
+            .ok_or("live Controller unavailable")?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+        {
+            return Err("live Controller is closing".into());
+        }
+        Ok(runtime_api::WorkerWorkdirRouteObservation {
+            worker_ref: runtime_api::WorkerRef {
+                worker_id: worker_ref.worker_id,
+            },
+            alias: alias.clone(),
+            route_generation: execution.handle.workdir_route_generation(alias),
+            runtime_owner: execution.workdir_runtime_owner.clone(),
+        })
+    }
+
+    fn reserve_source_bound_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let execution = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?
+            .get(worker_ref)
+            .cloned()
+            .ok_or("live Controller unavailable")?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+            || execution.workdir_runtime_owner != reservation.expected_runtime_owner
+        {
+            return Err(
+                "reserved Runtime owner is unavailable; do not reconstruct its source".into(),
+            );
+        }
+        let change = {
+            let mut retained = execution
+                .workdir_reservations
+                .lock()
+                .map_err(|_| "source reservation poisoned")?;
+            match retained.changes.get(&reservation.request.request_id) {
+                Some((saved, change)) if saved == reservation => change.clone(),
+                Some(_) => return Err("exact route reservation request conflicts".into()),
+                None => {
+                    // The Host has authorized these exact IDs/capabilities. Runtime
+                    // supplies policy/cwd/resources from the actual Worker only.
+                    let desired = reservation
+                        .request
+                        .logical_workdir_attachments
+                        .iter()
+                        .find(|item| item.alias == reservation.alias);
+                    let source = if let Some(desired) = desired {
+                        let client = execution
+                            .workspace_client
+                            .clone()
+                            .ok_or("live Worker Workspace authorization unavailable")?;
+                        let policy = execution
+                            .workdir_source_policy
+                            .as_ref()
+                            .ok_or("live Worker has no bound source policy")?;
+                        Some(match policy {
+                            RuntimeWorkdirSourcePolicy::Workspace { runtime_id } => {
+                                let previous_connection_id = match execution
+                                    .handle
+                                    .workdir_backend_source_connection(&reservation.alias)
+                                {
+                                    Ok(previous) => previous,
+                                    Err(_) => return Ok(
+                                        runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected,
+                                    ),
+                                };
+                                let source =
+                                    match crate::attached_workdir::WorkspaceAttachmentOpener::new(
+                                        client,
+                                    )
+                                    .prepare_managed(
+                                        runtime_id,
+                                        &worker_ref.worker_id.to_string(),
+                                        reservation,
+                                        previous_connection_id.as_deref(),
+                                    ) {
+                                        Ok(source) => source,
+                                        Err(workdir::WorkdirError::InvalidArgument(_)) => {
+                                            return Ok(runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected);
+                                        }
+                                        Err(error) => return Err(error.to_string()),
+                                    };
+                                let cwd = source.environment().cwd;
+                                (source, cwd)
+                            }
+                            RuntimeWorkdirSourcePolicy::Local { scope, cwds } => {
+                                let materializer = self
+                                    .working_directory_materializer
+                                    .as_ref()
+                                    .ok_or("Worker Workdir provider unavailable")?;
+                                let binding = materializer
+                                    .bind_working_directory(
+                                        &desired.working_directory_id,
+                                        cwds.get(&desired.working_directory_id).map(String::as_str),
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                let source = runtime_local_workdir_session(
+                                    &desired.working_directory_id,
+                                    binding.root(),
+                                    binding.cwd(),
+                                    scope.clone(),
+                                    desired.capabilities,
+                                    binding.command_host(),
+                                    binding.command_environment(),
+                                    binding
+                                        .session_resources()
+                                        .map_err(|error| error.to_string())?,
+                                );
+                                let source = worker::authorized_workdir::authorized_workdir_session(
+                                    source,
+                                    client,
+                                    desired.working_directory_id.clone(),
+                                );
+                                let cwd = binding
+                                    .cwd()
+                                    .strip_prefix(binding.root())
+                                    .map_err(|_| "Worker source cwd is outside Workdir")?
+                                    .to_str()
+                                    .ok_or("Worker source cwd is not UTF-8")?;
+                                (
+                                    source,
+                                    workdir::WorkdirPath::new(cwd)
+                                        .map_err(|error| error.to_string())?,
+                                )
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let change = crate::execution::WorkerWorkdirRouteChange {
+                        request: reservation.request.clone(),
+                        alias: reservation.alias.clone(),
+                        expected_route_generation: reservation.expected_route_generation,
+                        source,
+                    };
+                    retained.changes.insert(
+                        reservation.request.request_id.clone(),
+                        (reservation.clone(), change.clone()),
+                    );
+                    change
+                }
+            }
+        };
+        let exact = serde_json::to_string(&change.request).map_err(|error| error.to_string())?;
+        self.run_joined_on_adapter_runtime(async move {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                execution.handle.reserve_workdir_change(
+                    &exact,
+                    change.alias,
+                    change.expected_route_generation,
+                    change.source,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(runtime_api::WorkerWorkdirRouteReservationOutcome::Reserved),
+                Ok(Err(
+                    workdir::WorkdirError::Conflict(_) | workdir::WorkdirError::InvalidArgument(_),
+                )) => Ok(runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("Workdir reservation timed out; reconcile the exact owner".into()),
+            }
+        })
     }
 
     fn workdir_route_generation(
@@ -10698,6 +11049,7 @@ mod tests {
                     Vec::new(),
                     candidate.workspace_client.clone(),
                     None,
+                    candidate.workdir_source_policy.clone(),
                 )
             };
             match result {
@@ -10831,6 +11183,7 @@ mod tests {
                 Vec::new(),
                 candidate.workspace_client.clone(),
                 None,
+                candidate.workdir_source_policy.clone(),
             )
         };
         assert!(matches!(
@@ -11730,12 +12083,54 @@ mod tests {
         assert!(backend.workers.lock().unwrap().is_empty());
     }
 
+    #[derive(Debug)]
+    struct RestoreInventoryClient {
+        workdir_id: &'static str,
+        requests: Mutex<Vec<worker::WorkspaceRequest>>,
+        available: bool,
+    }
+
+    impl WorkspaceClient for RestoreInventoryClient {
+        fn workspace_id(&self) -> Option<&str> {
+            Some("workspace-a")
+        }
+        fn kind(&self) -> &str {
+            "restore-inventory-fixture"
+        }
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn execute(
+            &self,
+            request: worker::WorkspaceRequest,
+        ) -> Result<worker::WorkspaceResponse, worker::WorkspaceClientError> {
+            let inventory = request.path.contains("/workdir-attachments?");
+            self.requests.lock().unwrap().push(request);
+            if self.available && inventory {
+                return Ok(worker::WorkspaceResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: serde_json::json!({
+                        "workspace_id":"workspace-a", "items":[{
+                            "alias":"checkout", "working_directory_id":self.workdir_id,
+                            "connection_id":"fresh-connection", "capabilities":WorkdirSessionCapabilities::READ_ONLY,
+                        }], "next_offset":null, "digest":"inventory",
+                    }).to_string(),
+                });
+            }
+            Err(worker::WorkspaceClientError::Unavailable(
+                "provider offline".into(),
+            ))
+        }
+    }
+
     #[test]
     fn restored_router_uses_workspace_proxy_for_logical_only_attachment() {
-        let client = WorkerWorkspaceContext::local_filesystem(Some(
-            WorkspaceId::new("workspace-a").unwrap(),
-        ))
-        .client_handle();
+        let client = Arc::new(RestoreInventoryClient {
+            workdir_id: "remote-workdir",
+            requests: Mutex::default(),
+            available: true,
+        });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
 
         let router = restored_workdir_router(
@@ -11762,31 +12157,11 @@ mod tests {
 
     #[tokio::test]
     async fn restored_workspace_attachment_uses_host_operations_instead_of_local_opener() {
-        #[derive(Debug, Default)]
-        struct OfflineWorkspaceClient(Mutex<Vec<worker::WorkspaceRequest>>);
-
-        impl WorkspaceClient for OfflineWorkspaceClient {
-            fn workspace_id(&self) -> Option<&str> {
-                Some("workspace-a")
-            }
-            fn kind(&self) -> &str {
-                "offline-test"
-            }
-            fn is_available(&self) -> bool {
-                false
-            }
-            fn execute(
-                &self,
-                request: worker::WorkspaceRequest,
-            ) -> Result<worker::WorkspaceResponse, worker::WorkspaceClientError> {
-                self.0.lock().unwrap().push(request);
-                Err(worker::WorkspaceClientError::Unavailable(
-                    "provider offline".into(),
-                ))
-            }
-        }
-
-        let client = Arc::new(OfflineWorkspaceClient::default());
+        let client = Arc::new(RestoreInventoryClient {
+            workdir_id: "saved-ssh-workdir",
+            requests: Mutex::default(),
+            available: true,
+        });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
         let deferred = deferred_workdir::DeferredWorkdirSession::handle(
             "saved-ssh-workdir",
@@ -11806,8 +12181,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(client.0.lock().unwrap().is_empty());
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
         let session = router.session(&alias).unwrap();
+        assert_eq!(session.attachment_connection_id(), Some("fresh-connection"));
         assert_eq!(session.workdir().id().as_str(), "saved-ssh-workdir");
         assert_eq!(
             session.capabilities(),
@@ -11824,12 +12200,44 @@ mod tests {
                 .await
                 .is_err()
         );
-        let requests = client.0.lock().unwrap();
-        assert_eq!(requests.len(), 1);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
         assert_eq!(
-            requests[0].path,
+            requests[1].path,
             "/api/w/workspace-a/workers/self/workdir-session/operations"
         );
+        let operation: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
+            serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(operation.expected_connection_id, "fresh-connection");
+    }
+
+    #[test]
+    fn restore_does_not_rebuild_logical_handle_from_unverified_saved_attachment() {
+        let client = Arc::new(RestoreInventoryClient {
+            workdir_id: "saved-workdir",
+            requests: Mutex::default(),
+            available: false,
+        });
+        let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
+        let deferred = deferred_workdir::DeferredWorkdirSession::handle(
+            "saved-workdir",
+            WorkdirSessionCapabilities::READ_ONLY,
+            || panic!("unverified logical attachment must not fall back to local materialization"),
+        );
+        let result = restored_workdir_router(
+            &BTreeMap::new(),
+            &[LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "saved-workdir".into(),
+                capabilities: WorkdirSessionCapabilities::READ_ONLY,
+            }],
+            &BTreeMap::from([(alias, deferred)]),
+            &[],
+            client.clone(),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -13038,6 +13446,7 @@ mod tests {
             vec![],
             Some(controller.workspace_client),
             Some(streams),
+            controller.workdir_source_policy,
         );
         let WorkerExecutionSpawnResult::Connected {
             worker_state: connected,
@@ -13695,6 +14104,7 @@ mod tests {
                 controller_task: started.controller_task,
                 workspace_client,
                 restore_streams: None,
+                workdir_source_policy: None,
             })
         }
     }

@@ -385,6 +385,7 @@ fn stop_termination_lost_submit_ack_reconciles_only_original_controller_after_ti
             Vec::new(),
             None,
             None,
+            None,
         )
     };
     assert!(

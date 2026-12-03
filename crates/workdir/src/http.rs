@@ -49,6 +49,25 @@ pub struct OpenWorkdirSessionRequest {
     /// ownership of the Workdir. Runtime servers reject cross-workspace owners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_worker_id: Option<String>,
+    /// A Backend-validated pending binding, not an unowned provider open. Only
+    /// the authenticated Workspace Host may submit it after saving its exact
+    /// management child. It changes binding admission, never provider policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_binding: Option<PreparedWorkdirSessionBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedWorkdirSessionBinding {
+    pub operation_id: String,
+    pub child_id: String,
+    pub expected_generation: String,
+    pub worker_runtime_id: String,
+    pub worker_id: String,
+    pub alias: String,
+    pub connection_id: String,
+    pub working_directory_id: String,
+    pub capabilities: WorkdirSessionCapabilities,
 }
 
 // Admission deadlines bound close-before-open receipts without expiring live sessions.
@@ -60,6 +79,7 @@ impl Default for OpenWorkdirSessionRequest {
         Self {
             session_id: WorkdirSessionId(format!("{deadline}.{}", uuid::Uuid::now_v7())),
             owner_worker_id: None,
+            prepared_binding: None,
         }
     }
 }

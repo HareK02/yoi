@@ -393,6 +393,7 @@ struct RuntimeHttpWorkdirSession {
     owner: RuntimeWorkspaceScope,
     session: WorkdirSessionHandle,
     owner_worker_id: Option<String>,
+    prepared_binding: Option<workdir::http::PreparedWorkdirSessionBinding>,
     operations: Arc<tokio::sync::RwLock<()>>,
     close_attempt: Option<tokio::sync::watch::Receiver<Option<RuntimeHttpWorkdirCloseResult>>>,
 }
@@ -992,6 +993,13 @@ async fn open_workdir_session(
                 .ok_or_else(RuntimeHttpWorkdirError::invalid_request)
         })
         .transpose()?;
+    if let Some(binding) = &request.prepared_binding {
+        if binding.working_directory_id != working_directory_id
+            || request.owner_worker_id.as_deref() != Some(binding.worker_id.as_str())
+        {
+            return Err(RuntimeHttpWorkdirError::invalid_request());
+        }
+    }
     // Deadline validation and pruning share the admission fence with DELETE.
     let mut closed = state
         .closed_workdir_sessions
@@ -1014,6 +1022,7 @@ async fn open_workdir_session(
         if record.owner != owner
             || record.session.workdir().id().as_str() != working_directory_id
             || record.owner_worker_id != request.owner_worker_id
+            || record.prepared_binding != request.prepared_binding
             || record.close_attempt.is_some()
         {
             return Err(RuntimeHttpWorkdirError::not_found());
@@ -1026,10 +1035,17 @@ async fn open_workdir_session(
         }));
     }
     closed.reserve(owner.clone(), &session_id, false)?;
-    let session = state
-        .runtime
-        .open_workdir_session_scoped(&owner, &working_directory_id, owner_worker_ref.as_ref())
-        .map_err(RuntimeHttpWorkdirError::runtime)?;
+    let session = match &request.prepared_binding {
+        Some(binding) => state
+            .runtime
+            .open_prepared_workdir_session_scoped(&owner, binding),
+        None => state.runtime.open_workdir_session_scoped(
+            &owner,
+            &working_directory_id,
+            owner_worker_ref.as_ref(),
+        ),
+    }
+    .map_err(RuntimeHttpWorkdirError::runtime)?;
     let response = OpenWorkdirSessionResponse {
         session_id: session_id.clone(),
         workdir_id: session.workdir().id().clone(),
@@ -1045,6 +1061,7 @@ async fn open_workdir_session(
             owner,
             session,
             owner_worker_id: request.owner_worker_id,
+            prepared_binding: request.prepared_binding,
             operations: Default::default(),
             close_attempt: None,
         },
@@ -3588,6 +3605,7 @@ mod tests {
                     owner: RuntimeWorkspaceScope::new("workspace-a", "https://backend.test"),
                     session,
                     owner_worker_id: None,
+                    prepared_binding: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },
@@ -3911,6 +3929,7 @@ mod tests {
                     owner: owner.clone(),
                     session: session.clone(),
                     owner_worker_id: None,
+                    prepared_binding: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },

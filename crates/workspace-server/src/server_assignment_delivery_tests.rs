@@ -899,6 +899,7 @@ impl DeliveryWorkerFactory {
             controller_task: started.controller_task,
             workspace_client,
             restore_streams: None,
+            workdir_source_policy: None,
         })
     }
 }
@@ -2186,17 +2187,37 @@ async fn mr_worker_notification_closed_ticket_recovers_real_acceptance_without_d
         conn.execute("INSERT INTO merge_request_ticket_relations VALUES(?1,'notification-mr',?2,'implements','1')", rusqlite::params![TEST_WORKSPACE_ID,ticket.id])?;
         Ok(())
     }).unwrap();
-    delivery_mr_event(&api, "approval", "review", json!({"decision":"approve", "body":"Exact source approved", "findings":[], "request_event_id":"request", "subject_ref":"source", "ticket_content_digest":"digest", "ticket_merge_request_subjects":[], "reviewer":{"runtime_id":"review-runtime","worker_id":"reviewer"}}));
+    delivery_mr_event(
+        &api,
+        "approval",
+        "review",
+        json!({"decision":"approve", "body":"Exact source approved", "findings":[], "request_event_id":"request", "subject_ref":"source", "ticket_content_digest":"digest", "ticket_merge_request_subjects":[], "reviewer":{"runtime_id":"review-runtime","worker_id":"reviewer"}}),
+    );
     api.config_store.with_conn(|conn| {
         conn.execute("UPDATE merge_requests SET state='{\"kind\":\"integration\",\"started_by\":\"approval\"}' WHERE workspace_id=?1 AND merge_request_id='notification-mr'", [TEST_WORKSPACE_ID])?;
         Ok(())
     }).unwrap();
-    delivery_mr_event(&api, "mr-owner", "worker_assigned", json!({"worker":worker,"assigned_by":worker}));
-    delivery_mr_event(&api, "before-close", "comment", json!({"body":"Conflict needs attention", "author":{"runtime_id":"review-runtime","worker_id":"reviewer"}}));
+    delivery_mr_event(
+        &api,
+        "mr-owner",
+        "worker_assigned",
+        json!({"worker":worker,"assigned_by":worker}),
+    );
+    delivery_mr_event(
+        &api,
+        "before-close",
+        "comment",
+        json!({"body":"Conflict needs attention", "author":{"runtime_id":"review-runtime","worker_id":"reviewer"}}),
+    );
     let pending = delivery_worker_pending(&api);
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].merge_request_id.as_deref(), Some("notification-mr"));
-    execution.lose_responses.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        pending[0].merge_request_id.as_deref(),
+        Some("notification-mr")
+    );
+    execution
+        .lose_responses
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     recover_ticket_notifications(&api);
     delivery_wait_idle(&api, &worker, 1).await;
     let accepted = execution.attempts.lock().unwrap()[0].clone();
@@ -2209,15 +2230,33 @@ async fn mr_worker_notification_closed_ticket_recovers_real_acceptance_without_d
         Ok(())
     }).unwrap();
     let mut recovered = api.clone();
-    recovered.store = Arc::new(SqliteWorkspaceStore::open_for_test(&api.config.database_path).unwrap());
-    execution.lose_responses.store(false, std::sync::atomic::Ordering::SeqCst);
+    recovered.store =
+        Arc::new(SqliteWorkspaceStore::open_for_test(&api.config.database_path).unwrap());
+    execution
+        .lose_responses
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     recover_ticket_notifications(&recovered);
     let attempts = execution.attempts.lock().unwrap().clone();
-    assert_eq!(attempts.len(), 2, "closed Ticket suppressed recovery of the MR owner request");
+    assert_eq!(
+        attempts.len(),
+        2,
+        "closed Ticket suppressed recovery of the MR owner request"
+    );
     assert!(attempts.iter().all(|attempt| *attempt == accepted));
-    assert_eq!(delivery_commits(&recovered, &worker).iter().filter(|body| **body == accepted.1).count(), 1);
+    assert_eq!(
+        delivery_commits(&recovered, &worker)
+            .iter()
+            .filter(|body| **body == accepted.1)
+            .count(),
+        1
+    );
     assert!(delivery_worker_pending(&recovered).is_empty());
-    delivery_mr_event(&recovered, "after-close", "comment", json!({"body":"Resolution ready", "author":{"runtime_id":"review-runtime","worker_id":"reviewer"}}));
+    delivery_mr_event(
+        &recovered,
+        "after-close",
+        "comment",
+        json!({"body":"Resolution ready", "author":{"runtime_id":"review-runtime","worker_id":"reviewer"}}),
+    );
     recover_ticket_notifications(&recovered);
     delivery_wait_idle(&recovered, &worker, 2).await;
     assert_eq!(delivery_receipts(&recovered, &worker).len(), 2);

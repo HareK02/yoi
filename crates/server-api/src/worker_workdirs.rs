@@ -70,6 +70,52 @@ pub struct ManagedWorkerWorkdirMutationRequest {
     pub desired: Option<ManagedWorkerWorkdirDesired>,
 }
 
+impl ManagedWorkerWorkdirMutationRequest {
+    /// Identity of the connection this exact Runtime child can publish. Pinning
+    /// it before Runtime admission lets prospective handles reject every older
+    /// canonical lifetime until receipt commit; it never grants access itself.
+    pub fn prepared_connection(
+        &self,
+        runtime_child_id: &str,
+    ) -> Option<ManagedWorkerWorkdirConnection> {
+        self.desired.as_ref().map(|desired| {
+            let unchanged = self.expected_connection.as_ref().filter(|expected| {
+                expected.working_directory_id == desired.working_directory_id
+                    && expected.capabilities == desired.capabilities
+            });
+            ManagedWorkerWorkdirConnection {
+                connection_id: unchanged
+                    .map(|connection| connection.connection_id.clone())
+                    .unwrap_or_else(|| format!("connection:{runtime_child_id}")),
+                working_directory_id: desired.working_directory_id.clone(),
+                capabilities: desired.capabilities,
+            }
+        })
+    }
+}
+
+/// Runtime-only source preparation repeats the saved child, not a model-selected
+/// provider, principal, environment or connection identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirSourceRequest {
+    pub child: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedWorkerWorkdirPreparedSource {
+    pub workspace_id: String,
+    pub target: ManagedWorkerWorkdirTarget,
+    pub runtime_child_id: String,
+    pub alias: String,
+    pub previous_connection: Option<ManagedWorkerWorkdirConnection>,
+    pub connection: ManagedWorkerWorkdirConnection,
+    /// Projection of the complete provider session retained by the Backend.
+    /// Runtime never reconstructs its policy/lease from these display fields.
+    pub environment: WorkdirSessionEnvironment,
+}
+
 fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -81,6 +127,11 @@ where
 /// Status lookup repeats the full original request. It cannot adopt another
 /// caller's operation ID and never dispatches or retries a Runtime mutation.
 pub type ManagedWorkerWorkdirStatusRequest = ManagedWorkerWorkdirMutationRequest;
+
+/// Null means no accepted record, not rejection or permission to resend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ManagedWorkerWorkdirStatusResponse(pub Option<ManagedWorkerWorkdirOperation>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]

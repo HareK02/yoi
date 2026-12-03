@@ -5,6 +5,16 @@ use super::*;
 use std::io::Write;
 use tracing::instrument::WithSubscriber;
 
+fn connection_id(api: &WorkspaceApi, worker: &RuntimeWorkerRef, alias: &str) -> String {
+    api.store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, worker)
+        .unwrap()
+        .into_iter()
+        .find(|link| link.unlinked_at.is_none() && link.alias == alias)
+        .map(|link| link.connection_id)
+        .unwrap_or_else(|| "missing-attachment".into())
+}
+
 #[derive(Clone, Default)]
 struct CapturedApiLog(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -518,6 +528,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             &format!("{path}?token=query-secret"),
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
                 target_workdir: "checkout".to_string(),
+                expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
                 operation: WorkdirSessionOperation::CommandStatus(handle.clone()),
             })
             .unwrap(),
@@ -661,6 +672,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             &path,
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
                 target_workdir: "checkout".into(),
+                expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
                 operation: WorkdirSessionOperation::CommandOutput(workdir::CommandOutputRequest {
                     handle: handle.clone(),
                     cursor: 0,
@@ -748,6 +760,7 @@ async fn generated_workdir_api_errors_preserve_response_and_log_details() {
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
     let body = serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
         target_workdir: "checkout".to_string(),
+        expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
         operation: WorkdirSessionOperation::CommandStatus(CommandHandle("body-secret".to_string())),
     })
     .unwrap();
@@ -875,7 +888,7 @@ async fn self_workdir_provider_refusals_log_operation_identity_without_request_t
             Some(&fixture.worker.worker_id),
             "POST",
             &format!("{path}?token=query-secret"),
-            serde_json::to_vec(&json!({"target_workdir": "checkout", "operation": operation}))
+            serde_json::to_vec(&json!({"target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"), "operation": operation}))
                 .unwrap(),
         );
         let (status, body, events) = request_with_logs(app.clone(), request).await;
@@ -922,7 +935,7 @@ async fn self_workdir_provider_refusals_log_operation_identity_without_request_t
         "POST",
         &format!("{path}?token=query-secret"),
         serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "authorize_scope", "request": {
                 "path": "", "permission": "read",
                 "rules": [{"target": "", "permission": "read", "recursive": true}],
@@ -965,6 +978,7 @@ async fn self_workdir_attachment_rejection_hashes_oversized_alias_and_omits_unkn
         &path,
         serde_json::to_vec(&json!({
             "target_workdir": alias,
+            "expected_connection_id": "missing-attachment",
             "operation": {"operation": "command_status", "request": "body-secret"}
         }))
         .unwrap(),
@@ -1011,7 +1025,7 @@ async fn self_workdir_session_open_refusals_keep_reason_before_registry_conversi
         configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         let request = runtime_source_request(&identity, Some(&fixture.worker.worker_id), "POST", &path, serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "read", "request": {"path": "README.md", "offset": 0, "limit": 10, "max_bytes": 1024}}
         })).unwrap());
         let (status, body, events) =
@@ -1081,7 +1095,7 @@ async fn self_workdir_post_start_registration_failure_does_not_claim_pre_dispatc
         "POST",
         &path,
         serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "command_start", "request": {
                 "command": "body-secret", "start_id":"00000000-0000-0000-0000-000000000001", "timeout_secs": 1, "transport_byte_budget": 1048576,
                 "cwd": "", "tool_call_id": "body-secret"
@@ -1211,7 +1225,7 @@ async fn saturated_host_before_command_start_returns_availability_without_a_prov
         "POST",
         &path,
         serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "command_start", "request": {
                 "command": "not-dispatched", "start_id":"00000000-0000-0000-0000-000000000001", "timeout_secs": 1, "transport_byte_budget": 1048576,
                 "cwd": "", "tool_call_id": "not-dispatched"
@@ -1351,7 +1365,7 @@ async fn session_open_failure_causes_survive_registry_api_conversion_without_raw
         configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         let request = runtime_source_request(&identity, Some(&fixture.worker.worker_id), "POST", &path, serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "read", "request": {"path":"README.md", "offset":0, "limit":10, "max_bytes":1024}}
         })).unwrap());
         let (status, body, events) =

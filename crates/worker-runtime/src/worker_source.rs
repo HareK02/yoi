@@ -674,6 +674,15 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                     .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
                 runtime.block_on(async move {
                     match operation {
+                        WorkspaceServerOperation::WorkerControlWorkdirInspect(request) => generated_workspace_response(
+                            client.worker_workdir_inspect(workspace_id, request).await,
+                        ),
+                        WorkspaceServerOperation::WorkerControlWorkdirChange(request) => generated_workspace_response(
+                            client.worker_workdir_change(workspace_id, request).await,
+                        ),
+                        WorkspaceServerOperation::WorkerControlWorkdirStatus(request) => generated_workspace_response(
+                            client.worker_workdir_status(workspace_id, request).await,
+                        ),
                         WorkspaceServerOperation::TicketRelatedWorkerAdd { ticket_id, request } => {
                             generated_workspace_response(
                                 client

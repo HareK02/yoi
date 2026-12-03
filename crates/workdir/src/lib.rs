@@ -49,7 +49,8 @@ pub use local::{
 pub use operation::*;
 pub use router::{
     ExclusiveWorkdirOperation, ResolvedWorkdirSession, RoutedWorkdirSession,
-    WorkdirAttachmentAlias, WorkdirRouteError, WorkdirRouteErrorCode, WorkdirSessionRouter,
+    WorkdirAttachmentAlias, WorkdirAttachmentSessionOpener, WorkdirAttachmentSessionRequest,
+    WorkdirRouteError, WorkdirRouteErrorCode, WorkdirSessionRouter,
 };
 pub use scope::{
     ReadOnlyWorkdirSession, WorkdirScopeAuthorizationRequest, WorkdirScopeLease,
@@ -205,6 +206,19 @@ pub type WriteOutcome = WriteResult;
 pub trait WorkdirSession: std::fmt::Debug + Send + Sync {
     fn workdir(&self) -> &Workdir;
     fn capabilities(&self) -> WorkdirSessionCapabilities;
+
+    /// Durable attachment lifetime, when the Host binds this handle to one.
+    /// This observation fences local route reuse; it does not grant operation authority.
+    fn attachment_connection_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// A Backend transport may be replaced only when all execution policy lives
+    /// with its retained Backend/provider source. Authority/lease wrappers must
+    /// not forward this marker: a connection ID alone cannot transfer policy.
+    fn backend_owned_attachment_connection(&self) -> Option<&str> {
+        None
+    }
 
     /// Describe the coordinates used by this session, not a caller's Profile
     /// or filesystem authority. Root-coordinate providers use the default;

@@ -59,7 +59,7 @@ async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_re
             Some(&fixture.worker.worker_id),
             "POST",
             &path,
-            serde_json::to_vec(&json!({"target_workdir": alias, "operation": operation})).unwrap(),
+            serde_json::to_vec(&json!({"target_workdir": alias, "expected_connection_id": connection_id(&fixture.api, &fixture.worker, alias), "operation": operation})).unwrap(),
         )
     };
     let read = json!({"operation":"read", "request":{"path":"proof.txt", "offset":0, "limit":10, "max_bytes":1024}});

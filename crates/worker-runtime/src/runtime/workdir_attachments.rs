@@ -14,6 +14,11 @@ use runtime_api::{
 pub(crate) struct WorkdirAttachmentsGuard {
     pub(super) generation: String,
     owners: BTreeMap<String, WorkdirAttachmentsOwner>,
+    /// Durable unresolved admission. A new Controller must never reconstruct it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_route: Option<runtime_api::WorkerWorkdirRouteReservationRequest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rejected_routes: BTreeMap<String, runtime_api::WorkerWorkdirRouteReservationRequest>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -21,6 +26,10 @@ pub(crate) struct WorkdirAttachmentsGuard {
 struct WorkdirAttachmentsOwner {
     workspace_id: Option<String>,
     receipt: Receipt,
+    #[serde(default)]
+    source_bound: bool,
+    #[serde(default)]
+    settled: bool,
 }
 
 impl Default for WorkdirAttachmentsGuard {
@@ -28,11 +37,17 @@ impl Default for WorkdirAttachmentsGuard {
         Self {
             generation: Uuid::now_v7().to_string(),
             owners: BTreeMap::new(),
+            pending_route: None,
+            rejected_routes: BTreeMap::new(),
         }
     }
 }
 
 impl WorkdirAttachmentsGuard {
+    pub(super) fn has_pending_route(&self) -> bool {
+        self.pending_route.is_some()
+    }
+
     pub(super) fn rotate(&mut self) {
         self.generation = Uuid::now_v7().to_string();
     }
@@ -46,6 +61,14 @@ impl WorkdirAttachmentsGuard {
             return Err(RuntimeError::InvalidRequest(
                 "missing attachment generation".into(),
             ));
+        }
+        if let Some(pending) = &self.pending_route {
+            validate_request(&pending.request)?;
+            if pending.expected_runtime_owner.trim().is_empty() {
+                return Err(RuntimeError::InvalidRequest(
+                    "missing pending route owner".into(),
+                ));
+            }
         }
         for (id, owner) in &self.owners {
             validate_request(&owner.receipt.request)?;
@@ -132,6 +155,144 @@ impl RuntimeState {
 }
 
 impl Runtime {
+    pub fn observe_worker_workdir_route_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<runtime_api::WorkerWorkdirRouteObservation, RuntimeError> {
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        let backend = state.execution_backend.clone().ok_or_else(|| {
+            RuntimeError::ExecutionBackendUnavailable {
+                message: "live Controller backend unavailable".into(),
+            }
+        })?;
+        drop(state);
+        backend
+            .observe_workdir_route(worker_ref, alias)
+            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })
+    }
+
+    /// Persist admission before asking the live Controller to exclude use. The
+    /// saved source owner is never refreshed after restart or response loss.
+    pub fn reserve_source_bound_workdir_change_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteReserved, RuntimeError> {
+        use runtime_api::WorkerWorkdirRouteReservationOutcome as Admission;
+        let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
+        let _held = operation_lock
+            .lock()
+            .map_err(|_| RuntimeError::StatePoisoned)?;
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        state.refresh_uncertain_worker_write(worker_ref)?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        state.ensure_running()?;
+        let attachments = validate_request(&reservation.request)?;
+        if reservation.expected_runtime_owner.trim().is_empty() {
+            return Err(RuntimeError::InvalidRequest(
+                "route owner is required".into(),
+            ));
+        }
+        let conflict = || RuntimeError::WorkdirAttachmentsRequestConflict {
+            worker_id: worker_ref.worker_id,
+        };
+        let mut candidate = state.worker(worker_ref)?.clone();
+        let guard = &candidate.workdir_attachments_guard;
+        if let Some(rejected) = guard.rejected_routes.get(&reservation.request.request_id) {
+            if rejected != &reservation {
+                return Err(conflict());
+            }
+            return Ok(runtime_api::WorkerWorkdirRouteReserved {
+                worker_ref: runtime_api::WorkerRef {
+                    worker_id: worker_ref.worker_id,
+                },
+                reservation,
+                outcome: Admission::Rejected,
+            });
+        }
+        if guard.owners.contains_key(&reservation.request.request_id) {
+            return Err(conflict());
+        }
+        if let Some(saved) = &guard.pending_route {
+            if saved != &reservation {
+                return Err(conflict());
+            }
+        } else {
+            if candidate.has_pending_lifecycle_operation() {
+                return Err(conflict());
+            }
+            if guard.generation != reservation.request.expected_generation {
+                return Err(RuntimeError::WorkdirAttachmentsGenerationStale {
+                    worker_id: worker_ref.worker_id,
+                });
+            }
+            let without_alias = |set: &[LogicalWorkdirAttachment]| {
+                set.iter()
+                    .filter(|item| item.alias != reservation.alias)
+                    .map(|item| {
+                        (
+                            item.alias.clone(),
+                            (item.working_directory_id.clone(), item.capabilities),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            if without_alias(&candidate.logical_workdir_attachments) != without_alias(&attachments)
+            {
+                return Err(RuntimeError::InvalidRequest(
+                    "a live route reservation changes exactly one alias".into(),
+                ));
+            }
+            for item in &attachments {
+                state.ensure_workdir_not_removing(&item.working_directory_id)?;
+            }
+            candidate
+                .clone()
+                .apply_logical_workdir_attachments_with_route_admission(attachments, true)?;
+            candidate.workdir_attachments_guard.pending_route = Some(reservation.clone());
+            state.persist_worker_record_with_fence(&candidate)?;
+            state.workers.insert(worker_ref.worker_id, candidate);
+        }
+        let backend = state.execution_backend.clone().ok_or_else(|| {
+            RuntimeError::ExecutionBackendUnavailable {
+                message: "live Controller backend unavailable".into(),
+            }
+        })?;
+        drop(state);
+        let outcome = backend
+            .reserve_source_bound_workdir_change(worker_ref, &reservation)
+            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
+        if outcome == Admission::Rejected {
+            // Only the typed, completed pre-apply refusal can release admission.
+            // A timeout/provider error retains pending_route, including on restart.
+            let mut state = self.lock()?;
+            state.check_attachment_scope(worker_ref, Some(scope))?;
+            let mut candidate = state.worker(worker_ref)?.clone();
+            if candidate.workdir_attachments_guard.pending_route.as_ref() != Some(&reservation) {
+                return Err(conflict());
+            }
+            candidate.workdir_attachments_guard.pending_route = None;
+            candidate
+                .workdir_attachments_guard
+                .rejected_routes
+                .insert(reservation.request.request_id.clone(), reservation.clone());
+            state.persist_worker_record_with_fence(&candidate)?;
+            state.workers.insert(worker_ref.worker_id, candidate);
+        }
+        Ok(runtime_api::WorkerWorkdirRouteReserved {
+            worker_ref: runtime_api::WorkerRef {
+                worker_id: worker_ref.worker_id,
+            },
+            reservation,
+            outcome,
+        })
+    }
+
     pub fn worker_workdir_route_generation_scoped(
         &self,
         scope: &RuntimeWorkspaceScope,
@@ -266,16 +427,24 @@ impl Runtime {
         worker_ref: &WorkerRef,
         request: Request,
     ) -> Result<(), RuntimeError> {
-        let observation = self.observe_worker_workdir_attachments_operation_scoped(
-            scope,
+        let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
+        let _held = operation_lock
+            .lock()
+            .map_err(|_| RuntimeError::StatePoisoned)?;
+        validate_request_identity(&request)?;
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        state.refresh_uncertain_worker_write(worker_ref)?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        let worker = state.worker(worker_ref)?;
+        let applied = match worker.workdir_attachments_guard.outcome(
             worker_ref,
-            request.clone(),
-        )?;
-        let applied = match observation.result {
+            &worker.workspace_id,
+            &request,
+        ) {
             Outcome::Receipt { receipt } if receipt.request == request => true,
             Outcome::Absent
-                if observation.current_generation.as_deref()
-                    == Some(request.expected_generation.as_str()) =>
+                if worker.workdir_attachments_guard.generation == request.expected_generation =>
             {
                 false
             }
@@ -287,8 +456,24 @@ impl Runtime {
                 });
             }
         };
-        let mut state = self.lock()?;
-        state.check_attachment_scope(worker_ref, Some(scope))?;
+        if let Some(owner) = worker
+            .workdir_attachments_guard
+            .owners
+            .get(&request.request_id)
+        {
+            if owner.receipt.request == request && owner.settled {
+                return Ok(());
+            }
+        }
+        let pending = worker.workdir_attachments_guard.pending_route.clone();
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.request != request)
+        {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: worker_ref.worker_id,
+            });
+        }
         let backend = state.execution_backend.clone().ok_or_else(|| {
             RuntimeError::ExecutionBackendUnavailable {
                 message: "reserved Controller backend unavailable".into(),
@@ -297,7 +482,33 @@ impl Runtime {
         drop(state);
         backend
             .settle_reserved_workdir_change(worker_ref, &request, applied)
-            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })
+            .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
+        // Persist acknowledgement for response-loss replay after restart without
+        // reconstructing an old source or publishing a route.
+        let mut state = self.lock()?;
+        state.check_attachment_scope(worker_ref, Some(scope))?;
+        let mut candidate = state.worker(worker_ref)?.clone();
+        if candidate.workdir_attachments_guard.pending_route != pending {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: worker_ref.worker_id,
+            });
+        }
+        candidate.workdir_attachments_guard.pending_route = None;
+        if let Some(owner) = candidate
+            .workdir_attachments_guard
+            .owners
+            .get_mut(&request.request_id)
+        {
+            if owner.receipt.request != request {
+                return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                    worker_id: worker_ref.worker_id,
+                });
+            }
+            owner.settled = true;
+        }
+        state.persist_worker_record_with_fence(&candidate)?;
+        state.workers.insert(worker_ref.worker_id, candidate);
+        Ok(())
     }
 
     pub fn apply_worker_workdir_attachments_operation(
@@ -339,6 +550,16 @@ impl Runtime {
         state.refresh_uncertain_worker_write(worker_ref)?;
         state.check_attachment_scope(worker_ref, scope)?;
         let worker = state.worker(worker_ref)?;
+        if worker
+            .workdir_attachments_guard
+            .pending_route
+            .as_ref()
+            .is_some_and(|pending| !reserved_live_change || pending.request != request)
+        {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: worker_ref.worker_id,
+            });
+        }
         match worker
             .workdir_attachments_guard
             .outcome(worker_ref, &worker.workspace_id, &request)
@@ -425,6 +646,11 @@ impl Runtime {
             attachments,
             reserved_live_change,
         )?;
+        let source_bound = candidate
+            .workdir_attachments_guard
+            .pending_route
+            .as_ref()
+            .is_some_and(|pending| pending.request == request);
         let receipt = Receipt {
             worker_ref: runtime_api::WorkerRef {
                 worker_id: worker_ref.worker_id,
@@ -437,6 +663,8 @@ impl Runtime {
             WorkdirAttachmentsOwner {
                 workspace_id: candidate.workspace_id.clone(),
                 receipt: receipt.clone(),
+                source_bound,
+                settled: false,
             },
         );
         // One canonical save contains the owner, receipt, desired set, generation,

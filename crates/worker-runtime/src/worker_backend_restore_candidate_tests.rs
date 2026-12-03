@@ -150,7 +150,10 @@ mod restore_candidate {
     fn queue_checkpoint(entries: &[LogEntry]) -> serde_json::Value {
         // Input commit carries its checkpoint inside AnnotatedUserInput. Fold
         // both standalone admission and nested atomic commit records in order.
-        session_store::collect_state(entries).extensions.into_iter().rev()
+        session_store::collect_state(entries)
+            .extensions
+            .into_iter()
+            .rev()
             .find(|(domain, _)| domain == "worker.pending_activations.v1")
             .map(|(_, payload)| payload)
             .expect("real Controller must have committed its pending activation checkpoint")
@@ -377,6 +380,7 @@ mod restore_candidate {
                             controller_task: started.controller_task,
                             workspace_client,
                             restore_streams: None,
+                            workdir_source_policy: None,
                         }));
                         let handle = seed.0.as_ref().unwrap().handle.clone();
                         let mut started_events = handle.subscribe();
@@ -510,12 +514,22 @@ mod restore_candidate {
         }
 
         fn current_entries(&self) -> Vec<LogEntry> {
-            let aggregate = self.backend.factory.worker_aggregate_dir(&self.request.worker_ref).unwrap();
-            let name = ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(&self.request.worker_ref);
-            let saved = WorkerAggregateStore::new(&aggregate, &name).unwrap()
-                .read_by_name(&name).unwrap().unwrap();
+            let aggregate = self
+                .backend
+                .factory
+                .worker_aggregate_dir(&self.request.worker_ref)
+                .unwrap();
+            let name =
+                ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(&self.request.worker_ref);
+            let saved = WorkerAggregateStore::new(&aggregate, &name)
+                .unwrap()
+                .read_by_name(&name)
+                .unwrap()
+                .unwrap();
             let active = saved.active.unwrap();
-            self.session.read_all(active.session_id, active.segment_id.unwrap()).unwrap()
+            self.session
+                .read_all(active.session_id, active.segment_id.unwrap())
+                .unwrap()
         }
 
         fn canonical_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -1637,17 +1651,32 @@ mod restore_candidate {
         let persisted = fixture.current_entries();
         let outcomes = recorded_outcomes(&persisted);
         for original in &fixture.receipts {
-            assert_eq!(original["data"]["outcome"], serde_json::json!({"stage": "accepted"}));
-            let expected = expected_outcomes.iter_mut().find(|summary|
-                summary.submission_request_id == original["data"]["submission_request_id"].as_str().unwrap()
-            ).unwrap();
-            assert_eq!(expected.submission_id, original["data"]["submission_id"].as_str().unwrap());
+            assert_eq!(
+                original["data"]["outcome"],
+                serde_json::json!({"stage": "accepted"})
+            );
+            let expected = expected_outcomes
+                .iter_mut()
+                .find(|summary| {
+                    summary.submission_request_id
+                        == original["data"]["submission_request_id"].as_str().unwrap()
+                })
+                .unwrap();
+            assert_eq!(
+                expected.submission_id,
+                original["data"]["submission_id"].as_str().unwrap()
+            );
             assert_eq!(expected.outcome, protocol::SubmissionOutcome::Accepted);
             expected.outcome = protocol::SubmissionOutcome::InputCommitted;
             let checkpoint = queue_checkpoint(&persisted);
-            let stored = checkpoint["receipts"].as_array().unwrap().iter().find(|receipt|
-                receipt["submission_request_id"] == original["data"]["submission_request_id"]
-            ).unwrap();
+            let stored = checkpoint["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|receipt| {
+                    receipt["submission_request_id"] == original["data"]["submission_request_id"]
+                })
+                .unwrap();
             assert_eq!(stored["disposition"], original["data"]["disposition"]);
         }
         assert_eq!(outcomes, expected_outcomes);

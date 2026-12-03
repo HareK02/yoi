@@ -43,6 +43,8 @@ pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
         source_namespace: &str,
         request: &Request,
     ) -> Result<Option<ManagedWorkdirOperationRecord>>;
+    /// Atomically checks the expected link and competing canonical admissions,
+    /// then acquires the durable worker/Workdir fence. Call BEFORE Runtime reserve.
     /// Returns false for an exact replay. A replay must never dispatch again.
     fn accept_managed_workdir_operation(
         &self,
@@ -59,7 +61,7 @@ pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
     /// `runtime_worker` is the Host's routed identity: Runtime receipts contain
     /// only a Worker ID, not the Runtime namespace. The caller must retain current
     /// control/resource authority and session/use guards through this commit.
-    /// This DB primitive does not provide durable admission or open a provider.
+    /// The exact saved owner bypasses only its own durable admission fence.
     /// First application requires the exact saved Unknown record. A failed or lost
     /// commit response is not evidence of Runtime rejection or permission to dispatch
     /// again. Exact replay reads the atomic Settling/Applied checkpoint, not today's link.
@@ -134,6 +136,171 @@ fn json(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|error| Error::Store(error.to_string()))
 }
 
+fn pending(state: &State) -> bool {
+    matches!(
+        state,
+        State::Accepted | State::Unknown { .. } | State::Settling { .. }
+    )
+}
+
+fn operation_workdir_ids(record: &ManagedWorkdirOperationRecord) -> Vec<&str> {
+    record
+        .operation
+        .request
+        .expected_connection
+        .iter()
+        .map(|link| link.working_directory_id.as_str())
+        .chain(
+            record
+                .operation
+                .request
+                .desired
+                .iter()
+                .map(|link| link.working_directory_id.as_str()),
+        )
+        .chain(
+            record
+                .runtime_request
+                .logical_workdir_attachments
+                .iter()
+                .map(|link| link.working_directory_id.as_str()),
+        )
+        .collect()
+}
+
+/// Canonical admission, not a second reservation registry. Writers must call this
+/// inside their IMMEDIATE transaction, including Worker/Workdir removal (before
+/// cascading deletes). Binding readers must use the fenced list seam below.
+/// Inspection readers deliberately remain unfenced.
+///
+/// Runtime replaces the whole set, so a pending operation fences the whole Worker
+/// and every current/planned/expected Workdir, not just its selected alias.
+/// Only receipt commit may pass an owner, and it must be the exact saved record.
+pub(crate) fn require_managed_workdir_admission_on(
+    conn: &Connection,
+    workspace: &str,
+    worker: Option<&RuntimeWorkerRef>,
+    workdir_ids: &[&str],
+    owner: Option<&ManagedWorkdirOperationRecord>,
+) -> Result<()> {
+    if let Some(owner) = owner {
+        let target = RuntimeWorkerRef::new(
+            owner.operation.request.target.runtime_id.clone(),
+            owner.operation.request.target.worker_id.clone(),
+        );
+        if owner.operation.workspace_id != workspace
+            || worker != Some(&target)
+            || !matches!(&owner.operation.state, State::Unknown { .. })
+            || load(conn, workspace, &owner.operation.request.operation_id)?.as_ref() != Some(owner)
+        {
+            return Err(conflict());
+        }
+    }
+    let mut touched = workdir_ids
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect::<Vec<_>>();
+    if let Some(owner) = owner {
+        touched.extend(operation_workdir_ids(owner).into_iter().map(str::to_owned));
+    }
+    if let Some(worker) = worker {
+        touched.extend(
+            list_worker_workdir_links_on(conn, workspace, worker)?
+                .into_iter()
+                .map(|link| link.workdir_id),
+        );
+    }
+    let ids = {
+        let mut statement = conn.prepare(
+            "SELECT operation_id FROM managed_worker_workdir_operations WHERE workspace_id=?1",
+        )?;
+        let rows = statement.query_map([workspace], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in ids {
+        let saved = load(conn, workspace, &id)?.ok_or_else(conflict)?;
+        if !pending(&saved.operation.state) || owner == Some(&saved) {
+            continue;
+        }
+        let request = &saved.operation.request;
+        let target = RuntimeWorkerRef::new(
+            request.target.runtime_id.clone(),
+            request.target.worker_id.clone(),
+        );
+        let same_worker = worker == Some(&target);
+        let mut protected = list_worker_workdir_links_on(conn, workspace, &target)?
+            .into_iter()
+            .map(|link| link.workdir_id)
+            .collect::<Vec<_>>();
+        protected.extend(operation_workdir_ids(&saved).into_iter().map(str::to_owned));
+        if same_worker || protected.iter().any(|id| touched.contains(id)) {
+            return Err(Error::WorkdirAttachmentConflict(
+                "Worker or Workdir has a pending durable managed attachment operation".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Before-effects Restore/restart admission, including planned bindings which
+/// are not yet canonical links (and even an empty attachment set on this Worker).
+/// This is a snapshot check, not a new durable reservation. The Host must retain
+/// its existing Worker/Workdir use guards from this check through live activation
+/// and Runtime dispatch. There is deliberately no owner bypass on binding paths.
+///
+/// Expose through ControlPlaneStore::require_worker_workdir_binding_admission;
+/// call before opening providers or sending a Restore/restart request.
+pub(super) fn require_worker_workdir_binding_admission_on(
+    conn: &Connection,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+    planned_workdir_ids: &[&str],
+) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    require_managed_workdir_admission_on(&tx, workspace, Some(worker), planned_workdir_ids, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Restore/restart binding must not revive a connection while Runtime and the
+/// canonical link may disagree. Query/history readers use the unfenced readers.
+/// The check and returned links share one read snapshot; the Host still retains
+/// its use guards through effects. Unlike inspection, an empty set is fenced too.
+pub(super) fn list_worker_workdir_links_for_binding_on(
+    conn: &Connection,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<Vec<WorkerWorkdirLinkRecord>> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    require_managed_workdir_admission_on(&tx, workspace, Some(worker), &[], None)?;
+    let links = list_worker_workdir_links_on(&tx, workspace, worker)?;
+    tx.commit()?;
+    Ok(links)
+}
+
+fn require_worker_not_removing_on(
+    conn: &Connection,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<()> {
+    // Planned removal has no execution admission yet; its begin transaction must
+    // check managed admission. Executing/uncertain/completed removal is already
+    // an exclusion, matching the canonical live-Worker predicate.
+    let removing: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_removal_operations
+         WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3
+           AND state IN ('executing','failed','succeeded'))",
+        params![workspace, worker.runtime_id, worker.worker_id],
+        |row| row.get(0),
+    )?;
+    if removing {
+        return Err(Error::WorkdirAttachmentConflict(
+            "Worker has a durable removal execution".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn accept(conn: &Connection, record: &ManagedWorkdirOperationRecord) -> Result<bool> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if let Some(existing) = load(
@@ -154,6 +321,56 @@ fn accept(conn: &Connection, record: &ManagedWorkdirOperationRecord) -> Result<b
     }
     if record.operation.state != State::Accepted {
         return Err(conflict());
+    }
+    let request = &record.operation.request;
+    workdir::WorkdirAttachmentAlias::new(request.alias.clone())
+        .map_err(|error| Error::InvalidInput(error.to_string()))?;
+    let target = RuntimeWorkerRef::new(
+        request.target.runtime_id.clone(),
+        request.target.worker_id.clone(),
+    );
+    require_worker_not_removing_on(&tx, &record.operation.workspace_id, &target)?;
+    let links = list_worker_workdir_links_on(&tx, &record.operation.workspace_id, &target)?;
+    let active = links.iter().find(|link| link.alias == request.alias);
+    if active.map(link_connection) != request.expected_connection {
+        return Err(conflict());
+    }
+    let mut touched = links
+        .iter()
+        .map(|link| link.workdir_id.as_str())
+        .collect::<Vec<_>>();
+    touched.extend(operation_workdir_ids(record));
+    require_managed_workdir_admission_on(
+        &tx,
+        &record.operation.workspace_id,
+        Some(&target),
+        &touched,
+        None,
+    )?;
+    // Check competing canonical admissions before Runtime can reserve anything.
+    // Recheck at commit as external grant/materialization state may still change.
+    for id in &touched {
+        let competing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations
+                 WHERE workspace_id=?1 AND workdir_id=?2)
+             OR EXISTS(SELECT 1 FROM workdir_removal_operations
+                 WHERE workspace_id=?1 AND workdir_id=?2 AND state='pending')",
+            params![record.operation.workspace_id, id],
+            |row| row.get(0),
+        )?;
+        if competing {
+            return Err(Error::WorkdirAttachmentConflict(
+                "Workdir has a competing attachment reservation or pending removal".into(),
+            ));
+        }
+    }
+    if let Some(desired) = &request.desired {
+        require_destination_on(
+            &tx,
+            &record.operation.workspace_id,
+            &desired.working_directory_id,
+            active,
+        )?;
     }
     tx.execute(
         "INSERT INTO managed_worker_workdir_operations
@@ -244,6 +461,51 @@ fn link_connection(
     }
 }
 
+fn require_destination_on(
+    conn: &Connection,
+    workspace: &str,
+    workdir_id: &str,
+    active: Option<&WorkerWorkdirLinkRecord>,
+) -> Result<()> {
+    let available: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workdir_registry
+             WHERE workspace_id=?1 AND workdir_id=?2 AND materialization_status='present')
+             AND NOT EXISTS(SELECT 1 FROM external_workdir_grants
+                 WHERE workspace_id=?1 AND workdir_id=?2 AND status IN ('revoked','expired'))
+             AND NOT EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations
+                 WHERE workspace_id=?1 AND workdir_id=?2)
+             AND NOT EXISTS(SELECT 1 FROM workdir_removal_operations
+                 WHERE workspace_id=?1 AND workdir_id=?2 AND state='pending')",
+        params![workspace, workdir_id],
+        |row| row.get(0),
+    )?;
+    if !available {
+        return Err(Error::WorkdirAttachmentConflict(
+            "desired Workdir is unavailable, terminal, reserved, or pending removal".into(),
+        ));
+    }
+    let occupied = conn
+        .query_row(
+            "SELECT workspace_id, runtime_id, worker_id, workdir_id, alias,
+                        capabilities, linked_at, unlinked_at, connection_id
+                 FROM worker_workdir_links
+                 WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL",
+            params![workspace, workdir_id],
+            read_worker_workdir_link_record,
+        )
+        .optional()?;
+    if let Some(occupied) = occupied {
+        if Some(&occupied) != active {
+            return Err(Error::WorkdirOccupied {
+                workdir_id: workdir_id.to_owned(),
+                runtime_id: occupied.worker.runtime_id,
+                worker_id: occupied.worker.worker_id,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn commit(
     conn: &Connection,
     expected: &ManagedWorkdirOperationRecord,
@@ -307,6 +569,8 @@ fn commit(
         return Err(conflict());
     }
     let workspace = &saved.operation.workspace_id;
+    require_worker_not_removing_on(&tx, workspace, runtime_worker)?;
+    require_managed_workdir_admission_on(&tx, workspace, Some(runtime_worker), &[], Some(&saved))?;
     let links = list_worker_workdir_links_on(&tx, workspace, runtime_worker)?;
     let active = links.iter().find(|link| link.alias == request.alias);
     if active.map(link_connection) != request.expected_connection {
@@ -339,42 +603,7 @@ fn commit(
         // These are the canonical attach fences, inside the same writer
         // transaction as unlink/insert/Settling. No reservation is stolen or
         // consumed. Host admission must coordinate its own resource guards.
-        let available: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workdir_registry
-             WHERE workspace_id=?1 AND workdir_id=?2 AND materialization_status='present')
-             AND NOT EXISTS(SELECT 1 FROM external_workdir_grants
-                 WHERE workspace_id=?1 AND workdir_id=?2 AND status IN ('revoked','expired'))
-             AND NOT EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations
-                 WHERE workspace_id=?1 AND workdir_id=?2)
-             AND NOT EXISTS(SELECT 1 FROM workdir_removal_operations
-                 WHERE workspace_id=?1 AND workdir_id=?2 AND state='pending')",
-            params![workspace, desired.working_directory_id],
-            |row| row.get(0),
-        )?;
-        if !available {
-            return Err(Error::WorkdirAttachmentConflict(
-                "desired Workdir is unavailable, terminal, reserved, or pending removal".into(),
-            ));
-        }
-        let occupied = tx
-            .query_row(
-                "SELECT workspace_id, runtime_id, worker_id, workdir_id, alias,
-                        capabilities, linked_at, unlinked_at, connection_id
-                 FROM worker_workdir_links
-                 WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL",
-                params![workspace, desired.working_directory_id],
-                read_worker_workdir_link_record,
-            )
-            .optional()?;
-        if let Some(occupied) = occupied {
-            if Some(&occupied) != active {
-                return Err(Error::WorkdirOccupied {
-                    workdir_id: desired.working_directory_id.clone(),
-                    runtime_id: occupied.worker.runtime_id,
-                    worker_id: occupied.worker.worker_id,
-                });
-            }
-        }
+        require_destination_on(&tx, workspace, &desired.working_directory_id, active)?;
     }
     canonical.sort_by(|a, b| a.alias.as_str().cmp(b.alias.as_str()));
     if canonical != planned {
@@ -410,7 +639,10 @@ fn commit(
             }
         }
         if let Some(desired) = &request.desired {
-            let connection_id = uuid::Uuid::now_v7().to_string();
+            let connection_id = request
+                .prepared_connection(&child.request_id)
+                .ok_or_else(conflict)?
+                .connection_id;
             // Explicit replacement, not the intersection used by ordinary attach.
             // Reusing a historical row must never reuse its connection lifetime.
             tx.execute(
@@ -460,6 +692,55 @@ fn commit(
     }
     tx.commit()?;
     Ok(applied)
+}
+
+impl SqliteWorkspaceStore {
+    /// Read-only preparation proof for the authenticated target Runtime. It can
+    /// describe only the exact dispatched child; it is not a writer admission
+    /// bypass and cannot reopen an uncertain operation with a different source.
+    pub(crate) fn managed_workdir_runtime_source(
+        &self,
+        workspace: &str,
+        worker: &RuntimeWorkerRef,
+        child: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<ManagedWorkdirOperationRecord> {
+        self.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let operation_id: String = tx
+                .query_row(
+                    "SELECT operation_id FROM managed_worker_workdir_operations
+                 WHERE workspace_id=?1 AND json_extract(runtime_request_json,'$.request_id')=?2
+                   AND json_extract(request_json,'$.target.runtime_id')=?3
+                   AND json_extract(request_json,'$.target.worker_id')=?4",
+                    params![
+                        workspace,
+                        child.request_id,
+                        worker.runtime_id,
+                        worker.worker_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(conflict)?;
+            let record = load(&tx, workspace, &operation_id)?.ok_or_else(conflict)?;
+            if record.runtime_request != *child
+                || !matches!(record.operation.state, State::Unknown { .. })
+            {
+                return Err(conflict());
+            }
+            let links = list_worker_workdir_links_on(&tx, workspace, worker)?;
+            if links
+                .iter()
+                .find(|link| link.alias == record.operation.request.alias)
+                .map(link_connection)
+                != record.operation.request.expected_connection
+            {
+                return Err(conflict());
+            }
+            tx.commit()?;
+            Ok(record)
+        })
+    }
 }
 
 impl ManagedWorkdirOperationStore for SqliteWorkspaceStore {
@@ -538,6 +819,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY); INSERT INTO workspaces VALUES ('w');").unwrap();
         migrate_managed_workdir_operations(&conn).unwrap();
+        canonical_schema(&conn);
         let request: Request = serde_json::from_value(serde_json::json!({
             "operation_id":"op", "target":{"runtime_id":"r", "worker_id":"00000000-0000-7000-8000-000000000001"},
             "alias":"source", "expected_connection":null, "desired":null
@@ -573,6 +855,11 @@ mod tests {
                 workspace_id TEXT NOT NULL, runtime_id TEXT NOT NULL, worker_id TEXT NOT NULL,
                 PRIMARY KEY(workspace_id,runtime_id,worker_id),
                 FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE);
+            CREATE TABLE worker_removal_operations (
+                workspace_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+                runtime_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('planned','blocked','executing','failed','succeeded','stale')),
+                PRIMARY KEY(workspace_id,operation_id));
             CREATE TABLE workdir_registry (
                 workspace_id TEXT NOT NULL, workdir_id TEXT NOT NULL,
                 materialization_status TEXT NOT NULL CHECK(materialization_status IN
@@ -694,6 +981,32 @@ mod tests {
         }
     }
 
+    fn finish(
+        conn: &Connection,
+        settling: &ManagedWorkdirOperationRecord,
+    ) -> ManagedWorkdirOperationRecord {
+        replace(
+            conn,
+            settling,
+            State::Applied {
+                connection: committed_connection(settling),
+            },
+        )
+        .unwrap()
+    }
+
+    fn reject_fixture_operation(conn: &Connection, pending: &ManagedWorkdirOperationRecord) {
+        replace_with_rejection_proof(
+            conn,
+            pending,
+            State::Failed {
+                reason: "fixture Runtime rejection before publication".into(),
+            },
+            true,
+        )
+        .unwrap();
+    }
+
     fn all_links(conn: &Connection) -> Vec<WorkerWorkdirLinkRecord> {
         let mut statement = conn
             .prepare(
@@ -710,7 +1023,6 @@ mod tests {
 
     fn canonical_fixture() -> (Connection, ManagedWorkdirOperationRecord) {
         let (conn, record) = fixture();
-        canonical_schema(&conn);
         let identity = worker(&record);
         conn.execute(
             "INSERT INTO worker_registry VALUES ('w',?1,?2)",
@@ -783,6 +1095,7 @@ mod tests {
         .unwrap();
         assert_eq!(committed_connection(&removed), None);
         assert_eq!(all_links(&conn)[0].unlinked_at.as_deref(), Some("detach"));
+        let removed = finish(&conn, &removed);
         let reconnect = dispatch(
             &conn,
             &plan(
@@ -939,6 +1252,7 @@ mod tests {
             "wrong-capabilities",
         ] {
             let (conn, previous) = canonical_fixture();
+            reject_fixture_operation(&conn, &previous);
             let mut record = plan(
                 &previous,
                 "malformed",
@@ -988,6 +1302,7 @@ mod tests {
             "other-alias",
         ] {
             let (conn, previous) = canonical_fixture();
+            reject_fixture_operation(&conn, &previous);
             // Keep the observed source intact so these failures exercise the
             // destination fences, not an earlier expected-connection mismatch.
             let unknown = dispatch(
@@ -1115,6 +1430,7 @@ mod tests {
     fn canonical_commit_can_switch_workdirs_but_keeps_noop_lifetime_and_unrelated_aliases() {
         let (conn, unknown) = canonical_fixture();
         let identity = worker(&unknown);
+        reject_fixture_operation(&conn, &unknown);
         let switch = plan(
             &unknown,
             "switch",
@@ -1124,6 +1440,7 @@ mod tests {
         let switch = dispatch(&conn, &switch);
         let switched = commit(&conn, &switch, &identity, &receipt(&switch), "switch").unwrap();
         let current = committed_connection(&switched).unwrap();
+        finish(&conn, &switched);
         assert_eq!(current.working_directory_id, "d2");
         assert_ne!(current.connection_id, "old-connection");
         assert_eq!(all_links(&conn)[0].unlinked_at.as_deref(), Some("switch"));
@@ -1140,6 +1457,7 @@ mod tests {
             ),
         );
         assert!(commit(&conn, &incomplete, &identity, &receipt(&incomplete), "now").is_err());
+        reject_fixture_operation(&conn, &incomplete);
         let mut noop = plan(
             &unknown,
             "noop",
@@ -1186,6 +1504,7 @@ mod tests {
             0
         );
         let current = committed_connection(&applied).unwrap();
+        let applied = finish(&first, &applied);
         // A different operation wins before the first caller recovers its result.
         let later = dispatch(
             &second,
@@ -1231,15 +1550,18 @@ mod tests {
     #[test]
     fn canonical_commit_requires_absence_observation_for_attach_and_detach_noop() {
         let (conn, previous) = canonical_fixture();
+        reject_fixture_operation(&conn, &previous);
         let identity = worker(&previous);
         let absent = plan(&previous, "absent", None, None);
-        let absent = dispatch(&conn, &absent);
-        assert!(commit(&conn, &absent, &identity, &receipt(&absent), "occupied").is_err());
+        assert!(accept(&conn, &absent).is_err());
+        assert_eq!(load(&conn, "w", "absent").unwrap(), None);
         conn.execute_batch("DELETE FROM worker_workdir_links")
             .unwrap();
+        let absent = dispatch(&conn, &absent);
         let applied = commit(&conn, &absent, &identity, &receipt(&absent), "absent").unwrap();
         assert_eq!(committed_connection(&applied), None);
         assert!(all_links(&conn).is_empty());
+        finish(&conn, &applied);
         let attach = dispatch(
             &conn,
             &plan(
@@ -1258,6 +1580,449 @@ mod tests {
             committed_connection(&attached).unwrap().connection_id,
             "old-connection"
         );
+    }
+
+    #[test]
+    fn pending_admission_survives_reopen_fences_binding_and_releases_only_after_settlement() {
+        for checkpoint in ["accepted", "unknown", "settling"] {
+            let (seed, previous) = canonical_fixture();
+            reject_fixture_operation(&seed, &previous);
+            let accepted = plan(
+                &previous,
+                "switch",
+                previous.operation.request.expected_connection.clone(),
+                Some(("d2", workdir::WorkdirSessionCapabilities::READ_ONLY)),
+            );
+            assert!(accept(&seed, &accepted).unwrap());
+            let saved = if checkpoint == "accepted" {
+                accepted.clone()
+            } else {
+                let unknown = replace(
+                    &seed,
+                    &accepted,
+                    State::Unknown {
+                        reason: "dispatch".into(),
+                    },
+                )
+                .unwrap();
+                if checkpoint == "settling" {
+                    commit(
+                        &seed,
+                        &unknown,
+                        &worker(&unknown),
+                        &receipt(&unknown),
+                        "now",
+                    )
+                    .unwrap()
+                } else {
+                    unknown
+                }
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("pending.db");
+            seed.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+                .unwrap();
+            drop(seed);
+            let reopened = Connection::open(&path).unwrap();
+            let identity = worker(&saved);
+            assert_eq!(load(&reopened, "w", "switch").unwrap(), Some(saved.clone()));
+            assert!(!accept(&reopened, &accepted).unwrap());
+            assert!(
+                require_managed_workdir_admission_on(&reopened, "w", Some(&identity), &[], None)
+                    .is_err()
+            );
+            for id in ["d1", "d2"] {
+                assert!(
+                    require_managed_workdir_admission_on(&reopened, "w", None, &[id], None)
+                        .is_err(),
+                    "{checkpoint}: {id}"
+                );
+            }
+            assert!(list_worker_workdir_links_for_binding_on(&reopened, "w", &identity).is_err());
+            // Empty Restore plans still touch the whole Worker. Another Worker's
+            // planned bindings must also respect this operation's Workdir fence.
+            assert!(
+                require_worker_workdir_binding_admission_on(&reopened, "w", &identity, &[],)
+                    .is_err()
+            );
+            let restore_target = RuntimeWorkerRef::new("r", "restore-target");
+            for id in ["d1", "d2"] {
+                assert!(
+                    require_worker_workdir_binding_admission_on(
+                        &reopened,
+                        "w",
+                        &restore_target,
+                        &[id],
+                    )
+                    .is_err()
+                );
+            }
+            require_worker_workdir_binding_admission_on(
+                &reopened,
+                "w",
+                &restore_target,
+                &["unrelated-workdir"],
+            )
+            .unwrap();
+            // Inspection still exposes the canonical connection, even when binding
+            // would revive an old link or an unconfirmed Runtime connection.
+            assert_eq!(
+                list_worker_workdir_links_on(&reopened, "w", &identity)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let unrelated = RuntimeWorkerRef::new("r", "unrelated");
+            require_managed_workdir_admission_on(&reopened, "w", Some(&unrelated), &["d3"], None)
+                .unwrap();
+            let mut same_worker = plan(&accepted, "other-alias", None, None);
+            same_worker.operation.request.alias = "docs".into();
+            assert!(accept(&reopened, &same_worker).is_err());
+            let mut same_workdir = plan(
+                &accepted,
+                "other-worker",
+                None,
+                Some(("d2", workdir::WorkdirSessionCapabilities::READ_ONLY)),
+            );
+            same_workdir.operation.request.target.worker_id = "unrelated".into();
+            assert!(accept(&reopened, &same_workdir).is_err());
+            assert_eq!(load(&reopened, "w", "other-worker").unwrap(), None);
+            let settling = match &saved.operation.state {
+                State::Accepted => {
+                    let unknown = replace(
+                        &reopened,
+                        &saved,
+                        State::Unknown {
+                            reason: "dispatch".into(),
+                        },
+                    )
+                    .unwrap();
+                    commit(&reopened, &unknown, &identity, &receipt(&unknown), "now").unwrap()
+                }
+                State::Unknown { .. } => {
+                    // Only the exact saved Unknown owner for this Worker bypasses.
+                    require_managed_workdir_admission_on(
+                        &reopened,
+                        "w",
+                        Some(&identity),
+                        &["d2"],
+                        Some(&saved),
+                    )
+                    .unwrap();
+                    let mut stale = saved.clone();
+                    stale.source_namespace = "forged-owner".into();
+                    assert!(
+                        require_managed_workdir_admission_on(
+                            &reopened,
+                            "w",
+                            Some(&identity),
+                            &[],
+                            Some(&stale)
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        require_managed_workdir_admission_on(
+                            &reopened,
+                            "w",
+                            Some(&unrelated),
+                            &[],
+                            Some(&saved)
+                        )
+                        .is_err()
+                    );
+                    commit(&reopened, &saved, &identity, &receipt(&saved), "now").unwrap()
+                }
+                State::Settling { .. } => saved,
+                _ => unreachable!(),
+            };
+            assert!(list_worker_workdir_links_for_binding_on(&reopened, "w", &identity).is_err());
+            finish(&reopened, &settling);
+            require_managed_workdir_admission_on(
+                &reopened,
+                "w",
+                Some(&identity),
+                &["d1", "d2"],
+                None,
+            )
+            .unwrap();
+            let current =
+                list_worker_workdir_links_for_binding_on(&reopened, "w", &identity).unwrap();
+            assert_eq!(current[0].workdir_id, "d2");
+        }
+    }
+
+    fn assert_pending_conflict<T>(result: Result<T>) {
+        match result {
+            Err(Error::WorkdirAttachmentConflict(reason)) => {
+                assert!(
+                    reason.contains("pending durable managed attachment operation"),
+                    "{reason}"
+                );
+            }
+            Err(error) => panic!("expected durable admission conflict, got {error}"),
+            Ok(_) => panic!("pending operation unexpectedly admitted a competing effect"),
+        }
+    }
+
+    #[test]
+    fn whole_set_admission_protects_unselected_alias_and_owner_commit_preserves_it() {
+        let (conn, previous) = canonical_fixture();
+        reject_fixture_operation(&conn, &previous);
+        let identity = worker(&previous);
+        conn.execute(
+            "INSERT INTO workdir_registry VALUES ('w','docs-workdir','present')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO worker_workdir_links VALUES ('w',?1,?2,'docs-workdir','docs','read_only','before',NULL,'docs-connection')",
+            params![identity.runtime_id, identity.worker_id]).unwrap();
+        let mut accepted = plan(
+            &previous,
+            "whole-set",
+            previous.operation.request.expected_connection.clone(),
+            Some(("d2", workdir::WorkdirSessionCapabilities::READ_ONLY)),
+        );
+        accepted.runtime_request.logical_workdir_attachments.push(
+            runtime_api::LogicalWorkdirAttachment {
+                alias: workdir::WorkdirAttachmentAlias::new("docs").unwrap(),
+                working_directory_id: "docs-workdir".into(),
+                capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+            },
+        );
+        let unknown = dispatch(&conn, &accepted);
+        assert_pending_conflict(require_managed_workdir_admission_on(
+            &conn,
+            "w",
+            None,
+            &["docs-workdir"],
+            None,
+        ));
+        assert_pending_conflict(require_worker_workdir_binding_admission_on(
+            &conn,
+            "w",
+            &RuntimeWorkerRef::new("r", "other"),
+            &["docs-workdir"],
+        ));
+        let settling = commit(&conn, &unknown, &identity, &receipt(&unknown), "commit").unwrap();
+        let links = list_worker_workdir_links_on(&conn, "w", &identity).unwrap();
+        let docs = links.iter().find(|link| link.alias == "docs").unwrap();
+        assert_eq!(docs.connection_id, "docs-connection");
+        assert_pending_conflict(require_managed_workdir_admission_on(
+            &conn,
+            "w",
+            None,
+            &["docs-workdir"],
+            None,
+        ));
+        finish(&conn, &settling);
+        require_worker_workdir_binding_admission_on(&conn, "w", &identity, &["docs-workdir"])
+            .unwrap();
+    }
+
+    #[test]
+    fn canonical_writer_entrypoints_must_not_bypass_any_pending_checkpoint() {
+        // Projected schema intentionally calls the real ControlPlaneStore writers,
+        // not a mock admission service. These regressions require the parent-owned
+        // store.rs transaction hooks; do not substitute helper-only assertions.
+        for checkpoint in ["accepted", "unknown", "settling"] {
+            let (conn, previous) = canonical_fixture();
+            reject_fixture_operation(&conn, &previous);
+            let accepted = plan(
+                &previous,
+                "switch",
+                previous.operation.request.expected_connection.clone(),
+                Some(("d2", workdir::WorkdirSessionCapabilities::READ_ONLY)),
+            );
+            accept(&conn, &accepted).unwrap();
+            let saved = if checkpoint == "accepted" {
+                accepted
+            } else {
+                let unknown = replace(
+                    &conn,
+                    &accepted,
+                    State::Unknown {
+                        reason: "dispatch".into(),
+                    },
+                )
+                .unwrap();
+                if checkpoint == "settling" {
+                    commit(
+                        &conn,
+                        &unknown,
+                        &worker(&unknown),
+                        &receipt(&unknown),
+                        "commit",
+                    )
+                    .unwrap()
+                } else {
+                    unknown
+                }
+            };
+            let identity = worker(&saved);
+            // Historical compensation touches the same Worker even though its
+            // Workdir was never selected or planned by this operation.
+            conn.execute(
+                "INSERT INTO workdir_registry VALUES ('w','history','present')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO worker_workdir_links VALUES ('w',?1,?2,'history','docs','read_only','before','unlinked','history-connection')",
+                params![identity.runtime_id, identity.worker_id]).unwrap();
+            let history = all_links(&conn)
+                .into_iter()
+                .find(|link| link.workdir_id == "history")
+                .unwrap();
+            let before = all_links(&conn);
+            let store = SqliteWorkspaceStore {
+                conn: StoreConnection::Fixture(Arc::new(Mutex::new(conn))),
+                plugin_manifest_cache: Arc::default(),
+                db_executor: crate::db_executor::DbExecutor::new(
+                    crate::db_executor::DbExecutorLimits::default(),
+                )
+                .unwrap(),
+            };
+            let current = store.list_worker_workdir_links("w", &identity).unwrap();
+            assert_eq!(
+                current.len(),
+                1,
+                "inspection stays available at {checkpoint}"
+            );
+            assert_pending_conflict(store.attach_worker_workdir(&current[0]));
+            assert_pending_conflict(
+                store.replace_worker_workdir_link_capabilities("w", &identity, &current),
+            );
+            assert_pending_conflict(store.detach_worker_workdir(
+                "w",
+                &identity,
+                Some(&current[0].workdir_id),
+                "detach",
+            ));
+            assert_pending_conflict(store.detach_worker_workdir_connection(
+                "w",
+                &identity,
+                &current[0].alias,
+                &current[0].connection_id,
+                "detach",
+            ));
+            assert_pending_conflict(store.restore_worker_workdir_connection(&history));
+            assert_pending_conflict(
+                store.reserve_worker_workdir_attachment("w", "d2", "spawn", "reserve"),
+            );
+            // A missing reservation must not let the same Worker's finalize path
+            // evade admission; rejection must come from the durable fence first.
+            assert_pending_conflict(
+                store.finalize_reserved_worker_workdir_attachment(&current[0], "spawn"),
+            );
+            assert_pending_conflict(store.delete_worker_registry("w", &identity));
+            store
+                .with_conn(|conn| {
+                    assert_eq!(all_links(conn), before);
+                    assert_eq!(load(conn, "w", "switch")?, Some(saved));
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn acceptance_checks_expected_link_and_competing_canonical_admissions_before_saving_intent() {
+        for blocker in [
+            "stale-link",
+            "reserved-old",
+            "reserved-new",
+            "removal-old",
+            "removal-new",
+            "executing",
+            "failed",
+            "succeeded",
+            "revoked",
+            "expired",
+        ] {
+            let (conn, previous) = canonical_fixture();
+            reject_fixture_operation(&conn, &previous);
+            let mut accepted = plan(
+                &previous,
+                "new",
+                previous.operation.request.expected_connection.clone(),
+                Some(("d2", workdir::WorkdirSessionCapabilities::READ_ONLY)),
+            );
+            match blocker {
+                "stale-link" => {
+                    accepted
+                        .operation
+                        .request
+                        .expected_connection
+                        .as_mut()
+                        .unwrap()
+                        .connection_id = "stale".into()
+                }
+                "reserved-old" | "reserved-new" => {
+                    let id = if blocker == "reserved-old" {
+                        "d1"
+                    } else {
+                        "d2"
+                    };
+                    conn.execute("INSERT INTO worker_workdir_attachment_reservations VALUES ('w',?1,'reservation','now')", [id]).unwrap();
+                }
+                "removal-old" | "removal-new" => {
+                    let id = if blocker == "removal-old" { "d1" } else { "d2" };
+                    conn.execute(
+                        "INSERT INTO workdir_removal_operations VALUES ('w','remove',?1,'pending')",
+                        [id],
+                    )
+                    .unwrap();
+                }
+                "executing" | "failed" | "succeeded" => {
+                    let target = worker(&accepted);
+                    conn.execute(
+                        "INSERT INTO worker_removal_operations VALUES ('w','remove',?1,?2,?3)",
+                        params![target.runtime_id, target.worker_id, blocker],
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    conn.execute(
+                        "INSERT INTO external_workdir_grants VALUES ('w','grant','d2',?1)",
+                        [blocker],
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(accept(&conn, &accepted).is_err(), "{blocker}");
+            assert_eq!(load(&conn, "w", "new").unwrap(), None, "{blocker}");
+            assert_eq!(all_links(&conn)[0].connection_id, "old-connection");
+        }
+    }
+
+    #[test]
+    fn explicit_rejection_releases_pending_admission_without_reusing_operation_identity() {
+        let (conn, unknown) = canonical_fixture();
+        let identity = worker(&unknown);
+        assert!(
+            require_managed_workdir_admission_on(&conn, "w", Some(&identity), &[], None).is_err()
+        );
+        reject_fixture_operation(&conn, &unknown);
+        require_managed_workdir_admission_on(&conn, "w", Some(&identity), &[], None).unwrap();
+        assert!(
+            !accept(
+                &conn,
+                &plan(
+                    &unknown,
+                    "op",
+                    unknown.operation.request.expected_connection.clone(),
+                    Some(("d1", workdir::WorkdirSessionCapabilities::READ_WRITE))
+                )
+            )
+            .unwrap()
+        );
+        let replacement = plan(
+            &unknown,
+            "replacement",
+            unknown.operation.request.expected_connection.clone(),
+            None,
+        );
+        assert!(accept(&conn, &replacement).unwrap());
     }
 
     #[test]
@@ -1285,6 +2050,7 @@ mod tests {
         let first = Connection::open(&path).unwrap();
         first.execute_batch("CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY); INSERT INTO workspaces VALUES ('w');").unwrap();
         migrate_managed_workdir_operations(&first).unwrap();
+        canonical_schema(&first);
         let second = Connection::open(&path).unwrap();
         accept(&first, &record).unwrap();
         let unknown = replace(

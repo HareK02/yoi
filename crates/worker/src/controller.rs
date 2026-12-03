@@ -147,6 +147,27 @@ impl WorkerHandle {
             .map(|route| route.generation)
     }
 
+    /// A routed Backend transport can be replaced because its complete policy
+    /// source stays with the Backend. Local/delegated policy is not transferable.
+    pub fn workdir_backend_source_connection(
+        &self,
+        alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<Option<String>, workdir::WorkdirError> {
+        self.workdir_sessions
+            .session(alias)
+            .map(|session| {
+                session
+                    .backend_owned_attachment_connection()
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        workdir::WorkdirError::InvalidArgument(
+                            "Workdir route owns a non-transferable policy/lease".into(),
+                        )
+                    })
+            })
+            .transpose()
+    }
+
     /// Reserve actual tool/command/descendant routes. Ownership stays in the
     /// Controller router when the Host call returns or its transport is lost.
     pub async fn reserve_workdir_change(

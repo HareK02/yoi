@@ -2182,6 +2182,39 @@ pub trait ServerApi {
         #[path] runtime_id: String,
         #[path] worker_id: String,
     ) -> Result<WorkerControlDetails, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/inspect",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_inspect(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::ManagedWorkerWorkdirInspectRequest,
+    ) -> Result<worker_workdirs::ManagedWorkerWorkdirInspection, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/change",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_change(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::ManagedWorkerWorkdirMutationRequest,
+    ) -> Result<worker_workdirs::ManagedWorkerWorkdirOperation, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/status",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_status(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::ManagedWorkerWorkdirStatusRequest,
+    ) -> Result<worker_workdirs::ManagedWorkerWorkdirStatusResponse, RepositoryApiError>;
     #[get(
         "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/permissions/{permission}",
         status = 204,
@@ -8365,6 +8398,7 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
     pub workspace_id: String,
     pub alias: String,
     pub working_directory_id: String,
+    pub connection_id: String,
     pub capabilities: workdir::WorkdirSessionCapabilities,
     /// Present for attachment responses, absent after detach.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8379,6 +8413,7 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
 #[serde(deny_unknown_fields)]
 pub struct CurrentWorkerWorkdirOperationRequest {
     pub target_workdir: String,
+    pub expected_connection_id: String,
     pub operation: workdir::http::WorkdirSessionOperation,
 }
 
@@ -14634,15 +14669,15 @@ mod tests {
             workspace_id: "workspace".to_string(),
             alias: "checkout".to_string(),
             working_directory_id: "workdir".to_string(),
+            connection_id: "detached-connection".to_string(),
             capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
             environment: None,
             attached: false,
             already_attached: false,
         };
         let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["already_attached"], false);
-        assert!(value.get("connection_id").is_none());
+        assert_eq!(value["connection_id"], "detached-connection");
         assert_eq!(
             serde_json::from_value::<CurrentWorkerWorkdirAttachmentResponse>(value).unwrap(),
             response

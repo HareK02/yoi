@@ -1280,6 +1280,22 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         ))
     }
 
+    fn observe_workdir_route(
+        &self,
+        _worker_ref: &WorkerRef,
+        _alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<runtime_api::WorkerWorkdirRouteObservation, String> {
+        Err("source-bound live Workdir observation is unsupported".into())
+    }
+
+    fn reserve_source_bound_workdir_change(
+        &self,
+        _worker_ref: &WorkerRef,
+        _reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
+        Err("source-bound live Workdir reservation is unsupported".into())
+    }
+
     /// Observe the running connection lifetime for reservation CAS.
     fn workdir_route_generation(
         &self,
@@ -1333,6 +1349,18 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         _desired: &[(workdir::WorkdirAttachmentAlias, String)],
     ) -> Result<bool, String> {
         Err("execution backend cannot observe live Workdir attachments".into())
+    }
+
+    /// Preserve a trusted source's live policy and leases for an exact pending
+    /// binding. The ordinary unowned opener is not a policy inheritance path.
+    fn open_prepared_workdir_session(
+        &self,
+        _binding: &workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
+        Err(WorkingDirectoryDiagnostic::rejected(
+            "prepared_workdir_source_unsupported",
+            "provider cannot retain a policy-bearing prepared Workdir source",
+        ))
     }
 
     fn open_workdir_session(
@@ -1524,6 +1552,23 @@ pub(crate) struct WorkerExecutionBackendRef {
 }
 
 impl WorkerExecutionBackendRef {
+    pub(crate) fn observe_workdir_route(
+        &self,
+        worker_ref: &WorkerRef,
+        alias: &workdir::WorkdirAttachmentAlias,
+    ) -> Result<runtime_api::WorkerWorkdirRouteObservation, String> {
+        self.backend.observe_workdir_route(worker_ref, alias)
+    }
+
+    pub(crate) fn reserve_source_bound_workdir_change(
+        &self,
+        worker_ref: &WorkerRef,
+        reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
+        self.backend
+            .reserve_source_bound_workdir_change(worker_ref, reservation)
+    }
+
     pub(crate) fn workdir_route_generation(
         &self,
         worker_ref: &WorkerRef,
@@ -1781,6 +1826,13 @@ impl WorkerExecutionBackendRef {
         working_directory_id: &str,
     ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
         self.backend.working_directory(working_directory_id)
+    }
+
+    pub(crate) fn open_prepared_workdir_session(
+        &self,
+        binding: &workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
+        self.backend.open_prepared_workdir_session(binding)
     }
 
     pub(crate) fn open_workdir_session(

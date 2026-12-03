@@ -944,6 +944,56 @@ pub(super) fn worker_permissions(
     authority.subject_permissions(worker)
 }
 
+/// Coarse connection capabilities are attenuated by current issued execution
+/// authority. This does not convert a path grant into a root grant: the live
+/// source policy and provider still check every access and Restore.
+pub(super) fn workdir_connection_capabilities(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    workdir: &str,
+    ceiling: workdir::WorkdirSessionCapabilities,
+) -> ApiResult<workdir::WorkdirSessionCapabilities> {
+    use workdir::WorkdirSessionCapabilities as Caps;
+    let authority = WorkerAuthorityView::from(api);
+    authority.require_not_deleted(worker)?;
+    if let Some(permissions) = job_permissions(api, worker)? {
+        return Ok(super::workdir_authorization::intersect_capabilities(
+            &permissions,
+            workdir,
+            ceiling,
+        ));
+    }
+    if let Some(grant) = authority.live_core_grant(worker)? {
+        let mut permitted = Caps::EMPTY;
+        for (operation, capabilities) in [
+            ("filesystem.read", Caps::READ_ONLY),
+            ("filesystem.write", Caps::WRITE_ONLY),
+            ("bash.execute", Caps::COMMAND_ONLY),
+        ] {
+            if authority.core_key_allowed(&grant, operation)? {
+                permitted = permitted.union(capabilities);
+            }
+        }
+        return Ok(ceiling.intersection(permitted));
+    }
+    let permissions = if let Some(grant) = authority.live_child_grant(worker)? {
+        grant.permissions
+    } else if let Some(subject) = authority.current_body_subject(worker)? {
+        authority
+            .policy(&subject)?
+            .ok_or_else(|| denied("Subject permissions are unset"))?
+            .legacy_read(&authority)?
+            .execution
+    } else {
+        return Err(denied("Worker execution authority is unbound"));
+    };
+    Ok(super::workdir_authorization::intersect_capabilities(
+        &permissions,
+        workdir,
+        ceiling,
+    ))
+}
+
 fn validate_worker(api: &WorkspaceApi, worker: &RuntimeWorkerRef) -> ApiResult<()> {
     validate_bound_worker(api, worker)
 }

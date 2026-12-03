@@ -107,6 +107,7 @@ permission = "write"
             controller_task: started.controller_task,
             workspace_client,
             restore_streams: None,
+            workdir_source_policy: None,
         })
     }
 }

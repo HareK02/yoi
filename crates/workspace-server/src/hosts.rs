@@ -596,6 +596,39 @@ pub struct RuntimeOperationResponse {
     pub diagnostics: Vec<RuntimeDiagnostic>,
 }
 
+/// Exact live-route observation, not a source-opening capability.
+#[derive(Clone)]
+pub struct RuntimeWorkerRouteObservation {
+    pub observation: Option<runtime_api::WorkerWorkdirRouteObservation>,
+    pub cause: Option<RuntimeControlCause>,
+}
+
+fn route_reservation_response(
+    worker_id: &str,
+    expected: &runtime_api::WorkerWorkdirRouteReservationRequest,
+    reserved: runtime_api::WorkerWorkdirRouteReserved,
+) -> RuntimeOperationResponse {
+    if reserved.worker_ref.worker_id.to_string() != worker_id || reserved.reservation != *expected {
+        return RuntimeAttachmentOperationResponse::failure(Some(
+            RuntimeControlCause::InvalidResponse,
+        ))
+        .response;
+    }
+    RuntimeOperationResponse {
+        status: match reserved.outcome {
+            runtime_api::WorkerWorkdirRouteReservationOutcome::Reserved => {
+                RuntimeOperationStatus::Accepted
+            }
+            runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected => {
+                RuntimeOperationStatus::Rejected
+            }
+        },
+        cause: None,
+        worker: None,
+        diagnostics: Vec::new(),
+    }
+}
+
 impl RuntimeAttachmentOperationResponse {
     fn failure(cause: Option<RuntimeControlCause>) -> Self {
         let explanation = cause
@@ -1449,6 +1482,26 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         }
     }
 
+    fn observe_worker_workdir_route(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> RuntimeWorkerRouteObservation {
+        RuntimeWorkerRouteObservation {
+            observation: None,
+            cause: Some(RuntimeControlCause::UnsupportedOperation),
+        }
+    }
+
+    fn reserve_worker_workdir_change(
+        &self,
+        _worker_id: &str,
+        _reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> RuntimeOperationResponse {
+        RuntimeAttachmentOperationResponse::failure(Some(RuntimeControlCause::UnsupportedOperation))
+            .response
+    }
+
     fn apply_worker_workdir_attachments_operation(
         &self,
         _worker_id: &str,
@@ -1571,6 +1624,17 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         _owner: workdir::http::RemoteWorkdirSessionOwner,
     ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
         self.open_workdir_session(workdir_id, owner_worker_id)
+    }
+
+    fn open_prepared_workdir_session<'a>(
+        &'a self,
+        _binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(WorkdirError::Unavailable(
+                "Runtime has no prepared source factory".into(),
+            ))
+        })
     }
 
     fn cleanup_working_directory(
@@ -2417,6 +2481,30 @@ impl RuntimeRegistry {
             .observe_worker_workdir_attachments(&worker.worker_id, attachments))
     }
 
+    pub fn observe_worker_workdir_route(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> Result<RuntimeWorkerRouteObservation, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .observe_worker_workdir_route(&worker.worker_id, request))
+    }
+
+    pub fn reserve_worker_workdir_change(
+        &self,
+        worker: &RuntimeWorkerRef,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<RuntimeOperationResponse, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .reserve_worker_workdir_change(&worker.worker_id, reservation))
+    }
+
     pub fn apply_worker_workdir_attachments_operation(
         &self,
         worker: &RuntimeWorkerRef,
@@ -2690,6 +2778,22 @@ impl RuntimeRegistry {
             .await
             .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
                 runtime_id: runtime_id.into(),
+                transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
+            })
+    }
+
+    pub async fn open_prepared_workdir_session(
+        &self,
+        provider_runtime_id: &str,
+        binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<WorkdirSessionHandle, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", provider_runtime_id)?;
+        validate_backend_identifier("working_directory_id", &binding.working_directory_id)?;
+        self.runtime(provider_runtime_id)?
+            .open_prepared_workdir_session(binding)
+            .await
+            .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
+                runtime_id: provider_runtime_id.into(),
                 transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
             })
     }
@@ -3972,6 +4076,54 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                 current_generation: None,
                 cause: Some(error.control_cause()),
             },
+        }
+    }
+
+    fn observe_worker_workdir_route(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> RuntimeWorkerRouteObservation {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeWorkerRouteObservation {
+                observation: None,
+                cause: Some(RuntimeControlCause::InvalidWorkerIdentifier),
+            };
+        };
+        match self.runtime.observe_worker_workdir_route_scoped(
+            &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+            &worker_ref,
+            &request.alias,
+        ) {
+            Ok(observation) => RuntimeWorkerRouteObservation {
+                observation: Some(observation),
+                cause: None,
+            },
+            Err(error) => RuntimeWorkerRouteObservation {
+                observation: None,
+                cause: Some(error.control_cause()),
+            },
+        }
+    }
+
+    fn reserve_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> RuntimeOperationResponse {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeAttachmentOperationResponse::failure(Some(
+                RuntimeControlCause::InvalidWorkerIdentifier,
+            ))
+            .response;
+        };
+        match self.runtime.reserve_source_bound_workdir_change_scoped(
+            &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+            &worker_ref,
+            reservation.clone(),
+        ) {
+            Ok(reserved) => route_reservation_response(worker_id, &reservation, reserved),
+            Err(_) => RuntimeAttachmentOperationResponse::failure(None).response,
         }
     }
 
@@ -5930,7 +6082,7 @@ impl RemoteWorkerRuntime {
         working_directory_id: &str,
         owner_worker_id: Option<&str>,
     ) -> Result<RemoteWorkdirSession, WorkdirError> {
-        self.open_owned_session(working_directory_id, owner_worker_id, None)
+        self.open_owned_session(working_directory_id, owner_worker_id, None, None)
             .await
     }
 
@@ -5939,6 +6091,7 @@ impl RemoteWorkerRuntime {
         working_directory_id: &str,
         owner_worker_id: Option<&str>,
         owner: Option<workdir::http::RemoteWorkdirSessionOwner>,
+        prepared_binding: Option<workdir::http::PreparedWorkdirSessionBinding>,
     ) -> Result<RemoteWorkdirSession, WorkdirError> {
         let base_url = Url::parse(&self.base_url)
             .map_err(|error| WorkdirError::InvalidArgument(error.to_string()))?;
@@ -5956,6 +6109,7 @@ impl RemoteWorkerRuntime {
                 workdir_id,
                 OpenWorkdirSessionRequest {
                     owner_worker_id: owner_worker_id.map(str::to_string),
+                    prepared_binding,
                     ..Default::default()
                 },
                 self.request_timeout,
@@ -7066,6 +7220,51 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         }
     }
 
+    fn observe_worker_workdir_route(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> RuntimeWorkerRouteObservation {
+        let expected = request.clone();
+        let id = worker_id.to_owned();
+        match self.run_runtime_api_observed(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.observe_worker_workdir_route(id, request).await },
+        ) {
+            Ok(Ok(observation))
+                if observation.worker_ref.worker_id.to_string() == worker_id
+                    && observation.alias == expected.alias
+                    && !observation.runtime_owner.trim().is_empty() =>
+            {
+                RuntimeWorkerRouteObservation {
+                    observation: Some(observation),
+                    cause: None,
+                }
+            }
+            _ => RuntimeWorkerRouteObservation {
+                observation: None,
+                cause: None,
+            },
+        }
+    }
+
+    fn reserve_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> RuntimeOperationResponse {
+        let expected = reservation.clone();
+        let id = worker_id.to_owned();
+        match self.run_runtime_api_observed(self.request_timeout, MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.reserve_worker_workdir_change(id, reservation).await }) {
+            Ok(Ok(reserved)) => route_reservation_response(worker_id, &expected, reserved),
+            // A public error can follow a durable admission write. Only the
+            // completed typed Rejected response above proves no pending route.
+            _ => RuntimeAttachmentOperationResponse::failure(None).response,
+        }
+    }
+
     fn apply_worker_workdir_attachments_operation(
         &self,
         worker_id: &str,
@@ -7328,8 +7527,30 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
         Box::pin(async move {
             Ok(Arc::new(
-                self.open_owned_session(workdir_id, owner_worker_id, Some(owner))
+                self.open_owned_session(workdir_id, owner_worker_id, Some(owner), None)
                     .await?,
+            ) as WorkdirSessionHandle)
+        })
+    }
+
+    fn open_prepared_workdir_session<'a>(
+        &'a self,
+        binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async move {
+            let owner = workdir::http::RemoteWorkdirSessionOwner {
+                worker_runtime_id: binding.worker_runtime_id.clone(),
+                worker_id: binding.worker_id.clone(),
+                attachment_connection_id: binding.connection_id.clone(),
+            };
+            Ok(Arc::new(
+                self.open_owned_session(
+                    &binding.working_directory_id,
+                    Some(&binding.worker_id),
+                    Some(owner),
+                    Some(binding.clone()),
+                )
+                .await?,
             ) as WorkdirSessionHandle)
         })
     }

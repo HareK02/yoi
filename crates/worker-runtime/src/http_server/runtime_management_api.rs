@@ -1050,6 +1050,50 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         .map_err(api_error)
     }
 
+    async fn observe_worker_workdir_route(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteObservation, runtime_api::RuntimeApiError> {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Route observations require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .observe_worker_workdir_route_scoped(&scope, &worker_ref, &request.alias)
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)
+    }
+
+    async fn reserve_worker_workdir_change(
+        &self,
+        worker_id: String,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteReserved, runtime_api::RuntimeApiError> {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Route reservations require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .reserve_source_bound_workdir_change_scoped(&scope, &worker_ref, reservation)
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)
+    }
+
     async fn apply_reserved_worker_workdir_change(
         &self,
         worker_id: String,

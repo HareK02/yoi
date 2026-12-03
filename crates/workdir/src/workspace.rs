@@ -271,5 +271,8 @@ mod tests {
 pub struct WorkspaceWorkdirSessionOperationRequest {
     /// Worker-local attachment alias selected by the calling tool router.
     pub target_workdir: String,
+    /// Durable attachment lifetime expected by the Host-created operation handle.
+    /// Alias reuse must never retarget an old handle to a new connection.
+    pub expected_connection_id: String,
     pub operation: crate::http::WorkdirSessionOperation,
 }

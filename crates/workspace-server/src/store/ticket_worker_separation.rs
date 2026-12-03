@@ -54,6 +54,96 @@ pub(super) fn verify_ticket_boundary(conn: &Connection, current_ticket: bool) ->
     Ok(())
 }
 
+/// One-time refinement of the Host-issued legacy full-manager grant. Never call
+/// this from readers, grant replay, or management continuation/adoption paths.
+/// Partial/custom/revoked grants retain their exact saved permissions. Continuity
+/// still uses worker_management's independent source and current-owner checks.
+fn migrate_spawn_workdir_connections(conn: &Connection) -> Result<()> {
+    let candidates = {
+        let mut statement = conn.prepare(
+            "SELECT g.workspace_id,g.grant_id,g.permissions_json,
+                    g.continuation_key,g.continuation_connection_json
+             FROM worker_control_grants g
+             WHERE g.origin='worker_spawn' AND g.relation IN ('spawned','assigned')
+               AND g.revoked_at IS NULL
+               AND EXISTS(SELECT 1 FROM workspaces w WHERE w.workspace_id=g.workspace_id)
+               AND EXISTS(SELECT 1 FROM worker_registry child
+                   WHERE child.workspace_id=g.workspace_id
+                     AND child.runtime_id=g.subject_runtime_id AND child.worker_id=g.subject_worker_id)
+               AND ((g.continuation_key IS NULL AND EXISTS(SELECT 1 FROM worker_registry parent
+                       WHERE parent.workspace_id=g.workspace_id
+                         AND parent.runtime_id=g.controller_runtime_id AND parent.worker_id=g.controller_worker_id))
+                   OR (g.relation='spawned' AND g.continuation_side='controller'
+                       AND EXISTS(SELECT 1 FROM worker_create_reservations source
+                           WHERE source.workspace_id=g.workspace_id
+                             AND source.runtime_id=g.controller_runtime_id AND source.worker_id=g.controller_worker_id
+                             AND source.singleton_key=g.continuation_key)))
+             ORDER BY g.workspace_id,g.grant_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (workspace, grant_id, original, continuation_key, connection) in candidates {
+        // A Vec decode excludes malformed JSON, objects and non-string entries;
+        // sorted equality checks length as well as membership (no duplicates).
+        let Ok(mut permissions) = serde_json::from_str::<Vec<String>>(&original) else {
+            continue;
+        };
+        let mut sorted = permissions.iter().map(String::as_str).collect::<Vec<_>>();
+        sorted.sort_unstable();
+        if sorted
+            != [
+                "cancel",
+                "notify",
+                "observe",
+                "remove",
+                "restore",
+                "send_input",
+                "stop",
+            ]
+        {
+            continue;
+        }
+        if let Some(key) = continuation_key {
+            // Source may be historical, but never borrow another Workspace's
+            // source or infer a continuation from a matching Worker ID/name.
+            let Some(connection) = connection else {
+                continue;
+            };
+            let Ok(connection) = serde_json::from_str::<
+                worker::feature::contracts::WorkerManagementConnection,
+            >(&connection) else {
+                continue;
+            };
+            if connection.owner_key != key || connection.spawn_grant_id != grant_id {
+                continue;
+            }
+        }
+        permissions.push("workdir_connections".into());
+        let encoded =
+            serde_json::to_string(&permissions).map_err(|error| Error::Store(error.to_string()))?;
+        let changed = conn.execute(
+            "UPDATE worker_control_grants SET permissions_json=?3
+             WHERE workspace_id=?1 AND grant_id=?2 AND permissions_json=?4 AND revoked_at IS NULL",
+            params![workspace, grant_id, encoded, original],
+        )?;
+        if changed != 1 {
+            return Err(Error::Store(
+                "legacy spawn-manager grant changed during schema151 migration".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     if !conn.is_autocommit() || current_schema_version(conn)? != 150 {
         return Err(Error::Store(
@@ -69,6 +159,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     })?;
     tx.execute_batch(REMOVE_WORKER_VETOES)?;
     managed_workdirs::migrate_managed_workdir_operations(&tx)?;
+    migrate_spawn_workdir_connections(&tx)?;
     tx.execute(
         "INSERT INTO __yoi_schema_migrations(version,name) VALUES(151,?1)",
         [MIGRATION_NAME],
@@ -154,6 +245,171 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
 "#).unwrap();
     }
 
+    const LEGACY_MANAGER: &str =
+        r#"["send_input","notify","cancel","stop","restore","remove","observe"]"#;
+
+    fn seed_spawn_manager_grants(conn: &Connection) {
+        let cases = [
+            ("spawned", "spawned", "worker_spawn", LEGACY_MANAGER, None),
+            ("assigned", "assigned", "worker_spawn", LEGACY_MANAGER, None),
+            (
+                "permuted",
+                "spawned",
+                "worker_spawn",
+                r#"[ "observe", "remove", "restore", "stop", "cancel", "notify", "send_input" ]"#,
+                None,
+            ),
+            ("partial", "spawned", "worker_spawn", r#"["observe"]"#, None),
+            ("peer", "peer", "worker_spawn", LEGACY_MANAGER, None),
+            ("reply", "reply", "worker_spawn", LEGACY_MANAGER, None),
+            (
+                "other-origin",
+                "spawned",
+                "execution_grant",
+                LEGACY_MANAGER,
+                None,
+            ),
+            (
+                "revoked",
+                "spawned",
+                "worker_spawn",
+                LEGACY_MANAGER,
+                Some("revoked-time"),
+            ),
+            (
+                "custom",
+                "spawned",
+                "worker_spawn",
+                r#"["send_input","notify","cancel","stop","restore","remove","observe","custom"]"#,
+                None,
+            ),
+            (
+                "duplicate",
+                "spawned",
+                "worker_spawn",
+                r#"["send_input","notify","cancel","stop","restore","remove","remove"]"#,
+                None,
+            ),
+            (
+                "nonstring",
+                "spawned",
+                "worker_spawn",
+                r#"["send_input","notify","cancel","stop","restore","remove",7]"#,
+                None,
+            ),
+            (
+                "object",
+                "spawned",
+                "worker_spawn",
+                r#"{"observe":true}"#,
+                None,
+            ),
+            ("malformed", "spawned", "worker_spawn", "[", None),
+            (
+                "already",
+                "spawned",
+                "worker_spawn",
+                r#"["send_input","notify","cancel","stop","restore","remove","observe","workdir_connections"]"#,
+                None,
+            ),
+        ];
+        for (id, relation, origin, permissions, revoked) in cases {
+            conn.execute("INSERT INTO worker_control_grants(grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at)
+                VALUES(?1,'w','r','legacy','r','pending',?2,?3,?4,?1,'original-time',?5)",
+                params![id,relation,origin,permissions,revoked]).unwrap();
+        }
+        conn.execute_batch("INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at) VALUES('other','owner','Other','active','1','1');
+            INSERT INTO worker_registry(workspace_id,worker_id,runtime_id,display_name,retention_state,created_at,updated_at)
+                VALUES('other','legacy','r','Other parent','normal','1','1'),('other','pending','r','Other child','normal','1','1'),
+                      ('w','historical','r','Old parent','normal','1','1'),('other','historical','r','Other old parent','normal','1','1');
+            INSERT INTO worker_create_reservations(workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,created_at,updated_at,singleton_key,singleton_generation)
+                VALUES('w','source-allocation','historical','r','original-fingerprint','removed','1','1','manager-owner',1);").unwrap();
+        // Same grant id in another Workspace must not be updated by the eligible
+        // row's grant_id alone. This remains a non-manager peer relation.
+        conn.execute("INSERT INTO worker_control_grants(grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at)
+            VALUES('spawned','other','r','legacy','r','pending','peer','worker_spawn',?1,'peer-operation','original-time')", [LEGACY_MANAGER]).unwrap();
+        for (workspace, id, saved_grant) in [
+            ("w", "continued", "continued"),
+            ("w", "wrong-continuation", "different-grant"),
+            ("other", "foreign-source", "foreign-source"),
+        ] {
+            let connection = serde_json::json!({
+                "allocation_key":"source-allocation", "owner_key":"manager-owner", "owner_generation":1,
+                "controller":{"runtime_id":"r","worker_id":"historical"}, "spawn_grant_id":saved_grant,
+            }).to_string();
+            conn.execute("INSERT INTO worker_control_grants(grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,continuation_key,continuation_side,continuation_connection_json)
+                VALUES(?1,?2,'r','historical','r','pending','spawned','worker_spawn',?3,?1,'original-time','manager-owner','controller',?4)",
+                params![id,workspace,LEGACY_MANAGER,connection]).unwrap();
+        }
+        // The real continuation-aware deletion trigger preserves the grant but
+        // removes its old endpoint. Only w has the saved same-Workspace source.
+        conn.execute(
+            "DELETE FROM worker_registry WHERE worker_id='historical'",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn schema151_refines_only_exact_legacy_spawn_managers_once_without_changing_provenance() {
+        for version in OLDEST_SCHEMA_VERSION..=150 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spawn-managers.db");
+            super::super::tests::prepare_retained_schema(&path, version);
+            let conn = Connection::open(&path).unwrap();
+            configure_sqlite(&conn).unwrap();
+            seed_legacy_evidence(&conn);
+            seed_spawn_manager_grants(&conn);
+            let before = snapshot(&conn);
+            let mut expected = before["worker_control_grants"].clone();
+            for row in &mut expected {
+                if row[1] == Value::Text("w".into())
+                    && matches!(&row[0], Value::Text(id) if ["spawned", "assigned", "permuted", "continued"].contains(&id.as_str()))
+                {
+                    let Value::Text(original) = &row[8] else {
+                        panic!("permission encoding");
+                    };
+                    let mut permissions: Vec<String> = serde_json::from_str(original).unwrap();
+                    permissions.push("workdir_connections".into());
+                    row[8] = Value::Text(serde_json::to_string(&permissions).unwrap());
+                }
+            }
+            // Real migration preflight is read-only, including permission data.
+            SqliteWorkspaceStore::migration_plan(&path).unwrap();
+            assert_eq!(snapshot(&conn), before);
+            drop(conn);
+            let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+            store.with_conn(|conn| {
+                assert_eq!(table_rows(conn, "worker_control_grants"), expected);
+                assert_eq!(table_rows(conn, "worker_create_reservations"), before["worker_create_reservations"]);
+                assert_eq!(table_rows(conn, "worker_singleton_owners"), before["worker_singleton_owners"]);
+                // A later exact-legacy-shaped grant is NOT widened by reopen or
+                // reads. Only the versioned migration may refine saved grants.
+                conn.execute("INSERT INTO worker_control_grants(grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at)
+                    VALUES('after-migration','w','r','legacy','r','pending','spawned','worker_spawn',?1,'after-migration','later')", [LEGACY_MANAGER])?;
+                Ok(())
+            }).unwrap();
+            drop(store);
+            let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+            let late = reopened
+                .get_worker_control_grant("w", "after-migration")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                late.permissions,
+                serde_json::from_str::<Vec<String>>(LEGACY_MANAGER).unwrap()
+            );
+            reopened
+                .with_conn(|conn| {
+                    let mut grants = table_rows(conn, "worker_control_grants");
+                    grants.retain(|row| row[0] != Value::Text("after-migration".into()));
+                    assert_eq!(grants, expected);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
     #[test]
     fn retained_inputs_upgrade_to_fresh_shape_without_rewriting_assignment_or_claim_evidence() {
         for version in OLDEST_SCHEMA_VERSION..=150 {
@@ -221,6 +477,7 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
         let conn = Connection::open(&path).unwrap();
         configure_sqlite(&conn).unwrap();
         seed_legacy_evidence(&conn);
+        seed_spawn_manager_grants(&conn);
         conn.execute_batch("CREATE TRIGGER fail_workspace151 BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=151 BEGIN SELECT RAISE(ABORT,'injected151'); END;").unwrap();
         let before = snapshot(&conn);
         let error = migrate(&conn).unwrap_err();

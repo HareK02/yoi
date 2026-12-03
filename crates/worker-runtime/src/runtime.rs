@@ -1122,6 +1122,82 @@ impl Runtime {
         Ok(workdir_session::retain_operation(session, operation))
     }
 
+    /// Open under a pending binding authenticated by the Workspace Backend.
+    /// Unlike owner=None this names its exact target and generation. Provider
+    /// policy and resources remain in the real provider session, not a DTO.
+    pub fn open_prepared_workdir_session_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        binding: &workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<workdir::WorkdirSessionHandle, RuntimeError> {
+        if [
+            &binding.operation_id,
+            &binding.child_id,
+            &binding.expected_generation,
+            &binding.worker_runtime_id,
+            &binding.worker_id,
+            &binding.alias,
+            &binding.connection_id,
+            &binding.working_directory_id,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
+        {
+            return Err(RuntimeError::InvalidRequest(
+                "incomplete prepared Workdir binding".into(),
+            ));
+        }
+        let operation = self.reserve_workdir_use([binding.working_directory_id.as_str()])?;
+        let backend = {
+            let mut state = self.lock()?;
+            state.ensure_running()?;
+            state.ensure_workspace_owner(scope, false)?;
+            let runtime_id = state.runtime_identity.as_deref().ok_or_else(|| {
+                RuntimeError::InvalidRequest("provider Runtime identity is unavailable".into())
+            })?;
+            if runtime_id != binding.worker_runtime_id {
+                return Err(RuntimeError::InvalidRequest(
+                    "prepared source requires a policy owner on this provider Runtime".into(),
+                ));
+            }
+            {
+                let worker_id = WorkerId::parse(&binding.worker_id).ok_or_else(|| {
+                    RuntimeError::InvalidRequest("invalid prepared Worker".into())
+                })?;
+                let worker = state
+                    .workers
+                    .get(&worker_id)
+                    .filter(|worker| worker.belongs_to_workspace(&scope.workspace_id))
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidRequest(
+                            "prepared Worker is not in this Workspace".into(),
+                        )
+                    })?;
+                if worker.workdir_attachments_guard.generation != binding.expected_generation {
+                    return Err(RuntimeError::InvalidRequest(
+                        "prepared attachment generation changed".into(),
+                    ));
+                }
+            }
+            state.execution_backend.clone().ok_or_else(|| {
+                RuntimeError::ExecutionBackendUnavailable {
+                    message: "prepared Workdir source requires its provider".into(),
+                }
+            })?
+        };
+        backend
+            .working_directory(&binding.working_directory_id)
+            .map_err(RuntimeError::WorkingDirectory)?;
+        let source = backend
+            .open_prepared_workdir_session(binding)
+            .map_err(RuntimeError::WorkingDirectory)?;
+        // Attenuate the actual provider handle; never synthesize a root scope
+        // from requested capabilities or model-facing environment metadata.
+        let session = workdir::WorkdirToolBroker::with_capabilities(source, binding.capabilities)
+            .tool_session();
+        Ok(workdir_session::retain_operation(session, operation))
+    }
+
     /// Cleanup a Runtime-owned working directory.
     pub fn cleanup_working_directory(
         &self,
@@ -2531,6 +2607,11 @@ impl Runtime {
                 // exact operation; never allocate replacement execution or apply
                 // candidate preparation. The current observation still fences
                 // stale callers, and a second request cannot steal this receipt.
+                if candidate.workdir_attachments_guard.has_pending_route() {
+                    return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                        worker_id: worker_ref.worker_id,
+                    });
+                }
                 let recovering_pending = candidate.pending_restore().is_some()
                     && candidate.pending_stop().is_none()
                     && candidate.restore_guard.active_request_id.is_none();
@@ -8935,6 +9016,11 @@ impl WorkerRecord {
         mut attachments: Vec<LogicalWorkdirAttachment>,
         reserved_route_change: bool,
     ) -> Result<(), RuntimeError> {
+        if !reserved_route_change && self.workdir_attachments_guard.has_pending_route() {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: self.worker_id,
+            });
+        }
         validate_logical_workdir_attachments(&attachments)?;
         attachments.sort_by(|left, right| left.alias.cmp(&right.alias));
         if !attachments.is_empty() && self.workspace_id.is_none() {

@@ -832,6 +832,9 @@ pub enum WorkspaceServerOperation {
         runtime_id: String,
         worker_id: String,
     },
+    WorkerControlWorkdirInspect(server_api::worker_workdirs::ManagedWorkerWorkdirInspectRequest),
+    WorkerControlWorkdirChange(server_api::worker_workdirs::ManagedWorkerWorkdirMutationRequest),
+    WorkerControlWorkdirStatus(server_api::worker_workdirs::ManagedWorkerWorkdirStatusRequest),
     WorkerControlAuthorize {
         runtime_id: String,
         worker_id: String,
@@ -1061,6 +1064,24 @@ fn workspace_server_operation_request(
             encode_workspace_path_segment(&runtime_id),
             encode_workspace_path_segment(&worker_id)
         ))),
+        WorkspaceServerOperation::WorkerControlWorkdirInspect(request) => {
+            workspace_server_json_request(
+                format!("{base}/worker-control/workdir-connections/inspect"),
+                &request,
+            )
+        }
+        WorkspaceServerOperation::WorkerControlWorkdirChange(request) => {
+            workspace_server_json_request(
+                format!("{base}/worker-control/workdir-connections/change"),
+                &request,
+            )
+        }
+        WorkspaceServerOperation::WorkerControlWorkdirStatus(request) => {
+            workspace_server_json_request(
+                format!("{base}/worker-control/workdir-connections/status"),
+                &request,
+            )
+        }
         WorkspaceServerOperation::WorkerControlAuthorize {
             runtime_id,
             worker_id,

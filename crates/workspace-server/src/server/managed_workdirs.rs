@@ -1,9 +1,8 @@
-//! Target-Worker management over canonical Worker authority and Runtime receipts.
+//! Durable target-Worker management over canonical authority and Runtime receipts.
 //!
-//! The safe live-use reservation is deliberately a required Host seam. Existing
-//! self-detach closes command sessions, and Runtime attachment-set replacement
-//! revokes routes without reserving command/descendant use. Neither is a safe
-//! implementation of management admission. There is no permissive fallback.
+//! Planning does not reserve live use. The saved parent intent fences canonical
+//! writers before Runtime admission, and remains pending across uncertain effects.
+//! Runtime owns source-bound sessions and command/descendant route reservations.
 use super::*;
 use crate::store::managed_workdirs::{ManagedWorkdirOperationRecord, ManagedWorkdirOperationStore};
 use runtime_api::{
@@ -29,6 +28,10 @@ use server_api::worker_workdirs::{
 pub(crate) trait ReservedManagedWorkdirChange: Send + Sync {
     fn runtime_request(&self) -> &RuntimeRequest;
 
+    /// Admit live use only after the parent intent is durably saved. A timeout
+    /// must retain that intent; it is not permission to retry another request.
+    async fn activate(&self) -> ApiResult<crate::hosts::RuntimeOperationResponse>;
+
     /// After the canonical link/checkpoint transaction, release only this exact
     /// admitted route. A lost acknowledgement leaves the durable Settling owner
     /// for exact recovery; never reapply or roll back the committed connection.
@@ -39,9 +42,9 @@ pub(crate) trait ReservedManagedWorkdirChange: Send + Sync {
     ) -> ApiResult<()>;
 }
 
-/// Required integration seam for resource owners not exposed by RuntimeRegistry.
-/// No implementation is installed by this module. In particular, a generic
-/// session-close callback must not be used as a reservation implementation.
+/// Planning performs no live reservation or provider open. Activation is called
+/// only after canonical acceptance/dispatch intent; exact retries only observe
+/// and settle the saved Runtime child without replacing its source.
 #[async_trait::async_trait]
 pub(crate) trait ManagedWorkdirChangeHost: Send + Sync {
     /// Called while holding the target's existing Backend session lock and
@@ -62,6 +65,341 @@ pub(crate) trait ManagedWorkdirChangeHost: Send + Sync {
         child_id: &str,
         saved: Option<&ManagedWorkdirOperationRecord>,
     ) -> ApiResult<Box<dyn ReservedManagedWorkdirChange>>;
+}
+
+struct WorkspaceManagedWorkdirChangeHost;
+
+struct WorkspaceReservedWorkdirChange {
+    api: WorkspaceApi,
+    worker: RuntimeWorkerRef,
+    alias: workdir::WorkdirAttachmentAlias,
+    child: RuntimeRequest,
+    previous: Option<Connection>,
+}
+
+fn desired_plan(
+    request: &Mutation,
+    current: &[WorkerWorkdirLinkRecord],
+) -> ApiResult<Vec<runtime_api::LogicalWorkdirAttachment>> {
+    let mut plan = current
+        .iter()
+        .filter(|link| link.unlinked_at.is_none() && link.alias != request.alias)
+        .map(|link| {
+            Ok(runtime_api::LogicalWorkdirAttachment {
+                alias: workdir::WorkdirAttachmentAlias::new(link.alias.clone())
+                    .map_err(|error| Error::RegistryInconsistency(error.to_string()))?,
+                working_directory_id: link.workdir_id.clone(),
+                capabilities: link.capabilities,
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    if let Some(desired) = &request.desired {
+        plan.push(runtime_api::LogicalWorkdirAttachment {
+            alias: workdir::WorkdirAttachmentAlias::new(request.alias.clone())
+                .map_err(|error| Error::InvalidInput(error.to_string()))?,
+            working_directory_id: desired.working_directory_id.clone(),
+            capabilities: desired.capabilities,
+        });
+    }
+    plan.sort_by(|a, b| a.alias.cmp(&b.alias));
+    Ok(plan)
+}
+
+#[async_trait::async_trait]
+impl ManagedWorkdirChangeHost for WorkspaceManagedWorkdirChangeHost {
+    async fn reserve(
+        &self,
+        api: &WorkspaceApi,
+        _context: &WorkerOperationContext,
+        request: &Mutation,
+        child_id: &str,
+        saved: Option<&ManagedWorkdirOperationRecord>,
+    ) -> ApiResult<Box<dyn ReservedManagedWorkdirChange>> {
+        let identity = RuntimeWorkerRef::new(&request.target.runtime_id, &request.target.worker_id);
+        let alias = workdir::WorkdirAttachmentAlias::new(request.alias.clone())
+            .map_err(|error| Error::InvalidInput(error.to_string()))?;
+        let child = if let Some(saved) = saved {
+            // Even after restart, do not reacquire a source or refresh a route CAS
+            // for an uncertain operation. Reconciliation is read/settle only.
+            saved.runtime_request.clone()
+        } else {
+            let stage = api.clone();
+            let worker = identity.clone();
+            let mutation = request.clone();
+            let (current, desired) = api
+                .store
+                .db_executor()
+                .run(move || -> ApiResult<_> {
+                    let links = stage
+                        .store
+                        .list_worker_workdir_links(stage.workspace_id(), &worker)?;
+                    check_expected_connection(
+                        &mutation,
+                        links.iter().find(|link| {
+                            link.unlinked_at.is_none() && link.alias == mutation.alias
+                        }),
+                    )?;
+                    let mut current = mutation.clone();
+                    current.desired = mutation.expected_connection.as_ref().map(|connection| {
+                        server_api::worker_workdirs::ManagedWorkerWorkdirDesired {
+                            working_directory_id: connection.working_directory_id.clone(),
+                            capabilities: connection.capabilities,
+                        }
+                    });
+                    Ok((
+                        desired_plan(&current, &links)?,
+                        desired_plan(&mutation, &links)?,
+                    ))
+                })
+                .await?;
+            // Backend-owned command handles are not necessarily visible through
+            // the Controller's router. The existing session lock excludes starts.
+            let busy = api
+                .workdir_sessions
+                .lock()
+                .expect("Workdir session registry lock poisoned")
+                .commands
+                .iter()
+                .any(|((worker, _), command)| {
+                    worker == &identity
+                        && command.attachment_alias == request.alias
+                        && command.terminal_at.is_none()
+                });
+            if busy {
+                return Err(Error::WorkdirAttachmentConflict(
+                    "managed Workdir has an active Backend command".into(),
+                )
+                .into());
+            }
+            let stage = api.clone();
+            let worker = identity.clone();
+            let observed = api
+                .host_executors
+                .host()?
+                .run(move || {
+                    let attachments = current
+                        .into_iter()
+                        .map(|item| LogicalWorkdirAttachment {
+                            alias: item.alias,
+                            working_directory_id: item.working_directory_id,
+                            capabilities: item.capabilities,
+                        })
+                        .collect();
+                    stage
+                        .runtime
+                        .observe_worker_workdir_attachments(&worker, attachments)
+                        .map_err(RuntimeRegistryError::into_error)
+                })
+                .await?;
+            if observed.result != Some(runtime_api::WorkerWorkdirAttachmentsMatch::Matching) {
+                return Err(Error::WorkdirAttachmentConflict(
+                    "Runtime attachment authority is not confirmed against canonical connections"
+                        .into(),
+                )
+                .into());
+            }
+            RuntimeRequest {
+                request_id: child_id.into(),
+                expected_generation: observed.current_generation.ok_or_else(|| {
+                    Error::WorkdirAttachmentConflict(
+                        "Runtime attachment generation is unconfirmed".into(),
+                    )
+                })?,
+                logical_workdir_attachments: desired,
+            }
+        };
+        Ok(Box::new(WorkspaceReservedWorkdirChange {
+            api: api.clone(),
+            worker: identity,
+            alias,
+            child,
+            previous: request.expected_connection.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl ReservedManagedWorkdirChange for WorkspaceReservedWorkdirChange {
+    fn runtime_request(&self) -> &RuntimeRequest {
+        &self.child
+    }
+
+    async fn activate(&self) -> ApiResult<crate::hosts::RuntimeOperationResponse> {
+        let api = self.api.clone();
+        let worker = self.worker.clone();
+        let alias = self.alias.clone();
+        let child = self.child.clone();
+        Ok(self
+            .api
+            .host_executors
+            .host()?
+            .run(move || -> Result<_> {
+                let observation = api
+                    .runtime
+                    .observe_worker_workdir_route(
+                        &worker,
+                        runtime_api::WorkerWorkdirRouteObservationRequest {
+                            alias: alias.clone(),
+                        },
+                    )
+                    .map_err(RuntimeRegistryError::into_error)?;
+                let observed = observation.observation.ok_or_else(|| {
+                    Error::WorkdirAttachmentConflict("live Runtime route is unconfirmed".into())
+                })?;
+                api.runtime
+                    .reserve_worker_workdir_change(
+                        &worker,
+                        runtime_api::WorkerWorkdirRouteReservationRequest {
+                            request: child,
+                            alias,
+                            expected_route_generation: observed.route_generation,
+                            expected_runtime_owner: observed.runtime_owner,
+                        },
+                    )
+                    .map_err(RuntimeRegistryError::into_error)
+            })
+            .await?)
+    }
+
+    async fn settle(
+        &self,
+        receipt: &RuntimeReceipt,
+        connection: Option<&Connection>,
+    ) -> ApiResult<()> {
+        if !valid_receipt(&self.worker, &self.child, receipt) {
+            return Err(Error::WorkdirAttachmentConflict(
+                "cannot settle a different Runtime receipt".into(),
+            )
+            .into());
+        }
+        // Drain only the retired canonical lifetime; never close all sessions by
+        // alias/Workdir ID, which could target a replacement after uncertainty.
+        if let Some(previous) = &self.previous
+            && connection
+                .as_ref()
+                .is_none_or(|current| current.connection_id != previous.connection_id)
+        {
+            let observed = self.api.workdir_sessions.lock().expect("Workdir session registry lock poisoned")
+                .observe_worker(&self.worker).into_iter().filter(|item| matches!(item,
+                    RegisteredWorkdirSession::Prepared { binding, .. } if binding.connection_id == previous.connection_id))
+                .collect::<Vec<_>>();
+            close_observed_worker_workdir_sessions(&self.api.workdir_sessions, &observed)
+                .await
+                .map_err(|failure| Error::WorkdirSessionCloseFailed {
+                    runtime_id: self.worker.runtime_id.clone(),
+                    failure,
+                })?;
+            self.api
+                .runtime
+                .close_owned_workdir_sessions(&self.worker, Some(&previous.connection_id))
+                .await
+                .map_err(|error| Error::WorkdirSessionCloseFailed {
+                    runtime_id: self.worker.runtime_id.clone(),
+                    failure: crate::workdir_cleanup_failure::WorkdirCleanupFailure::SessionCloses(
+                        vec![error],
+                    ),
+                })?;
+        }
+        close_current_worker_attachment_session_locked(&self.api, &self.worker).await?;
+        let api = self.api.clone();
+        let worker = self.worker.clone();
+        let child = self.child.clone();
+        let response = self
+            .api
+            .host_executors
+            .host()?
+            .run(move || {
+                api.runtime
+                    .settle_reserved_worker_workdir_change(&worker, child)
+                    .map_err(RuntimeRegistryError::into_error)
+            })
+            .await?;
+        if response.status != crate::hosts::RuntimeOperationStatus::Accepted {
+            return Err(Error::WorkdirAttachmentConflict(
+                "Runtime route settlement remains unconfirmed".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn check_desired_authority(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    request: &Mutation,
+) -> ApiResult<()> {
+    if let Some(desired) = &request.desired {
+        let registry = api
+            .store
+            .get_workdir_registry(api.workspace_id(), &desired.working_directory_id)?
+            .ok_or_else(|| {
+                Error::WorkdirAttachmentConflict("desired Workdir is not registered".into())
+            })?;
+        if registry.materialization_status != "present" {
+            return Err(Error::WorkdirAttachmentConflict(
+                "desired Workdir is not available".into(),
+            )
+            .into());
+        }
+        match &registry.source {
+            WorkdirRegistrySource::WorkspaceConfig { .. } => {
+                return Err(Error::WorkspacePermissionDenied(
+                    "config grants use their grant-bound attachment operation".into(),
+                )
+                .into());
+            }
+            WorkdirRegistrySource::Repository { repository_id, .. } => {
+                api.require_configured_workspace_repository(repository_id)?;
+            }
+            WorkdirRegistrySource::ExternalGrant { grant_id } => {
+                let grant = api
+                    .store
+                    .get_external_workdir_grant(api.workspace_id(), grant_id)?
+                    .ok_or_else(|| {
+                        Error::WorkspacePermissionDenied(
+                            "external Workdir grant unavailable".into(),
+                        )
+                    })?;
+                let online = api
+                    .external_workdir_providers
+                    .lock()
+                    .expect("External Workdir provider registry poisoned")
+                    .connection(grant_id)
+                    .is_some_and(|connection| {
+                        connection.generation == grant.generation
+                            && connection.provider_instance_id == grant.provider_instance_id
+                            && connection.workdir_id == registry.workdir_id
+                            && connection
+                                .expires_at
+                                .is_none_or(|expires_at| expires_at > Utc::now())
+                    });
+                if grant.status != "online" || external_workdir_grant_is_expired(&grant)? || !online
+                {
+                    return Err(Error::WorkspacePermissionDenied(
+                        "external Workdir grant is offline, expired or revoked".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        let source_ceiling = ticket_target_capabilities_for_workdir(api, worker, &registry)?;
+        let ceiling = subject_authorization::workdir_connection_capabilities(
+            api,
+            worker,
+            &registry.workdir_id,
+            source_ceiling,
+        )?;
+        // This checks current target/source authority, not old link
+        // capabilities. The Host also checks issued/delegated ceilings.
+        if desired.capabilities.intersection(ceiling) != desired.capabilities {
+            return Err(Error::WorkspacePermissionDenied(
+                "desired capabilities exceed current Workdir resource ceilings".into(),
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_text(label: &str, value: &str) -> ApiResult<()> {
@@ -479,36 +817,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                             link.unlinked_at.is_none() && link.alias == desired_request.alias
                         }),
                     )?;
-                    if let Some(desired) = &desired_request.desired {
-                        let registry = stage
-                            .store
-                            .get_workdir_registry(
-                                stage.workspace_id(),
-                                &desired.working_directory_id,
-                            )?
-                            .ok_or_else(|| {
-                                Error::WorkdirAttachmentConflict(
-                                    "desired Workdir is not registered".into(),
-                                )
-                            })?;
-                        if registry.materialization_status != "present" {
-                            return Err(Error::WorkdirAttachmentConflict(
-                                "desired Workdir is not available".into(),
-                            )
-                            .into());
-                        }
-                        let ceiling =
-                            ticket_target_capabilities_for_workdir(&stage, &identity, &registry)?;
-                        // This checks current target/source authority, not old link
-                        // capabilities. The Host also checks issued/delegated ceilings.
-                        if desired.capabilities.intersection(ceiling) != desired.capabilities {
-                            return Err(Error::WorkspacePermissionDenied(
-                                "desired capabilities exceed current Workdir resource ceilings"
-                                    .into(),
-                            )
-                            .into());
-                        }
-                    }
+                    check_desired_authority(&stage, &identity, &desired_request)?;
                     Ok(())
                 })
                 .await?;
@@ -570,6 +879,37 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     )
                 })
                 .await?;
+        }
+        if fresh {
+            // Dispatch intent precedes live admission. A lost reserve response
+            // remains Unknown; an exact retry never replaces its source handle.
+            match reservation.activate().await {
+                Ok(response)
+                    if response.status == crate::hosts::RuntimeOperationStatus::Accepted => {}
+                Ok(response)
+                    if matches!(
+                        response.status,
+                        crate::hosts::RuntimeOperationStatus::Rejected
+                            | crate::hosts::RuntimeOperationStatus::Unsupported
+                    ) =>
+                {
+                    let saved = record.clone();
+                    let store = journal.clone();
+                    return Ok(api
+                        .store
+                        .db_executor()
+                        .run(move || store.reject_managed_workdir_operation(&saved, &response))
+                        .await?
+                        .operation);
+                }
+                Ok(_) | Err(_) => return Ok(record.operation),
+            }
+            if recheck_control(&api, &context, worker.identity(), "workdir_connections")
+                .await
+                .is_err()
+            {
+                return Ok(record.operation);
+            }
         }
         let stage = api.clone();
         let identity = worker.identity().clone();
@@ -651,6 +991,18 @@ pub(crate) async fn mutate_managed_worker_workdir(
         {
             return Ok(record.operation);
         }
+        let stage = api.clone();
+        let current_request = request.clone();
+        let current_worker = worker.identity().clone();
+        if api
+            .store
+            .db_executor()
+            .run(move || check_desired_authority(&stage, &current_worker, &current_request))
+            .await
+            .is_err()
+        {
+            return Ok(record.operation);
+        }
         let store = journal.clone();
         let saved = record.clone();
         let routed_worker = worker.identity().clone();
@@ -706,6 +1058,291 @@ pub(crate) async fn mutate_managed_worker_workdir(
     })
     .await
     .map_err(|error| Error::Store(format!("managed Workdir task outcome unknown: {error}")))?
+}
+
+/// Prepare a complete policy-bearing provider source under the exact durable
+/// child. Only its projection crosses to Runtime; all execution still passes
+/// the ordinary current authority/connection boundary and uses this same source.
+pub(super) async fn prepare_runtime_source(
+    State(api): State<WorkspaceApi>,
+    AxumPath(path): AxumPath<ScopedWorkspacePath>,
+    headers: HeaderMap,
+    Json(request): Json<server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest>,
+) -> ApiResult<Json<server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource>> {
+    validate_workspace_scope(&api, &path.workspace_id)?;
+    let stage = api.clone();
+    let worker = api
+        .host_executors
+        .host()?
+        .run(move || current_worker_identity(&stage, stage.workspace_id(), &headers))
+        .await?;
+    let stage = api.clone();
+    let target = worker.clone();
+    let (saved, registry, binding) = api
+        .store
+        .db_executor()
+        .run(move || {
+            let saved = stage.config_store.managed_workdir_runtime_source(
+                stage.workspace_id(),
+                &target,
+                &request.child,
+            )?;
+            check_desired_authority(&stage, &target, &saved.operation.request)?;
+            let connection = saved
+                .operation
+                .request
+                .prepared_connection(&saved.runtime_request.request_id)
+                .ok_or_else(|| Error::InvalidInput("disconnect has no source to prepare".into()))?;
+            let registry = stage
+                .store
+                .get_workdir_registry(stage.workspace_id(), &connection.working_directory_id)?
+                .ok_or_else(|| {
+                    Error::WorkdirAttachmentConflict("prepared Workdir disappeared".into())
+                })?;
+            let binding = workdir::http::PreparedWorkdirSessionBinding {
+                operation_id: saved.operation.request.operation_id.clone(),
+                child_id: saved.runtime_request.request_id.clone(),
+                expected_generation: saved.runtime_request.expected_generation.clone(),
+                worker_runtime_id: target.runtime_id.clone(),
+                worker_id: target.worker_id.clone(),
+                alias: saved.operation.request.alias.clone(),
+                connection_id: connection.connection_id,
+                working_directory_id: connection.working_directory_id,
+                capabilities: connection.capabilities,
+            };
+            Ok::<_, ApiError>((saved, registry, binding))
+        })
+        .await?;
+    let key = (worker.clone(), binding.connection_id.clone());
+    let cached = api
+        .workdir_sessions
+        .lock()
+        .expect("Workdir session registry lock poisoned")
+        .prepared
+        .get(&key)
+        .map(|(current, source)| (current.clone(), source.clone()));
+    let source = if let Some((current, source)) = cached {
+        if current != binding {
+            return Err(Error::WorkdirAttachmentConflict(
+                "prepared source lifetime conflicts".into(),
+            )
+            .into());
+        }
+        source
+    } else {
+        let source = prepare_provider_source(&api, &worker, &binding, &registry).await?;
+        // Opening is not authority to publish. Reread the exact pending child
+        // after acquiring real provider resources; stale resources stay retained
+        // for connection-scoped teardown instead of escaping on cancellation.
+        let mut sessions = api
+            .workdir_sessions
+            .lock()
+            .expect("Workdir session registry lock poisoned");
+        if let Some((_, existing)) = sessions.prepared.get(&key) {
+            let existing = existing.clone();
+            sessions.retired.push(RegisteredWorkdirSession::Retired {
+                worker: worker.clone(),
+                attachment_alias: Some(binding.alias.clone()),
+                source,
+            });
+            existing
+        } else {
+            sessions
+                .prepared
+                .insert(key, (binding.clone(), source.clone()));
+            source
+        }
+    };
+    let stage = api.clone();
+    let target = worker.clone();
+    let child = saved.runtime_request.clone();
+    api.store
+        .db_executor()
+        .run(move || {
+            let current = stage.config_store.managed_workdir_runtime_source(
+                stage.workspace_id(),
+                &target,
+                &child,
+            )?;
+            check_desired_authority(&stage, &target, &current.operation.request)
+        })
+        .await?;
+    Ok(Json(
+        server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource {
+            workspace_id: api.workspace_id().to_owned(),
+            target: saved.operation.request.target,
+            runtime_child_id: saved.runtime_request.request_id,
+            alias: binding.alias,
+            previous_connection: saved.operation.request.expected_connection,
+            connection: Connection {
+                connection_id: binding.connection_id,
+                working_directory_id: binding.working_directory_id,
+                capabilities: binding.capabilities,
+            },
+            environment: source.environment(),
+        },
+    ))
+}
+
+async fn prepare_provider_source(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    binding: &workdir::http::PreparedWorkdirSessionBinding,
+    registry: &WorkdirRegistryRecord,
+) -> ApiResult<WorkdirSessionHandle> {
+    let source = match &registry.source {
+        WorkdirRegistrySource::Repository {
+            runtime_id,
+            repository_id,
+        } => {
+            let stage = api.clone();
+            let repository_id = repository_id.clone();
+            let repository = api
+                .store
+                .db_executor()
+                .run(move || {
+                    stage
+                        .require_configured_workspace_repository(&repository_id)
+                        .map_err(|error| error.error)
+                })
+                .await?;
+            if repository.source.kind == server_api::RepositorySourceKind::Ssh {
+                let stage = api.clone();
+                let provider = runtime_id.clone();
+                let workdir_id = binding.working_directory_id.clone();
+                let operation_id = binding.child_id.clone();
+                let access = api
+                    .store
+                    .db_executor()
+                    .run(move || {
+                        repository_access_request_for_workdir(
+                            &stage,
+                            &provider,
+                            &workdir_id,
+                            &operation_id,
+                        )
+                        .map_err(|error| error.error)?
+                        .ok_or_else(|| {
+                            Error::WorkspacePermissionDenied(
+                                "prepared Repository source requires current SSH access".into(),
+                            )
+                        })
+                    })
+                    .await?;
+                let stage = api.clone();
+                let provider = runtime_id.clone();
+                api.host_executors
+                    .host()?
+                    .run(move || {
+                        stage
+                            .runtime
+                            .authorize_working_directory_repository_access(&provider, access)
+                            .map_err(RuntimeRegistryError::into_error)
+                    })
+                    .await?;
+            }
+            api.runtime
+                .open_prepared_workdir_session(runtime_id, binding.clone())
+                .await
+                .map_err(RuntimeRegistryError::into_error)?
+        }
+        WorkdirRegistrySource::ExternalGrant { grant_id } => {
+            let grant = api
+                .store
+                .get_external_workdir_grant(api.workspace_id(), grant_id)?
+                .ok_or_else(|| {
+                    Error::WorkspacePermissionDenied("prepared provider grant missing".into())
+                })?;
+            let connection = api
+                .external_workdir_providers
+                .lock()
+                .expect("External provider registry poisoned")
+                .connection(grant_id)
+                .ok_or_else(|| {
+                    Error::WorkspacePermissionDenied("prepared provider offline".into())
+                })?;
+            if grant.status != "online"
+                || external_workdir_grant_is_expired(&grant)?
+                || connection.generation != grant.generation
+                || connection.provider_instance_id != grant.provider_instance_id
+                || connection.workdir_id != binding.working_directory_id
+            {
+                return Err(Error::WorkspacePermissionDenied(
+                    "prepared provider source changed".into(),
+                )
+                .into());
+            }
+            Arc::new(ExternalProviderWorkdirSession::new(
+                connection,
+                Some(ExternalProviderAuditContext {
+                    store: api.store.clone(),
+                    workspace_id: api.workspace_id().to_owned(),
+                    actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
+                    attachment_alias: binding.alias.clone(),
+                }),
+            )) as WorkdirSessionHandle
+        }
+        WorkdirRegistrySource::WorkspaceConfig { .. } => {
+            return Err(Error::WorkspacePermissionDenied(
+                "config has no prepared filesystem source".into(),
+            )
+            .into());
+        }
+    };
+    Ok(workdir::WorkdirToolBroker::with_capabilities(source, binding.capabilities).tool_session())
+}
+
+async fn public_context(
+    api: &WorkspaceApi,
+    workspace: &str,
+    context: &server_api::ServerRequestContext,
+) -> ApiResult<WorkerOperationContext> {
+    validate_workspace_scope(api, workspace)?;
+    let headers = current_worker_contract_headers(context).map_err(|_| {
+        Error::WorkspacePermissionDenied("verified Runtime Worker source is required".into())
+    })?;
+    let source = authenticate_worker_mutation_source_owned(api, workspace, &headers).await?;
+    Ok(WorkerOperationContext::WorkerControl {
+        controller: RuntimeWorkerRef::new(source.runtime_id, source.worker_id),
+    })
+}
+
+pub(super) async fn inspect_public(
+    api: WorkspaceApi,
+    workspace: String,
+    context: server_api::ServerRequestContext,
+    request: Inspect,
+) -> ApiResult<Inspection> {
+    let context = public_context(&api, &workspace, &context).await?;
+    inspect_managed_worker_workdir(&api, &context, request).await
+}
+
+pub(super) async fn change_public(
+    api: WorkspaceApi,
+    workspace: String,
+    context: server_api::ServerRequestContext,
+    request: Mutation,
+) -> ApiResult<Operation> {
+    let context = public_context(&api, &workspace, &context).await?;
+    let journal = api.config_store.clone();
+    mutate_managed_worker_workdir(
+        api,
+        context,
+        journal,
+        Arc::new(WorkspaceManagedWorkdirChangeHost),
+        request,
+    )
+    .await
+}
+
+pub(super) async fn status_public(
+    api: WorkspaceApi,
+    workspace: String,
+    context: server_api::ServerRequestContext,
+    request: Mutation,
+) -> ApiResult<Option<Operation>> {
+    let context = public_context(&api, &workspace, &context).await?;
+    managed_worker_workdir_status(&api, &context, api.config_store.clone(), request).await
 }
 
 #[cfg(test)]

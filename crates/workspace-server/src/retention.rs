@@ -426,6 +426,9 @@ impl SqliteWorkspaceStore {
             require_current_subject_deletion_plan(&tx, &plan)?;
             let journal_pinned = journal_removal_is_pinned(&tx, &plan.operation_id)?;
             if plan.state==WorkerRemovalPlanState::Succeeded{tx.commit()?;return Ok(plan);}
+            crate::store::managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(&plan.worker), &[], None,
+            )?;
             if plan.state==WorkerRemovalPlanState::Blocked {
                 return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&plan.blockers).unwrap())));
             }
@@ -778,6 +781,9 @@ impl SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok(WorkerRemovalCommit { plan, catalog });
             }
+            crate::store::managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(&plan.worker), &[], None,
+            )?;
             if plan.state != WorkerRemovalPlanState::Executing {
                 return Err(StoreError::InvalidInput(format!("stale:{}:plan state {} is not committable", plan.plan_id, state_s(plan.state))));
             }

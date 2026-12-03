@@ -273,6 +273,16 @@ impl WorkdirSession for RoutedWorkdirSession {
         self.inner().capabilities()
     }
 
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.inner().attachment_connection_id()
+    }
+
+    fn backend_owned_attachment_connection(&self) -> Option<&str> {
+        // The router owns only a generation fence and optional coordinate view;
+        // inspect the real source, never discard an authority wrapper below it.
+        self.state.session.backend_owned_attachment_connection()
+    }
+
     fn environment(&self) -> crate::WorkdirSessionEnvironment {
         self.inner().environment()
     }
@@ -418,6 +428,26 @@ impl WorkdirSession for RoutedWorkdirSession {
     }
 }
 
+/// Metadata supplied by the attachment owner when opening a live operation handle.
+/// This is not authority: the Host must match it against the current durable attachment.
+#[derive(Clone, Debug)]
+pub struct WorkdirAttachmentSessionRequest {
+    pub alias: WorkdirAttachmentAlias,
+    pub working_directory_id: String,
+    pub expected_connection_id: Option<String>,
+    pub capabilities: WorkdirSessionCapabilities,
+    pub environment: Option<crate::WorkdirSessionEnvironment>,
+}
+
+/// Host-owned construction of operation handles for one authenticated Worker.
+/// Implementations revalidate attachment identity; callers never select a provider or transport.
+pub trait WorkdirAttachmentSessionOpener: std::fmt::Debug + Send + Sync {
+    fn open(
+        &self,
+        request: WorkdirAttachmentSessionRequest,
+    ) -> Result<WorkdirSessionHandle, WorkdirError>;
+}
+
 /// Maps Worker-owned aliases to live provider sessions.
 ///
 /// Issues a generation per connection to distinguish alias reuse. Coordinates active operation
@@ -428,6 +458,7 @@ pub struct WorkdirSessionRouter {
     sessions: RwLock<BTreeMap<WorkdirAttachmentAlias, Arc<RoutedSessionState>>>,
     next_generation: AtomicU64,
     coordinate_brokers: RwLock<BTreeMap<WorkdirAttachmentAlias, (u64, crate::WorkdirToolBroker)>>,
+    attachment_opener: Option<Arc<dyn WorkdirAttachmentSessionOpener>>,
     // Owned by the live router, not a request future: dropping a transport must
     // not reopen routes whose external operation outcome is still unknown.
     reserved_change: Mutex<Option<ReservedRouteChange>>,
@@ -460,6 +491,29 @@ struct ReservedRouteChange {
 impl WorkdirSessionRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Supply the Host's Worker-bound opener before publishing this router.
+    /// Delegated routers deliberately do not inherit it: their narrower sessions are supplied
+    /// by the existing delegation broker, not reacquired from Workspace authority.
+    pub fn with_attachment_opener(
+        mut self,
+        opener: Arc<dyn WorkdirAttachmentSessionOpener>,
+    ) -> Self {
+        self.attachment_opener = Some(opener);
+        self
+    }
+
+    pub fn open_attachment(
+        &self,
+        request: WorkdirAttachmentSessionRequest,
+    ) -> Result<WorkdirSessionHandle, WorkdirError> {
+        self.attachment_opener
+            .as_ref()
+            .ok_or_else(|| {
+                WorkdirError::Unavailable("Host Workdir attachment opener is unavailable".into())
+            })?
+            .open(request)
     }
 
     pub fn aliases(&self) -> Vec<WorkdirAttachmentAlias> {

@@ -46,7 +46,7 @@ mod management_continuity;
 pub use management_continuity::*;
 
 pub const WORKER_CONTROL_SERVICE_ID: &str = "worker.control";
-pub const WORKER_CONTROL_SERVICE_VERSION: &str = "3";
+pub const WORKER_CONTROL_SERVICE_VERSION: &str = "4";
 pub const WORKER_LIFECYCLE_SERVICE_ID: &str = "worker.lifecycle";
 pub const WORKER_LIFECYCLE_SERVICE_VERSION: &str = "1";
 
@@ -83,6 +83,33 @@ pub trait WorkerControlService: Send + Sync {
         runtime_id: String,
         worker_id: String,
     ) -> Result<WorkspaceResponse, WorkspaceClientError>;
+    async fn inspect_workdir(
+        &self,
+        request: server_api::worker_workdirs::ManagedWorkerWorkdirInspectRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = request;
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker Workdir inspection is unavailable".into(),
+        ))
+    }
+    async fn change_workdir(
+        &self,
+        request: server_api::worker_workdirs::ManagedWorkerWorkdirMutationRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = request;
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker Workdir changes are unavailable".into(),
+        ))
+    }
+    async fn workdir_status(
+        &self,
+        request: server_api::worker_workdirs::ManagedWorkerWorkdirStatusRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = request;
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker Workdir status is unavailable".into(),
+        ))
+    }
     async fn send_input(
         &self,
         subject: WorkerControlSubject,

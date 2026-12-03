@@ -114,7 +114,12 @@ impl WorkdirToolBroker {
     pub fn at_cwd(source: WorkdirSessionHandle, cwd: FsPath) -> Result<Self, WorkdirError> {
         let cwd = FsPath::new(cwd.as_str())?;
         let capabilities = source.capabilities();
-        Ok(Self::with_capabilities_and_cwd(source, capabilities, cwd))
+        Ok(Self::with_capabilities_and_cwd(
+            source,
+            capabilities,
+            cwd,
+            true,
+        ))
     }
 
     /// Own a session behind an additional Backend-authored capability ceiling.
@@ -123,13 +128,23 @@ impl WorkdirToolBroker {
         source: WorkdirSessionHandle,
         capabilities: WorkdirSessionCapabilities,
     ) -> Self {
-        Self::with_capabilities_and_cwd(source, capabilities, FsPath::root())
+        Self::with_capabilities_and_cwd(source, capabilities, FsPath::root(), true)
+    }
+
+    /// Borrow a policy-bearing source whose connection owner retains teardown.
+    /// Closing this view cleans up its own commands/leases, never that source.
+    pub fn borrowed_with_capabilities(
+        source: WorkdirSessionHandle,
+        capabilities: WorkdirSessionCapabilities,
+    ) -> Self {
+        Self::with_capabilities_and_cwd(source, capabilities, FsPath::root(), false)
     }
 
     fn with_capabilities_and_cwd(
         source: WorkdirSessionHandle,
         capabilities: WorkdirSessionCapabilities,
         cwd: FsPath,
+        closes_source: bool,
     ) -> Self {
         let capabilities = source.capabilities().intersection(capabilities);
         let (command_events, _) = broadcast::channel(64);
@@ -152,7 +167,7 @@ impl WorkdirToolBroker {
             forwarded_starts: Arc::new(Mutex::new(HashSet::new())),
             forwarded_terminals: Arc::new(Mutex::new(HashSet::new())),
             command_events,
-            closes_source: true,
+            closes_source,
             #[cfg(test)]
             command_start_gate: Mutex::new(None),
         });
@@ -1223,6 +1238,10 @@ impl ScopedWorkdirSession {
 
 #[async_trait]
 impl WorkdirSession for ScopedWorkdirSession {
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.source.attachment_connection_id()
+    }
+
     fn workdir(&self) -> &Workdir {
         self.source.workdir()
     }
@@ -1686,6 +1705,10 @@ impl ReadOnlyWorkdirSession {
 
 #[async_trait]
 impl WorkdirSession for ReadOnlyWorkdirSession {
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.inner.attachment_connection_id()
+    }
+
     fn workdir(&self) -> &Workdir {
         self.inner.workdir()
     }

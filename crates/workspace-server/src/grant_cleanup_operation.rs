@@ -643,6 +643,13 @@ pub(crate) fn begin(
             failures
         }
     };
+    crate::store::managed_workdirs::require_managed_workdir_admission_on(
+        &tx,
+        &request.workspace_id,
+        request.target.as_ref().map(|target| &target.worker),
+        &[request.working_directory_id.as_str()],
+        None,
+    )?;
     let operation = CleanupOperation {
         request: request.clone(),
         release_confirmed: false,
@@ -745,6 +752,13 @@ pub(crate) fn confirm_release(
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     validate_release(&tx, expected)?;
     let request = &expected.operation.request;
+    crate::store::managed_workdirs::require_managed_workdir_admission_on(
+        &tx,
+        &request.workspace_id,
+        request.target.as_ref().map(|target| &target.worker),
+        &[request.working_directory_id.as_str()],
+        None,
+    )?;
     if let Some(target) = &request.target {
         tx.execute(
             "UPDATE worker_workdir_links SET unlinked_at=?7

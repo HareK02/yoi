@@ -115,7 +115,8 @@ pub(super) async fn close_workdir_sessions(
             let source = match item {
                 RegisteredWorkdirSession::Attachment { session, .. } => session,
                 RegisteredWorkdirSession::Command { session, .. } => &session.source,
-                RegisteredWorkdirSession::Retired { source, .. } => source,
+                RegisteredWorkdirSession::Retired { source, .. }
+                | RegisteredWorkdirSession::Prepared { source, .. } => source,
             };
             source.workdir().id().as_str() == workdir_id
         })

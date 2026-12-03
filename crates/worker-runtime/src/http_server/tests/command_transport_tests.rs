@@ -166,6 +166,7 @@ impl Harness {
                     owner: RuntimeWorkspaceScope::new("workspace-a", "https://backend.test"),
                     session: session.clone(),
                     owner_worker_id: None,
+                    prepared_binding: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },
@@ -227,6 +228,7 @@ impl Harness {
             OpenWorkdirSessionRequest {
                 session_id: WorkdirSessionId::new("session-transport").unwrap(),
                 owner_worker_id: None,
+                prepared_binding: None,
             },
         )
         .await
@@ -472,6 +474,7 @@ async fn real_http_spawn_failure_preserves_safe_cause_counts_and_terminal_replay
                 OpenWorkdirSessionRequest {
                     session_id: WorkdirSessionId::new("session-transport").unwrap(),
                     owner_worker_id: None,
+                    prepared_binding: None,
                 },
             )
             .await

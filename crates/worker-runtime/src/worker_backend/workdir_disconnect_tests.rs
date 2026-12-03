@@ -48,6 +48,7 @@ mod workdir_disconnect_tests {
                 controller_task: started.controller_task,
                 workspace_client,
                 restore_streams: None,
+                workdir_source_policy: None,
             })
         }
 
@@ -75,12 +76,13 @@ mod workdir_disconnect_tests {
         std::fs::create_dir(root.path().join("nested")).unwrap();
         let router = Arc::new(workdir::WorkdirSessionRouter::new());
         let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let live_policy = manifest::SharedScope::new(Scope::writable(root.path()).unwrap());
         let session = |workdir_id: &str, caps| -> workdir::WorkdirSessionHandle {
             Arc::new(workdir::LocalWorkdirSession::materialized_bound(
                 workdir::Workdir::new(workdir_id),
                 root.path().to_owned(),
                 root.path().to_owned(),
-                manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+                live_policy.clone(),
                 caps,
             ))
         };
@@ -193,6 +195,147 @@ mod workdir_disconnect_tests {
             std::fs::read(root.path().join("nested/marker")).unwrap(),
             b"changed"
         );
+        // The replacement keeps the actual live provider policy, not its
+        // environment projection. Widened connection capabilities cannot revive
+        // access revoked after reservation/publication.
+        live_policy.update(|_| Ok(Scope::empty())).unwrap();
+        assert!(futures::executor::block_on(current.session.write(write())).is_err());
+        assert_eq!(
+            std::fs::read(root.path().join("nested/marker")).unwrap(),
+            b"changed"
+        );
+        runtime.stop_worker(&detail.worker_ref, None).unwrap();
+    }
+
+    #[test]
+    fn prepared_sources_reach_controller_for_new_aliases_and_reattach_after_empty_set() {
+        // Source injection is a real provider handle, never an environment
+        // projection. Backend authority/proof is covered by the Server suite;
+        // this case owns Runtime admission, Controller routing and provider use.
+        use workdir::{WorkdirPath, WorkdirSessionCapabilities as Caps};
+        let root = tempfile::tempdir().unwrap();
+        for name in ["first", "second"] {
+            std::fs::create_dir_all(root.path().join(name).join("nested")).unwrap();
+        }
+        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let backend = Arc::new(
+            WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                root: root.path().to_owned(),
+                router: router.clone(),
+            })
+            .unwrap(),
+        );
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend).unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let scope = crate::runtime::RuntimeWorkspaceScope::new("managed-workspace", "test-server");
+        let mut create = create_request("source-cycle");
+        create.workspace_api = Some(WorkspaceApiRef {
+            workspace_id: "managed-workspace".into(),
+            base_url: "http://workspace.invalid".into(),
+        });
+        let detail = runtime.create_worker_scoped(&scope, create).unwrap();
+        let mut plan: Vec<runtime_api::LogicalWorkdirAttachment> = vec![];
+        let mut retained = vec![];
+        for (index, (name, destination)) in [
+            ("alpha", Some("first")),
+            ("beta", Some("second")),
+            ("alpha", None),
+            ("beta", None),
+            ("alpha", Some("second")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let alias = WorkdirAttachmentAlias::new(name).unwrap();
+            plan.retain(|item| item.alias != alias);
+            let source = destination.map(|id| {
+                let provider_root = root.path().join(id);
+                // This fixture explicitly supplies the provider's actual policy
+                // and cwd for each distinct Workdir. Neither is copied from the
+                // previous alias's environment.
+                let policy = manifest::SharedScope::new(Scope::writable(&provider_root).unwrap());
+                let source: workdir::WorkdirSessionHandle =
+                    Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                        workdir::Workdir::new(id),
+                        provider_root.clone(),
+                        provider_root,
+                        policy,
+                        Caps::READ_ONLY.union(Caps::WRITE_ONLY),
+                    ));
+                plan.push(runtime_api::LogicalWorkdirAttachment {
+                    alias: alias.clone(),
+                    working_directory_id: id.into(),
+                    capabilities: source.capabilities(),
+                });
+                (source, WorkdirPath::new("nested").unwrap())
+            });
+            let generation = runtime
+                .observe_worker_workdir_attachments_state(&detail.worker_ref, vec![])
+                .unwrap()
+                .current_generation
+                .unwrap();
+            let route_generation = runtime
+                .worker_workdir_route_generation_scoped(&scope, &detail.worker_ref, &alias)
+                .unwrap();
+            let request = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+                request_id: format!("source-cycle-{index}"),
+                expected_generation: generation,
+                logical_workdir_attachments: plan.clone(),
+            };
+            runtime
+                .reserve_worker_workdir_change_scoped(
+                    &scope,
+                    &detail.worker_ref,
+                    crate::execution::WorkerWorkdirRouteChange {
+                        request: request.clone(),
+                        alias: alias.clone(),
+                        expected_route_generation: route_generation,
+                        source,
+                    },
+                )
+                .unwrap();
+            runtime
+                .apply_reserved_worker_workdir_change_scoped(
+                    &scope,
+                    &detail.worker_ref,
+                    request.clone(),
+                )
+                .unwrap();
+            runtime
+                .settle_worker_workdir_change_scoped(&scope, &detail.worker_ref, request)
+                .unwrap();
+            if let Some(id) = destination {
+                let session = router.resolve(Some(name)).unwrap().session;
+                assert_eq!(session.workdir().id().as_str(), id);
+                assert_eq!(session.environment().cwd.as_str(), "nested");
+                let marker = format!("marker-{index}");
+                futures::executor::block_on(session.write(workdir::WriteRequest {
+                    path: WorkdirPath::new(&marker).unwrap(),
+                    content: name.as_bytes().to_vec(),
+                    expected_hash: None,
+                }))
+                .unwrap();
+                assert_eq!(
+                    std::fs::read(root.path().join(id).join("nested").join(&marker)).unwrap(),
+                    name.as_bytes()
+                );
+                retained.push((name, session));
+            } else {
+                assert!(router.resolve(Some(name)).is_err());
+                for (_, old) in retained.iter().filter(|(old_alias, _)| *old_alias == name) {
+                    assert!(
+                        futures::executor::block_on(old.stat(workdir::StatRequest {
+                            path: WorkdirPath::root()
+                        }))
+                        .is_err()
+                    );
+                }
+            }
+            if index == 3 {
+                assert!(router.is_empty());
+            }
+        }
         runtime.stop_worker(&detail.worker_ref, None).unwrap();
     }
 

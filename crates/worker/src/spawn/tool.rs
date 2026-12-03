@@ -1827,7 +1827,6 @@ mod tests {
     use std::time::Duration;
 
     use crate::WorkspaceId;
-    use crate::feature::builtin::manage_workdir::WorkspaceAttachedWorkdirSession;
     use agen::llm_client::event::{Event as LlmEvent, ResponseStatus, StatusEvent};
     use agen::llm_client::{ClientError, LlmClient, Request};
     use async_trait::async_trait;
@@ -2638,10 +2637,24 @@ thread = true
             Some(WorkspaceId::new("workspace-test").unwrap()),
             Arc::new(AvailableWorkspaceClient),
         );
-        let remote_client = Arc::new(StrictRemoteWorkdirWorkspaceClient::default());
+        // The provider root is deliberately disjoint from Worker-host output/project paths.
+        // Production local scope resolution must reject any leaked Worker-host absolute path.
+        let provider_root = runtime.path().join("isolated-provider");
+        std::fs::create_dir_all(&provider_root).unwrap();
+        let provider = Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+            workdir::Workdir::new("remote-workdir"),
+            provider_root.clone(),
+            provider_root.clone(),
+            SharedScope::new(Scope::writable(&provider_root).unwrap()),
+            workdir::WorkdirSessionCapabilities::ALL,
+        ));
         let workdir_tool_broker = workdir::WorkdirToolBrokerRouter::from_single(
             workdir::WorkdirAttachmentAlias::new("workdir").unwrap(),
-            WorkspaceAttachedWorkdirSession::handle(remote_client.clone(), "workdir"),
+            crate::authorized_workdir::authorized_workdir_session(
+                provider,
+                Arc::new(AvailableWorkspaceClient),
+                "remote-workdir".into(),
+            ),
         )
         .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2698,14 +2711,10 @@ thread = true
         assert!(record.installed_tools.iter().any(|tool| tool == "Write"));
         assert!(!record.installed_tools.iter().any(|tool| tool == "Bash"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let requests = remote_client.requests();
-        assert!(!requests.is_empty());
-        assert!(requests.iter().all(|request| {
-            let body = request.body.as_deref().unwrap_or_default();
-            body.contains("authorize_scope")
-                && !body.contains(&bash_output_dir.display().to_string())
-                && !body.contains(&workspace_root.display().to_string())
-        }));
+        // Success above exercises provider-side resolution against the disjoint root, not
+        // a fixture that accepts serialized scope requests without resolving their paths.
+        record.session.stop().await.unwrap();
+        registry.remove_internal("remote-child").await.unwrap();
     }
 
     #[test]
@@ -2844,67 +2853,6 @@ thread = true
             request: WorkspaceRequest,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
             panic!("internal spawn must not request Server authorization: {request:?}")
-        }
-    }
-
-    #[derive(Debug, Default)]
-    struct StrictRemoteWorkdirWorkspaceClient {
-        requests: Mutex<Vec<WorkspaceRequest>>,
-    }
-
-    impl StrictRemoteWorkdirWorkspaceClient {
-        fn requests(&self) -> Vec<WorkspaceRequest> {
-            self.requests
-                .lock()
-                .expect("remote Workdir request lock")
-                .clone()
-        }
-    }
-
-    impl WorkspaceClient for StrictRemoteWorkdirWorkspaceClient {
-        fn workspace_id(&self) -> Option<&str> {
-            Some("workspace-test")
-        }
-
-        fn kind(&self) -> &str {
-            "strict-remote-workdir-test"
-        }
-
-        fn is_available(&self) -> bool {
-            true
-        }
-
-        fn execute(
-            &self,
-            request: WorkspaceRequest,
-        ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-            self.requests
-                .lock()
-                .expect("remote Workdir request lock")
-                .push(request.clone());
-            let operation: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
-                serde_json::from_str(request.body.as_deref().unwrap_or_default()).map_err(
-                    |error| {
-                        WorkspaceClientError::Request(format!(
-                            "invalid remote Workdir operation: {error}"
-                        ))
-                    },
-                )?;
-            match operation.operation {
-                workdir::http::WorkdirSessionOperation::AuthorizeScope(_) => {
-                    Ok(WorkspaceResponse {
-                        content_type: None,
-                        status: 200,
-                        body: serde_json::to_string(
-                            &workdir::http::WorkdirSessionOperationResult::AuthorizeScope,
-                        )
-                        .unwrap(),
-                    })
-                }
-                _ => Err(WorkspaceClientError::Request(
-                    "SubWorker spawn may only authorize its provider-side scope".into(),
-                )),
-            }
         }
     }
 

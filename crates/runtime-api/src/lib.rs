@@ -528,6 +528,49 @@ pub struct WorkerWorkdirAttachmentsOperationRequest {
     pub logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
 }
 
+/// Host-authorized exact plan. Policy, cwd and provider handles are never wire
+/// input. Retain the entire DTO on retry, including the Controller owner.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteReservationRequest {
+    pub request: WorkerWorkdirAttachmentsOperationRequest,
+    pub alias: workdir::WorkdirAttachmentAlias,
+    pub expected_route_generation: Option<u64>,
+    pub expected_runtime_owner: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteObservationRequest {
+    pub alias: workdir::WorkdirAttachmentAlias,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteObservation {
+    pub worker_ref: WorkerRef,
+    pub alias: workdir::WorkdirAttachmentAlias,
+    pub route_generation: Option<u64>,
+    pub runtime_owner: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteReserved {
+    pub worker_ref: WorkerRef,
+    pub reservation: WorkerWorkdirRouteReservationRequest,
+    pub outcome: WorkerWorkdirRouteReservationOutcome,
+}
+
+/// A rejection is returned only for a known pre-apply result with no pending
+/// admission left behind. Transport/commit uncertainty is an API error instead.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerWorkdirRouteReservationOutcome {
+    Reserved,
+    Rejected,
+}
+
 /// Immutable historical receipt, not a claim about the current attachment set.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1891,6 +1934,35 @@ pub trait RuntimeApi {
         #[body] request: WorkerWorkdirAttachmentsOperationRequest,
     ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError>;
 
+    /// Observe the live route and Controller incarnation without opening a source.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/observe-route",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn observe_worker_workdir_route(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirRouteObservationRequest,
+    ) -> Result<WorkerWorkdirRouteObservation, RuntimeApiError>;
+
+    /// The authenticated Host authorizes Worker control and desired ID/cap ceilings.
+    /// Resolve from live Worker policy, never from a generic provider root session.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/reserve",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn reserve_worker_workdir_change(
+        &self,
+        #[path] worker_id: String,
+        #[body] reservation: WorkerWorkdirRouteReservationRequest,
+    ) -> Result<WorkerWorkdirRouteReserved, RuntimeApiError>;
+
     /// Apply only an exact live Controller reservation. No projection-only fallback.
     #[post(
         "/v1/workers/{worker_id}/workdir-attachments/changes/apply",
@@ -2709,6 +2781,35 @@ mod tests {
                 resulting_generation: "fixture-generation-after".into(),
             })
         }
+        async fn observe_worker_workdir_route(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirRouteObservationRequest,
+        ) -> Result<WorkerWorkdirRouteObservation, RuntimeApiError> {
+            Ok(WorkerWorkdirRouteObservation {
+                worker_ref: WorkerRef {
+                    worker_id: worker_id.parse().unwrap(),
+                },
+                alias: request.alias,
+                route_generation: Some(7),
+                runtime_owner: "controller-owner".into(),
+            })
+        }
+
+        async fn reserve_worker_workdir_change(
+            &self,
+            worker_id: String,
+            reservation: WorkerWorkdirRouteReservationRequest,
+        ) -> Result<WorkerWorkdirRouteReserved, RuntimeApiError> {
+            Ok(WorkerWorkdirRouteReserved {
+                worker_ref: WorkerRef {
+                    worker_id: worker_id.parse().unwrap(),
+                },
+                reservation,
+                outcome: WorkerWorkdirRouteReservationOutcome::Reserved,
+            })
+        }
+
         async fn apply_reserved_worker_workdir_change(
             &self,
             worker_id: String,
@@ -3069,6 +3170,31 @@ mod tests {
             .unwrap();
         assert_eq!(applied.request, operation);
         assert_eq!(applied.worker_ref.worker_id.to_string(), worker_id);
+        let route = client
+            .observe_worker_workdir_route(
+                worker_id.clone(),
+                WorkerWorkdirRouteObservationRequest {
+                    alias: workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let reservation = WorkerWorkdirRouteReservationRequest {
+            request: operation.clone(),
+            alias: route.alias.clone(),
+            expected_route_generation: route.route_generation,
+            expected_runtime_owner: route.runtime_owner.clone(),
+        };
+        let admitted = client
+            .reserve_worker_workdir_change(worker_id.clone(), reservation.clone())
+            .await
+            .unwrap();
+        assert_eq!(admitted.reservation, reservation);
+        assert_eq!(
+            admitted.outcome,
+            WorkerWorkdirRouteReservationOutcome::Reserved
+        );
+        assert_eq!(admitted.worker_ref.worker_id.to_string(), worker_id);
         let reserved_applied = client
             .apply_reserved_worker_workdir_change(worker_id.clone(), operation.clone())
             .await
