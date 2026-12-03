@@ -215,7 +215,7 @@ async fn failed_host_supply_compensates_only_the_new_attachment_and_keeps_primar
             )
             .await
             .unwrap_err();
-        let ToolError::ExecutionFailure(output) = error else {
+        let agen::tool_server::ToolServerError::ExecutionResult(output) = error else {
             panic!("expected retained primary failure: {error:?}");
         };
         let report: serde_json::Value =
