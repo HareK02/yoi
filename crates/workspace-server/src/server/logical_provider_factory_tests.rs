@@ -20,6 +20,7 @@ use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
 const LIMIT: Duration = Duration::from_secs(20);
 const RUNTIME: &str = "logical-provider-real-http";
 const PROFILE: &str = "project:logical-provider";
+const BODY_PROFILE: &str = "project:logical-provider-body";
 const ALIAS: &str = "new-checkout";
 
 #[derive(Clone)]
@@ -166,6 +167,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_body_profile("builtin:async-chat").await
+    }
+
+    async fn with_body_profile(body_profile: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // The ordinary shared fixture creates only the source Git repository.
         // All target Workdirs below are created by the public Backend handler.
@@ -371,7 +376,7 @@ impl Fixture {
                 runtime_id: RUNTIME.into(),
                 display_name: "Provider manager body".into(),
                 singleton_key: None,
-                profile: Some("builtin:async-chat".into()),
+                profile: Some(body_profile.into()),
                 initial_submit: vec![],
                 workdir_attachments: vec![],
                 feature_connections:
@@ -441,6 +446,73 @@ impl Fixture {
             owner_token,
             _dir: dir,
         }
+    }
+
+    async fn body_open(&self, connection: &str) -> (StatusCode, Value) {
+        public_request(
+            &self.api,
+            signed_request(
+                &self.api,
+                &self.identity,
+                &self.source,
+                "/workers/self/workdir-session/open",
+                json!({"target_workdir":ALIAS,"expected_connection_id":connection}),
+            ),
+        )
+        .await
+    }
+
+    async fn body_read(&self, connection: &str) -> (StatusCode, Value) {
+        self.body_operation(
+            connection,
+            WorkdirSessionOperation::Read(workdir::ReadRequest {
+                path: workdir::WorkdirPath::new("README.md").unwrap(),
+                offset: 0,
+                limit: 10,
+                max_bytes: 1024,
+            }),
+        )
+        .await
+    }
+
+    async fn body_operation(
+        &self,
+        connection: &str,
+        operation: WorkdirSessionOperation,
+    ) -> (StatusCode, Value) {
+        public_request(
+            &self.api,
+            signed_request(
+                &self.api,
+                &self.identity,
+                &self.source,
+                "/workers/self/workdir-session/operations",
+                serde_json::to_value(server_api::CurrentWorkerWorkdirOperationRequest {
+                    target_workdir: ALIAS.into(),
+                    expected_connection_id: connection.into(),
+                    operation,
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+    }
+
+    async fn body_lifecycle(&self, action: &str, body: Value) -> (StatusCode, Value) {
+        public_request(
+            &self.api,
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/w/{TEST_WORKSPACE_ID}/runtimes/{}/workers/{}/{action}",
+                    self.source.runtime_id, self.source.worker_id
+                ))
+                .header("authorization", format!("Bearer {}", self.owner_token))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
     }
 
     async fn inspect(&self) -> Inspection {
@@ -564,6 +636,9 @@ fn manager_assignment(api: &WorkspaceApi) -> feature_permissions::PermissionAssi
             "worker.list",
             "worker.observe",
             "worker.workdir_connections",
+            "workdir.attach",
+            "filesystem.read",
+            "filesystem.write",
         ],
     )
 }
@@ -585,10 +660,18 @@ fn set_profile(api: &WorkspaceApi, scope: &str) {
     } else {
         format!(r#"(import "$builtin/profiles/coder.dcdl") // {{ scope = {scope}; }}"#)
     };
+    let body_profile = if scope == "empty" {
+        profile.clone()
+    } else {
+        format!(r#"(import "$builtin/profiles/async-chat.dcdl") // {{ scope = {scope}; }}"#)
+    };
     let content = format!(
         r#"{{ profile = {{ default_profile = "builtin:companion"; entries = [{{
         selector = "{PROFILE}"; label = "Logical provider"; description = "Production connected test";
         profile = {profile};
+    }}, {{
+        selector = "{BODY_PROFILE}"; label = "Feature-owned provider"; description = "Subject body provider test";
+        profile = {body_profile};
     }}]; }}; }}"#
     );
     commit_workspace_config_tree(
@@ -844,6 +927,142 @@ async fn signed_subject_new_alias_replacement_detach_all_and_reattach_use_real_p
     })
     .await
     .expect("finite full production connected regression");
+}
+
+// A genuine Feature-owned body has no core grant. Exercise the ordinary self
+// attachment/open/read path against the same real provider factory as management.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feature_owned_body_self_attachment_opens_and_reads_without_core_grant() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let f = Fixture::with_body_profile(BODY_PROFILE).await;
+        assert!(
+            f.api
+                .config_store
+                .bound_core_worker_profile(TEST_WORKSPACE_ID, &f.source)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            subject_authorization::current_body_subject(&f.api, &f.source)
+                .unwrap()
+                .as_deref(),
+            Some(f.subject.as_str())
+        );
+        let (status, body) = public_request(
+            &f.api,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/w/{TEST_WORKSPACE_ID}/working-directories"))
+                .header("authorization", format!("Bearer {}", f.owner_token))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&BrowserWorkingDirectoryCreateRequest {
+                        runtime_id: Some(RUNTIME.into()),
+                        display_name: None,
+                        repository_key: "test-repository".into(),
+                        selector: Some("HEAD".into()),
+                        operation_id: Some("feature-body-workdir".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "real Git source: {body}");
+        let created: BrowserWorkingDirectoryCreateResponse = serde_json::from_value(body).unwrap();
+        let (status, body) = public_request(
+            &f.api,
+            signed_request(
+                &f.api,
+                &f.identity,
+                &f.source,
+                "/workers/self/workdir-attachments",
+                json!({"alias":ALIAS,"working_directory_id":created.item.working_directory_id}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "Feature-owned self attach: {body}");
+        let attached: server_api::CurrentWorkerWorkdirAttachmentResponse =
+            serde_json::from_value(body).unwrap();
+        assert!(attached.attached);
+        let connection = &attached.connection_id;
+        let (status, body) = f.body_open(connection).await;
+        assert_eq!(status, StatusCode::OK, "Feature-owned environment open: {body}");
+        let (status, body) = f.body_read(connection).await;
+        assert_eq!(status, StatusCode::OK, "Feature-owned signed read: {body}");
+        assert_eq!(read_bytes(&body), b"clean\n");
+
+        let token = f.api.runtime.worker(&f.source).unwrap().restore_observation_token.unwrap();
+        let (status, stopped) = f.body_lifecycle("stop", json!({"stop_intent":{
+            "request_id":"feature-body-stop", "expected_observation_token":token
+        }})).await;
+        assert_eq!(status, StatusCode::OK, "actual Controller stop: {stopped}");
+        assert_eq!(stopped["state"], "accepted", "{stopped}");
+        assert_eq!(f.api.runtime.worker(&f.source).unwrap().state, "stopped");
+        let token = f.api.runtime.worker(&f.source).unwrap().restore_observation_token.unwrap();
+        let (status, restored) = f.body_lifecycle("restore",json!({
+            "request_id":"feature-body-restore", "expected_observation_token":token
+        })).await;
+        assert_eq!(status, StatusCode::OK, "real Feature-owned restore: {restored}");
+        assert_eq!(restored["result"]["state"], "accepted", "{restored}");
+        assert_eq!(f.api.runtime.worker(&f.source).unwrap().state,"idle");
+        let (status, body) = f.body_read(connection).await;
+        assert_eq!(status, StatusCode::OK, "same binding after restore: {body}");
+        assert_eq!(read_bytes(&body), b"clean\n");
+        assert!(f.api.config_store.core_worker_execution_grant(TEST_WORKSPACE_ID, RUNTIME, &f.source.worker_id).unwrap().is_none());
+
+        set_profile(&f.api, r#"{ intent = "workspace_write"; deny_write = ["README.md"]; }"#);
+        let (status, denied) = f.body_operation(connection, WorkdirSessionOperation::Write(workdir::WriteRequest {
+            path: workdir::WorkdirPath::new("README.md").unwrap(), content: b"forbidden\n".to_vec(), expected_hash: None,
+        })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "current Profile deny: {denied}");
+        let (status, body) = f.body_read(connection).await;
+        assert_eq!(status, StatusCode::OK, "write deny preserves reads: {body}");
+        assert_eq!(read_bytes(&body), b"clean\n", "denied write had no effect");
+        set_profile(&f.api, "empty");
+        let (status, environment) = f.body_open(connection).await;
+        assert_eq!(status, StatusCode::OK, "empty environment is metadata, not authority: {environment}");
+        let environment: workdir::WorkdirSessionEnvironment = serde_json::from_value(environment).unwrap();
+        assert_eq!(environment.capabilities, Caps::EMPTY);
+        let (status, empty) = f.body_read(connection).await;
+        if status == StatusCode::BAD_REQUEST {
+            let details: workdir::failure::WorkdirFailureDetails = serde_json::from_value(empty["yoi_failure"]["details"].clone()).unwrap();
+            assert_eq!(details.classification, workdir::http::WorkdirTransportErrorCode::Unsupported);
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "empty scope: {empty}");
+        }
+        set_profile(&f.api, "\"workspace_write\"");
+        assert_eq!(f.body_read(connection).await.0, StatusCode::OK);
+        let mut revoked = manager_assignment(&f.api);
+        revoked.revoked = true;
+        set_test_subject_policy_as_owner(&f.api, &f.subject, revoked,
+            test_operation_assignment(&f.api, &["session.record", "filesystem.read", "filesystem.write"]));
+        let (status, denied) = f.body_read(connection).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "archive does not revive revoked Subject policy: {denied}");
+
+        // Model a completed body-ownership transfer in the canonical ledger;
+        // this tests old-body admission, not the release/erase workflow itself.
+        set_test_subject_policy_as_owner(&f.api, &f.subject, manager_assignment(&f.api),
+            test_operation_assignment(&f.api, &["session.record", "filesystem.read", "filesystem.write"]));
+        f.api.config_store.with_conn(|conn| {
+            conn.execute("DELETE FROM worker_singleton_owners WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3",
+                rusqlite::params![TEST_WORKSPACE_ID, RUNTIME, f.source.worker_id])?;
+            Ok(())
+        }).unwrap();
+        assert!(f.api.config_store.bound_feature_worker_profile(TEST_WORKSPACE_ID, &f.source).unwrap().is_some(), "retained archive still exists");
+        let (status, denied) = f.body_open(connection).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "former body fails signed source admission: {denied}");
+        let (status, denied) = f.body_read(connection).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "former body cannot read through its retained archive: {denied}");
+        let token = f.api.runtime.worker(&f.source).unwrap().restore_observation_token.unwrap();
+        let (status, denied) = f.body_lifecycle("restore",json!({
+            "request_id":"feature-former-body-restore", "expected_observation_token":token
+        })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "former body archive is not restore authority: {denied}");
+        assert!(denied["message"].as_str().unwrap().contains("worker_singleton_fenced"));
+    })
+    .await
+    .expect("finite Feature-owned production provider regression");
 }
 
 // Keep the provider protocol pump real: a synthetic receiver would not prove

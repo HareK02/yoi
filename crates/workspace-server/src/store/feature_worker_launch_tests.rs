@@ -143,6 +143,34 @@ mod public_feature_operation {
             ),
             Err(Error::RepositoryConflict(_))
         ));
+        let worker = RuntimeWorkerRef::new("runtime-a", first.worker_id.to_string());
+        let bound = fixture
+            .store
+            .bound_feature_worker_profile("workspace-a", &worker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.allocation_key, "manual:human-worker:owner:create");
+        assert_eq!(bound.profile, "builtin:coder");
+        assert_eq!(bound.bundle, bundle);
+        for (workspace, worker) in [
+            ("other-workspace", worker.clone()),
+            (
+                "workspace-a",
+                RuntimeWorkerRef::new("other-runtime", &worker.worker_id),
+            ),
+            (
+                "workspace-a",
+                RuntimeWorkerRef::new("runtime-a", "missing-worker"),
+            ),
+        ] {
+            assert!(
+                fixture
+                    .store
+                    .bound_feature_worker_profile(workspace, &worker)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let Fixture { store, _dir, path } = fixture;
         drop(store);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -192,6 +220,21 @@ mod public_feature_operation {
             assert_eq!(row, ("human-worker:owner:create".into(), "manual:human-worker:owner:create".into(), "full-input".into()));
             Ok(())
         }).unwrap();
+        let mut corrupt = bundle.clone();
+        corrupt.metadata.digest = "corrupt".into();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE worker_create_operation_bindings SET config_bundle_json=?1",
+                    [serde_json::to_string(&corrupt).unwrap()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            store.bound_feature_worker_profile("workspace-a", &worker),
+            Err(Error::Store(_))
+        ));
     }
 
     #[tokio::test]
@@ -300,6 +343,24 @@ mod public_feature_operation {
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0))?, 0);
             Ok(())
         }).unwrap();
+        let worker = RuntimeWorkerRef::new("runtime-a", first.worker_id.to_string());
+        let bound = reopened
+            .bound_feature_worker_profile("workspace-a", &worker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.allocation_key, "manual:human-worker:first");
+        assert_eq!(bound.bundle, bundle);
+        reopened.with_conn(|conn| {
+            conn.execute("UPDATE worker_create_operation_bindings SET profile='builtin:reviewer' WHERE operation_id='human-worker:second'", [])?;
+            Ok(())
+        }).unwrap();
+        assert!(
+            matches!(
+                reopened.bound_feature_worker_profile("workspace-a", &worker),
+                Err(Error::Store(_))
+            ),
+            "inconsistent singleton aliases cannot select a launch by row order"
+        );
     }
 
     #[tokio::test]
@@ -334,6 +395,16 @@ mod public_feature_operation {
             conn.execute("DELETE FROM worker_singleton_owners WHERE singleton_key='subjektiv:a'", [])?;
             Ok(())
         }).unwrap();
+        assert!(
+            fixture
+                .store
+                .bound_feature_worker_profile(
+                    "workspace-a",
+                    &RuntimeWorkerRef::new("runtime-a", first.worker_id.to_string())
+                )
+                .unwrap()
+                .is_none()
+        );
         let next = fixture
             .feature_reserve(
                 "replacement",
@@ -697,7 +768,4 @@ mod public_feature_operation {
             );
         }
     }
-
-
-
 }

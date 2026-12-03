@@ -64,16 +64,29 @@ pub(super) fn current(
     worker: &RuntimeWorkerRef,
     capabilities: workdir::WorkdirSessionCapabilities,
 ) -> ApiResult<ProviderWorkdirSourcePolicy> {
-    let (grant, launch) = api
+    // Launch archives are ceilings, never current execution authority. This
+    // shared path serves core children and dedicated Feature-owned Workers.
+    subject_authorization::validate_bound_worker(api, worker)?;
+    let (launch_identity, profile, launch) = if let Some((grant, launch)) = api
         .config_store
         .bound_core_worker_profile(api.workspace_id(), worker)?
-        .ok_or_else(|| {
-            Error::WorkspacePermissionDenied(
-                "current bound launch/Profile unavailable for provider source".into(),
-            )
-        })?;
-    subject_authorization::revalidate_core_grant(api, &grant)?;
-    subject_authorization::validate_bound_worker(api, worker)?;
+    {
+        subject_authorization::revalidate_core_grant(api, &grant)?;
+        // An unchanged core ceiling keeps its accepted prepared-source identity.
+        (grant.grant_id, grant.profile, launch)
+    } else {
+        let bound = api
+            .config_store
+            .bound_feature_worker_profile(api.workspace_id(), worker)?
+            .ok_or_else(|| {
+                Error::WorkspacePermissionDenied(
+                    "current bound launch/Profile unavailable for provider source".into(),
+                )
+            })?;
+        let identity = serde_json::to_string(&(worker, &bound.allocation_key))
+            .map_err(|error| Error::Store(error.to_string()))?;
+        (format!("feature:{identity}"), bound.profile, bound.bundle)
+    };
     let state = api.current_workspace_config()?;
     let profiles = crate::profile_settings::project_profiles_from_workspace_config(
         api.workspace_id(),
@@ -88,12 +101,12 @@ pub(super) fn current(
             &state,
             api.workspace_id(),
             &api.config.workspace_created_at,
-            &grant.profile,
+            &profile,
             prompt.as_ref(),
         )?
         .ok_or_else(|| Error::WorkspacePermissionDenied("current Profile is unavailable".into()))?;
-    let (launch_allow, mut deny) = resolve(&launch, &grant.profile)?;
-    let (current_allow, current_deny) = resolve(&current, &grant.profile)?;
+    let (launch_allow, mut deny) = resolve(&launch, &profile)?;
+    let (current_allow, current_deny) = resolve(&current, &profile)?;
     // Reusable Profile scope intents grant one whole-workspace rule or nothing.
     // Refuse unknown shapes rather than widening a future richer contract.
     let root = |rules: &[WorkdirToolScopeRule]| -> ApiResult<Option<WorkdirToolScopeRule>> {
@@ -126,9 +139,8 @@ pub(super) fn current(
         }
         Some(WorkdirToolScopePermission::Write) => capabilities,
     };
-    let identity =
-        serde_json::to_vec(&(&grant.grant_id, &grant.profile, &allow, &deny, capabilities))
-            .map_err(|e| Error::Store(e.to_string()))?;
+    let identity = serde_json::to_vec(&(&launch_identity, &profile, &allow, &deny, capabilities))
+        .map_err(|e| Error::Store(e.to_string()))?;
     let authority_id = Sha256::digest(identity)
         .iter()
         .map(|byte| format!("{byte:02x}"))

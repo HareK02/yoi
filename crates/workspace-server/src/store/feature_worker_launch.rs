@@ -33,7 +33,50 @@ struct SavedBinding {
     launch: SavedFeatureWorkerLaunch,
 }
 
+pub(crate) struct BoundFeatureWorkerProfile {
+    pub allocation_key: String,
+    pub profile: String,
+    pub bundle: ConfigBundle,
+}
+
 impl SqliteWorkspaceStore {
+    /// Frozen configuration for the exact Worker, not execution authority. The
+    /// caller must validate its current owning domain and each resource operation.
+    pub(crate) fn bound_feature_worker_profile(
+        &self,
+        workspace: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Option<BoundFeatureWorkerProfile>> {
+        self.with_conn(|conn| {
+            // Singleton replay may add aliases to the same original allocation.
+            // Read all distinct bindings in one snapshot; inconsistent aliases
+            // cannot select a more permissive launch by query ordering.
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT r.allocation_key,b.profile,b.config_bundle_json \
+                 FROM worker_create_reservations r \
+                 JOIN worker_create_operation_bindings b \
+                 ON b.workspace_id=r.workspace_id AND b.allocation_key=r.allocation_key \
+                 WHERE r.workspace_id=?1 AND r.runtime_id=?2 AND r.worker_id=?3 AND r.state!='removed'",
+            )?;
+            let rows = statement.query_map(params![workspace, worker.runtime_id, worker.worker_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?.collect::<std::result::Result<Vec<_>, _>>()?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            if rows.len() != 1 {
+                return Err(Error::Store("inconsistent bound Feature Worker Profile evidence".into()));
+            }
+            let (allocation_key, profile, raw) = rows.into_iter().next().expect("one binding");
+            let bundle: ConfigBundle = serde_json::from_str(&raw)
+                .map_err(|e| Error::Store(format!("bound Feature Worker Profile bundle: {e}")))?;
+            if !valid_profile_bundle(workspace, &profile, &bundle) {
+                return Err(Error::Store("bound Feature Worker Profile bundle does not match its workspace or digest".into()));
+            }
+            Ok(Some(BoundFeatureWorkerProfile { allocation_key, profile, bundle }))
+        })
+    }
+
     /// Saved evidence only. The public caller still owns current authorization
     /// and must recheck its Feature/domain admission before using the result.
     pub(crate) fn saved_feature_worker_launch(
