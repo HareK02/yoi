@@ -569,12 +569,34 @@ impl Fixture {
         assert!(delegated["assignment"]["assignment_id"].is_string());
         // Actual public Ticket-related Worker addition. Ticket participation is
         // evidence, not a new grant, and must not silently conclude the case.
-        let bindings: Vec<_> = api.store.list_worker_workdir_links(TEST_WORKSPACE_ID, &child).unwrap().into_iter().filter(|link| link.unlinked_at.is_none())
-            .map(|link| json!({"alias":link.alias,"working_directory_id":link.workdir_id,"connection_id":link.connection_id})).collect();
-        let (status, added) = request(&api, owner_request(&owner, "PUT", &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/worker"),
-            json!({"operation_id":"ticket-worker-addition","expected_assignment_id":null,"orchestrator_assignment_id":delegated["assignment"]["assignment_id"],
-                "principal":{"kind":"worker","runtime_id":child.runtime_id,"worker_id":child.worker_id},"workdir_bindings":bindings}))).await;
+        let before_links = api
+            .store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &child)
+            .unwrap();
+        let before_calls = runtime.calls();
+        let (status, added) = request(
+            &api,
+            owner_request(
+                &owner,
+                "POST",
+                &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/related-workers"),
+                json!({"operation_key":"ticket-worker-addition",
+                "runtime_id":child.runtime_id,"worker_id":child.worker_id}),
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "Ticket Worker addition: {added}");
+        assert_eq!(
+            api.store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &child)
+                .unwrap(),
+            before_links
+        );
+        assert_eq!(
+            runtime.calls(),
+            before_calls,
+            "participation cannot rebind or execute"
+        );
         runtime.state.lock().unwrap().calls.clear();
         Self {
             _dir: dir,
