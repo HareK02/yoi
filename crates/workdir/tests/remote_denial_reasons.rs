@@ -100,6 +100,8 @@ async fn remote_http_denials_forward_only_typed_reasons_and_old_missing_reason()
             OpenWorkdirSessionRequest {
                 session_id: workdir::http::WorkdirSessionId::new("s").unwrap(),
                 owner_worker_id: None,
+                prepared_binding: None,
+                source_policy: None,
             },
         )
         .await
@@ -193,6 +195,8 @@ async fn remote_checkout_diagnostics_preserve_mutation_outcome_and_read_failures
                     OpenWorkdirSessionRequest {
                         session_id: workdir::http::WorkdirSessionId::new("s").unwrap(),
                         owner_worker_id: None,
+                        prepared_binding: None,
+                        source_policy: None,
                     },
                 )
                 .await
@@ -272,6 +276,8 @@ async fn mismatched_http_results_keep_cause_and_mutation_uncertainty() {
             OpenWorkdirSessionRequest {
                 session_id: workdir::http::WorkdirSessionId::new("s").unwrap(),
                 owner_worker_id: None,
+                prepared_binding: None,
+                source_policy: None,
             },
         )
         .await;

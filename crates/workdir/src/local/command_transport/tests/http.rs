@@ -156,6 +156,8 @@ async fn pipe_and_wait_faults_cross_real_http_with_prefix_and_terminal_replay() 
                     OpenWorkdirSessionRequest {
                         session_id: WorkdirSessionId::new("fault-session").unwrap(),
                         owner_worker_id: None,
+                        prepared_binding: None,
+                        source_policy: None,
                     },
                 )
                 .await
@@ -291,6 +293,8 @@ async fn lost_start_response_exact_retry_recovers_one_real_command() {
         OpenWorkdirSessionRequest {
             session_id: WorkdirSessionId::new("start-session").unwrap(),
             owner_worker_id: None,
+            prepared_binding: None,
+            source_policy: None,
         },
     )
     .await

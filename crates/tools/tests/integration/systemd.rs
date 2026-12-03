@@ -84,6 +84,8 @@ impl Fixture {
                 OpenWorkdirSessionRequest {
                     session_id: WorkdirSessionId::new("isolated-session").unwrap(),
                     owner_worker_id: None,
+                    prepared_binding: None,
+                    source_policy: None,
                 },
             )
             .await
