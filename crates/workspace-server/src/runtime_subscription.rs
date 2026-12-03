@@ -120,6 +120,8 @@ pub struct RuntimeSubscriptionBroker {
     next_generation: Arc<AtomicU64>,
     next_downstream: Arc<AtomicU64>,
     registrations: Arc<RwLock<HashMap<String, Registration>>>,
+    #[cfg(test)]
+    embedded_tasks: Arc<std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
 impl RuntimeSubscriptionBroker {
@@ -129,6 +131,8 @@ impl RuntimeSubscriptionBroker {
             next_generation: Arc::new(AtomicU64::new(1)),
             next_downstream: Arc::new(AtomicU64::new(1)),
             registrations: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            embedded_tasks: Arc::default(),
         }
     }
 
@@ -186,7 +190,9 @@ impl RuntimeSubscriptionBroker {
         if let Some(previous) = previous {
             let _ = previous.commands.send(Command::Shutdown(generation));
         }
-        tokio::spawn(run_embedded_connection(
+        #[cfg(test)]
+        let task_runtime_id = runtime_id.clone();
+        let _task = tokio::spawn(run_embedded_connection(
             runtime_id,
             runtime,
             self.workspace_id.to_string(),
@@ -194,7 +200,27 @@ impl RuntimeSubscriptionBroker {
             receiver,
             status,
         ));
+        #[cfg(test)]
+        self.embedded_tasks
+            .lock()
+            .expect("embedded broker tasks poisoned")
+            .insert(task_runtime_id, _task);
         generation
+    }
+
+    // Cold-reopen fixtures must await the actual task owning the Runtime clone.
+    // Sending Shutdown or draining downstream projection work is not that join.
+    #[cfg(test)]
+    pub(crate) async fn unregister_embedded_runtime_and_join_for_test(&self, runtime_id: &str) {
+        let task = self
+            .embedded_tasks
+            .lock()
+            .expect("embedded broker tasks poisoned")
+            .remove(runtime_id)
+            .expect("current embedded broker task must exist");
+        self.unregister_runtime(runtime_id);
+        task.await
+            .expect("embedded broker task failed during shutdown");
     }
 
     pub fn unregister_runtime(&self, runtime_id: &str) {

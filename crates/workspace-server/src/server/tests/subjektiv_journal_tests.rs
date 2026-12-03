@@ -6096,13 +6096,99 @@ mod immutable {
             .active_journal_generation(&host, &id)
             .unwrap()
             .unwrap();
+        // Join the old API's background owners before opening the same Runtime
+        // store again; dropping an API clone is not a completed cold shutdown.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            api.stop_backend_job_recovery(),
+        )
+        .await
+        .expect("old Job recovery did not quiesce before cold reopen");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            api.worker_projection.shutdown_async(),
+        )
+        .await
+        .expect("old Worker projection did not join before cold reopen");
+        // Projection shutdown drains DB work, not the embedded broker task that
+        // independently retains a Runtime clone and the filesystem owner lock.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            api.runtime_subscription_broker
+                .unregister_embedded_runtime_and_join_for_test(EMBEDDED_WORKER_RUNTIME_ID),
+        )
+        .await
+        .expect("old embedded Runtime subscription owner did not join");
         let root = session_root(dir.path(), &source);
+        let original_metadata =
+            std::fs::read(root.parent().unwrap().join("metadata.json")).unwrap();
+        eprintln!(
+            "cold-source-identity: runtime={} worker={} session={} segment={} store={}",
+            source.runtime_id,
+            source.worker_id,
+            session,
+            range.source.pointer.segment_id,
+            api.config.embedded_runtime_store_root.display()
+        );
+        // A stopped Worker is not a released Runtime store. Even after joining
+        // subscriptions, the live API/registry must still exclude a second owner.
+        let live_error = EmbeddedWorkerRuntime::new_fs_store_with_execution_backend(
+            api.config.workspace_id.clone(),
+            api.config.embedded_runtime_store_root.clone(),
+            execution.clone(),
+        )
+        .err()
+        .expect("live API must retain exclusive Runtime store ownership");
+        assert!(matches!(
+            live_error,
+            worker_runtime::error::RuntimeError::RuntimeStoreAlreadyOpen { path }
+                if path == api.config.embedded_runtime_store_root
+        ));
         let unavailable = dir.path().join("source-unavailable-during-job");
         std::fs::rename(&root, &unavailable).unwrap();
         let config = api.config.clone();
+        assert!(execution.take_inputs().is_empty());
+        assert!(
+            execution.contexts.lock().unwrap().is_empty(),
+            "real source Stop must release the old fake execution context"
+        );
         drop(api);
         drop(store);
         drop(job_store);
+        // A missing active manifest is aggregate corruption, not an empty or
+        // unmaterialized source. It must still fail before Job recovery starts.
+        let error = EmbeddedWorkerRuntime::new_fs_store_with_execution_backend(
+            config.workspace_id.clone(),
+            config.embedded_runtime_store_root.clone(),
+            execution.clone(),
+        )
+        .err()
+        .expect("missing active manifest must not be admitted as pending");
+        assert!(
+            error
+                .to_string()
+                .contains("primary Session manifest missing"),
+            "{error}"
+        );
+        assert!(
+            !root.exists(),
+            "failed admission must not recreate the source"
+        );
+        assert!(execution.take_inputs().is_empty());
+
+        // Keep the real manifest/active identity for cold Runtime admission, but
+        // leave every canonical source byte unavailable throughout Job recovery.
+        // No replacement manifest, empty log, or new source authorization is made.
+        std::fs::rename(&unavailable, &root).unwrap();
+        let segments = root.join("segments");
+        let manifest = std::fs::read(root.join("session.json")).unwrap();
+        std::fs::rename(&segments, &unavailable).unwrap();
+        let source_segment = range.source.pointer.segment_id;
+        let missing = WorkerSessionStore::open_read_only(&root)
+            .unwrap()
+            .read_all_read_only(session, source_segment)
+            .unwrap_err();
+        assert!(matches!(missing, session_store::StoreError::NotFound(id) if id == source_segment));
         // Gate background receipt reconciliation before startup can restore its owner.
         // The constructor still performs real recovery, including dispatch of the saved
         // reservation, while the original source remains unreadable.
@@ -6171,7 +6257,19 @@ mod immutable {
             Some(generation.clone()),
             "{before}"
         );
-        assert!(!root.exists());
+        assert!(!segments.exists());
+        assert_eq!(std::fs::read(root.join("session.json")).unwrap(), manifest);
+        assert_eq!(
+            std::fs::read(root.parent().unwrap().join("metadata.json")).unwrap(),
+            original_metadata
+        );
+        let missing = WorkerSessionStore::open_read_only(&root)
+            .unwrap()
+            .read_all_read_only(session, source_segment)
+            .unwrap_err();
+        assert!(matches!(missing, session_store::StoreError::NotFound(id) if id == source_segment));
+        let expected_input = f.request.worker_input(&dispatched.attempt_id).unwrap();
+        f.execution.wait_for_input(worker, &expected_input).await;
         let inputs = f.execution.take_inputs();
         assert_eq!(
             inputs.len(),
@@ -6179,8 +6277,27 @@ mod immutable {
             "one exact submission, including startup dispatch"
         );
         assert_eq!(
-            inputs[0].1,
-            f.request.worker_input(&dispatched.attempt_id).unwrap()
+            inputs[0].0,
+            worker_runtime::identity::WorkerRef::try_from(worker).unwrap()
+        );
+        assert_eq!(inputs[0].1, expected_input);
+        assert!(
+            subjektiv_journal::execute(
+                &f.api,
+                worker,
+                JournalJobRequest::ReadText {
+                    read: JournalTextRead {
+                        target: JournalTextTarget::Source {
+                            pointer: f.range.source.pointer.clone(),
+                        },
+                        offset: 0,
+                        limit: 16384,
+                        content_token: None,
+                    },
+                },
+            )
+            .is_err(),
+            "saved Job input does not authorize reading its original Session"
         );
 
         // Same callee as recover_backend_job_step, at an exact current owner cut.
@@ -6287,11 +6404,17 @@ mod immutable {
             "owner must not resubmit input"
         );
         assert!(
-            !root.exists(),
-            "completion must not reacquire the original source"
+            !segments.exists(),
+            "completion must not reacquire the original source bytes"
         );
+        assert_eq!(std::fs::read(root.join("session.json")).unwrap(), manifest);
+        let missing = WorkerSessionStore::open_read_only(&root)
+            .unwrap()
+            .read_all_read_only(f.session, source_segment)
+            .unwrap_err();
+        assert!(matches!(missing, session_store::StoreError::NotFound(id) if id == source_segment));
 
-        std::fs::rename(&unavailable, &root).unwrap();
+        std::fs::rename(&unavailable, &segments).unwrap();
         cleanup_gate.add_permits(1);
         wait_for_backend_job_worker_cleanup(
             &f.api,
