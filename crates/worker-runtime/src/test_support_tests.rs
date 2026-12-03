@@ -176,6 +176,7 @@ fn initialize(root: &Path, runtime_id: &str, workspace_id: &str, url: &str) {
 
 fn record(request: CreateWorkerRequest) -> PersistedWorkerRecord {
     PersistedWorkerRecord {
+        cancel_results: BTreeMap::new(),
         workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
         restore_guard: crate::runtime::RestoreGuard::default(),
         worker_ref: WorkerRef::new(request.worker_id),
@@ -406,6 +407,7 @@ fn extraction_install_roundtrip_preserves_bytes_and_is_inactive() {
     let saved = state.workers.get(&worker_id()).unwrap();
     assert_eq!(saved.status, WorkerStatus::Stopped);
     assert!(saved.last_finished_submission_request_id.is_none());
+    assert!(saved.cancel_results.is_empty());
     let PersistedWorkerExecutionState::Stopped(Some(execution)) = &saved.execution_state else {
         panic!("installed fixture must retain trusted stopped execution metadata")
     };
@@ -720,8 +722,8 @@ fn extraction_rejects_nonstopped_pending_schema_and_metadata_mismatch() {
 fn supported_settled_templates_install_current_aggregate_without_rewriting_session() {
     let (_source, _, mut template) = source();
     for version in [
-        STOP_HISTORY_SCHEMA_VERSION,
         MEMORY_RETIREMENT_SCHEMA_VERSION,
+        FEATURE_INITIALIZATION_SCHEMA_VERSION,
         SCHEMA_VERSION,
     ] {
         template.runtime_schema_version = version;
@@ -745,6 +747,7 @@ fn supported_settled_templates_install_current_aggregate_without_rewriting_sessi
         assert_eq!(aggregate.schema_version, SCHEMA_VERSION);
         let saved = aggregate.validate(&worker.join(WORKER_FILE)).unwrap();
         assert_eq!(saved.status, WorkerStatus::Stopped);
+        assert!(saved.cancel_results.is_empty());
         let PersistedWorkerExecutionState::Stopped(Some(execution)) = saved.execution_state else {
             panic!("template schema {version} did not install trusted stopped execution metadata")
         };
@@ -756,7 +759,7 @@ fn supported_settled_templates_install_current_aggregate_without_rewriting_sessi
         assert_eq!(reextracted.segment_jsonl, template.segment_jsonl);
     }
     // Unsupported template schemas do not enter the versioned reader.
-    template.runtime_schema_version = STOP_HISTORY_SCHEMA_VERSION - 1;
+    template.runtime_schema_version = MEMORY_RETIREMENT_SCHEMA_VERSION - 1;
     assert!(template.validate_shape().is_err());
     template.runtime_schema_version = SCHEMA_VERSION + 1;
     assert!(template.validate_shape().is_err());

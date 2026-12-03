@@ -1057,6 +1057,7 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
                 &format!("/api/w/{TEST_WORKSPACE_ID}/workers"),
                 json!({
                     "runtime_id": WorkdirlessFixtureRuntime::RUNTIME_ID, "display_name": "callback parent",
+                    "control_operation_id": "admission-callback-parent",
                     "profile": "builtin:companion", "initial_submit": [],
                     "feature_connections": [{"feature_id":"builtin:subjektiv","version":1,"payload":{"subject_id":subject.id}}],
                 }),
@@ -1079,11 +1080,43 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
             )
         };
         let app = f.app.clone();
-        let parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
-        worker_id = tokio::time::timeout(BOUND, entries.recv())
-            .await
-            .expect("create/restore did not reach Runtime")
-            .unwrap();
+        let mut parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+        let entry_or_response = tokio::time::timeout(BOUND, async {
+            tokio::select! {
+                entry = entries.recv() => Ok(entry.unwrap_or_else(|| {
+                    panic!("Runtime callback channel closed (restore={restore})")
+                })),
+                response = &mut parent => Err(response.unwrap_or_else(|error| {
+                    panic!("create/restore task failed before callback (restore={restore}): {error}")
+                })),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let _ = release.send(());
+            panic!(
+                "create/restore did not reach Runtime or return a response (restore={restore}, parent_finished={})",
+                parent.is_finished()
+            );
+        });
+        worker_id = match entry_or_response {
+            Ok(worker_id) => worker_id,
+            Err(response) => {
+                // Keep response headers distinct from bounded body collection failures.
+                let status = response.status();
+                let body =
+                    match tokio::time::timeout(BOUND, to_bytes(response.into_body(), 64 * 1024))
+                        .await
+                    {
+                        Ok(Ok(bytes)) => format!("{bytes:?}"),
+                        Ok(Err(error)) => format!("body unavailable or over 64KiB: {error}"),
+                        Err(_) => "body collection timed out after response headers".into(),
+                    };
+                panic!(
+                    "create/restore returned before Runtime callback (restore={restore}): HTTP {status}: {body}"
+                );
+            }
+        };
         // Use the actual deletion start route, not just the admission helper.
         // Cancel it before preflight: this fixture keeps its Workspace assets.
         let request = owner_request(

@@ -1804,6 +1804,116 @@ async fn administrator_purge_routes_require_post_revoke_snapshot_exact_cas_and_l
     f.shutdown().await;
 }
 
+// The response-budget consumer needs a full page, not repeated admission checks.
+// Keep one maximum Put through live authorization/schema validation, then prepare
+// the identical namespace with the real mutation owner (including its receipts,
+// references and holders). Permission, schema and replay failures have their own
+// connected tests above; this fixture never substitutes their authority checks.
+async fn seed_maximum_escaped_page(
+    f: &Fixture,
+    embedded: &Arc<dyn PluginHostOwner>,
+    invocation: &str,
+    ticket: &str,
+    text: &str,
+) {
+    use crate::plugin_catalog::{PluginReference, PluginReferenceKind};
+    let keys: Vec<_> = (0..server_api::PLUGIN_DATA_LIST_LIMIT)
+        .map(|index| format!("{index:03}-{}", "k".repeat(252)))
+        .collect();
+    let first = receipt(
+        embedded
+            .call(put(
+                invocation,
+                ticket,
+                address(&keys[0]),
+                "page-0",
+                PluginDataExpectation::NeverWritten,
+                text,
+            ))
+            .await
+            .unwrap(),
+    );
+    let store = f.api.config_store.clone();
+    let executor = store.db_executor();
+    let pin = f.plan.plan.plugins()[0].clone();
+    let invocation = invocation.to_owned();
+    let ticket = ticket.to_owned();
+    let value_json = json!(text).to_string();
+    executor
+        .run(move || {
+            let receipts = store.with_immediate_transaction(|tx| {
+                let record = crate::plugin_receipt::lookup(tx, TEST_WORKSPACE_ID, &invocation)?;
+                let namespace = crate::plugin_data::namespace(&record, &ticket, &address(&keys[0]));
+                let reference = PluginReference {
+                    kind: PluginReferenceKind::Data,
+                    owner: String::new(),
+                    installation_id: pin.installation_id().into(),
+                    expected_last_operation: tx.query_row(
+                        "SELECT last_operation FROM plugin_installations WHERE workspace_id=?1 AND installation_id=?2 AND uninstalled=0",
+                        rusqlite::params![TEST_WORKSPACE_ID, pin.installation_id()],
+                        |row| row.get(0),
+                    )?,
+                    package_digest: pin.package_digest().into(),
+                    artifact_digest: pin.artifact_digest().into(),
+                };
+                let mutation = PluginDataMutation::Put {
+                    expected: PluginDataExpectation::NeverWritten,
+                    value_json: value_json.clone(),
+                };
+                let mut receipts = vec![first];
+                for (index, key) in keys.iter().enumerate().skip(1) {
+                    receipts.push(crate::plugin_data::mutate(
+                        tx,
+                        &record,
+                        &namespace,
+                        key,
+                        &format!("page-{index}"),
+                        &mutation,
+                        &reference,
+                        chrono::Utc::now().timestamp_millis(),
+                    )?);
+                }
+                Ok(receipts)
+            })?;
+            // Re-read after commit, without the transaction's returned cells.
+            store.with_conn(|conn| {
+                let record = crate::plugin_receipt::lookup(conn, TEST_WORKSPACE_ID, &invocation)?;
+                let namespace = crate::plugin_data::namespace(&record, &ticket, &address(&keys[0]));
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM plugin_data_receipts WHERE workspace_id=?1 AND invocation_id=?2",
+                    rusqlite::params![TEST_WORKSPACE_ID, invocation],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, i64::from(server_api::PLUGIN_DATA_LIST_LIMIT));
+                for (index, (key, saved)) in keys.iter().zip(&receipts).enumerate() {
+                    assert_eq!(
+                        crate::plugin_data::get(conn, &namespace, key)?,
+                        PluginDataCell::Present {
+                            value_json: value_json.clone(),
+                            last_write: saved.mutation_id.clone(),
+                        },
+                    );
+                    assert_eq!(
+                        crate::plugin_data::lookup_mutation(
+                            conn, &record, &namespace, key, &format!("page-{index}"),
+                            chrono::Utc::now().timestamp_millis(),
+                        )?,
+                        PluginDataMutationLookup::Committed(saved.clone()),
+                    );
+                }
+                let retained: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM plugin_data_holders h JOIN plugin_references r ON r.workspace_id=h.workspace_id AND r.installation_id=h.installation_id AND r.owner=h.owner AND r.artifact_digest=h.artifact_digest WHERE h.workspace_id=?1 AND h.installation_id=?2 AND h.artifact_digest=?3 AND r.kind='data')",
+                    rusqlite::params![TEST_WORKSPACE_ID, pin.installation_id(), pin.artifact_digest()],
+                    |row| row.get(0),
+                )?;
+                assert!(retained);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn remote_maximum_escaped_value_page_fits_exported_response_budget_and_small_client_fails() {
     let mut manifest: manifest::plugin::PluginPackageManifest =
@@ -1831,20 +1941,7 @@ async fn remote_maximum_escaped_value_page_fits_exported_response_budget_and_sma
         json!(text).to_string().len(),
         server_api::PLUGIN_DATA_VALUE_LIMIT
     );
-    for index in 0..server_api::PLUGIN_DATA_LIST_LIMIT {
-        let key = format!("{index:03}-{}", "k".repeat(252));
-        embedded
-            .call(put(
-                invocation,
-                &ticket.meta.id,
-                address(&key),
-                &format!("page-{index}"),
-                PluginDataExpectation::NeverWritten,
-                &text,
-            ))
-            .await
-            .unwrap();
-    }
+    seed_maximum_escaped_page(&f, &embedded, invocation, &ticket.meta.id, &text).await;
     let request = PluginHostRequest::DataList {
         invocation_id: invocation.clone(),
         ticket_id: ticket.meta.id.clone(),

@@ -14,12 +14,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tempfile::TempDir;
 use workdir::{LocalWorkdirSession, WorkdirSessionCapabilities, WorkdirSessionHandle};
 
+#[path = "counted_session.rs"]
+mod counted_session;
+
 #[derive(Debug)]
 struct ContentClient {
     catalog: Arc<CatalogClient>,
     reference_unavailable: AtomicBool,
     content_denied: AtomicBool,
     content_read_checks: AtomicUsize,
+    content_reads: AtomicUsize,
 }
 impl WorkspaceClient for ContentClient {
     fn workspace_id(&self) -> Option<&str> {
@@ -208,11 +212,14 @@ impl workdir::WorkdirAttachmentSessionOpener for LocalOpener {
                 .intersection(WorkdirSessionCapabilities::READ_ONLY),
         ));
         Ok(Arc::new(connected_session::Session {
-            inner: crate::authorized_workdir::authorized_workdir_session(
-                session,
-                self.client.clone(),
-                request.working_directory_id,
-            ),
+            inner: Arc::new(counted_session::CountedSession {
+                inner: crate::authorized_workdir::authorized_workdir_session(
+                    session,
+                    self.client.clone(),
+                    request.working_directory_id,
+                ),
+                client: self.client.clone(),
+            }),
             connection_id,
         }))
     }
@@ -354,6 +361,7 @@ impl Fixture {
             reference_unavailable: AtomicBool::new(false),
             content_denied: AtomicBool::new(false),
             content_read_checks: AtomicUsize::new(0),
+            content_reads: AtomicUsize::new(0),
         });
         let router = Arc::new(workdir::WorkdirSessionRouter::new().with_attachment_opener(
             Arc::new(LocalOpener {
@@ -741,7 +749,12 @@ async fn model_alias_reuse_rejects_old_attachment_and_content_observations() {
     f.execute("Inspect", json!({"path":files[0], "refresh":true}))
         .await
         .unwrap();
+    let fresh_before = f.client.content_reads.load(Ordering::SeqCst);
     let (read, _) = f.invoke(&files[0], "read", json!({})).await;
+    assert_eq!(
+        f.client.content_reads.load(Ordering::SeqCst),
+        fresh_before + 1
+    );
     assert!(
         read["content"]
             .as_str()

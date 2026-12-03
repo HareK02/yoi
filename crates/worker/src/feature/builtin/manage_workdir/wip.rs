@@ -1143,6 +1143,10 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    pub(crate) fn catalog_session_router() -> Arc<workdir::WorkdirSessionRouter> {
+        local_router()
+    }
+
     #[derive(Debug)]
     pub(crate) struct CatalogClient {
         pub(crate) state: Mutex<CatalogState>,

@@ -12168,6 +12168,17 @@
               "execution_unavailable",
               "execution_failed",
               "execution_rejected",
+              "command_controller_closed",
+              "command_subject_release_reserved",
+              "command_id_exhausted",
+              "command_invalid_state",
+              "command_id_stale",
+              "command_conflict",
+              "command_acknowledgement_timed_out",
+              "command_send_failed",
+              "cancel_observation_stale",
+              "cancel_request_conflict",
+              "cancel_result_capacity",
               "restore_observation_stale",
               "restore_observation_conflict",
               "restore_admission_busy",
@@ -13142,6 +13153,17 @@
           "execution_unavailable",
           "execution_failed",
           "execution_rejected",
+          "command_controller_closed",
+          "command_subject_release_reserved",
+          "command_id_exhausted",
+          "command_invalid_state",
+          "command_id_stale",
+          "command_conflict",
+          "command_acknowledgement_timed_out",
+          "command_send_failed",
+          "cancel_observation_stale",
+          "cancel_request_conflict",
+          "cancel_result_capacity",
           "restore_observation_stale",
           "restore_observation_conflict",
           "restore_admission_busy",
@@ -22056,6 +22078,17 @@
               "execution_unavailable",
               "execution_failed",
               "execution_rejected",
+              "command_controller_closed",
+              "command_subject_release_reserved",
+              "command_id_exhausted",
+              "command_invalid_state",
+              "command_id_stale",
+              "command_conflict",
+              "command_acknowledgement_timed_out",
+              "command_send_failed",
+              "cancel_observation_stale",
+              "cancel_request_conflict",
+              "cancel_result_capacity",
               "restore_observation_stale",
               "restore_observation_conflict",
               "restore_admission_busy",
@@ -22322,6 +22355,178 @@
             "type": "object"
           }
         ]
+      },
+      "WorkerCancelOutcome": {
+        "description": "Cancellation admission evidence, never execution termination or cleanup proof.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "not_found",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "already_stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/RuntimeControlCause"
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkerCommandResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage": {
+                "$ref": "#/components/schemas/WorkerCancelStage"
+              },
+              "state": {
+                "const": "unconfirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause",
+              "stage"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/RuntimeControlCause"
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkerCommandResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage": {
+                "$ref": "#/components/schemas/WorkerCancelStage"
+              },
+              "state": {
+                "const": "rejected",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause",
+              "stage"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "$ref": "#/components/schemas/WorkerCommandResult"
+              },
+              "state": {
+                "const": "accepted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "command"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkerCancelRequest": {
+        "additionalProperties": false,
+        "description": "A fenced cancellation request. Exact replay never dispatches another command.",
+        "properties": {
+          "expected_observation_token": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_observation_token"
+        ],
+        "type": "object"
+      },
+      "WorkerCancelResult": {
+        "additionalProperties": false,
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/WorkerCancelOutcome"
+          },
+          "recording_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeControlCause"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "replayed",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "WorkerCancelStage": {
+        "enum": [
+          "admission",
+          "execution_lookup",
+          "controller_admission",
+          "command_observation"
+        ],
+        "type": "string"
       },
       "WorkerCommandAcknowledgement": {
         "properties": {
@@ -25832,7 +26037,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:033a49bf1a399aceb097d52f1b334850446775f62bcefc07b413af06b595df3d"
+    "x-yoi-source-digest": "sha256:f656dffc7e9913b18c859cd69f898d7fde62076b1c9115b309609ae761c2b0bd"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -29402,7 +29607,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RuntimeWorkerLifecycleRequest"
+                "$ref": "#/components/schemas/WorkerCancelRequest"
               }
             }
           },
@@ -29413,7 +29618,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RuntimeWorkerLifecycleResult"
+                  "$ref": "#/components/schemas/WorkerCancelResult"
                 }
               }
             },
@@ -43119,7 +43324,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RuntimeWorkerLifecycleRequest"
+                "$ref": "#/components/schemas/WorkerCancelRequest"
               }
             }
           },
@@ -43130,7 +43335,209 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RuntimeWorkerLifecycleResult"
+                  "$ref": "#/components/schemas/WorkerCancelResult"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel/outcome": {
+      "post": {
+        "operationId": "runtime_worker_cancel_outcome",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "runtime_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "worker_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerCancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCancelResult"
                 }
               }
             },

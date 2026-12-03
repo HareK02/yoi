@@ -174,10 +174,23 @@ mod sub_worker_runtime_recovery_tests {
                             (axum::http::StatusCode::FORBIDDEN, axum::Json(OperationAuthorizationResponse { scope: None }))
                         }
                     }));
+                    let inventory_session = served_session.clone();
+                    let app = app.route("/api/w/child-recovery-workspace/workers/self/workdir-attachments", axum::routing::get(move || {
+                        let session = inventory_session.lock().unwrap().clone().expect("restore fixture owns its provider");
+                        async move { axum::Json(server_api::CurrentWorkerWorkdirAttachmentListResponse {
+                            workspace_id: WORKSPACE.into(),
+                            items: vec![server_api::CurrentWorkerWorkdirAttachmentItem {
+                                alias: "checkout".into(), working_directory_id: session.workdir().id().to_string(),
+                                capabilities: WorkdirSessionCapabilities::READ_ONLY,
+                                connection_id: "fixture-restore-connection".into(),
+                            }], next_offset: None, digest: "fixture-inventory".into(),
+                        }) }
+                    }));
                     let app = app.route("/api/w/child-recovery-workspace/workers/self/workdir-session/operations", axum::routing::post(move |axum::Json(input): axum::Json<workdir::workspace::WorkspaceWorkdirSessionOperationRequest>| {
                         let session = served_session.lock().unwrap().clone().expect("ordinary create attached the fixture Workdir");
                         async move {
                             assert_eq!(input.target_workdir, "checkout");
+                            assert_eq!(input.expected_connection_id, "fixture-restore-connection");
                             use workdir::http::WorkdirSessionOperation as Op;
                             assert!(matches!(&input.operation, Op::AuthorizeScope(_) | Op::ScopeRulesOverlap(_) | Op::Read(_)), "unexpected fixture provider operation: {:?}", input.operation);
                             eprintln!("fixture provider operation: {:?}", input.operation);

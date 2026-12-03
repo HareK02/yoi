@@ -1211,7 +1211,7 @@ Deno.test("Worker Console route resolves logical Worker authority before Runtime
       !consolePage.includes("/events" + "/ws") &&
       !consolePage.includes("/input") &&
       !consolePage.includes("/completions"),
-    "Console should use only the protocol WS for observation and operations",
+    "Console should use the protocol WS for observation and input, not transcript or unary input endpoints; fenced Cancel has its own HTTP operation",
   );
   assert(
     !consolePage.includes("/api/companion"),
@@ -1247,11 +1247,11 @@ Deno.test("Worker Console route resolves logical Worker authority before Runtime
       !consolePage.includes("disabled={!composerEditable}") &&
       consolePage.includes("if (!canSendComposerControl) return;") &&
       consolePage.includes("class:stop={workerRunning && !rewindEntryId}") &&
-      consolePage.includes('"Stop Worker"') &&
+      consolePage.includes('"Cancel current turn"') &&
       consolePage.includes("disabled={composerSubmitDisabled}") &&
       !consolePage.includes("disabled={!inputReady || sending}") &&
       !consolePage.includes("enabled: inputReady && !sending"),
-    "Worker Console composer should stay editable during runs and turn the submit button into a Stop control",
+    "Worker Console composer should stay editable during runs and expose current-turn Cancel without claiming Worker Stop",
   );
 });
 

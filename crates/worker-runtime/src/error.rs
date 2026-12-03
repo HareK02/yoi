@@ -12,6 +12,15 @@ pub enum RuntimeError {
     #[error("initial worker input must be user input, got {kind}")]
     InvalidInitialInputKind { kind: String },
 
+    #[error("worker {worker_id} Cancel observation is stale; request was not accepted")]
+    CancelObservationStale { worker_id: WorkerId },
+
+    #[error("worker {worker_id} Cancel request identity is already bound to different input")]
+    CancelRequestConflict { worker_id: WorkerId },
+
+    #[error("worker {worker_id} Cancel result capacity is exhausted; no command was issued")]
+    CancelResultCapacity { worker_id: WorkerId },
+
     #[error("worker {worker_id} Restore observation is stale; request was not accepted")]
     RestoreObservationStale { worker_id: WorkerId },
 
@@ -242,6 +251,9 @@ impl RuntimeError {
             E::InvalidInitialInputKind { .. } | E::LimitTooLarge { .. } | E::InvalidRequest(_) => {
                 C::InvalidRequest
             }
+            E::CancelObservationStale { .. } => C::CancelObservationStale,
+            E::CancelRequestConflict { .. } => C::CancelRequestConflict,
+            E::CancelResultCapacity { .. } => C::CancelResultCapacity,
             E::RestoreObservationStale { .. } => C::RestoreObservationStale,
             E::RestoreObservationConflict { .. } => C::RestoreObservationConflict,
             E::RestoreAdmissionBusy { .. } => C::RestoreAdmissionBusy,
@@ -268,11 +280,10 @@ impl RuntimeError {
             {
                 C::StopTerminatedCleanupFailed
             }
-            E::WorkerExecutionRejected { result, .. } => match result.command.as_ref() {
-                Some(protocol::WorkerCommandResult::Unconfirmed { .. }) => C::ResultUnavailable,
-                Some(protocol::WorkerCommandResult::NotDelivered { .. }) => C::ExecutionUnavailable,
-                _ => C::ExecutionRejected,
-            },
+            E::WorkerExecutionRejected { result, .. } => result
+                .control_cause
+                .or_else(|| result.command.as_ref().and_then(C::from_command_result))
+                .unwrap_or(C::ExecutionRejected),
             E::WorkdirAttachmentsRequestConflict { .. }
             | E::WorkdirAttachmentsGenerationStale { .. } => C::ExecutionRejected,
             E::WorkerDeletePersistenceFailed { .. } | E::StoreIo { .. } => C::PersistenceFailed,

@@ -23,6 +23,7 @@ import { undo } from "@codemirror/commands";
 import * as alerts from "#lib/workspace/alerts/store.ts";
 import * as consoleModel from "#lib/workspace/console/model.ts";
 import ConsolePage from "./PageContent.svelte";
+import { controlProblem, controlProblemResponse } from "#lib/workspace/failure/runtime-control.test-fixtures.ts";
 
 // happy-dom does not implement Web Animations. Motion itself is covered in Chromium.
 vi.mock("svelte/motion", () => ({ prefersReducedMotion: { current: true } }));
@@ -415,11 +416,14 @@ test.each(["running", "paused"] as const)("Composer edits remain available while
 test.each([
   { platform: "Linux x86_64", modifier: { ctrlKey: true }, label: "Ctrl+Enter" },
   { platform: "MacIntel", modifier: { metaKey: true }, label: "Cmd+Enter" },
-])("$label notifies a running Worker; the Stop button still cancels", async ({ platform, modifier }) => {
+])("$label notifies a running Worker; Cancel uses its fenced HTTP operation", async ({ platform, modifier }) => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
-  const { cm, view } = await liveComposer();
+  const { cm, view, fetchMock } = await liveComposer();
+  fetchMock.mockImplementation(async (input, init) => String(input).endsWith("/cancel")
+    ? Response.json({ request_id: JSON.parse(String(init?.body)).request_id, replayed: false, outcome: { state: "already_stopped" } })
+    : Response.json({ restore_observation_token: "current-cancel-fence" }));
   protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
-  const stop = await view.findByRole("button", { name: "Stop Worker" });
+  const stop = await view.findByRole("button", { name: "Cancel current turn" });
   cm.focus();
   multiplexer.sendWorkerMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ...modifier });
@@ -437,9 +441,56 @@ test.each([
 
   cm.dispatch({ changes: { from: 0, insert: "keep this draft" } });
   await fireEvent.click(stop);
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledTimes(2);
-  expect(multiplexer.sendWorkerMethod.mock.calls[1][0]).toMatchObject({ method: "cancel" });
+  await view.findByText(/Worker was already stopped at this request/);
+  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
+  const sent = fetchMock.mock.calls.find(([input]) => String(input).endsWith("/cancel"));
+  expect(sent?.[1]?.method).toBe("POST");
+  expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({
+    request_id: expect.any(String), expected_observation_token: "current-cancel-fence", reason: null,
+  });
   expect(cm.state.doc.toString()).toBe("keep this draft");
+});
+
+test("typed stale Cancel refusal keeps the exact lookup and requires an explicit fresh fence", async () => {
+  const { view, fetchMock } = await liveComposer();
+  let fences = 0;
+  const mutations: string[] = [];
+  const lookups: string[] = [];
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (path.endsWith("/cancel/outcome")) {
+      lookups.push(String(init?.body));
+      return Response.json({ request_id: JSON.parse(String(init?.body)).request_id, replayed: false, outcome: { state: "not_found" } });
+    }
+    if (path.endsWith("/cancel")) {
+      mutations.push(String(init?.body));
+      return mutations.length === 1
+        ? controlProblemResponse(controlProblem("cancel_observation_stale"))
+        : Response.json({ request_id: JSON.parse(String(init?.body)).request_id, replayed: false, outcome: { state: "already_stopped" } });
+    }
+    return Response.json({ restore_observation_token: `fence-${++fences}` });
+  });
+  protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
+  await fireEvent.click(await view.findByRole("button", { name: "Cancel current turn" }));
+  await view.findByText(/Cancel was refused before admission/);
+  expect(mutations).toHaveLength(1);
+  await fireEvent.click(view.getByRole("button", { name: "Check cancellation outcome" }));
+  await view.findByText(/Original request was refused before admission/);
+  expect(lookups).toEqual([mutations[0]]);
+  expect(mutations).toHaveLength(1);
+  await fireEvent.click(view.getByRole("button", { name: "Allow a new cancellation" }));
+  expect(mutations).toHaveLength(1);
+  expect(view.getByText("Previous cancellation requests")).not.toBeNull();
+  await fireEvent.click(await view.findByRole("button", { name: "Cancel current turn" }));
+  await view.findByText(/Worker was already stopped at this request/);
+  expect(fences).toBe(2);
+  expect(mutations).toHaveLength(2);
+  const [original, fresh] = mutations.map((body) => JSON.parse(body));
+  expect(original.expected_observation_token).toBe("fence-1");
+  expect(fresh.expected_observation_token).toBe("fence-2");
+  expect(fresh.request_id).not.toBe(original.request_id);
+  expect(view.getAllByText(original.request_id).length).toBeGreaterThan(0);
+  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalledWith(expect.objectContaining({ method: "cancel" }));
 });
 
 test.each([
@@ -482,7 +533,7 @@ test.each([
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
   if (state === "paused") {
-    expect(screen.queryByRole("button", { name: "Stop Worker" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel current turn" })).toBeNull();
     expect(screen.getByRole("button", { name: "Send message" })).not.toBeNull();
   }
 });
@@ -512,9 +563,9 @@ test.each([
   protocolEvent({ event: "notification_accepted", data: { notification_request_id: notification.params.notification_request_id } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   // Only the Worker, not the UI, determines when the turn has started.
-  expect(view.queryByRole("button", { name: "Stop Worker" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Cancel current turn" })).toBeNull();
   protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
-  await view.findByRole("button", { name: "Stop Worker" });
+  await view.findByRole("button", { name: "Cancel current turn" });
 });
 
 test("Shift submit respects Queue availability instead of falling back to immediate Submit", async () => {
@@ -535,7 +586,7 @@ test("running submit shortcut preserves structured drafts instead of sending the
   await selectRun(cm);
   const draft = cm.state.doc.toString();
   protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
-  await view.findByRole("button", { name: "Stop Worker" });
+  await view.findByRole("button", { name: "Cancel current turn" });
   multiplexer.sendWorkerMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ctrlKey: true });
   expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();

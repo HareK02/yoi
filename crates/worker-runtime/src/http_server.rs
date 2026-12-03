@@ -2474,6 +2474,16 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
     {
         return Some("workers:delete");
     }
+    // Cancellation admission mutates execution; its POST outcome lookup is read-only.
+    // Both still pass through the ordinary Worker-bound capability verification.
+    if path.starts_with("/v1/workers/") && *method == Method::POST {
+        if path.ends_with("/cancel/operations") {
+            return Some("workers:stop");
+        }
+        if path.ends_with("/cancel/outcome") {
+            return Some("workers:read");
+        }
+    }
     if path.ends_with("/stop")
         || path.ends_with("/stop/outcome")
         || path.ends_with("/stop/admit")
@@ -2877,6 +2887,9 @@ fn status_for_runtime_error(error: &RuntimeError) -> StatusCode {
         | RuntimeError::StopRequestInterrupted { .. }
         | RuntimeError::StopRequestFailed { .. }
         | RuntimeError::StopAdmissionBusy { .. }
+        | RuntimeError::CancelObservationStale { .. }
+        | RuntimeError::CancelRequestConflict { .. }
+        | RuntimeError::CancelResultCapacity { .. }
         | RuntimeError::WorkdirAttachmentsRequestConflict { .. }
         | RuntimeError::WorkdirAttachmentsGenerationStale { .. }
         | RuntimeError::RuntimeStoreAlreadyOpen { .. }
@@ -2919,7 +2932,10 @@ fn code_for_runtime_error(error: &RuntimeError) -> String {
         RuntimeError::StopAdmissionBusy { .. } => "stop_admission_busy".to_string(),
         RuntimeError::StopRequestInterrupted { .. } => "stop_request_interrupted".into(),
         RuntimeError::StopRequestFailed { .. }
-        | RuntimeError::WorkerStopPersistenceFailed { .. } => error.control_cause().reason().into(),
+        | RuntimeError::WorkerStopPersistenceFailed { .. }
+        | RuntimeError::CancelObservationStale { .. }
+        | RuntimeError::CancelRequestConflict { .. }
+        | RuntimeError::CancelResultCapacity { .. } => error.control_cause().reason().into(),
         RuntimeError::WorkdirAttachmentsRequestConflict { .. } => {
             "workdir_attachments_request_conflict".to_string()
         }
@@ -2980,6 +2996,7 @@ mod tests {
     mod attachment_operation_tests;
     #[cfg(feature = "fs-store")]
     mod attachment_sync_tests;
+    mod cancel_operation_tests;
     mod command_admission_result_tests;
     mod command_transport_tests;
     mod runtime_workdir_failure_tests;

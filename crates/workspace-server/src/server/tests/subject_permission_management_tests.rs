@@ -309,6 +309,23 @@ async fn read_only_account_cannot_save_or_replay_an_owner_permission_change() {
         test_operation_assignment(&f.api, &["ticket.create"]),
         Default::default(),
     );
+    for method in ["GET", "PUT"] {
+        let (status, body) = response(
+            &f.api,
+            human_request(
+                &account,
+                method,
+                &f.path(),
+                (method == "PUT").then(|| input.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "outsider {method}: {body}");
+        assert_eq!(body["message"], "Workspace membership required");
+        assert!(body.get("policy").is_none(), "{body}");
+        f.assert_current(&initial["policy"]);
+    }
+    seed_test_workspace_member(&f.api, "permission-reader").await;
     let (status, read) = response(&f.api, human_request(&account, "GET", &f.path(), None)).await;
     assert_eq!(status, StatusCode::OK, "{read}");
     assert_eq!(read["can_manage"], false);
@@ -323,7 +340,7 @@ async fn read_only_account_cannot_save_or_replay_an_owner_permission_change() {
     let saved = f.save(input.clone()).await;
     let (status, body) = response(
         &f.api,
-        human_request(&account, "PUT", &f.path(), Some(input)),
+        human_request(&account, "PUT", &f.path(), Some(input.clone())),
     )
     .await;
     assert_eq!(
@@ -332,6 +349,48 @@ async fn read_only_account_cannot_save_or_replay_an_owner_permission_change() {
         "owner replay still authenticates the caller: {body}"
     );
     f.assert_current(&saved["policy"]);
+
+    let members_path = format!("/api/w/{TEST_WORKSPACE_ID}/members");
+    let (status, members) =
+        response(&f.api, human_request(&f.owner, "GET", &members_path, None)).await;
+    assert_eq!(status, StatusCode::OK, "{members}");
+    let member = members["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["account_id"] == "account-permission-reader")
+        .unwrap();
+    let (status, removed) = response(
+        &f.api,
+        human_request(
+            &f.owner,
+            "DELETE",
+            &format!("{members_path}/account-permission-reader"),
+            Some(json!({
+                "operation_key":"remove-permission-reader",
+                "expected_membership_key":member["membership_key"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["present"], false);
+    for method in ["GET", "PUT"] {
+        let (status, body) = response(
+            &f.api,
+            human_request(
+                &account,
+                method,
+                &f.path(),
+                (method == "PUT").then(|| input.clone()),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "revoked {method}: {body}");
+        assert_eq!(body["message"], "Workspace membership required");
+        assert!(body.get("policy").is_none(), "{body}");
+        f.assert_current(&saved["policy"]);
+    }
 }
 
 #[tokio::test]

@@ -2241,14 +2241,23 @@ fn restored_workdir_router(
         Some(workspace_client.clone()),
         worker_scope,
     )?;
+    let standalone = !workspace_client.is_available()
+        && workspace_client.workspace_id().is_none()
+        && workspace_client.kind() == "unavailable";
     for (alias, session) in deferred_sessions {
         if let Some(attachment) = logical_attachments.iter().find(|item| &item.alias == alias) {
             if session.workdir().id().as_str() != attachment.working_directory_id {
                 return Err(format!("conflicting restored Workdir attachment {alias}"));
             }
-            // Workspace sessions reacquire live Repository access at operation time.
-            // A Runtime-local opener cannot renew Host-owned SSH credentials.
-            continue;
+            let workspace_owned = claims.iter().any(|claim| {
+                &claim.alias == alias
+                    && claim.provider == crate::catalog::WorkdirAttachmentProvider::Workspace
+            });
+            // Local status is also persisted as logical metadata. Only an explicit standalone
+            // binding may retain its deferred provider; a failed Workspace open never falls back.
+            if !standalone || workspace_owned {
+                continue;
+            }
         }
         if local_attachments.contains_key(alias) {
             return Err(format!("duplicate restored Workdir attachment {alias}"));
@@ -5343,17 +5352,20 @@ where
     {
         // The future owns only this captured endpoint. A bounded wait cancels
         // and joins the waiter, not the enqueued command, and never resends it.
-        let evidence = self
-            .run_joined_on_adapter_runtime(async move {
-                Ok(observe_command(send, kind, command_id, USER_INPUT_TASK_TIMEOUT).await)
-            })
-            .unwrap_or_else(|_| protocol::WorkerCommandResult::Unconfirmed {
-                command: kind,
-                command_id,
-                delivery: protocol::WorkerCommandDelivery::Unknown,
-                reason: protocol::WorkerCommandObservationFailure::SendFailed,
-            });
-        command_execution_result(operation, evidence)
+        self.run_joined_on_adapter_runtime(async move {
+            Ok(observe_command(operation, send, kind, command_id, USER_INPUT_TASK_TIMEOUT).await)
+        })
+        .unwrap_or_else(|_| {
+            command_execution_result(
+                operation,
+                protocol::WorkerCommandResult::Unconfirmed {
+                    command: kind,
+                    command_id,
+                    delivery: protocol::WorkerCommandDelivery::Unknown,
+                    reason: protocol::WorkerCommandObservationFailure::SendFailed,
+                },
+            )
+        })
     }
 
     fn send_submit_and_wait_for_acceptance(
@@ -9227,6 +9239,9 @@ where
                     return WorkerExecutionResult::rejected(
                         WorkerExecutionOperation::Cancel,
                         "WorkerRef does not reference a live Worker execution",
+                    )
+                    .with_control_cause(
+                        protocol::control_failure::RuntimeControlCause::ExecutionUnavailable,
                     );
                 }
             },
@@ -12195,6 +12210,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restored_standalone_logical_metadata_retains_lazy_local_provider() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested/file.txt"), "standalone cwd\n").unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opening = opens.clone();
+        let provider_root = root.path().to_path_buf();
+        let capabilities = WorkdirSessionCapabilities::READ_ONLY;
+        let deferred = deferred_workdir::DeferredWorkdirSession::handle(
+            "local-workdir",
+            capabilities,
+            move || {
+                opening.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(LocalWorkdirSession::materialized_bound(
+                    Workdir::new("local-workdir"),
+                    provider_root.clone(),
+                    provider_root.clone(),
+                    runtime_attachment_scope(&provider_root, capabilities)?,
+                    capabilities,
+                )))
+            },
+        );
+        let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
+        let logical = [LogicalWorkdirAttachment {
+            alias: alias.clone(),
+            working_directory_id: "local-workdir".into(),
+            capabilities,
+        }];
+        let sessions = BTreeMap::from([(alias.clone(), deferred)]);
+        let mut claim = crate::catalog::WorkingDirectoryAttachmentClaim {
+            provider: crate::catalog::WorkdirAttachmentProvider::Runtime,
+            alias: alias.clone(),
+            working_directory_id: "local-workdir".into(),
+            relative_cwd: Some("nested".into()),
+            capabilities,
+        };
+        let client = WorkerWorkspaceContext::no_workspace().client_handle();
+        let router = restored_workdir_router(
+            &BTreeMap::new(),
+            &logical,
+            &sessions,
+            &[claim.clone()],
+            client.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "restore must stay lazy");
+        let session = router.session(&alias).unwrap();
+        let read = session
+            .read(workdir::ReadRequest {
+                path: workdir::WorkdirPath::new("file.txt").unwrap(),
+                offset: 0,
+                limit: 10,
+                max_bytes: 1024,
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.bytes, b"standalone cwd\n");
+        assert_eq!(session.capabilities(), capabilities);
+        assert!(
+            session
+                .write(workdir::WriteRequest {
+                    path: workdir::WorkdirPath::new("file.txt").unwrap(),
+                    content: "must not write".into(),
+                    expected_hash: None,
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        // Explicit Workspace ownership must not turn local even with a standalone client.
+        claim.provider = crate::catalog::WorkdirAttachmentProvider::Workspace;
+        assert!(
+            restored_workdir_router(
+                &BTreeMap::new(),
+                &logical,
+                &sessions,
+                &[claim],
+                client,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        router.close_all().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn restored_workspace_attachment_uses_host_operations_instead_of_local_opener() {
         let client = Arc::new(RestoreInventoryClient {
             workdir_id: "saved-ssh-workdir",
@@ -13727,6 +13830,13 @@ mod tests {
     enum MockResponse {
         Complete(Vec<LlmEvent>),
         Hang(Vec<LlmEvent>),
+        // Block only the external provider's poll, after yielding to the real
+        // Controller's input-commit fence. The finite gate lets admission arrive
+        // after Runtime's observation timeout without replacing its command path.
+        BlockedPoll {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        },
         Gated {
             started: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
@@ -13791,6 +13901,19 @@ mod tests {
                         .flatten(),
                     ))
                 }
+                MockResponse::BlockedPoll { entered, release } => Ok(Box::pin(
+                    futures::stream::once(async move {
+                        tokio::task::yield_now().await;
+                        entered.send(()).expect("provider gate observer");
+                        release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("provider gate must be released within its finite budget");
+                        futures::stream::pending::<Result<LlmEvent, ClientError>>()
+                    })
+                    .flatten(),
+                )),
                 MockResponse::Hang(events) => Ok(Box::pin(
                     futures::stream::iter(events.into_iter().map(Ok))
                         .chain(futures::stream::pending()),

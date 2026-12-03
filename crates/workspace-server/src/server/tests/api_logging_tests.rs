@@ -56,19 +56,36 @@ async fn request_with_logs(app: Router, request: Request<Body>) -> (StatusCode, 
     let body: Value = serde_json::from_slice(&body).unwrap();
     if body.get("yoi_failure").is_some() {
         assert_eq!(content_type, error_contract::problem::PROBLEM_CONTENT_TYPE);
-        assert!(matches!(
-            api_macros::http::decode_problem_response::<workdir::failure::WorkdirFailureDetails>(
+        let control_problem = matches!(
+            api_macros::http::decode_problem_response::<
+                protocol::control_failure::RuntimeControlCause,
+            >(
                 body.to_string().as_bytes(),
                 status.as_u16(),
                 content_type.to_str().unwrap(),
-                &server_api::WorkdirHttpBoundary,
-                error_contract::Budget::new(
-                    error_contract::MAX_FAILURE_BYTES,
-                    error_contract::MAX_FAILURE_BYTES
-                ),
+                &runtime_api::control_failure::ControlBoundary,
+                error_contract::Budget::new(16384, 16384),
             ),
             error_contract::DecodeFailure::Known(_)
-        ));
+        );
+        assert!(
+            control_problem
+                || matches!(
+                    api_macros::http::decode_problem_response::<
+                        workdir::failure::WorkdirFailureDetails,
+                    >(
+                        body.to_string().as_bytes(),
+                        status.as_u16(),
+                        content_type.to_str().unwrap(),
+                        &server_api::WorkdirHttpBoundary,
+                        error_contract::Budget::new(
+                            error_contract::MAX_FAILURE_BYTES,
+                            error_contract::MAX_FAILURE_BYTES
+                        ),
+                    ),
+                    error_contract::DecodeFailure::Known(_)
+                )
+        );
     } else {
         assert_eq!(
             content_type, "application/json",
@@ -279,6 +296,44 @@ fn retention_failure_details_keep_causes_without_paths_or_credentials() {
     assert!(bounded.ends_with('…'));
 }
 
+#[test]
+fn generated_control_error_preserves_command_observation_in_problem() {
+    use protocol::control_failure::{RuntimeControlCause, RuntimeControlFailure};
+    let cause = RuntimeControlCause::CommandAcknowledgementTimedOut;
+    let command = protocol::WorkerCommandResult::Unconfirmed {
+        command: protocol::WorkerCommandKind::Cancel,
+        command_id: Some(17),
+        delivery: protocol::WorkerCommandDelivery::Unknown,
+        reason: protocol::WorkerCommandObservationFailure::TimedOut,
+    };
+    let mut diagnostic = RuntimeDiagnostic::new(cause.reason(), "warning", cause.explanation());
+    diagnostic.control = Some(cause);
+    diagnostic.command = Some(command.clone());
+    let error = ApiError::with_diagnostics(
+        Error::RuntimeControlFailed {
+            runtime_id: "runtime".into(),
+            cause,
+        },
+        vec![diagnostic],
+    )
+    .into_repository_api_error();
+    let response = api_macros::HttpError::custom_response(&error).unwrap();
+    assert_eq!(response.status, 504);
+    match api_macros::http::decode_problem_response::<RuntimeControlFailure>(
+        response.body.as_ref(),
+        response.status,
+        response.content_type,
+        &runtime_api::control_failure::ControlBoundary,
+        error_contract::Budget::new(16384, 16384),
+    ) {
+        error_contract::DecodeFailure::Known(received) => {
+            assert_eq!(received.facts().cause().cause, cause);
+            assert_eq!(received.facts().cause().command.as_ref(), Some(&command));
+        }
+        _ => panic!("command observation was lost at the Problem boundary"),
+    }
+}
+
 #[tokio::test]
 async fn generated_cancellation_errors_preserve_response_and_log_details() {
     let dir = tempfile::tempdir().unwrap();
@@ -377,22 +432,15 @@ async fn generated_cancellation_errors_preserve_response_and_log_details() {
     };
 
     let (status, body, events) = request_with_logs(app.clone(), request("body-secret")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert_eq!(body["error"], "Bad Gateway");
-    assert_eq!(
-        body["message"],
-        "workspace_ticket_implementation_cancel_rejected: Runtime did not cancel the assigned Worker Worker"
-    );
-    assert!(
-        !body["diagnostics"].as_array().unwrap().is_empty(),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["yoi_failure"]["domain"], "runtime_control");
+    assert_eq!(body["yoi_failure"]["reason"], "execution_rejected");
+    assert_eq!(body["yoi_failure"]["details"], "execution_rejected");
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["method"], "POST");
     assert_eq!(events[0]["path"], path);
-    assert_eq!(events[0]["status"], 502);
-    assert_eq!(events[0]["message"], body["message"]);
-    assert_eq!(events[0]["kind"], body["diagnostics"][0]["code"]);
+    assert_eq!(events[0]["status"], 409);
+    assert_eq!(events[0]["kind"], "embedded_worker_execution_rejected");
     let diagnostics = events[0]["diagnostics"].as_str().unwrap();
     assert!(
         diagnostics.contains("fixture cancellation rejected"),

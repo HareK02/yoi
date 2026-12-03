@@ -18,6 +18,7 @@ use crate::interaction::WorkerInput;
 #[cfg(feature = "ws-server")]
 use crate::observation::WorkerObservationEvent;
 use crate::working_directory::{WorkingDirectoryBinding, WorkingDirectoryDiagnostic};
+use protocol::control_failure::RuntimeControlCause;
 use protocol::{Method, UploadedFileRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -157,6 +158,9 @@ impl WorkerExecutionTermination {
 pub struct WorkerExecutionResult {
     pub operation: WorkerExecutionOperation,
     pub outcome: WorkerExecutionOutcome,
+    /// Safe cause selected by the execution owner; absence carries no inferred cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_cause: Option<RuntimeControlCause>,
     /// Controller admission evidence only; never Run or maintenance completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<protocol::WorkerCommandResult>,
@@ -212,6 +216,10 @@ impl WorkerExecutionResult {
             {
                 if acknowledgement.disposition != protocol::WorkerCommandDisposition::Accepted {
                     self.outcome = WorkerExecutionOutcome::Rejected;
+                    self.control_cause = self
+                        .command
+                        .as_ref()
+                        .and_then(RuntimeControlCause::from_command_result);
                     self.message = Some(format!(
                         "Controller rejected {kind:?}: {:?}",
                         acknowledgement.disposition
@@ -220,6 +228,7 @@ impl WorkerExecutionResult {
             }
             _ => {
                 self.outcome = WorkerExecutionOutcome::Errored;
+                self.control_cause = Some(RuntimeControlCause::ResultUnavailable);
                 self.message = Some(format!(
                     "{kind:?} admission is unconfirmed; execution backend returned no matching Controller acknowledgement; do not retry as a fresh command"
                 ));
@@ -231,6 +240,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Accepted,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,
@@ -244,6 +254,11 @@ impl WorkerExecutionResult {
             startup_failure_persistence: None,
             startup_io_kind: None,
         }
+    }
+
+    pub fn with_control_cause(mut self, cause: RuntimeControlCause) -> Self {
+        self.control_cause = Some(cause);
+        self
     }
 
     pub fn with_worker_state(mut self, worker_state: protocol::WorkerStateSnapshot) -> Self {
@@ -260,6 +275,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Accepted,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,
@@ -287,6 +303,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Accepted,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,
@@ -308,6 +325,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Busy,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,
@@ -327,6 +345,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Rejected,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,
@@ -346,6 +365,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Errored,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,
@@ -365,6 +385,7 @@ impl WorkerExecutionResult {
         Self {
             operation,
             outcome: WorkerExecutionOutcome::Unsupported,
+            control_cause: None,
             command: None,
             execution_id: None,
             worker_state: None,

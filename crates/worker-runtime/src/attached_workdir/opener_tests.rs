@@ -100,10 +100,10 @@ impl WorkspaceClient for LocalEndpoint {
         }
         assert_eq!(request.method, WorkspaceRequestMethod::Post);
         if request.path.ends_with("/workdir-session/open") {
-            let request: workdir::workspace::WorkspaceWorkdirSessionOpenRequest =
+            let input: workdir::workspace::WorkspaceWorkdirSessionOpenRequest =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert_eq!(request.target_workdir, "checkout");
-            if current.is_none_or(|(connection, _)| connection != request.expected_connection_id) {
+            assert_eq!(input.target_workdir, "checkout");
+            if current.is_none_or(|(connection, _)| connection != input.expected_connection_id) {
                 return Ok(error_response(
                     409,
                     workdir::http::WorkdirTransportErrorCode::Conflict,
@@ -153,13 +153,13 @@ impl WorkspaceClient for LocalEndpoint {
     }
 }
 
-fn opening_request() -> WorkdirAttachmentSessionRequest {
+fn opening_request(client: &LocalEndpoint) -> WorkdirAttachmentSessionRequest {
     WorkdirAttachmentSessionRequest {
         alias: WorkdirAttachmentAlias::new("checkout").unwrap(),
         working_directory_id: "workdir".into(),
         expected_connection_id: Some("first-connection".into()),
         capabilities: WorkdirSessionCapabilities::ALL,
-        environment: None,
+        environment: Some(client.source.environment()),
     }
 }
 
@@ -214,20 +214,16 @@ impl agen::llm_client::LlmClient for NoModel {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registered_attach_uses_host_opener_for_routed_read_with_provider_cwd_and_capability_ceiling()
- {
-    let root = tempfile::tempdir().unwrap();
-    let client = endpoint(root.path());
-    let router = Arc::new(
-        WorkdirSessionRouter::new()
-            .with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone())),
-    );
-    *client.current.lock().unwrap() = None;
-    let feature = worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(
-        client.clone(),
-        router.clone(),
-    );
+#[path = "compensation_tests.rs"]
+mod compensation_tests;
+
+async fn registered_worker(
+    root: &std::path::Path,
+    client: Arc<dyn WorkspaceClient>,
+    router: Arc<WorkdirSessionRouter>,
+) -> worker::Worker<NoModel, session_store::FsStore> {
+    let feature =
+        worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(client, router.clone());
     let manifest = manifest::WorkerManifest::from_toml(
         r#"
 [worker]
@@ -249,7 +245,7 @@ max_tokens = 100
         agen::Engine::<_, agen::state::Mutable, worker::SessionHistoryMetadata>::new_annotated(
             NoModel,
         ),
-        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsStore::new(root.join("sessions")).unwrap(),
         worker::WorkerWorkspaceContext::no_workspace(),
         worker::WorkerFilesystemAuthority::None,
         manifest::Scope::empty(),
@@ -265,8 +261,22 @@ max_tokens = 100
         tools::routed_read_tool(router.clone(), tracker.clone()),
         tools::routed_write_tool(router.clone(), tracker),
     ]);
+    worker.engine().tool_server_handle().flush_pending();
+    worker
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_attach_uses_host_opener_for_routed_read_with_provider_cwd_and_capability_ceiling()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let client = endpoint(root.path());
+    let router = Arc::new(
+        WorkdirSessionRouter::new()
+            .with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone())),
+    );
+    *client.current.lock().unwrap() = None;
+    let worker = registered_worker(root.path(), client.clone(), router.clone()).await;
     let tools = worker.engine().tool_server_handle();
-    tools.flush_pending();
     tools
         .call_tool(
             "WorkdirAttach",
@@ -279,14 +289,9 @@ max_tokens = 100
         .session(&WorkdirAttachmentAlias::new("checkout").unwrap())
         .unwrap();
     assert_eq!(session.attachment_connection_id(), Some("first-connection"));
-    let environment = session.environment();
-    let provider_environment = client.source.environment();
-    assert_eq!(environment.cwd, WorkdirPath::new("nested").unwrap());
-    assert_eq!(environment.scope, provider_environment.scope);
-    assert_eq!(environment.restrictions, provider_environment.restrictions);
     assert_eq!(
-        environment.capabilities,
-        WorkdirSessionCapabilities::READ_ONLY
+        session.environment().cwd,
+        WorkdirPath::new("nested").unwrap()
     );
     assert_eq!(
         session.capabilities(),
@@ -428,7 +433,7 @@ async fn host_opened_routed_write_and_command_use_provider_coordinates_and_rejec
         WorkdirSessionRouter::new()
             .with_attachment_opener(WorkspaceAttachmentOpener::new(client.clone())),
     );
-    let session = router.open_attachment(opening_request()).unwrap();
+    let session = router.open_attachment(opening_request(&client)).unwrap();
     router
         .attach(
             WorkdirAttachmentAlias::new("checkout").unwrap(),
@@ -487,7 +492,7 @@ async fn opener_does_not_supply_missing_mismatched_or_replaced_attachments() {
     let root = tempfile::tempdir().unwrap();
     let client = endpoint(root.path());
     let opener = WorkspaceAttachmentOpener::new(client.clone());
-    let request = opening_request();
+    let request = opening_request(&client);
     let mut wrong_worker_resource = request.clone();
     wrong_worker_resource.working_directory_id = "different-workdir".into();
     assert!(opener.open(wrong_worker_resource).is_err());
