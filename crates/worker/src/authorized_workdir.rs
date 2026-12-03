@@ -266,6 +266,10 @@ impl WorkdirSession for AuthorizedWorkdirSession {
         self.session.workdir()
     }
 
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.session.attachment_connection_id()
+    }
+
     fn capabilities(&self) -> WorkdirSessionCapabilities {
         // This is the provider ceiling, not a cached live authorization decision.
         self.session.capabilities()

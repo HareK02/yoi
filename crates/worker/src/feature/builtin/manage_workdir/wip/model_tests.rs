@@ -1,5 +1,5 @@
 //! Model-facing Inspect/Invoke integration through real WIP Client/Host, management Feature,
-//! WorkspaceAttachedWorkdirSession, checkout/config projections and an isolated LocalWorkdirSession.
+//! Local sessions wrapped in production authorized_workdir, checkout/config projections.
 //! Only WorkspaceClient transport/Backend ledger is substituted; Backend persistence/authorization
 //! is not reimplemented or certified here. Selected Entries come from published return declarations,
 //! not result field names or path concatenation. This module belongs to the WIP binding test scope.
@@ -17,10 +17,9 @@ use workdir::{LocalWorkdirSession, WorkdirSessionCapabilities, WorkdirSessionHan
 #[derive(Debug)]
 struct ContentClient {
     catalog: Arc<CatalogClient>,
-    session: WorkdirSessionHandle,
     reference_unavailable: AtomicBool,
     content_denied: AtomicBool,
-    content_reads: AtomicUsize,
+    content_read_checks: AtomicUsize,
 }
 impl WorkspaceClient for ContentClient {
     fn workspace_id(&self) -> Option<&str> {
@@ -50,63 +49,28 @@ impl WorkspaceClient for ContentClient {
                 body: "denied".into(),
             });
         }
-        if request.path.ends_with("/workdir-session/operations") {
-            self.catalog
-                .state
-                .lock()
-                .unwrap()
-                .requests
-                .push(request.clone());
-            if self.content_denied.load(Ordering::SeqCst) {
-                return Ok(WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: 403,
-                    body: serde_json::to_string(
-                        &workdir::http::WorkdirTransportError::from_workdir_error(
-                            &workdir::WorkdirError::Denied("fixture".into()),
-                        ),
-                    )
-                    .unwrap(),
-                });
-            }
-            #[derive(serde::Deserialize)]
-            struct SessionRequest {
-                target_workdir: String,
-                operation: workdir::http::WorkdirSessionOperation,
-            }
-            let operation: SessionRequest =
+        assert!(
+            !request.path.ends_with("/workdir-session/operations"),
+            "Worker tests must not implement execution transport"
+        );
+        if request.path.ends_with("/authorization/check") {
+            let auth: server_api::authorization::OperationAuthorizationRequest =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert_eq!(operation.target_workdir, "checkout");
-            // The synchronous WorkspaceClient boundary runs the actual async local provider on an
-            // isolated thread/runtime, without nesting block_on in the model's runtime thread.
             if matches!(
-                &operation.operation,
-                workdir::http::WorkdirSessionOperation::CheckoutExecute(workdir::CheckoutRequest {
-                    operation: workdir::CheckoutOperation::Read { .. }
-                        | workdir::CheckoutOperation::ReadBytes { .. },
-                    ..
-                })
+                auth.operation.as_str(),
+                "filesystem.read" | "filesystem.write"
             ) {
-                self.content_reads.fetch_add(1, Ordering::SeqCst);
+                if auth.operation == "filesystem.read" {
+                    self.content_read_checks.fetch_add(1, Ordering::SeqCst);
+                }
+                if self.content_denied.load(Ordering::SeqCst) {
+                    return Ok(WorkspaceResponse {
+                        content_type: None,
+                        status: 403,
+                        body: "denied".into(),
+                    });
+                }
             }
-            let session = self.session.clone();
-            let result = std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(workdir::dispatch_workdir_session_operation(
-                        session.as_ref(),
-                        operation.operation,
-                    ))
-            })
-            .join()
-            .unwrap()
-            .unwrap();
-            return Ok(reply(&workdir::http::WorkdirSessionOperationResponse {
-                result,
-                audit_failures: vec![],
-            }));
         }
         if request.path.contains("/workspace-config/") {
             self.catalog
@@ -198,6 +162,33 @@ fn reply(value: &impl serde::Serialize) -> WorkspaceResponse {
     }
 }
 
+#[derive(Debug)]
+struct LocalOpener {
+    root: std::path::PathBuf,
+    client: Arc<ContentClient>,
+}
+impl workdir::WorkdirAttachmentSessionOpener for LocalOpener {
+    fn open(
+        &self,
+        request: workdir::WorkdirAttachmentSessionRequest,
+    ) -> Result<WorkdirSessionHandle, workdir::WorkdirError> {
+        let session = Arc::new(LocalWorkdirSession::materialized_bound(
+            workdir::Workdir::new(request.working_directory_id.clone()),
+            self.root.clone(),
+            self.root.clone(),
+            manifest::SharedScope::new(manifest::Scope::writable(&self.root).unwrap()),
+            request
+                .capabilities
+                .intersection(WorkdirSessionCapabilities::READ_ONLY),
+        ));
+        Ok(crate::authorized_workdir::authorized_workdir_session(
+            session,
+            self.client.clone(),
+            request.working_directory_id,
+        ))
+    }
+}
+
 struct Fixture {
     _directory: TempDir,
     client: Arc<ContentClient>,
@@ -213,17 +204,16 @@ impl Fixture {
         std::fs::write(directory.path().join("sample.txt"), "isolated content\n").unwrap();
         let client = Arc::new(ContentClient {
             catalog: Arc::new(CatalogClient::default()),
-            session: Arc::new(LocalWorkdirSession::materialized(
-                directory.path().into(),
-                directory.path().into(),
-                manifest::SharedScope::new(manifest::Scope::writable(directory.path()).unwrap()),
-                WorkdirSessionCapabilities::READ_ONLY,
-            )),
             reference_unavailable: AtomicBool::new(false),
             content_denied: AtomicBool::new(false),
-            content_reads: AtomicUsize::new(0),
+            content_read_checks: AtomicUsize::new(0),
         });
-        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let router = Arc::new(workdir::WorkdirSessionRouter::new().with_attachment_opener(
+            Arc::new(LocalOpener {
+                root: directory.path().into(),
+                client: client.clone(),
+            }),
+        ));
         let feature = ManageWorkdirFeature::with_child_lifecycle(
             client.clone(),
             router.clone(),
@@ -423,7 +413,7 @@ async fn model_repository_create_attach_selected_entries_read_and_detach_preserv
     assert_eq!(reused_entries, entries);
     assert_eq!(f.client.catalog.state.lock().unwrap().attachments.len(), 1);
     assert_eq!(
-        f.writes("workdir-session/operations"),
+        f.client.content_read_checks.load(Ordering::SeqCst),
         0,
         "returning Entries must not observe content eagerly"
     );
@@ -586,9 +576,9 @@ async fn model_alias_reuse_rejects_old_attachment_and_content_observations() {
         new_entries.contains(&checkout),
         "coordinate reuse is not observation reuse"
     );
-    let before = f.client.content_reads.load(Ordering::SeqCst);
+    let before = f.client.content_read_checks.load(Ordering::SeqCst);
     assert!(f.execute("Invoke", old_read).await.is_err());
-    assert_eq!(f.client.content_reads.load(Ordering::SeqCst), before);
+    assert_eq!(f.client.content_read_checks.load(Ordering::SeqCst), before);
     assert!(f.execute("Invoke", old_detach).await.is_err());
     assert_eq!(f.client.catalog.state.lock().unwrap().attachments.len(), 1);
     assert!(

@@ -1,6 +1,5 @@
-//! Registered Read -> WorkspaceAttachedWorkdirSession -> shared audit projection ->
-//! real Session append/reopen/prune. Only Workspace transport is substituted;
-//! audit persistence and write counts are covered by the Server SQLite/HTTP suite.
+//! Registered Tools -> Runtime adapter -> shared audit projection -> real Session reopen/prune.
+//! Only Workspace transport is substituted; Server SQLite/HTTP tests own audit persistence.
 use super::*;
 use agen::{Item, ToolResultDisposition, tool::ToolResult};
 use error_contract::{Browser, Budget, DecodeFailure, FailureFacts, project_failure};
@@ -65,7 +64,7 @@ async fn registered_read_audit_warning_retains_success_content_and_reopened_mode
     let result = ToolResult::from_output("read-audit-call", output);
     assert!(!result.is_error);
     assert_eq!(result.disposition, ToolResultDisposition::Success);
-    let history = crate::test_support::reopen_result(result);
+    let history = reopen_result(result);
     let Item::ToolResult {
         summary,
         content: Some(content),
@@ -148,7 +147,7 @@ async fn registered_write_unknown_and_audit_warning_survive_reopen_without_secon
     let result = ToolResult::from_error("write-audit-call", error);
     assert!(result.is_error);
     assert_eq!(result.disposition, ToolResultDisposition::Error);
-    let history = crate::test_support::reopen_result(result);
+    let history = reopen_result(result);
     let Item::ToolResult {
         summary,
         content: Some(content),

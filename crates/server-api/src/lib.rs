@@ -8342,6 +8342,7 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
     pub workspace_id: String,
     pub alias: String,
     pub working_directory_id: String,
+    pub connection_id: String,
     pub capabilities: workdir::WorkdirSessionCapabilities,
     /// Present for attachment responses, absent after detach.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8356,6 +8357,7 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
 #[serde(deny_unknown_fields)]
 pub struct CurrentWorkerWorkdirOperationRequest {
     pub target_workdir: String,
+    pub expected_connection_id: String,
     pub operation: workdir::http::WorkdirSessionOperation,
 }
 
@@ -14585,15 +14587,15 @@ mod tests {
             workspace_id: "workspace".to_string(),
             alias: "checkout".to_string(),
             working_directory_id: "workdir".to_string(),
+            connection_id: "detached-connection".to_string(),
             capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
             environment: None,
             attached: false,
             already_attached: false,
         };
         let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["already_attached"], false);
-        assert!(value.get("connection_id").is_none());
+        assert_eq!(value["connection_id"], "detached-connection");
         assert_eq!(
             serde_json::from_value::<CurrentWorkerWorkdirAttachmentResponse>(value).unwrap(),
             response

@@ -152,9 +152,24 @@ impl Fixture {
             .unwrap()
     }
 
+    fn connection_id(&self, worker: &str) -> String {
+        self.api
+            .store
+            .list_worker_workdir_links(
+                TEST_WORKSPACE_ID,
+                &RuntimeWorkerRef::new(WorkdirlessFixtureRuntime::RUNTIME_ID, worker),
+            )
+            .unwrap()
+            .into_iter()
+            .find(|link| link.unlinked_at.is_none() && link.alias == "attachment")
+            .map(|link| link.connection_id)
+            .unwrap_or_else(|| "absent-attachment".into())
+    }
+
     fn operation(&self, worker: &str) -> Request<Body> {
         let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
             target_workdir: "attachment".into(),
+            expected_connection_id: self.connection_id(worker),
             operation: WorkdirSessionOperation::Read(workdir::ReadRequest {
                 path: workdir::WorkdirPath::new("visible.txt").unwrap(),
                 offset: 0,
@@ -348,6 +363,92 @@ async fn assert_json(response: Response, status: StatusCode) -> Value {
     } else {
         serde_json::from_slice(&bytes).unwrap()
     }
+}
+
+#[tokio::test]
+async fn attachment_inventory_resolves_without_reentering_restore_session_fence() {
+    let f = Fixture::new().await;
+    let _provider = f.attach("1");
+    let worker = RuntimeWorkerRef::new(WorkdirlessFixtureRuntime::RUNTIME_ID, "1");
+    let _session_guard = current_worker_session_lock(&f.api, &worker)
+        .lock_owned()
+        .await;
+    let path =
+        format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-attachments?limit=100&offset=0");
+    let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&f.identity)
+        .issue(
+            "server-test",
+            TEST_WORKSPACE_ID,
+            Some("1"),
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            "GET",
+            &path,
+            &[],
+            START,
+            60,
+        )
+        .unwrap();
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(
+            worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+            proof,
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = tokio::time::timeout(BOUND, f.app.clone().oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    let body = assert_json(response, StatusCode::OK).await;
+    assert_eq!(body["items"][0]["connection_id"], f.connection_id("1"));
+}
+
+#[tokio::test]
+async fn stale_operation_connection_cannot_retarget_reused_alias() {
+    let f = Fixture::new().await;
+    let mut provider = f.attach("1");
+    let stale_request = f.operation("1");
+    let worker = RuntimeWorkerRef::new(WorkdirlessFixtureRuntime::RUNTIME_ID, "1");
+    let mut link = f
+        .api
+        .store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+        .unwrap()
+        .into_iter()
+        .find(|link| link.unlinked_at.is_none())
+        .unwrap();
+    let old_connection = link.connection_id.clone();
+    f.api
+        .store
+        .detach_worker_workdir_connection(
+            TEST_WORKSPACE_ID,
+            &worker,
+            "attachment",
+            &old_connection,
+            "2",
+        )
+        .unwrap();
+    link.connection_id.clear();
+    link.linked_at = "3".into();
+    f.api.store.attach_worker_workdir(&link).unwrap();
+    assert_ne!(f.connection_id("1"), old_connection);
+
+    let response = tokio::time::timeout(BOUND, f.app.clone().oneshot(stale_request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_json(response, StatusCode::CONFLICT).await;
+    assert!(
+        provider.try_recv().is_err(),
+        "stale connection must not reach the provider"
+    );
+
+    let (fresh, reply) = f.start_read("1", &mut provider).await;
+    reply.send(Ok(read_result())).unwrap();
+    let response = tokio::time::timeout(BOUND, fresh).await.unwrap().unwrap();
+    assert_json(response, StatusCode::OK).await;
 }
 
 #[tokio::test]

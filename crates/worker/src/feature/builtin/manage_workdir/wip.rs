@@ -12,6 +12,11 @@
 
 mod result;
 
+#[cfg(test)]
+use super::tests::local_session::{router as local_router, session as local_session};
+#[cfg(test)]
+use crate::WorkspaceClientError;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -457,17 +462,25 @@ impl Provider {
         Ok(())
     }
 
-    fn attached_reference(&self, alias: &str, workdir: &str) -> Option<Json> {
+    fn attached_reference(
+        &self,
+        alias: &str,
+        workdir: &str,
+        expected_connection: &str,
+    ) -> Option<Json> {
         if !self.catalog {
             return None;
         }
-        // Resolve only the selected alias through current authority, never scan all pages.
-        // Attach has no response connection ID: this is a separate current observation,
-        // not proof that the connection cannot change before later Inspect.
+        // A current reference must still identify the lifetime confirmed by Attach.
+        // An alias replacement cannot turn that result into an Entry for a different connection.
         let connection = self
             .backend
             .client
-            .authorize_workdir_attachment_operation("workdir.attachment.read", alias, None)
+            .authorize_workdir_attachment_operation(
+                "workdir.attachment.read",
+                alias,
+                Some(expected_connection),
+            )
             .ok()?;
         let raw = self.raw_item(Domain::Attachment, &connection).ok()?;
         if raw.get("alias").and_then(Json::as_str) != Some(alias)
@@ -827,7 +840,14 @@ impl WipOperationHandler for ItemHandler {
                     result["attachment"] = result
                         .get("alias")
                         .and_then(Json::as_str)
-                        .and_then(|alias| self.provider.attached_reference(alias, &self.id))
+                        .and_then(|alias| {
+                            result.get("connection_id").and_then(Json::as_str).and_then(
+                                |connection| {
+                                    self.provider
+                                        .attached_reference(alias, &self.id, connection)
+                                },
+                            )
+                        })
                         .map(|value| json!({"$case":"available", "value":value}))
                         .unwrap_or_else(|| json!({"$case":"unavailable"}));
                     result
@@ -1367,7 +1387,7 @@ pub(crate) mod tests {
                         state.attachments.push(raw.clone());
                         raw
                     });
-                    json!({"workspace_id":"test-workspace", "alias":raw["alias"], "working_directory_id":raw["working_directory_id"], "capabilities":{"bits":63}, "environment":workdir::WorkdirSessionEnvironment::root(workdir::WorkdirSessionCapabilities::ALL), "attached":true, "already_attached":already_attached})
+                    json!({"workspace_id":"test-workspace", "alias":raw["alias"], "connection_id":raw["connection_id"], "working_directory_id":raw["working_directory_id"], "capabilities":{"bits":63}, "environment":workdir::WorkdirSessionEnvironment::root(workdir::WorkdirSessionCapabilities::ALL), "attached":true, "already_attached":already_attached})
                 }
                 (WorkspaceRequestMethod::Delete, p)
                     if p.starts_with("workers/self/workdir-attachments/") =>
@@ -1389,7 +1409,7 @@ pub(crate) mod tests {
                         });
                     };
                     let raw = state.attachments.remove(index);
-                    json!({"workspace_id":"test-workspace", "alias":raw["alias"], "working_directory_id":raw["working_directory_id"], "capabilities":raw["capabilities"], "attached":false})
+                    json!({"workspace_id":"test-workspace", "alias":raw["alias"], "connection_id":raw["connection_id"], "working_directory_id":raw["working_directory_id"], "capabilities":raw["capabilities"], "attached":false})
                 }
                 (WorkspaceRequestMethod::Delete, p) if p.starts_with("working-directories/") => {
                     json!({"working_directory_id":p.trim_start_matches("working-directories/"), "disposition":"retained", "retryable":false})
@@ -1478,22 +1498,14 @@ pub(crate) mod tests {
             .session_router
             .attach(
                 alias.clone(),
-                WorkspaceAttachedWorkdirSession::handle_for_workdir_with_capabilities(
-                    client.clone(),
-                    "checkout",
-                    "wd",
-                    WorkdirSessionCapabilities::EMPTY,
-                ),
+                local_session("wd", WorkdirSessionCapabilities::EMPTY),
             )
             .unwrap();
         assert_eq!(project(&p, &raw)["content_state"], "unsupported");
         p.backend.session_router.detach(&alias).await.unwrap();
         p.backend
             .session_router
-            .attach(
-                alias,
-                WorkspaceAttachedWorkdirSession::handle_for_workdir(client, "checkout", "wd"),
-            )
+            .attach(alias, local_session("wd", WorkdirSessionCapabilities::ALL))
             .unwrap();
         assert_eq!(project(&p, &raw)["content_state"], "available");
         let mut old = raw.clone();
@@ -1528,7 +1540,7 @@ pub(crate) mod tests {
 
     fn provider(client: Arc<CatalogClient>, catalog: bool, manage: bool) -> Provider {
         Provider {
-            backend: ManageWorkdirFeature::new(client).backend(),
+            backend: ManageWorkdirFeature::new(client, local_router()).backend(),
             catalog,
             manage,
             config_content: false,
@@ -1887,7 +1899,7 @@ pub(crate) mod tests {
 
     #[test]
     fn catalog_registration_uses_host_namespace_and_rejects_conflicts() {
-        let feature = ManageWorkdirFeature::new(Arc::new(CatalogClient::default()));
+        let feature = ManageWorkdirFeature::new(Arc::new(CatalogClient::default()), local_router());
         let mut registry = WipMountRegistry::new();
         mount_workspace_workdir_wip(&mut registry, &feature, true, true).unwrap();
         assert_eq!(
@@ -1971,7 +1983,7 @@ mod lifetime_tests {
         let client = Arc::new(CatalogClient::default());
         client.state.lock().unwrap().attachments = (0..65).map(|n| json!({"connection_id":format!("lifetime-{n:03}"), "alias":format!("alias-{n:03}"), "working_directory_id":"wd", "capabilities":{"bits":25}})).collect();
         let p = Provider {
-            backend: ManageWorkdirFeature::new(client).backend(),
+            backend: ManageWorkdirFeature::new(client, local_router()).backend(),
             catalog: true,
             manage: true,
             config_content: false,
@@ -2031,11 +2043,7 @@ mod lifetime_tests {
             .session_router
             .attach(
                 alias.clone(),
-                WorkspaceAttachedWorkdirSession::handle_for_workdir(
-                    client.clone(),
-                    "checkout",
-                    "same-workdir",
-                ),
+                local_session("same-workdir", WorkdirSessionCapabilities::ALL),
             )
             .unwrap();
         let error = backend
@@ -2069,7 +2077,7 @@ mod logical_capability_tests {
         let client = Arc::new(super::tests::CatalogClient::default());
         client.state.lock().unwrap().workdirs.push(json!({"working_directory_id":"logical-settings", "source":{"kind":"workspace_config"}, "status":"active"}));
         let provider = Provider {
-            backend: ManageWorkdirFeature::new(client).backend(),
+            backend: ManageWorkdirFeature::new(client, local_router()).backend(),
             catalog: true,
             manage: true,
             config_content: false,

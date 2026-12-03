@@ -1223,6 +1223,10 @@ impl ScopedWorkdirSession {
 
 #[async_trait]
 impl WorkdirSession for ScopedWorkdirSession {
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.source.attachment_connection_id()
+    }
+
     fn workdir(&self) -> &Workdir {
         self.source.workdir()
     }
@@ -1686,6 +1690,10 @@ impl ReadOnlyWorkdirSession {
 
 #[async_trait]
 impl WorkdirSession for ReadOnlyWorkdirSession {
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.inner.attachment_connection_id()
+    }
+
     fn workdir(&self) -> &Workdir {
         self.inner.workdir()
     }

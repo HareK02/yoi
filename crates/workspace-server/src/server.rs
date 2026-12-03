@@ -15638,13 +15638,16 @@ impl server_api::ServerApi for ServerApiContractService {
             })
             .await
             .map_err(ApiError::into_repository_api_error)?;
-        let session_lock = current_worker_session_lock(&api, &worker);
-        let guard = Arc::new(session_lock.lock_owned().await);
-        run_worker_workdir_db_stage_locked(&api, &guard, move |api| {
-            list_current_worker_workdir_attachments(&api, &worker, query)
-        })
-        .await
-        .map_err(ApiError::into_repository_api_error)
+        // This is an atomic inventory snapshot, not provider admission. Runtime may
+        // resolve a fresh handle while its caller already owns the session fence
+        // (for example Ticket rebind/restore). Dispatch still validates the exact
+        // connection under that fence before reaching the provider.
+        let stage_api = api.clone();
+        api.store
+            .db_executor()
+            .run(move || list_current_worker_workdir_attachments(&stage_api, &worker, query))
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn current_worker_workdir_attach(
@@ -15733,6 +15736,7 @@ impl server_api::ServerApi for ServerApiContractService {
                 })?,
                 Json(WorkspaceWorkdirSessionOperationRequest {
                     target_workdir: request.target_workdir,
+                    expected_connection_id: request.expected_connection_id,
                     operation: request.operation,
                 }),
             ))
@@ -23560,6 +23564,7 @@ async fn scoped_attach_current_worker_workdir(
             workspace_id: api.config.workspace_id.clone(),
             alias: link.alias.clone(),
             working_directory_id: workdir_id.to_string(),
+            connection_id: link.connection_id.clone(),
             capabilities: effective_capabilities,
             environment: Some(
                 current_worker_attachment_environment_locked(
@@ -23653,6 +23658,7 @@ async fn scoped_attach_current_worker_workdir(
         workspace_id: api.config.workspace_id.clone(),
         alias: alias.to_string(),
         working_directory_id: workdir_id.to_string(),
+        connection_id: link.connection_id.clone(),
         capabilities,
         environment: Some(environment),
         attached: true,
@@ -23935,6 +23941,7 @@ async fn detach_current_worker_workdir(
         workspace_id: api.config.workspace_id.clone(),
         alias: alias.to_string(),
         working_directory_id: link.workdir_id,
+        connection_id: link.connection_id,
         capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
         environment: None,
         attached: false,
@@ -24129,8 +24136,10 @@ async fn scoped_execute_current_worker_workdir_operation(
     context.runtime_id_hash = Some(crate::worker_source::diagnostic_id_hash(&worker.runtime_id));
     context.worker_id_hash = Some(crate::worker_source::diagnostic_id_hash(&worker.worker_id));
     let target_workdir = request.target_workdir;
+    let expected_connection_id = request.expected_connection_id;
     context.stage = "attachment_validation";
     let permission_link = validated_current_worker_attachment_async(&api, &worker, &target_workdir, None).await?;
+    require_workdir_connection(&permission_link, &expected_connection_id)?;
     context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&permission_link.workdir_id));
     context.stage = "operation_authorization";
     workdir_authorization::authorize(&api, &worker, &permission_link, &request.operation)?;
@@ -24142,6 +24151,7 @@ async fn scoped_execute_current_worker_workdir_operation(
             let link = validated_current_worker_attachment_async(
                 &api, &worker, &target_workdir, Some(&_session_guard),
             ).await?;
+            require_workdir_connection(&link, &expected_connection_id)?;
             context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
             if api.workdir_sessions.lock().unwrap().active_command_count(&worker) >= MAX_ACTIVE_SERVER_COMMANDS {
                 return Err(InternalWorkdirOperationError::Provider(workdir_operation_transport_error(workdir::WorkdirError::Unavailable("Worker active command limit reached".to_string()))));
@@ -24179,7 +24189,7 @@ async fn scoped_execute_current_worker_workdir_operation(
         }
         WorkdirSessionOperation::CommandStatus(external_handle) => {
             let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &external_handle, &mut context).await?;
+                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
             session
                 .command_status(provider_handle)
                 .await
@@ -24189,7 +24199,7 @@ async fn scoped_execute_current_worker_workdir_operation(
         WorkdirSessionOperation::CommandOutput(mut output) => {
             let external_handle = output.handle.clone();
             let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &external_handle, &mut context).await?;
+                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
             output.handle = provider_handle;
             let page = session.command_output(output).await.map_err(workdir_operation_transport_error)?;
             if page.terminal.is_some() {
@@ -24210,7 +24220,7 @@ async fn scoped_execute_current_worker_workdir_operation(
         }
         WorkdirSessionOperation::CommandCancel(external_handle) => {
             let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &external_handle, &mut context).await?;
+                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
             session
                 .cancel_command(provider_handle)
                 .await
@@ -24236,6 +24246,7 @@ async fn scoped_execute_current_worker_workdir_operation(
             let link = validated_current_worker_attachment_async(
                 &api, &worker, &target_workdir, Some(&_session_guard),
             ).await?;
+            require_workdir_connection(&link, &expected_connection_id)?;
             context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
             context.stage = "session_open";
             let source = open_current_worker_workdir_session_locked(&api, &worker, &link, &_session_guard).await?;
@@ -24254,15 +24265,32 @@ async fn scoped_execute_current_worker_workdir_operation(
     })
 }
 
+// The session lock protects dispatch against detach/reattach. Check the durable lifetime
+// after resolving under that lock as well as before operation authorization.
+fn require_workdir_connection(
+    link: &WorkerWorkdirLinkRecord,
+    expected_connection_id: &str,
+) -> std::result::Result<(), InternalWorkdirOperationError> {
+    if expected_connection_id.is_empty() || link.connection_id != expected_connection_id {
+        return Err(Error::WorkdirAttachmentConflict(
+            "Workdir attachment connection changed".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn current_worker_command_session(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
     target_workdir: &str,
+    expected_connection_id: &str,
     external_handle: &CommandHandle,
     context: &mut server_api::WorkdirOperationLogContext,
 ) -> std::result::Result<(WorkdirSessionHandle, CommandHandle), InternalWorkdirOperationError> {
     context.stage = "attachment_validation";
     let link = validated_current_worker_attachment_async(api, worker, target_workdir, None).await?;
+    require_workdir_connection(&link, expected_connection_id)?;
     context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
     context.stage = "command_lookup";
     let command = api

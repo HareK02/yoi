@@ -1,4 +1,4 @@
-//! Ordinary library integration tests: the production Worker attachment client,
+//! Ordinary library integration tests: the production Runtime attachment opener,
 //! signed Workspace HTTP router, live operation authorization, external transport
 //! and pinned local provider are connected. Only Runtime Worker execution and the
 //! client-to-router socket are replaced; the admission fixture owns isolated DBs.
@@ -7,7 +7,6 @@ use super::*;
 use workdir::{
     BoundedReadLimits, LocalWorkdirSession, Workdir, WorkdirSessionCapabilities as Caps,
 };
-use worker::feature::builtin::manage_workdir::WorkspaceAttachedWorkdirSession;
 use worker::{WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceResponse};
 
 struct SignedClient {
@@ -36,17 +35,36 @@ impl WorkspaceClient for SignedClient {
         &self,
         request: WorkspaceRequest,
     ) -> std::result::Result<WorkspaceResponse, WorkspaceClientError> {
-        assert!(matches!(
-            request.method,
-            worker::WorkspaceRequestMethod::Post
-        ));
-        let request = self.fixture.request(
-            Some("1"),
-            &request.path,
-            request.body.unwrap_or_default().into_bytes(),
-            START,
-            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
-        );
+        let body = request.body.unwrap_or_default().into_bytes();
+        let method = match request.method {
+            worker::WorkspaceRequestMethod::Get => "GET",
+            worker::WorkspaceRequestMethod::Post => "POST",
+            other => panic!("unexpected fixture method: {other:?}"),
+        };
+        let proof =
+            worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&self.fixture.identity)
+                .issue(
+                    "server-test",
+                    TEST_WORKSPACE_ID,
+                    Some("1"),
+                    worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+                    method,
+                    &request.path,
+                    &body,
+                    START,
+                    60,
+                )
+                .unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri(&request.path)
+            .header(
+                worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+                proof,
+            )
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
         tokio::task::block_in_place(|| {
             self.handle.block_on(async {
                 let response =
@@ -135,12 +153,17 @@ async fn run_with_external_provider(capabilities: Caps) {
         fixture: f.clone(),
         handle: tokio::runtime::Handle::current(),
     });
-    let source = WorkspaceAttachedWorkdirSession::handle_for_workdir_with_capabilities(
+    let source = worker_runtime::open_workspace_workdir_attachment_for_test(
         client,
-        "attachment",
-        "external-1",
-        capabilities,
-    );
+        workdir::WorkdirAttachmentSessionRequest {
+            alias: workdir::WorkdirAttachmentAlias::new("attachment").unwrap(),
+            working_directory_id: "external-1".into(),
+            expected_connection_id: Some(f.connection_id("1")),
+            capabilities,
+            environment: None,
+        },
+    )
+    .unwrap();
     // The shared contract checks two writable siblings, conflict rejection,
     // parent exclusion and lease release through the Server operation entrypoint.
     tokio::time::timeout(
@@ -179,6 +202,7 @@ async fn run_with_external_provider(capabilities: Caps) {
             &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations"),
             serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
                 target_workdir: "attachment".into(),
+                expected_connection_id: f.connection_id(worker),
                 operation,
             })
             .unwrap(),
