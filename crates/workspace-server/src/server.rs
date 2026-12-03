@@ -51278,7 +51278,7 @@ mod tests {
     async fn management_continuity_public_spawn_connects_and_current_policy_denies_replay() {
         let workspace = tempfile::tempdir().unwrap();
         init_clean_git_workspace(workspace.path());
-        let (api, _) = test_api_with_recording_backend(workspace.path()).await;
+        let (api, execution) = test_api_with_recording_backend(workspace.path()).await;
         let subject = open_subjektiv_store(&api)
             .unwrap()
             .create_subject(crate::subjektiv::SubjectRole::new("management-api").unwrap())
@@ -51367,7 +51367,7 @@ mod tests {
                 workspace_id: api.workspace_id().into(),
             }),
             ticket_check_headers(&parent),
-            Json(child_request),
+            Json(child_request.clone()),
         )
         .await
         .unwrap()
@@ -51423,14 +51423,81 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
-        assert!(
-            create_workspace_worker_as_owner(
+        let counts = || {
+            api.config_store.with_conn(|connection| {
+                Ok(connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM worker_create_reservations WHERE workspace_id=?1),
+                            (SELECT COUNT(*) FROM worker_registry WHERE workspace_id=?1),
+                            (SELECT COUNT(*) FROM worker_control_grants WHERE workspace_id=?1),
+                            (SELECT COUNT(*) FROM worker_create_operation_bindings WHERE workspace_id=?1)",
+                    [api.workspace_id()],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )?)
+            }).unwrap()
+        };
+        let before = counts();
+        let policy = open_subjektiv_store(&api)
+            .unwrap()
+            .current_subject_policy(&subject.id)
+            .unwrap();
+        let executions = execution.contexts.lock().unwrap().len();
+        // Owner receipt recovery reconnects the existing Feature-owned identity;
+        // it neither reissues policy nor authorizes a child-management action.
+        let recovered = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(parent_request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(recovered.runtime_id, first.runtime_id);
+        assert_eq!(recovered.worker_id, first.worker_id);
+        let denied = list_known_workers(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: api.workspace_id().into(),
+            }),
+            ticket_check_headers(&parent),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        for key in ["management-child", "management-child-after-shrink"] {
+            let mut request = child_request.clone();
+            request.control_operation_id = Some(key.into());
+            let denied = spawn_known_worker(
                 State(api.clone()),
-                HeaderMap::new(),
-                Json(parent_request)
+                AxumPath(ScopedWorkspacePath {
+                    workspace_id: api.workspace_id().into(),
+                }),
+                ticket_check_headers(&parent),
+                Json(request),
             )
             .await
-            .is_err()
+            .unwrap_err();
+            assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            counts(),
+            before,
+            "recovery/denial must not allocate or grant"
+        );
+        assert_eq!(execution.contexts.lock().unwrap().len(), executions);
+        assert_eq!(
+            open_subjektiv_store(&api)
+                .unwrap()
+                .current_subject_policy(&subject.id)
+                .unwrap(),
+            policy,
+            "receipt recovery must not reissue the shrunken policy"
         );
         let after = api
             .store

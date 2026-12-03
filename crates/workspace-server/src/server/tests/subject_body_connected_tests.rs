@@ -640,27 +640,127 @@ async fn body_distinct_concurrent_starts_keep_one_owner_and_reject_foreign_targe
             .any(|(status, body)| *status == StatusCode::OK && body["disposition"] == "accepted"),
         "one request must start the body: {a:?}, {b:?}"
     );
+    assert_eq!(f.worker_count(), 1);
+    let current = f.read(&subject).await;
+    let key = crate::subjektiv::subject_worker_singleton_key(&subject).unwrap();
+    let owner = f
+        .connected
+        .api
+        .store
+        .current_worker_singleton_owner(TEST_WORKSPACE_ID, &key)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        [&a, &b]
-            .iter()
-            .filter(|(status, _)| *status == StatusCode::CONFLICT)
-            .count(),
-        1,
-        "a distinct absent-start loser is terminal, not an unknown accepted operation: {a:?}, {b:?}"
+        serde_json::to_value(subject_body::reference(&owner)).unwrap(),
+        current["current"]
     );
+    let allocations = || {
+        f.connected.api.config_store.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_create_reservations WHERE workspace_id=?1 AND singleton_key=?2",
+                rusqlite::params![TEST_WORKSPACE_ID, key],
+                |row| row.get(0),
+            )?;
+            let mut statement = conn.prepare(
+                "SELECT b.operation_id,b.caller_fingerprint,b.allocation_key FROM worker_create_operation_bindings b
+                 JOIN worker_create_reservations r ON r.workspace_id=b.workspace_id AND r.allocation_key=b.allocation_key
+                 WHERE r.workspace_id=?1 AND r.singleton_key=?2 ORDER BY b.operation_id",
+            )?;
+            let bindings = statement
+                .query_map(rusqlite::params![TEST_WORKSPACE_ID, key], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((count, bindings))
+        }).unwrap()
+    };
+    let saved = allocations();
+    assert_eq!(
+        saved.0, 1,
+        "distinct starts must share one canonical allocation"
+    );
+    let mut receipts = Vec::new();
+    let mut superseded = 0;
+    // Both requests may bind the same semantic singleton before it is published.
+    // A request that loses before reservation is superseded; retained/unknown
+    // requests must instead reconcile their exact input, never a new start ID.
     for (request_id, (status, body)) in [("body-click-a", &a), ("body-click-b", &b)] {
-        if *status == StatusCode::CONFLICT {
+        if *status == StatusCode::CONFLICT && body["request"]["resolution"] == "superseded" {
             assert_failed_request(body, &subject, request_id, "superseded");
             let (retry_status, retry) = f.request("POST", &path, absent_start(request_id)).await;
             assert_eq!(retry_status, StatusCode::CONFLICT, "{retry}");
             assert_failed_request(&retry, &subject, request_id, "superseded");
+            superseded += 1;
         } else {
-            assert_eq!(*status, StatusCode::OK, "{body}");
-            assert_eq!(body["disposition"], "accepted", "{body}");
+            if *status == StatusCode::CONFLICT {
+                assert_failed_request(body, &subject, request_id, "unresolved");
+            } else {
+                assert_eq!(*status, StatusCode::OK, "{body}");
+                assert_eq!(body["request_id"], request_id, "{body}");
+                assert_eq!(body["body"]["current"], current["current"], "{body}");
+                if body["disposition"] != "accepted" {
+                    assert_eq!(body["disposition"], "unknown", "{body}");
+                }
+            }
+            let replay = f.mutate(&subject, "/start", absent_start(request_id)).await;
+            assert_eq!(
+                replay["disposition"], "accepted",
+                "exact reconciliation: {replay}"
+            );
+            assert_eq!(replay["request_id"], request_id);
+            assert_eq!(replay["body"]["current"], current["current"]);
+            if body["disposition"] == "accepted" {
+                for field in ["request_id", "disposition", "diagnostics"] {
+                    assert_eq!(replay[field], body[field], "saved receipt field {field}");
+                }
+            }
+            receipts.push((request_id, replay));
         }
+        assert_eq!(
+            allocations(),
+            saved,
+            "exact replay must not allocate or rebind"
+        );
     }
+    assert_eq!(receipts.len() + superseded, 2);
+    assert_eq!(
+        saved.1.len(),
+        receipts.len(),
+        "each admitted request binds the same allocation"
+    );
     assert_eq!(f.worker_count(), 1);
-    let current = f.read(&subject).await;
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .current_worker_singleton_owner(TEST_WORKSPACE_ID, &key)
+            .unwrap(),
+        Some(owner.clone())
+    );
+    // Discard an accepted response so the caller really has an unknown outcome.
+    // Only the same request may recover it; no terminal evidence comes from GET.
+    let (request_id, receipt) = &receipts[0];
+    f.lose_start_ack.store(true, Ordering::SeqCst);
+    let (lost_status, lost) = f.request("POST", &path, absent_start(request_id)).await;
+    assert_eq!(lost_status, StatusCode::BAD_GATEWAY, "{lost}");
+    assert!(
+        lost.get("request").is_none(),
+        "lost ACK cannot settle an intent: {lost}"
+    );
+    let recovered = f.mutate(&subject, "/start", absent_start(request_id)).await;
+    for field in ["request_id", "disposition", "diagnostics"] {
+        assert_eq!(
+            recovered[field], receipt[field],
+            "recovered receipt field {field}"
+        );
+    }
+    assert_eq!(recovered["body"]["current"], current["current"]);
+    assert_eq!(allocations(), saved);
+    assert_eq!(f.worker_count(), 1);
     let foreign = intent("body-foreign-intent", &current);
     for suffix in ["/start", "/stop", "/stop/outcome"] {
         let (status, result) = f
@@ -703,6 +803,23 @@ async fn body_distinct_concurrent_starts_keep_one_owner_and_reject_foreign_targe
         assert_failed_request(&result, &subject, "body-foreign-intent", "superseded");
     }
     let reader = seed_test_api_token(f.connected.api.store.as_ref(), "connected-body-reader");
+    // Possession of an admitted request ID is not current owner authority.
+    for (request_id, _) in &receipts {
+        let (status, result) = response(
+            &f.connected.api,
+            human_request(&reader, "POST", &path, Some(absent_start(request_id))),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "saved start replay by non-owner: {result}"
+        );
+        assert!(
+            result["request"].is_null(),
+            "authorization supplies no terminal evidence: {result}"
+        );
+    }
     for (method, suffix, body) in [
         ("GET", "", None),
         ("POST", "/start", Some(foreign.clone())),
@@ -738,6 +855,52 @@ async fn body_distinct_concurrent_starts_keep_one_owner_and_reject_foreign_targe
     assert!(f.read(&other).await["current"].is_null());
     assert_eq!(f.worker_count(), 1);
     f.stop(&subject, "body-distinct-cleanup").await;
+    let stopped = f.read(&subject).await;
+    assert_eq!(stopped["current"], current["current"]);
+    assert_eq!(stopped["observation"]["worker"]["state"], "stopped");
+    let mut stale = intent("body-stopped-wrong-generation", &stopped);
+    // Stop preserves the current generation. Change only that target fence,
+    // keeping the actual stopped lifetime's observation token for the negative.
+    stale["expected_current"]["generation"] =
+        old_generation["expected_current"]["generation"].clone();
+    for suffix in ["/start", "/stop", "/stop/outcome"] {
+        let (status, result) = f
+            .request(
+                "POST",
+                &format!("{}{suffix}", body_path(&subject)),
+                stale.clone(),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "stopped stale generation {suffix}: {result}"
+        );
+        assert_failed_request(
+            &result,
+            &subject,
+            "body-stopped-wrong-generation",
+            "superseded",
+        );
+    }
+    assert_eq!(
+        f.read(&subject).await["observation"]["worker"]["state"],
+        "stopped"
+    );
+    assert_eq!(
+        f.connected
+            .api
+            .store
+            .current_worker_singleton_owner(TEST_WORKSPACE_ID, &key)
+            .unwrap(),
+        Some(owner)
+    );
+    assert_eq!(
+        allocations(),
+        saved,
+        "foreign/stale/denied requests cannot rebind"
+    );
+    assert_eq!(f.worker_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
