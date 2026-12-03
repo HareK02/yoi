@@ -1440,7 +1440,7 @@ mod tests {
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": 20,
+                "schema_version": 21,
                 "display_name": "local",
                 "backend": "fs_store",
                 "status": "running",
@@ -1481,7 +1481,7 @@ mod tests {
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": 20,
+                "schema_version": 21,
                 "display_name": "local",
                 "backend": "fs_store",
                 "status": 3,

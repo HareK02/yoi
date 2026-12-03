@@ -812,6 +812,15 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                                 .worker_control_cancel(workspace_id, runtime_id, worker_id, request)
                                 .await,
                         ),
+                        WorkspaceServerOperation::WorkerControlCancelOutcome {
+                            runtime_id,
+                            worker_id,
+                            request,
+                        } => generated_workspace_response(
+                            client
+                                .worker_control_cancel_outcome(workspace_id, runtime_id, worker_id, request)
+                                .await,
+                        ),
                         WorkspaceServerOperation::WorkerControlStop {
                             runtime_id,
                             worker_id,

@@ -698,6 +698,92 @@ impl WorkspaceWorker {
         .await
     }
 
+    /// Cancel receipts belong to the authenticated caller's namespace. A query
+    /// uses the same target-bound authority but never dispatches a command.
+    pub(super) async fn cancel_operation(
+        &self,
+        context: &WorkerOperationContext,
+        mut request: runtime_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> ApiResult<runtime_api::WorkerCancelResult> {
+        request
+            .validate()
+            .map_err(|message| Error::InvalidInput(message.into()))?;
+        let guard = self
+            .authorize_operation(context, if lookup_only { "observe" } else { "cancel" })
+            .await?;
+        let public_request_id = request.request_id.clone();
+        let source = match context {
+            WorkerOperationContext::Browser { source, .. } => source.namespace(),
+            WorkerOperationContext::WorkerControl { controller } => {
+                protocol::AuthenticatedInputSource::Worker {
+                    runtime_id: controller.runtime_id.clone(),
+                    worker_id: controller.worker_id.clone(),
+                }
+                .namespace()
+            }
+            #[cfg(test)]
+            WorkerOperationContext::Backend => "backend-test".to_owned(),
+        };
+        let canonical = serde_json::to_vec(&(
+            self.api.workspace_id(),
+            source,
+            &self.identity,
+            &public_request_id,
+        ))
+        .expect("Cancel namespace contains serializable identities");
+        let digest = Sha256::digest(canonical)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        request.request_id = format!("runtime-cancel:{digest}");
+        let worker = self.clone();
+        self.api
+            .host_executors
+            .host()?
+            .run(move || -> ApiResult<_> {
+                let _guard = guard;
+                tracing::info!(
+                    operation_ref = %request.request_id,
+                    runtime_id = %worker.identity.runtime_id,
+                    worker_id = %worker.identity.worker_id,
+                    lookup_only,
+                    "Worker Cancel request"
+                );
+                let expected_request_id = request.request_id.clone();
+                let result = worker.api.runtime.cancel_worker_operation(
+                    &worker.identity,
+                    request,
+                    lookup_only,
+                );
+                let mut result = result.map_err(|error| match error {
+                    RuntimeRegistryError::RuntimeControlFailed {
+                        runtime_id,
+                        cause,
+                        diagnostics,
+                    } => ApiError::with_diagnostics(
+                        Error::RuntimeControlFailed { runtime_id, cause },
+                        diagnostics,
+                    ),
+                    other => other.into_error().into(),
+                })?;
+                if result.request_id != expected_request_id
+                    || result.validate().is_err()
+                    || (!lookup_only
+                        && matches!(result.outcome, runtime_api::WorkerCancelOutcome::NotFound))
+                {
+                    return Err(Error::RuntimeControlFailed {
+                        runtime_id: worker.identity.runtime_id.clone(),
+                        cause: protocol::control_failure::RuntimeControlCause::InvalidResponse,
+                    }
+                    .into());
+                }
+                result.request_id = public_request_id;
+                Ok(result)
+            })
+            .await
+    }
+
     pub(super) async fn cancel(
         &self,
         context: &WorkerOperationContext,

@@ -838,7 +838,12 @@ pub enum WorkspaceServerOperation {
     WorkerControlCancel {
         runtime_id: String,
         worker_id: String,
-        request: server_api::RuntimeWorkerLifecycleRequest,
+        request: server_api::WorkerCancelRequest,
+    },
+    WorkerControlCancelOutcome {
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
     },
     WorkerControlStop {
         runtime_id: String,
@@ -1061,7 +1066,23 @@ fn workspace_server_operation_request(
             worker_id,
             request,
         } => workspace_server_json_request(
-            format!("{base}/worker-control/workers/{runtime_id}/{worker_id}/cancel"),
+            format!(
+                "{base}/worker-control/workers/{}/{}/cancel",
+                encode_workspace_path_segment(&runtime_id),
+                encode_workspace_path_segment(&worker_id)
+            ),
+            &request,
+        ),
+        WorkspaceServerOperation::WorkerControlCancelOutcome {
+            runtime_id,
+            worker_id,
+            request,
+        } => workspace_server_json_request(
+            format!(
+                "{base}/worker-control/workers/{}/{}/cancel/outcome",
+                encode_workspace_path_segment(&runtime_id),
+                encode_workspace_path_segment(&worker_id)
+            ),
             &request,
         ),
         WorkspaceServerOperation::WorkerControlStop {

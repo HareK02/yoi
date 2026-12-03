@@ -79,7 +79,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 include!("runtime/lifecycle.rs");
+pub(crate) mod cancel;
 mod publication;
+pub(crate) use cancel::CancelRequestResult;
 mod workdir_attachments;
 mod workdir_session;
 pub(crate) use workdir_attachments::WorkdirAttachmentsGuard;
@@ -1473,6 +1475,7 @@ impl Runtime {
             let durable_request = durable_create_worker_request(&request);
             let execution_owner = WorkerLifecycleOperationId::new();
             let record = WorkerRecord {
+                cancel_results: BTreeMap::new(),
                 workdir_attachments_guard: WorkdirAttachmentsGuard::default(),
                 restore_guard: RestoreGuard::default(),
                 worker_ref: worker_ref.clone(),
@@ -5127,6 +5130,15 @@ impl Runtime {
         if let Some(scope) = scope {
             self.ensure_worker_in_workspace(scope, worker_ref)?;
         }
+        self.cancel_worker_locked(worker_ref, reason)
+    }
+
+    // Both entry paths hold the lifecycle lock and have checked current scope.
+    fn cancel_worker_locked(
+        &self,
+        worker_ref: &WorkerRef,
+        reason: Option<String>,
+    ) -> Result<WorkerLifecycleAck, RuntimeError> {
         {
             let state = self.lock()?;
             state.ensure_running()?;
@@ -8817,6 +8829,7 @@ impl RestoreGuard {
 
 #[derive(Debug, Clone)]
 struct WorkerRecord {
+    cancel_results: BTreeMap<String, CancelRequestResult>,
     workdir_attachments_guard: WorkdirAttachmentsGuard,
     restore_guard: RestoreGuard,
     worker_ref: WorkerRef,
@@ -9219,6 +9232,7 @@ impl WorkerRecord {
         };
         // Authority is canonical, including an explicitly empty logical set.
         Self {
+            cancel_results: worker.cancel_results,
             workdir_attachments_guard: worker.workdir_attachments_guard,
             restore_guard: worker.restore_guard,
             worker_ref: worker.worker_ref,
@@ -9332,6 +9346,7 @@ impl WorkerRecord {
             ),
         };
         PersistedWorkerRecord {
+            cancel_results: self.cancel_results.clone(),
             workdir_attachments_guard: self.workdir_attachments_guard.clone(),
             restore_guard: self.restore_guard.clone(),
             worker_ref: self.worker_ref.clone(),
@@ -9721,6 +9736,9 @@ fn runtime_worker_create_failure_fields(
     error: &RuntimeError,
 ) -> (&'static str, Option<String>, Option<String>) {
     match error {
+        RuntimeError::CancelObservationStale { .. }
+        | RuntimeError::CancelRequestConflict { .. }
+        | RuntimeError::CancelResultCapacity { .. } => (error.control_cause().reason(), None, None),
         RuntimeError::RestoreObservationStale { .. } => ("restore_observation_stale", None, None),
         RuntimeError::RestoreObservationConflict { .. } => {
             ("restore_observation_conflict", None, None)
@@ -10156,6 +10174,10 @@ fn delete_parent_session_source(
 #[cfg(test)]
 mod tests {
     include!("runtime/lifecycle_tests.rs");
+    #[cfg(feature = "fs-store")]
+    mod durable_cancel_tests {
+        include!("runtime/cancel_tests.rs");
+    }
     #[cfg(not(feature = "fs-store"))]
     #[test]
     fn subject_release_without_filesystem_sources_rejects_before_reservation() {
@@ -11909,6 +11931,8 @@ mod tests {
         submission_receipt_queries: Mutex<Vec<WorkerInput>>,
         stop_result: Mutex<Option<WorkerExecutionResult>>,
         cancel_result: Mutex<Option<WorkerExecutionResult>>,
+        cancel_count: std::sync::atomic::AtomicUsize,
+        before_cancel_result: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         stop_gate: Mutex<Option<Arc<RestoreGate>>>,
         stop_count: Mutex<u64>,
         stop_operation_ids: Mutex<Vec<WorkerLifecycleOperationId>>,
@@ -12568,6 +12592,10 @@ mod tests {
         }
 
         fn cancel_worker(&self, _worker_ref: &WorkerRef) -> WorkerExecutionResult {
+            self.cancel_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(before) = self.before_cancel_result.lock().unwrap().take() {
+                before();
+            }
             self.cancel_result
                 .lock()
                 .unwrap()
@@ -20796,7 +20824,7 @@ mod tests {
             &std::fs::read(root.join("runtime.json")).expect("runtime snapshot"),
         )
         .expect("runtime snapshot json");
-        runtime_snapshot["schema_version"] = serde_json::json!(20);
+        runtime_snapshot["schema_version"] = serde_json::json!(21);
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&runtime_snapshot).expect("runtime snapshot bytes"),
@@ -20805,7 +20833,11 @@ mod tests {
         let mut worker_identity: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&worker_path).expect("worker aggregate"))
                 .expect("worker aggregate json");
-        worker_identity["schema_version"] = serde_json::json!(20);
+        worker_identity["schema_version"] = serde_json::json!(21);
+        worker_identity
+            .as_object_mut()
+            .unwrap()
+            .remove("cancel_results");
         std::fs::write(
             &worker_path,
             serde_json::to_vec_pretty(&worker_identity).expect("worker record bytes"),
@@ -20820,7 +20852,7 @@ mod tests {
             &std::fs::read(root.join("runtime.json")).expect("preflight runtime snapshot"),
         )
         .expect("preflight runtime json");
-        assert_eq!(preflight_runtime["schema_version"], serde_json::json!(20));
+        assert_eq!(preflight_runtime["schema_version"], serde_json::json!(21));
         assert!(!execution_path.exists());
 
         let backend = Arc::new(TestExecutionBackend::default());

@@ -1673,6 +1673,34 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         }
     }
 
+    fn cancel_worker_operation(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let mut result = diagnostic(
+            "unsupported_operation",
+            HostDiagnosticSeverity::Error,
+            RuntimeControlCause::UnsupportedOperation.explanation(),
+        );
+        result.control = Some(RuntimeControlCause::UnsupportedOperation);
+        Err(result)
+    }
+
+    fn worker_cancel_outcome(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let mut result = diagnostic(
+            "unsupported_operation",
+            HostDiagnosticSeverity::Error,
+            RuntimeControlCause::UnsupportedOperation.explanation(),
+        );
+        result.control = Some(RuntimeControlCause::UnsupportedOperation);
+        Err(result)
+    }
+
     fn cancel_worker(
         &self,
         worker_id: &str,
@@ -2900,6 +2928,29 @@ impl RuntimeRegistry {
             .worker(worker_id)
             .into_worker(runtime_id, worker_id)?;
         Ok(runtime.cancel_worker(worker_id, request))
+    }
+
+    pub fn cancel_worker_operation(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: runtime_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        let runtime = self.runtime(&worker.runtime_id)?;
+        let result = if lookup_only {
+            runtime.worker_cancel_outcome(&worker.worker_id, request)
+        } else {
+            runtime.cancel_worker_operation(&worker.worker_id, request)
+        };
+        result.map_err(|diagnostic| RuntimeRegistryError::RuntimeControlFailed {
+            runtime_id: worker.runtime_id.clone(),
+            cause: diagnostic
+                .control
+                .unwrap_or(RuntimeControlCause::ResultUnavailable),
+            diagnostics: vec![diagnostic],
+        })
     }
 
     pub fn delete_worker(
@@ -4327,6 +4378,44 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                 embedded_runtime_diagnostic(&error),
             ),
         }
+    }
+
+    fn cancel_worker_operation(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_ref = self.worker_ref(worker_id).ok_or_else(|| {
+            let mut result = diagnostic(
+                "invalid_worker_identifier",
+                HostDiagnosticSeverity::Warning,
+                RuntimeControlCause::InvalidWorkerIdentifier.explanation(),
+            );
+            result.control = Some(RuntimeControlCause::InvalidWorkerIdentifier);
+            result
+        })?;
+        self.runtime
+            .cancel_worker_operation(&worker_ref, request)
+            .map_err(|error| embedded_runtime_diagnostic(&error))
+    }
+
+    fn worker_cancel_outcome(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_ref = self.worker_ref(worker_id).ok_or_else(|| {
+            let mut result = diagnostic(
+                "invalid_worker_identifier",
+                HostDiagnosticSeverity::Warning,
+                RuntimeControlCause::InvalidWorkerIdentifier.explanation(),
+            );
+            result.control = Some(RuntimeControlCause::InvalidWorkerIdentifier);
+            result
+        })?;
+        self.runtime
+            .worker_cancel_outcome(&worker_ref, request)
+            .map_err(|error| embedded_runtime_diagnostic(&error))
     }
 
     fn cancel_worker(
@@ -7427,6 +7516,32 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Ok(response) => self.lifecycle_result_from_response(worker_id, response),
             Err(diagnostic) => remote_lifecycle_rejected(&self.runtime_id, worker_id, diagnostic),
         }
+    }
+
+    fn cancel_worker_operation(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_id = worker_id.to_owned();
+        self.run_runtime_api(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.cancel_worker_operation(worker_id, request).await },
+        )
+    }
+
+    fn worker_cancel_outcome(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_id = worker_id.to_owned();
+        self.run_runtime_api(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.worker_cancel_outcome(worker_id, request).await },
+        )
     }
 
     fn cancel_worker(

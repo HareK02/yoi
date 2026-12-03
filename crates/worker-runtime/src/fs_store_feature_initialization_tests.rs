@@ -12,6 +12,7 @@ fn fixture(source: u32, attached: bool) -> (tempfile::TempDir, PathBuf, WorkerRe
     let root = store.root.clone();
     let mut record: Value = read_json(&path, "read Worker fixture").unwrap();
     record["schema_version"] = json!(source);
+    record.as_object_mut().unwrap().remove("cancel_results");
     record["workspace_id"] = json!("workspace-a");
     let request = &mut record["execution_state"]["execution"]["request"];
     request
@@ -24,7 +25,7 @@ fn fixture(source: u32, attached: bool) -> (tempfile::TempDir, PathBuf, WorkerRe
     request["memory_settings"] = json!({"workspace_id":"workspace-a", "language":"日本語"});
     request["create_fingerprint"] = json!("original-frozen-create-fingerprint");
     atomic_write_json(&path, &record, "write legacy Worker fixture").unwrap();
-    super::tests::write_empty_schema_v20_store(&root);
+    super::tests::write_empty_schema_v21_store(&root);
     let runtime_path = root.join(RUNTIME_FILE);
     let mut runtime: Value = read_json(&runtime_path, "read Runtime fixture").unwrap();
     runtime["schema_version"] = json!(source);
@@ -76,10 +77,7 @@ fn connection(record: &Value) -> ResolvedWorkerConnection {
 
 #[test]
 fn legacy_confirmed_attachment_migrates_without_changing_fingerprint_history_or_attribution() {
-    for source in [
-        STOP_HISTORY_SCHEMA_VERSION,
-        MEMORY_RETIREMENT_SCHEMA_VERSION,
-    ] {
+    for source in [MEMORY_RETIREMENT_SCHEMA_VERSION] {
         let (_temp, root, worker, original) = fixture(source, true);
         let path = worker_path(&root, &worker);
         let metadata = fs::read(path.with_file_name(WORKER_METADATA_FILE)).unwrap();

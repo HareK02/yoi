@@ -332,7 +332,7 @@ Deno.test("lifecycle replay metadata is optional but validated when present", ()
   );
 });
 
-Deno.test("Runtime control adapter accepts enum details only for the supported domain, reason, version and category", () => {
+Deno.test("Runtime control adapter accepts supported enum and command-evidence details with coherent identity", () => {
   const decode = (problem: unknown) =>
     decodeProblem(
       JSON.stringify(problem),
@@ -355,7 +355,7 @@ Deno.test("Runtime control adapter accepts enum details only for the supported d
     );
   }
   for (
-    const patch of [{ details: { cause: "execution_rejected" } }, {
+    const patch of [{ details: { cause: "worker_missing" } }, {
       details: "worker_missing",
     }, { category: "dependency" }]
   ) {

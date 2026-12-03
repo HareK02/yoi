@@ -1,8 +1,208 @@
 //! Real Runtime backend + Controller admission and MockClient outside the tested
 //! boundary. Runtime observation is deliberately stale; no live services are used.
+//! Owner-cause cases also drive the adapter with isolated acknowledgement futures
+//! and round-trip execution results without creating Controllers or durable ledgers.
 
 use super::*;
+use protocol::control_failure::RuntimeControlCause as C;
 use protocol::{WorkerCommandDisposition as D, WorkerCommandKind as K, WorkerCommandResult as R};
+
+fn execution_error(result: WorkerExecutionResult) -> crate::error::RuntimeError {
+    crate::error::RuntimeError::WorkerExecutionRejected {
+        worker_id: protocol::WorkerId::now_v7(),
+        operation: result.operation,
+        outcome: result.outcome,
+        message: result.message_or_default(),
+        result,
+    }
+}
+
+#[test]
+fn cancel_without_live_execution_retains_owner_cause_without_command() {
+    let root = tempfile::tempdir().unwrap();
+    let backend =
+        WorkerRuntimeExecutionBackend::new(ProfileRuntimeWorkerFactory::new(root.path())).unwrap();
+    let worker = WorkerRef::new(protocol::WorkerId::now_v7());
+    let result = backend.cancel_worker(&worker);
+    assert_eq!(
+        result.outcome,
+        crate::execution::WorkerExecutionOutcome::Rejected
+    );
+    assert_eq!(result.control_cause, Some(C::ExecutionUnavailable));
+    assert!(result.command.is_none());
+    assert!(result.execution_id.is_none());
+    let wire = serde_json::to_value(&result).unwrap();
+    assert_eq!(wire["control_cause"], "execution_unavailable");
+    assert!(wire.get("command").is_none());
+    let restored = serde_json::from_value::<WorkerExecutionResult>(wire).unwrap();
+    assert_eq!(
+        execution_error(restored).control_cause(),
+        C::ExecutionUnavailable
+    );
+}
+
+#[test]
+fn command_admission_causes_survive_owner_and_error_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let backend =
+        WorkerRuntimeExecutionBackend::new(ProfileRuntimeWorkerFactory::new(root.path())).unwrap();
+    for (disposition, cause) in [
+        (D::Accepted, None),
+        (D::InvalidState, Some(C::CommandInvalidState)),
+        (D::StaleCommandId, Some(C::CommandIdStale)),
+        (D::Conflict, Some(C::CommandConflict)),
+    ] {
+        let acknowledgement = protocol::WorkerCommandAcknowledgement {
+            command_id: 17,
+            command: K::Cancel,
+            disposition,
+            state: protocol::WorkerStateSnapshot::initial(),
+        };
+        let expected = R::Acknowledged {
+            acknowledgement: acknowledgement.clone(),
+        };
+        let result = backend.wait_for_command(
+            WorkerExecutionOperation::Cancel,
+            K::Cancel,
+            Some(17),
+            async move { Ok(acknowledgement) },
+        );
+        assert_eq!(result.control_cause, cause);
+        assert_eq!(result.command, Some(expected.clone()));
+        assert_eq!(result.is_accepted(), disposition == D::Accepted);
+        if let Some(cause) = cause {
+            let restored = serde_json::from_value::<WorkerExecutionResult>(
+                serde_json::to_value(&result).unwrap(),
+            )
+            .unwrap();
+            let error = execution_error(restored);
+            assert_eq!(error.control_cause(), cause);
+            assert_eq!(error.command_result(), Some(&expected));
+            let mut without_owner_cause = result;
+            without_owner_cause.control_cause = None;
+            assert_eq!(execution_error(without_owner_cause).control_cause(), cause);
+        }
+    }
+}
+
+#[test]
+fn unconfirmed_command_causes_preserve_unknown_and_original_evidence() {
+    use error_contract::FailureCause;
+    use protocol::{WorkerCommandDelivery as Delivery, WorkerCommandObservationFailure as F};
+    for (reason, cause) in [
+        (F::TimedOut, C::CommandAcknowledgementTimedOut),
+        (F::SendFailed, C::CommandSendFailed),
+        (F::Closed, C::ResultUnavailable),
+        (F::Lagged, C::ResultUnavailable),
+    ] {
+        for command_id in [None, Some(42)] {
+            let evidence = R::Unconfirmed {
+                command: K::Cancel,
+                command_id,
+                delivery: Delivery::Unknown,
+                reason,
+            };
+            let result =
+                command_execution_result(WorkerExecutionOperation::Cancel, evidence.clone());
+            assert_eq!(
+                result.outcome,
+                crate::execution::WorkerExecutionOutcome::Errored
+            );
+            let error = execution_error(result);
+            assert_eq!(error.control_cause(), cause);
+            assert_eq!(
+                error.control_cause().identity().category,
+                error_contract::Category::Unknown
+            );
+            assert_eq!(error.command_result(), Some(&evidence));
+        }
+    }
+}
+
+#[test]
+fn missing_or_mismatched_acknowledgement_is_unknown_not_rejection() {
+    for command in [
+        None,
+        Some(R::Acknowledged {
+            acknowledgement: protocol::WorkerCommandAcknowledgement {
+                command_id: 17,
+                command: K::Pause,
+                disposition: D::InvalidState,
+                state: protocol::WorkerStateSnapshot::initial(),
+            },
+        }),
+    ] {
+        let mut result = WorkerExecutionResult::accepted(WorkerExecutionOperation::Cancel);
+        result.command = command.clone();
+        result.require_command_acknowledgement(K::Cancel);
+        assert_eq!(
+            result.outcome,
+            crate::execution::WorkerExecutionOutcome::Errored
+        );
+        let error = execution_error(result);
+        assert_eq!(error.control_cause(), C::ResultUnavailable);
+        assert_eq!(error.command_result(), command.as_ref());
+    }
+}
+
+#[test]
+fn undelivered_command_retains_known_delivery_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let backend =
+        WorkerRuntimeExecutionBackend::new(ProfileRuntimeWorkerFactory::new(root.path())).unwrap();
+    let result =
+        backend.wait_for_command(WorkerExecutionOperation::Cancel, K::Cancel, None, async {
+            Err(worker::WorkerCommandSendError::NotDelivered {
+                command: K::Cancel,
+                command_id: None,
+                reason: worker::WorkerCommandNotDeliveredReason::ControllerClosed,
+            })
+        });
+    assert_eq!(
+        result.outcome,
+        crate::execution::WorkerExecutionOutcome::Rejected
+    );
+    assert_eq!(result.control_cause, Some(C::CommandControllerClosed));
+    let error = execution_error(result);
+    assert_eq!(error.control_cause(), C::CommandControllerClosed);
+    assert!(matches!(
+        error.command_result(),
+        Some(R::NotDelivered {
+            command_id: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn optional_owner_cause_is_omitted_by_default_and_never_inferred_from_messages() {
+    let result = WorkerExecutionResult::rejected(
+        WorkerExecutionOperation::Cancel,
+        "invalid state; stale command; timeout; no live execution",
+    );
+    let wire = serde_json::to_value(&result).unwrap();
+    assert!(wire.get("control_cause").is_none());
+    let restored = serde_json::from_value::<WorkerExecutionResult>(wire).unwrap();
+    assert_eq!(restored.control_cause, None);
+    assert_eq!(
+        execution_error(restored).control_cause(),
+        C::ExecutionRejected
+    );
+
+    let mut result = result.with_control_cause(C::ExecutionUnavailable);
+    result.command = Some(R::Acknowledged {
+        acknowledgement: protocol::WorkerCommandAcknowledgement {
+            command_id: 17,
+            command: K::Cancel,
+            disposition: D::InvalidState,
+            state: protocol::WorkerStateSnapshot::initial(),
+        },
+    });
+    assert_eq!(
+        execution_error(result).control_cause(),
+        C::ExecutionUnavailable
+    );
+}
 
 #[test]
 #[serial_test::serial(worker_allocation)]
@@ -49,6 +249,11 @@ fn host_commands_allocate_after_external_admission_despite_stale_observation() {
     // ahead of the Runtime bridge's observed floor.
     *execution.worker_state.write().unwrap() = protocol::WorkerStateSnapshot::initial();
     let cancel = backend.cancel_worker(&detail.worker_ref);
+    assert_eq!(cancel.control_cause, Some(C::CommandInvalidState));
+    assert_eq!(
+        execution_error(cancel.clone()).control_cause(),
+        C::CommandInvalidState
+    );
     assert!(
         matches!(cancel.command, Some(R::Acknowledged { acknowledgement })
         if acknowledgement.command_id > external_id && acknowledgement.command == K::Cancel
@@ -83,6 +288,7 @@ fn external_command_retry_and_collision_return_controller_disposition() {
     let first = backend.dispatch_method(&request.worker_ref, method.clone());
     let retry = backend.dispatch_method(&request.worker_ref, method);
     assert_eq!(first.command, retry.command);
+    assert_eq!(retry.control_cause, Some(C::CommandInvalidState));
     assert!(
         matches!(retry.command, Some(R::Acknowledged { acknowledgement }) if acknowledgement.disposition == D::InvalidState)
     );
@@ -92,6 +298,7 @@ fn external_command_retry_and_collision_return_controller_disposition() {
             command: WorkerCommandEnvelope::new(510),
         },
     );
+    assert_eq!(conflict.control_cause, Some(C::CommandConflict));
     assert!(
         matches!(conflict.command, Some(R::Acknowledged { acknowledgement }) if acknowledgement.disposition == D::Conflict)
     );
@@ -101,6 +308,7 @@ fn external_command_retry_and_collision_return_controller_disposition() {
             command: WorkerCommandEnvelope::new(509),
         },
     );
+    assert_eq!(stale.control_cause, Some(C::CommandIdStale));
     assert!(
         matches!(stale.command, Some(R::Acknowledged { acknowledgement }) if acknowledgement.disposition == D::StaleCommandId)
     );

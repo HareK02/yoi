@@ -30,8 +30,14 @@ import type {
 } from "#lib/generated/protocol.ts";
 import { FAILURE_LIMITS } from "#lib/generated/error-contract.ts";
 import { decodeFailure, failureString } from "#lib/workspace/failure/receive.ts";
-import { parseRuntimeControl } from "#lib/workspace/failure/runtime-control.ts";
-import type { RuntimeControlEvidence } from "#lib/workspace/failure/runtime-control.ts";
+import {
+  parseRuntimeCommand,
+  parseRuntimeControl,
+} from "#lib/workspace/failure/runtime-control.ts";
+import type {
+  RuntimeCommandEvidence,
+  RuntimeControlEvidence,
+} from "#lib/workspace/failure/runtime-control.ts";
 import {
   parseWorkerRemovalObservation,
   parseWorkerSummary,
@@ -43,6 +49,7 @@ export type WorkdirCleanupReceipt = ReturnType<
 export type ParsedRuntimeWorkerLifecycleResult =
   & Omit<RuntimeWorkerLifecycleResult, "cleanup_failures">
   & RuntimeControlEvidence
+  & RuntimeCommandEvidence
   & { cleanup_failures: WorkdirCleanupReceipt[] };
 
 const MAX_STRING_BYTES = 4_096;
@@ -348,7 +355,7 @@ export function parseRuntimeWorkerLifecycleResult(
   exactKeys(
     item,
     ["state", "runtime_id", "worker_id", "diagnostics"],
-    ["replayed", "cleanup_failures", "control", "control_explanation"],
+    ["replayed", "cleanup_failures", "control", "control_explanation", "command"],
     "Runtime Worker lifecycle result",
   );
   const state = boundedString(
@@ -376,6 +383,7 @@ export function parseRuntimeWorkerLifecycleResult(
   return {
     cleanup_failures,
     ...parseRuntimeControl(item.control, item.control_explanation),
+    ...parseRuntimeCommand(item.command),
     replayed: item.replayed === undefined
       ? false
       : boolean(item.replayed, "Runtime Worker lifecycle result.replayed"),

@@ -5244,17 +5244,20 @@ where
     {
         // The future owns only this captured endpoint. A bounded wait cancels
         // and joins the waiter, not the enqueued command, and never resends it.
-        let evidence = self
-            .run_joined_on_adapter_runtime(async move {
-                Ok(observe_command(send, kind, command_id, USER_INPUT_TASK_TIMEOUT).await)
-            })
-            .unwrap_or_else(|_| protocol::WorkerCommandResult::Unconfirmed {
-                command: kind,
-                command_id,
-                delivery: protocol::WorkerCommandDelivery::Unknown,
-                reason: protocol::WorkerCommandObservationFailure::SendFailed,
-            });
-        command_execution_result(operation, evidence)
+        self.run_joined_on_adapter_runtime(async move {
+            Ok(observe_command(operation, send, kind, command_id, USER_INPUT_TASK_TIMEOUT).await)
+        })
+        .unwrap_or_else(|_| {
+            command_execution_result(
+                operation,
+                protocol::WorkerCommandResult::Unconfirmed {
+                    command: kind,
+                    command_id,
+                    delivery: protocol::WorkerCommandDelivery::Unknown,
+                    reason: protocol::WorkerCommandObservationFailure::SendFailed,
+                },
+            )
+        })
     }
 
     fn send_submit_and_wait_for_acceptance(
@@ -9051,6 +9054,9 @@ where
                     return WorkerExecutionResult::rejected(
                         WorkerExecutionOperation::Cancel,
                         "WorkerRef does not reference a live Worker execution",
+                    )
+                    .with_control_cause(
+                        protocol::control_failure::RuntimeControlCause::ExecutionUnavailable,
                     );
                 }
             },

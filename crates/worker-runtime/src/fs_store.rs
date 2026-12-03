@@ -42,9 +42,9 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 #[path = "test_support.rs"]
 pub mod test_support;
 
-pub(crate) const SCHEMA_VERSION: u32 = 22;
+pub(crate) const SCHEMA_VERSION: u32 = 23;
 const MEMORY_RETIREMENT_SCHEMA_VERSION: u32 = 21;
-const STOP_HISTORY_SCHEMA_VERSION: u32 = 20;
+const FEATURE_INITIALIZATION_SCHEMA_VERSION: u32 = 22;
 
 #[path = "fs_store_feature_initialization.rs"]
 mod feature_initialization_migration;
@@ -280,6 +280,21 @@ impl FsRuntimeStore {
             return Err(RuntimeError::InvalidRequest(format!(
                 "Worker aggregate requires {bytes} bytes, exceeding canonical reader limit {MAX_WORKER_RECORD_BYTES}; retained lifecycle owners cannot be evicted"
             )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preflight_cancel_result(
+        &self,
+        worker: &PersistedWorkerRecord,
+    ) -> Result<(), RuntimeError> {
+        // Reserve bounded room for a command acknowledgement as well as admission.
+        // Oversized/unrecordable final evidence leaves the saved unknown intact.
+        let bytes = worker_record_serialized_size(worker)?;
+        if bytes.saturating_add(64 * 1024) > MAX_WORKER_RECORD_BYTES {
+            return Err(RuntimeError::InvalidRequest(
+                "Worker aggregate has no capacity for retained Cancel evidence".into(),
+            ));
         }
         Ok(())
     }
@@ -794,6 +809,7 @@ pub(crate) enum PersistedWorkerExecutionState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PersistedWorkerRecord {
+    pub(crate) cancel_results: BTreeMap<String, crate::runtime::CancelRequestResult>,
     pub(crate) workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard,
     pub(crate) restore_guard: crate::runtime::RestoreGuard,
     pub(crate) worker_ref: WorkerRef,
@@ -927,12 +943,12 @@ fn plan_runtime_store_migration(
     }
     if !matches!(
         current_schema_version,
-        STOP_HISTORY_SCHEMA_VERSION | MEMORY_RETIREMENT_SCHEMA_VERSION
+        MEMORY_RETIREMENT_SCHEMA_VERSION | FEATURE_INITIALIZATION_SCHEMA_VERSION
     ) {
         return Err(runtime_store_corrupt(
             &runtime_path,
             format!(
-                "unsupported Runtime store schema version {schema_version}; expected {STOP_HISTORY_SCHEMA_VERSION}, {MEMORY_RETIREMENT_SCHEMA_VERSION}, or {SCHEMA_VERSION}"
+                "unsupported Runtime store schema version {schema_version}; expected {MEMORY_RETIREMENT_SCHEMA_VERSION}, {FEATURE_INITIALIZATION_SCHEMA_VERSION}, or {SCHEMA_VERSION}"
             ),
         ));
     }
@@ -1052,7 +1068,7 @@ fn migrate_worker_record(
 ) -> Result<WorkerAggregateRecord, RuntimeError> {
     if !matches!(
         source_schema_version,
-        STOP_HISTORY_SCHEMA_VERSION | MEMORY_RETIREMENT_SCHEMA_VERSION
+        MEMORY_RETIREMENT_SCHEMA_VERSION | FEATURE_INITIALIZATION_SCHEMA_VERSION
     ) || document
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
@@ -1063,7 +1079,18 @@ fn migrate_worker_record(
             "Worker schema does not match supported Runtime migration source".into(),
         ));
     }
-    feature_initialization_migration::migrate(&mut document, identity_path)?;
+    if source_schema_version == MEMORY_RETIREMENT_SCHEMA_VERSION {
+        feature_initialization_migration::migrate(&mut document, identity_path)?;
+    }
+    // Neither supported historical schema retained cancellation admission evidence.
+    // Missing results are absence, not reconstructed successes or failures.
+    if document.get("cancel_results").is_some() {
+        return Err(runtime_store_corrupt(
+            identity_path,
+            "Historical Worker has unexpected Cancel evidence".into(),
+        ));
+    }
+    document["cancel_results"] = serde_json::json!({});
     document["schema_version"] = serde_json::Value::from(SCHEMA_VERSION);
     let aggregate: WorkerAggregateRecord = serde_json::from_value(document)
         .map_err(|error| runtime_store_corrupt(identity_path, error.to_string()))?;
@@ -1939,6 +1966,7 @@ impl RuntimeSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerAggregateRecord {
+    cancel_results: BTreeMap<String, crate::runtime::CancelRequestResult>,
     workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard,
     #[serde(default)]
     restore_guard: crate::runtime::RestoreGuard,
@@ -1967,6 +1995,7 @@ impl WorkerAggregateRecord {
     fn from_persisted(worker: &PersistedWorkerRecord) -> Self {
         let execution_state = worker.execution_state.clone();
         Self {
+            cancel_results: worker.cancel_results.clone(),
             schema_version: SCHEMA_VERSION,
             workdir_attachments_guard: worker.workdir_attachments_guard.clone(),
             restore_guard: worker.restore_guard.clone(),
@@ -1990,6 +2019,9 @@ impl WorkerAggregateRecord {
         self.workdir_attachments_guard
             .validate(&self.worker_ref, &self.workspace_id)
             .map_err(|error| runtime_store_corrupt(path, error.to_string()))?;
+        crate::runtime::cancel::validate_cancel_results(&self.cancel_results)
+            .map_err(|error| runtime_store_corrupt(path, error.to_string()))?;
+        let cancel_results = self.cancel_results;
         let workdir_attachments_guard = self.workdir_attachments_guard;
         let restore_guard = self.restore_guard;
         let last_finished_submission_request_id = self.last_finished_submission_request_id;
@@ -2196,6 +2228,7 @@ impl WorkerAggregateRecord {
             },
         }
         let mut persisted = identity.into_persisted(execution_state);
+        persisted.cancel_results = cancel_results;
         persisted.workdir_attachments_guard = workdir_attachments_guard;
         persisted.restore_guard = restore_guard;
         persisted.last_finished_submission_request_id = last_finished_submission_request_id;
@@ -2270,6 +2303,7 @@ impl WorkerIdentityRecord {
         execution_state: PersistedWorkerExecutionState,
     ) -> PersistedWorkerRecord {
         PersistedWorkerRecord {
+            cancel_results: BTreeMap::new(),
             workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
             restore_guard: crate::runtime::RestoreGuard::default(),
             worker_ref: self.worker_ref,
@@ -2577,12 +2611,12 @@ mod tests {
             .unwrap();
     }
 
-    pub(super) fn write_empty_schema_v20_store(root: &Path) {
+    pub(super) fn write_empty_schema_v21_store(root: &Path) {
         fs::create_dir_all(root.join(WORKERS_DIR)).unwrap();
         fs::write(
             root.join(RUNTIME_FILE),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": STOP_HISTORY_SCHEMA_VERSION,
+                "schema_version": MEMORY_RETIREMENT_SCHEMA_VERSION,
                 "display_name": "test-runtime",
                 "backend": "fs_store",
                 "status": "running",
@@ -2602,10 +2636,10 @@ mod tests {
 
     #[test]
     fn unsupported_runtime_generations_and_corruption_are_refused_without_rewrite() {
-        for version in (0..STOP_HISTORY_SCHEMA_VERSION).chain([SCHEMA_VERSION + 1, u32::MAX]) {
+        for version in (0..MEMORY_RETIREMENT_SCHEMA_VERSION).chain([SCHEMA_VERSION + 1, u32::MAX]) {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("runtime");
-            write_empty_schema_v20_store(&root);
+            write_empty_schema_v21_store(&root);
             let path = root.join(RUNTIME_FILE);
             let mut document: serde_json::Value = read_json(&path, "fixture").unwrap();
             document["schema_version"] = serde_json::json!(version);
@@ -2813,6 +2847,7 @@ mod tests {
         .unwrap();
         serde_json::json!({
             "schema_version": SCHEMA_VERSION,
+            "cancel_results": {},
             "worker_ref": {"worker_id": worker_id}, "worker_id": worker_id,
             "profile": request.profile, "display_name": null,
             "profile_source": request.profile_source.reference(), "config_bundle": null,
@@ -2891,7 +2926,7 @@ mod tests {
     fn startup_recovers_staging_created_before_source_backup() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v20_store(&root);
+        write_empty_schema_v21_store(&root);
         let staging = migration_sibling(&root, "schema-v13-staging").unwrap();
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("partial"), b"partial").unwrap();
@@ -2906,7 +2941,7 @@ mod tests {
     fn startup_restores_backup_when_source_was_renamed_before_activation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v20_store(&root);
+        write_empty_schema_v21_store(&root);
         let backup = migration_sibling(&root, "pre-schema-v13-backup").unwrap();
         fs::rename(&root, &backup).unwrap();
         let store = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
@@ -2920,7 +2955,7 @@ mod tests {
     fn startup_promotes_valid_staging_after_source_backup() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v20_store(&root);
+        write_empty_schema_v21_store(&root);
         let staging = migration_sibling(&root, "schema-v13-staging").unwrap();
         copy_runtime_tree(&root, &root, &staging).unwrap();
         migrate_runtime_store_in_place(&staging, "test-runtime").unwrap();
@@ -2938,7 +2973,7 @@ mod tests {
     fn startup_restores_backup_when_staging_is_incomplete() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v20_store(&root);
+        write_empty_schema_v21_store(&root);
         let staging = migration_sibling(&root, "schema-v13-staging").unwrap();
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join(RUNTIME_FILE), b"{\"schema_version\":8}").unwrap();
@@ -2957,10 +2992,10 @@ mod tests {
     fn startup_removes_backup_left_after_activation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime-store");
-        write_empty_schema_v20_store(&root);
+        write_empty_schema_v21_store(&root);
         migrate_runtime_store_in_place(&root, "test-runtime").unwrap();
         let backup = migration_sibling(&root, "pre-schema-v13-backup").unwrap();
-        write_empty_schema_v20_store(&backup);
+        write_empty_schema_v21_store(&backup);
         let store = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
 
         store.store.load_runtime_state().unwrap();
@@ -2980,7 +3015,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("runtime-store");
             let backup = migration_sibling(&root, suffix).unwrap();
-            write_empty_schema_v20_store(&backup);
+            write_empty_schema_v21_store(&backup);
             let error = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap_err();
             assert!(error.to_string().contains("explicit recovery"));
             assert!(!root.exists());
@@ -3153,6 +3188,134 @@ mod tests {
         worker.created_at_ms = Some(1);
         opened.store.write_worker_record(&worker).unwrap();
         (temp, opened.store, worker, path)
+    }
+
+    #[test]
+    fn retained_worker_migration_adds_only_empty_cancel_evidence_and_preserves_identity() {
+        for source in [
+            MEMORY_RETIREMENT_SCHEMA_VERSION,
+            FEATURE_INITIALIZATION_SCHEMA_VERSION,
+        ] {
+            let (_temp, store, worker, path) = canonical_worker_store();
+            let root = store.root.clone();
+            let mut old: serde_json::Value =
+                read_json(&path, "read retained Worker fixture").unwrap();
+            old["schema_version"] = serde_json::json!(source);
+            old.as_object_mut().unwrap().remove("cancel_results");
+            atomic_write_json(&path, &old, "write retained Worker fixture").unwrap();
+            write_empty_schema_v21_store(&root);
+            let mut runtime: serde_json::Value =
+                read_json(&root.join(RUNTIME_FILE), "read retained Runtime fixture").unwrap();
+            runtime["schema_version"] = serde_json::json!(source);
+            atomic_write_json(
+                &root.join(RUNTIME_FILE),
+                &runtime,
+                "write retained Runtime fixture",
+            )
+            .unwrap();
+            let before = fs::read(&path).unwrap();
+            drop(store);
+            let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("test-runtime");
+            assert!(
+                FsRuntimeStore::migration_plan(&options)
+                    .unwrap()
+                    .migration_required
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let opened = FsRuntimeStore::open_or_create(root.clone(), "test-runtime").unwrap();
+            let migrated = opened.store.read_worker_record(&worker.worker_ref).unwrap();
+            assert!(migrated.cancel_results.is_empty());
+            let after: serde_json::Value = read_json(&path, "read migrated Worker").unwrap();
+            old["schema_version"] = serde_json::json!(SCHEMA_VERSION);
+            old["cancel_results"] = serde_json::json!({});
+            assert_eq!(after, old);
+            // Both migration and a fresh current writer converge on the same
+            // strict aggregate, including absent historical cancellation proof.
+            assert_eq!(
+                serde_json::to_value(WorkerAggregateRecord::from_persisted(&migrated)).unwrap(),
+                after
+            );
+            drop(opened);
+            let once = fs::read(&path).unwrap();
+            let reopened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), once);
+            assert!(
+                reopened
+                    .store
+                    .read_worker_record(&worker.worker_ref)
+                    .unwrap()
+                    .cancel_results
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn current_cancel_evidence_requires_map_identity_bounds_and_admission_invariants() {
+        for invalid in [
+            "missing_map",
+            "not_found",
+            "identity",
+            "accepted_without_command",
+            "control_reason",
+        ] {
+            let (_temp, store, worker, path) = canonical_worker_store();
+            let mut document: serde_json::Value = read_json(&path, "read Cancel fixture").unwrap();
+            document["cancel_results"] = serde_json::json!({"cancel-a": {
+                "request": {"request_id":"cancel-a", "expected_observation_token":"observed", "reason":null},
+                "outcome": {"state":"already_stopped"}
+            }});
+            match invalid {
+                "missing_map" => {
+                    document.as_object_mut().unwrap().remove("cancel_results");
+                }
+                "not_found" => {
+                    document["cancel_results"]["cancel-a"]["outcome"] =
+                        serde_json::json!({"state":"not_found"})
+                }
+                "identity" => {
+                    document["cancel_results"]["cancel-a"]["request"]["request_id"] =
+                        serde_json::json!("different-key")
+                }
+                "accepted_without_command" => {
+                    document["cancel_results"]["cancel-a"]["outcome"] =
+                        serde_json::json!({"state":"accepted", "command":null})
+                }
+                "control_reason" => {
+                    document["cancel_results"]["cancel-a"]["request"]["reason"] =
+                        serde_json::json!("invalid\nreason")
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&document).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                store.read_worker_record(&worker.worker_ref).is_err(),
+                "accepted {invalid}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn historical_cancel_evidence_is_rejected_without_rewriting_the_source_tree() {
+        let (_temp, store, _worker, path) = canonical_worker_store();
+        let root = store.root.clone();
+        let mut document: serde_json::Value = read_json(&path, "read fixture").unwrap();
+        document["schema_version"] = serde_json::json!(FEATURE_INITIALIZATION_SCHEMA_VERSION);
+        // Even an empty field was not part of this historical contract.
+        atomic_write_json(&path, &document, "write invalid historical evidence").unwrap();
+        write_empty_schema_v21_store(&root);
+        let mut runtime: serde_json::Value =
+            read_json(&root.join(RUNTIME_FILE), "read fixture").unwrap();
+        runtime["schema_version"] = serde_json::json!(FEATURE_INITIALIZATION_SCHEMA_VERSION);
+        atomic_write_json(&root.join(RUNTIME_FILE), &runtime, "write fixture").unwrap();
+        let worker_before = fs::read(&path).unwrap();
+        let runtime_before = fs::read(root.join(RUNTIME_FILE)).unwrap();
+        drop(store);
+        assert!(FsRuntimeStore::open_or_create(root.clone(), "test-runtime").is_err());
+        assert_eq!(fs::read(&path).unwrap(), worker_before);
+        assert_eq!(fs::read(root.join(RUNTIME_FILE)).unwrap(), runtime_before);
     }
 
     #[test]

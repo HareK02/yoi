@@ -343,22 +343,8 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 runtime_id,
                 worker_id,
             } => {
-                self.authorize_runtime_operation(match kind {
-                    WorkerControlStopKind::Cancel => "worker.cancel",
-                    WorkerControlStopKind::Stop => "worker.stop",
-                })?;
+                self.authorize_runtime_operation("worker.stop")?;
                 let operation = match kind {
-                    WorkerControlStopKind::Cancel => {
-                        crate::worker::WorkspaceServerOperation::WorkerControlCancel {
-                            runtime_id,
-                            worker_id,
-                            request: server_api::RuntimeWorkerLifecycleRequest {
-                                stop_intent: None,
-                                reason,
-                                ticket_assignment: None,
-                            },
-                        }
-                    }
                     WorkerControlStopKind::Stop => {
                         crate::worker::WorkspaceServerOperation::WorkerControlStop {
                             runtime_id,
@@ -374,11 +360,6 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 self.client.execute_server_operation(operation)
             }
             WorkerControlSubject::SubWorker { name, session_id } => {
-                if kind != WorkerControlStopKind::Stop {
-                    return Err(WorkspaceClientError::Request(
-                        "cancel is not available for parent-owned subworkers".to_string(),
-                    ));
-                }
                 self.ensure_permission(
                     &WorkerObservationSubjectRef::SubWorker {
                         name: name.clone(),
@@ -417,6 +398,34 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 })
             }
         }
+    }
+
+    async fn cancel_worker(
+        &self,
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        self.authorize_runtime_operation(if lookup_only {
+            "worker.observe"
+        } else {
+            "worker.cancel"
+        })?;
+        let operation = if lookup_only {
+            crate::worker::WorkspaceServerOperation::WorkerControlCancelOutcome {
+                runtime_id,
+                worker_id,
+                request,
+            }
+        } else {
+            crate::worker::WorkspaceServerOperation::WorkerControlCancel {
+                runtime_id,
+                worker_id,
+                request,
+            }
+        };
+        self.client.execute_server_operation(operation)
     }
 
     async fn spawn_worker(
@@ -896,6 +905,19 @@ struct WorkerSubmitInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct WorkerCancelInput {
+    /// Exact Runtime Worker target returned by WorkerList.
+    target: RuntimeWorkerTargetInput,
+    /// Caller-chosen stable identity; retain this and the full request for outcome lookup.
+    request_id: String,
+    /// Exact restore_observation_token from WorkerDetails; never refresh it for lookup.
+    expected_observation_token: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct WorkerStopInput {
     /// Exact Worker target returned by WorkerList; self is not accepted.
     target: WorkerTargetInput,
@@ -925,19 +947,21 @@ enum WorkerOperation {
     SendInput,
     Notify,
     Cancel,
+    CancelOutcome,
     Stop,
     Restore,
     Remove,
 }
 
 impl WorkerOperation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::List,
         Self::Details,
         Self::Spawn,
         Self::SendInput,
         Self::Notify,
         Self::Cancel,
+        Self::CancelOutcome,
         Self::Stop,
         Self::Restore,
         Self::Remove,
@@ -951,6 +975,7 @@ impl WorkerOperation {
             Self::SendInput => "WorkerSendInput",
             Self::Notify => "WorkerNotify",
             Self::Cancel => "WorkerCancel",
+            Self::CancelOutcome => "WorkerCancelOutcome",
             Self::Stop => "WorkerStop",
             Self::Restore => "WorkerRestore",
             Self::Remove => "WorkerRemove",
@@ -974,7 +999,12 @@ impl WorkerOperation {
             Self::Notify => {
                 "Send an advisory notification to a known Runtime Worker so information can be incorporated into work already in progress without creating a queued Submit."
             }
-            Self::Cancel => "Cancel the current turn of a known Runtime Worker when allowed.",
+            Self::Cancel => {
+                "Request fenced cancellation of a known Runtime Worker's current turn. Supply caller-chosen stable request_id and exact restore_observation_token from WorkerDetails as expected_observation_token. Retain the complete input. Accepted means command admission, not actual termination, Session cleanup, Ticket conclusion or release. On unknown outcome use WorkerCancelOutcome with the identical input; never automatically issue a new Cancel or Restore."
+            }
+            Self::CancelOutcome => {
+                "Read saved cancellation evidence without rerunning Cancel. Supply the exact original WorkerCancel target, request_id, expected_observation_token and reason. Inspect outcome, cause, stage and command; not_found means no saved result was found, not proof of no effect. This lookup never retries, restores or cleans up the Worker."
+            }
             Self::Stop => {
                 "Stop a known Runtime Worker when allowed. Stop is independent of Ticket conclusion: it does not end unfinished work, remove retained session records, release attachments, or delete Workdirs."
             }
@@ -1122,7 +1152,74 @@ impl Tool for WorkspaceWorkerTool {
                 }
                 response
             }
-            WorkerOperation::Cancel | WorkerOperation::Stop => {
+            WorkerOperation::Cancel | WorkerOperation::CancelOutcome => {
+                let input = parse::<WorkerCancelInput>(input_json, self.operation.tool_name())?;
+                let RuntimeWorkerTargetInput::RuntimeWorker {
+                    runtime_id,
+                    worker_id,
+                } = input.target;
+                let runtime_id = authority_id(&runtime_id, "runtime_id")?;
+                let worker_id = authority_id(&worker_id, "worker_id")?;
+                let request = server_api::WorkerCancelRequest {
+                    request_id: exact_cancel_field(input.request_id, "request_id", 512)?,
+                    expected_observation_token: exact_cancel_field(
+                        input.expected_observation_token,
+                        "expected_observation_token",
+                        512,
+                    )?,
+                    reason: input.reason,
+                };
+                request
+                    .validate()
+                    .map_err(|message| ToolError::InvalidArgument(message.into()))?;
+                let encode = crate::worker::encode_workspace_path_segment;
+                let guidance = format!(
+                    "request_id={}; read-only WorkerCancelOutcome with the exact original input (POST /api/w/{}/worker-control/workers/{}/{}/cancel/outcome). Do not create a fresh Cancel or Restore; admission is not termination or cleanup",
+                    request.request_id,
+                    encode(self.control.workspace_id()),
+                    encode(&runtime_id),
+                    encode(&worker_id),
+                );
+                let recoverable_error = |error: ToolError| match error {
+                    ToolError::ExecutionFailure(mut output) => {
+                        output.summary = format!("{guidance}. {}", output.summary);
+                        ToolError::ExecutionFailure(output)
+                    }
+                    _ => ToolError::ExecutionFailed(format!(
+                        "{guidance}. Cancellation result could not be observed safely"
+                    )),
+                };
+                let response = self
+                    .control
+                    .cancel_worker(
+                        runtime_id,
+                        worker_id,
+                        request.clone(),
+                        self.operation == WorkerOperation::CancelOutcome,
+                    )
+                    .await
+                    .map_err(|error| recoverable_error(control_tool_error(error)))?;
+                if response.is_success() {
+                    let result: server_api::WorkerCancelResult = if response.body.len() <= 64 * 1024
+                    {
+                        serde_json::from_str(&response.body)
+                            .map_err(|_| recoverable_error(invalid_worker_target_response()))?
+                    } else {
+                        return Err(recoverable_error(invalid_worker_target_response()));
+                    };
+                    if result.request_id != request.request_id
+                        || (self.operation == WorkerOperation::Cancel
+                            && matches!(result.outcome, server_api::WorkerCancelOutcome::NotFound))
+                    {
+                        return Err(recoverable_error(invalid_worker_target_response()));
+                    }
+                }
+                let mut output =
+                    tool_output(self.operation, response).map_err(recoverable_error)?;
+                output.summary = format!("{}. {guidance}", output.summary);
+                return Ok(output);
+            }
+            WorkerOperation::Stop => {
                 let input = if self.runtime_worker_control {
                     parse::<WorkerStopInput>(input_json, self.operation.tool_name())?
                 } else {
@@ -1134,13 +1231,8 @@ impl Tool for WorkspaceWorkerTool {
                     }
                 };
                 let subject = worker_control_subject(input.target)?;
-                let kind = if self.operation == WorkerOperation::Cancel {
-                    WorkerControlStopKind::Cancel
-                } else {
-                    WorkerControlStopKind::Stop
-                };
                 self.control
-                    .stop_worker(subject, kind, input.reason)
+                    .stop_worker(subject, WorkerControlStopKind::Stop, input.reason)
                     .await
                     .map_err(control_tool_error)?
             }
@@ -1556,7 +1648,44 @@ fn tool_output(
             attachments: Vec::new(),
         });
     }
-    if matches!(operation, WorkerOperation::Stop | WorkerOperation::Cancel) {
+    if matches!(
+        operation,
+        WorkerOperation::Cancel | WorkerOperation::CancelOutcome
+    ) {
+        if response.body.len() > 64 * 1024 {
+            return Err(worker_tool_failure(
+                C::ResponseTooLarge,
+                B::Observation,
+                &(),
+            ));
+        }
+        let result: server_api::WorkerCancelResult = serde_json::from_str(&response.body)
+            .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?;
+        use server_api::WorkerCancelOutcome as O;
+        let summary = match &result.outcome {
+            O::AlreadyStopped => {
+                "Worker was already stopped; no Cancel command was issued. This does not prove an earlier cancellation or cleanup succeeded"
+            }
+            O::Accepted { .. } => {
+                "Cancel command admission accepted; actual turn termination, Session cleanup and Ticket release are not established"
+            }
+            O::NotFound => "No saved cancellation result found; this is not proof of no effect",
+            O::Unconfirmed { cause, .. } => {
+                return Err(worker_tool_failure(*cause, B::Observation, &result));
+            }
+            O::Rejected { cause, .. } => {
+                return Err(worker_tool_failure(*cause, B::Execution, &result));
+            }
+        };
+        return Ok(ToolOutput {
+            summary: summary.into(),
+            content: Some(
+                serde_json::to_string(&result).map_err(|_| invalid_worker_target_response())?,
+            ),
+            attachments: Vec::new(),
+        });
+    }
+    if operation == WorkerOperation::Stop {
         let lifecycle: server_api::RuntimeWorkerLifecycleResult =
             serde_json::from_str(&response.body)
                 .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?;
@@ -1669,7 +1798,10 @@ fn worker_tool_contribution(
                 definition::<DirectSubWorkerMessageInput>(operation, control, false)
             }
         }
-        WorkerOperation::Cancel | WorkerOperation::Stop => {
+        WorkerOperation::Cancel | WorkerOperation::CancelOutcome => {
+            definition::<WorkerCancelInput>(operation, control, runtime_worker_control)
+        }
+        WorkerOperation::Stop => {
             if runtime_worker_control {
                 definition::<WorkerStopInput>(operation, control, true)
             } else {
@@ -1709,6 +1841,16 @@ fn definition<I: JsonSchema + 'static>(
 fn parse<T: for<'de> Deserialize<'de>>(input: &str, tool: &str) -> Result<T, ToolError> {
     serde_json::from_str(input)
         .map_err(|error| ToolError::InvalidArgument(format!("invalid {tool} input: {error}")))
+}
+
+fn exact_cancel_field(value: String, field: &str, max_bytes: usize) -> Result<String, ToolError> {
+    if value.trim().is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
+        return Err(ToolError::InvalidArgument(format!(
+            "{field} must be nonblank, contain no controls and be at most {max_bytes} bytes"
+        )));
+    }
+    // Opaque request identities and fences must not be trimmed or regenerated.
+    Ok(value)
 }
 
 fn authority_id(value: &str, field: &str) -> Result<String, ToolError> {
@@ -1759,6 +1901,7 @@ mod tests {
             Mutex<Vec<server_api::authorization::BoundOperationAuthorizationRequest>>,
         denied: std::sync::atomic::AtomicBool,
         removals: Mutex<Vec<(String, String, String)>>,
+        cancel_response: Mutex<Option<WorkspaceResponse>>,
     }
 
     impl WorkspaceClient for RecordingWorkspaceClient {
@@ -1803,9 +1946,21 @@ mod tests {
             let is_worker_list = request.path.ends_with("/worker-control/workers");
             let is_worker_details = request.path.ends_with("/runtime-a/worker-a");
             let is_worker_input = request.path.ends_with("/input");
-            let is_worker_lifecycle =
-                request.path.ends_with("/cancel") || request.path.ends_with("/stop");
+            let is_worker_cancel =
+                request.path.ends_with("/cancel") || request.path.ends_with("/cancel/outcome");
+            let cancel_request = is_worker_cancel.then(|| {
+                serde_json::from_str::<server_api::WorkerCancelRequest>(
+                    request.body.as_deref().unwrap(),
+                )
+                .unwrap()
+            });
+            let is_worker_lifecycle = request.path.ends_with("/stop");
             self.requests.lock().unwrap().push(request);
+            if is_worker_cancel {
+                if let Some(response) = self.cancel_response.lock().unwrap().take() {
+                    return Ok(response);
+                }
+            }
             Ok(WorkspaceResponse {
                 content_type: None,
                 status: 200,
@@ -1848,6 +2003,22 @@ mod tests {
                         runtime_id: "runtime-a".into(),
                         worker_id: "worker-a".into(),
                         diagnostics: vec![],
+                    })
+                    .unwrap()
+                } else if let Some(cancel) = cancel_request {
+                    serde_json::to_string(&server_api::WorkerCancelResult {
+                        request_id: cancel.request_id,
+                        replayed: false,
+                        outcome: server_api::WorkerCancelOutcome::Accepted {
+                            command: Some(protocol::WorkerCommandResult::Acknowledged {
+                                acknowledgement: protocol::WorkerCommandAcknowledgement {
+                                    command_id: 1,
+                                    command: protocol::WorkerCommandKind::Cancel,
+                                    disposition: protocol::WorkerCommandDisposition::Accepted,
+                                    state: protocol::WorkerStateSnapshot::initial(),
+                                },
+                            }),
+                        },
                     })
                     .unwrap()
                 } else if is_worker_lifecycle {
@@ -2057,7 +2228,7 @@ mod tests {
             replayed: false,
         };
         let error = tool_output(
-            WorkerOperation::Cancel,
+            WorkerOperation::Stop,
             WorkspaceResponse {
                 status: 200,
                 content_type: None,
@@ -2077,7 +2248,7 @@ mod tests {
         )
         .unwrap();
         let error = tool_output(
-            WorkerOperation::Cancel,
+            WorkerOperation::Stop,
             WorkspaceResponse {
                 status: problem.status,
                 content_type: Some(problem.content_type.into()),
@@ -3074,6 +3245,7 @@ mod tests {
                 "WorkerSendInput",
                 "WorkerNotify",
                 "WorkerCancel",
+                "WorkerCancelOutcome",
                 "WorkerStop",
                 "WorkerRestore",
                 "WorkerRemove",
@@ -3446,6 +3618,8 @@ mod tests {
                         "runtime_id": "runtime-1",
                         "worker_id": "worker-7",
                     },
+                    "request_id": "caller-cancel-1",
+                    "expected_observation_token": "exact-observed-token",
                     "reason": "superseded",
                 }),
                 "/cancel",
@@ -3477,14 +3651,17 @@ mod tests {
                         .contains("model processing and work completion are unconfirmed")
                 );
             } else {
-                let receipt: server_api::RuntimeWorkerLifecycleResult =
+                let receipt: server_api::WorkerCancelResult =
                     serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
-                assert_eq!(receipt.state, server_api::WorkerOperationState::Accepted);
-                assert!(
-                    output
-                        .summary
-                        .contains("does not prove execution termination")
-                );
+                assert_eq!(receipt.request_id, "caller-cancel-1");
+                assert!(matches!(
+                    receipt.outcome,
+                    server_api::WorkerCancelOutcome::Accepted { command: Some(_) }
+                ));
+                assert!(output.summary.contains("admission accepted"));
+                assert!(output.summary.contains("actual turn termination"));
+                assert!(output.summary.contains("WorkerCancelOutcome"));
+                assert!(output.summary.contains("/cancel/outcome"));
             }
             let check = client
                 .authorizations
@@ -3517,6 +3694,68 @@ mod tests {
                 assert_eq!(body["kind"], expected_kind);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_keeps_exact_lookup_input_and_unknown_receipt_without_retry() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        let args = serde_json::json!({
+            "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
+            "request_id":" exact-cancel ", "expected_observation_token":" exact-token ", "reason":"cancel run"
+        });
+        for (index, operation) in [WorkerOperation::Cancel, WorkerOperation::CancelOutcome]
+            .into_iter()
+            .enumerate()
+        {
+            let receipt = serde_json::json!({
+                "request_id":" exact-cancel ", "replayed":index == 1,
+                "outcome":{"state":"unconfirmed", "cause":"command_acknowledgement_timed_out",
+                    "stage":"command_observation", "command":{"kind":"unconfirmed", "command":"cancel",
+                    "command_id":41, "delivery":"enqueued", "reason":"timed_out"}}
+            });
+            *client.cancel_response.lock().unwrap() = Some(WorkspaceResponse {
+                status: 200,
+                content_type: None,
+                body: receipt.to_string(),
+            });
+            let error = WorkspaceWorkerTool {
+                operation,
+                control: test_control(client.clone()),
+                runtime_worker_control: true,
+            }
+            .execute(&args.to_string(), ToolExecutionContext::direct())
+            .await
+            .unwrap_err();
+            let ToolError::ExecutionFailure(output) = error else {
+                panic!("typed failure evidence lost: {error:?}")
+            };
+            assert!(output.summary.contains("WorkerCancelOutcome"));
+            assert!(output.summary.contains("Do not create a fresh Cancel"));
+            let content = output.content.as_deref().unwrap();
+            assert!(content.contains("command_acknowledgement_timed_out"));
+            assert!(content.contains("command_observation"));
+            assert!(content.contains(" exact-cancel "));
+            assert!(content.contains("41"));
+            assert_eq!(client.requests.lock().unwrap().len(), index + 1);
+        }
+        let requests = client.requests.lock().unwrap();
+        assert!(requests[0].path.ends_with("/cancel"));
+        assert!(requests[1].path.ends_with("/cancel/outcome"));
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_rejects_control_reason_before_dispatch() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        for operation in [WorkerOperation::Cancel, WorkerOperation::CancelOutcome] {
+            let error = WorkspaceWorkerTool { operation, control:test_control(client.clone()), runtime_worker_control:true }
+                .execute(&serde_json::json!({
+                    "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
+                    "request_id":"cancel", "expected_observation_token":"token", "reason":"unicode\u{85}control"
+                }).to_string(), ToolExecutionContext::direct()).await.unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArgument(_)));
+        }
+        assert!(client.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3750,17 +3989,23 @@ mod tests {
                         )
                         .await
                 }
-                "worker.cancel" | "worker.stop" => {
+                "worker.cancel" => {
                     control
-                        .stop_worker(
-                            subject,
-                            if op == "worker.cancel" {
-                                WorkerControlStopKind::Cancel
-                            } else {
-                                WorkerControlStopKind::Stop
+                        .cancel_worker(
+                            "target-runtime".into(),
+                            "target-worker".into(),
+                            server_api::WorkerCancelRequest {
+                                request_id: "cancel-intent".into(),
+                                expected_observation_token: "observed".into(),
+                                reason: None,
                             },
-                            None,
+                            false,
                         )
+                        .await
+                }
+                "worker.stop" => {
+                    control
+                        .stop_worker(subject, WorkerControlStopKind::Stop, None)
                         .await
                 }
                 "worker.restore" => {
@@ -3903,7 +4148,12 @@ mod tests {
             (
                 "WorkerCancel",
                 "worker.cancel",
-                serde_json::json!({"reason":"cancel"}),
+                serde_json::json!({"reason":"cancel", "request_id":"cancel-original", "expected_observation_token":"observed"}),
+            ),
+            (
+                "WorkerCancelOutcome",
+                "worker.observe",
+                serde_json::json!({"reason":"cancel", "request_id":"cancel-original", "expected_observation_token":"observed"}),
             ),
             (
                 "WorkerStop",
@@ -3954,7 +4204,7 @@ mod tests {
                 assert!(client.removals.lock().unwrap().is_empty(), "{tool_name}");
             }
         }
-        assert_eq!(client.authorizations.lock().unwrap().len(), 12);
+        assert_eq!(client.authorizations.lock().unwrap().len(), 14);
     }
 
     #[tokio::test]

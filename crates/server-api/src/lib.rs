@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
 mod worker_create_error;
+pub use runtime_api::{
+    WorkerCancelOutcome, WorkerCancelRequest, WorkerCancelResult, WorkerCancelStage,
+};
 pub use worker_create_error::WorkerCreateApiError;
 
 use std::collections::BTreeMap;
@@ -709,6 +712,8 @@ impl_openapi_schema!(
     RuntimeWorkerInputRequest,
     RuntimeWorkerInputResult,
     RuntimeWorkerLifecycleRequest,
+    WorkerCancelRequest,
+    WorkerCancelResult,
     RuntimeWorkerLifecycleResult,
     RuntimeWorkerCompletionsRequest,
     RuntimeWorkerCompletionsResult,
@@ -2229,8 +2234,23 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[body] request: RuntimeWorkerLifecycleRequest,
-    ) -> Result<RuntimeWorkerLifecycleResult, RepositoryApiError>;
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/cancel/outcome",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_control_cancel_outcome(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] runtime_id: String,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
+
     #[post(
         "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/stop",
         status = 200,
@@ -3084,8 +3104,8 @@ pub trait ServerApi {
         #[extension] context: ServerRequestContext,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[body] request: RuntimeWorkerLifecycleRequest,
-    ) -> Result<RuntimeWorkerLifecycleResult, RepositoryApiError>;
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
 
     #[post(
         "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel",
@@ -3100,8 +3120,24 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[body] request: RuntimeWorkerLifecycleRequest,
-    ) -> Result<RuntimeWorkerLifecycleResult, RepositoryApiError>;
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
+
+    #[post(
+        "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel/outcome",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        bearer_auth = true,
+        browser_auth = true, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_worker_cancel_outcome(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] runtime_id: String,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
 
     #[get(
         "/api/w/{workspace_id}/repositories",
@@ -16008,6 +16044,7 @@ mod openapi_artifact_tests {
             "worker_control_authorize",
             "worker_control_details",
             "worker_control_cancel",
+            "worker_control_cancel_outcome",
             "worker_control_input",
             "worker_control_list",
             "worker_control_restore",

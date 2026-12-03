@@ -8785,6 +8785,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::worker_control_cancel(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::worker_control_cancel_outcome(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::worker_control_stop(
             service.clone(),
         ))
@@ -8942,6 +8945,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::runtime_worker_cancel(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::runtime_worker_cancel_outcome(
             service.clone(),
         ))
         .layer(middleware::from_fn_with_state(
@@ -11858,9 +11864,8 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         runtime_id: String,
         worker_id: String,
-        request: server_api::RuntimeWorkerLifecycleRequest,
-    ) -> std::result::Result<server_api::RuntimeWorkerLifecycleResult, server_api::RepositoryApiError>
-    {
+        request: server_api::WorkerCancelRequest,
+    ) -> std::result::Result<server_api::WorkerCancelResult, server_api::RepositoryApiError> {
         let Json(response) = cancel_known_worker(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRuntimeWorkerPath {
@@ -11873,6 +11878,19 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(response)
+    }
+
+    async fn worker_control_cancel_outcome(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
+    ) -> std::result::Result<server_api::WorkerCancelResult, server_api::RepositoryApiError> {
+        current_worker_contract_headers(&context)?;
+        self.runtime_worker_cancel_outcome(context, workspace_id, runtime_id, worker_id, request)
+            .await
     }
 
     async fn worker_control_stop(
@@ -13088,21 +13106,16 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
         runtime_id: String,
         worker_id: String,
-        request: server_api::RuntimeWorkerLifecycleRequest,
-    ) -> std::result::Result<server_api::RuntimeWorkerLifecycleResult, server_api::RepositoryApiError>
-    {
+        request: server_api::WorkerCancelRequest,
+    ) -> std::result::Result<server_api::WorkerCancelResult, server_api::RepositoryApiError> {
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         let worker = WorkspaceWorker::resolve_async(&api, &runtime_id, &worker_id)
             .await
             .map_err(|error| ApiError::from(error).into_repository_api_error())?;
         worker
-            .cancel(
-                &operation_context,
-                worker_lifecycle_request_from_api(request),
-            )
+            .cancel_operation(&operation_context, request, false)
             .await
-            .map(worker_lifecycle_result_to_api)
             .map_err(ApiError::into_repository_api_error)
     }
 
@@ -13112,9 +13125,8 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         runtime_id: String,
         worker_id: String,
-        request: server_api::RuntimeWorkerLifecycleRequest,
-    ) -> std::result::Result<server_api::RuntimeWorkerLifecycleResult, server_api::RepositoryApiError>
-    {
+        request: server_api::WorkerCancelRequest,
+    ) -> std::result::Result<server_api::WorkerCancelResult, server_api::RepositoryApiError> {
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         validate_workspace_scope(&api, &workspace_id)
@@ -13123,12 +13135,29 @@ impl server_api::ServerApi for ServerApiContractService {
             .await
             .map_err(|error| ApiError::from(error).into_repository_api_error())?;
         worker
-            .cancel(
-                &operation_context,
-                worker_lifecycle_request_from_api(request),
-            )
+            .cancel_operation(&operation_context, request, false)
             .await
-            .map(worker_lifecycle_result_to_api)
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_worker_cancel_outcome(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
+    ) -> std::result::Result<server_api::WorkerCancelResult, server_api::RepositoryApiError> {
+        let api = self.workspace_api()?.clone();
+        let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
+        validate_workspace_scope(&api, &workspace_id)
+            .map_err(ApiError::into_repository_api_error)?;
+        let worker = WorkspaceWorker::resolve_async(&api, &runtime_id, &worker_id)
+            .await
+            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
+        worker
+            .cancel_operation(&operation_context, request, true)
+            .await
             .map_err(ApiError::into_repository_api_error)
     }
 
@@ -18891,11 +18920,12 @@ async fn cancel_ticket_worker(
     ) {
         Ok(result) if result.state == InternalWorkerOperationState::Accepted => {}
         Ok(result) => {
+            let cause = retained_control_cause(&result.diagnostics)
+                .unwrap_or(protocol::control_failure::RuntimeControlCause::ResultUnavailable);
             return Err(ApiError::with_diagnostics(
-                Error::RuntimeOperationFailed {
+                Error::RuntimeControlFailed {
                     runtime_id: worker.runtime_id.clone(),
-                    code: "workspace_ticket_implementation_cancel_rejected".to_string(),
-                    message: "Runtime did not cancel the assigned Worker Worker".to_string(),
+                    cause,
                 },
                 result.diagnostics,
             ));
@@ -29129,8 +29159,8 @@ async fn cancel_known_worker(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedRuntimeWorkerPath>,
     headers: HeaderMap,
-    Json(request): Json<server_api::RuntimeWorkerLifecycleRequest>,
-) -> ApiResult<Json<server_api::RuntimeWorkerLifecycleResult>> {
+    Json(request): Json<server_api::WorkerCancelRequest>,
+) -> ApiResult<Json<server_api::WorkerCancelResult>> {
     validate_workspace_scope(&api, &path.workspace_id)?;
     let source =
         authenticate_worker_mutation_source_owned(&api, &path.workspace_id, &headers).await?;
@@ -29140,11 +29170,9 @@ async fn cancel_known_worker(
     let worker =
         WorkspaceWorker::resolve_async(&api, &path.worker.runtime_id, &path.worker.worker_id)
             .await?;
-    Ok(Json(worker_lifecycle_result_to_api(
-        worker
-            .cancel(&context, worker_lifecycle_request_from_api(request))
-            .await?,
-    )))
+    Ok(Json(
+        worker.cancel_operation(&context, request, false).await?,
+    ))
 }
 
 async fn stop_known_worker(
@@ -41485,6 +41513,17 @@ impl ApiError {
             .with_repository_projection(browser);
         }
         let control = api_control_cause(&self.error);
+        let command = control.and_then(|cause| {
+            let mut commands = self
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.control == Some(cause))
+                .filter_map(|diagnostic| diagnostic.command.as_ref());
+            let first = commands.next()?;
+            commands
+                .all(|command| command == first)
+                .then(|| first.clone())
+        });
         let status = api_error_status(&self.error);
         let message = self
             .session_registration_cause
@@ -41503,7 +41542,7 @@ impl ApiError {
             working_directory_diagnostics(self.diagnostics),
         );
         let response = match control {
-            Some(cause) => response.with_control(cause),
+            Some(cause) => response.with_control(cause).with_command(command),
             None => response,
         };
         match self.session_registration_cause {
@@ -42437,6 +42476,7 @@ mod tests {
     mod value_profiles_tests;
     mod workdir_delegation_tests;
     mod workdir_session_close_tests;
+    mod worker_cancel_operation_tests;
     mod worker_drive_tests;
     mod worker_launch_policy_api_tests;
     mod worker_list_tests;

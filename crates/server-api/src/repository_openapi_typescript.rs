@@ -1237,15 +1237,22 @@ fn validate_runtime_operations(
             "/api/runtimes/{runtime_id}/workers/{worker_id}/cancel",
             "post",
             "runtime_worker_cancel_alias",
-            Some("RuntimeWorkerLifecycleRequest"),
-            &[("200", "RuntimeWorkerLifecycleResult")],
+            Some("WorkerCancelRequest"),
+            &[("200", "WorkerCancelResult")],
         ),
         runtime_operation(
             "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel",
             "post",
             "runtime_worker_cancel",
-            Some("RuntimeWorkerLifecycleRequest"),
-            &[("200", "RuntimeWorkerLifecycleResult")],
+            Some("WorkerCancelRequest"),
+            &[("200", "WorkerCancelResult")],
+        ),
+        runtime_operation(
+            "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel/outcome",
+            "post",
+            "runtime_worker_cancel_outcome",
+            Some("WorkerCancelRequest"),
+            &[("200", "WorkerCancelResult")],
         ),
     ];
     validate_runtime_operation_contracts(paths, &operations)

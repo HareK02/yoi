@@ -46,7 +46,7 @@ mod management_continuity;
 pub use management_continuity::*;
 
 pub const WORKER_CONTROL_SERVICE_ID: &str = "worker.control";
-pub const WORKER_CONTROL_SERVICE_VERSION: &str = "3";
+pub const WORKER_CONTROL_SERVICE_VERSION: &str = "4";
 pub const WORKER_LIFECYCLE_SERVICE_ID: &str = "worker.lifecycle";
 pub const WORKER_LIFECYCLE_SERVICE_VERSION: &str = "1";
 
@@ -70,7 +70,6 @@ pub enum WorkerControlInputKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerControlStopKind {
-    Cancel,
     Stop,
 }
 
@@ -91,6 +90,18 @@ pub trait WorkerControlService: Send + Sync {
         segments: Option<Vec<protocol::Segment>>,
         submission_request_id: Option<String>,
     ) -> Result<WorkspaceResponse, WorkspaceClientError>;
+    async fn cancel_worker(
+        &self,
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = (runtime_id, worker_id, request, lookup_only);
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker cancellation is unavailable".into(),
+        ))
+    }
     async fn stop_worker(
         &self,
         subject: WorkerControlSubject,

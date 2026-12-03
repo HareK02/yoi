@@ -312,6 +312,7 @@ impl ProfileFailureFixture {
             runtime
                 .test_runtime_store()
                 .write_worker_record(&PersistedWorkerRecord {
+                    cancel_results: Default::default(),
                     workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
                     restore_guard: crate::runtime::RestoreGuard::default(),
                     worker_ref: worker_ref.clone(),

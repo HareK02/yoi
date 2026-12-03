@@ -394,6 +394,7 @@ impl StoppedWorkerTemplate {
         };
         let result = (|| {
             let worker = PersistedWorkerRecord {
+                cancel_results: BTreeMap::new(),
                 workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
                 restore_guard: crate::runtime::RestoreGuard::default(),
                 worker_ref: WorkerRef::new(self.worker_id),
@@ -482,7 +483,9 @@ impl StoppedWorkerTemplate {
         if self.template_version != TEMPLATE_VERSION
             || !matches!(
                 self.runtime_schema_version,
-                STOP_HISTORY_SCHEMA_VERSION | MEMORY_RETIREMENT_SCHEMA_VERSION | SCHEMA_VERSION
+                MEMORY_RETIREMENT_SCHEMA_VERSION
+                    | FEATURE_INITIALIZATION_SCHEMA_VERSION
+                    | SCHEMA_VERSION
             )
         {
             return Err(reject("unsupported template schema"));

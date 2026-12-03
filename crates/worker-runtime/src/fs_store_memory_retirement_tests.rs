@@ -8,7 +8,8 @@ fn fixture(memory: Value) -> (tempfile::TempDir, PathBuf, WorkerRef, Value, Valu
     let (temp, store, worker, path) = super::tests::canonical_worker_store();
     let root = store.root.clone();
     let mut record: Value = read_json(&path, "read fixture").unwrap();
-    record["schema_version"] = json!(STOP_HISTORY_SCHEMA_VERSION);
+    record["schema_version"] = json!(MEMORY_RETIREMENT_SCHEMA_VERSION);
+    record.as_object_mut().unwrap().remove("cancel_results");
     record["workspace_id"] = json!("workspace-a");
     let request = &mut record["execution_state"]["execution"]["request"];
     request["workspace_api"] =
@@ -80,9 +81,9 @@ fn fixture(memory: Value) -> (tempfile::TempDir, PathBuf, WorkerRef, Value, Valu
     )
     .unwrap();
 
-    super::tests::write_empty_schema_v20_store(&root);
+    super::tests::write_empty_schema_v21_store(&root);
     let mut runtime: Value = read_json(&root.join(RUNTIME_FILE), "read Runtime fixture").unwrap();
-    runtime["schema_version"] = json!(STOP_HISTORY_SCHEMA_VERSION);
+    runtime["schema_version"] = json!(MEMORY_RETIREMENT_SCHEMA_VERSION);
     runtime["workspace_owners"] = json!({"workspace-a":"owner-a"});
     let identity = json!({"workspace_id":"workspace-a", "worker_id":WorkerId::now_v7(),
         "create_fingerprint":"preserved-receipt-fingerprint", "operation_id":"recovery-a"});
@@ -90,7 +91,7 @@ fn fixture(memory: Value) -> (tempfile::TempDir, PathBuf, WorkerRef, Value, Valu
         "request":identity, "response":identity,
     }});
     runtime["subject_delete_worker_fences"] = json!({});
-    // A nonempty typed bundle catches the schema-20 preservation whitelist regression.
+    // A nonempty typed bundle checks preservation through retained migrations.
     let bundle: ConfigBundle = serde_json::from_value(json!({"metadata":{
         "id":"frozen-bundle", "digest":"original-digest", "workspace_id":"workspace-a",
         "created_at":"2026-11-24T00:00:00Z", "provenance":{"source":"original"}},
@@ -152,29 +153,7 @@ fn set_fixture_versions(
 }
 
 #[test]
-fn schema_v20_default_restore_guard_is_not_reinterpreted_as_pre_v20_stop_history() {
-    let (_temp, root, worker_ref, mut record, _) = fixture(json!({"profile":{"enabled":false}}));
-    let path = root
-        .join(WORKERS_DIR)
-        .join(worker_ref.worker_id.to_string())
-        .join(WORKER_FILE);
-    let request = record["execution_state"]["execution"]["request"].clone();
-    record.as_object_mut().unwrap().remove("restore_guard");
-    atomic_write_json(&path, &record, "write schema-20 default guard fixture").unwrap();
-    let opened = FsRuntimeStore::open_or_create(root, "test-runtime").unwrap();
-    let restored = opened.store.read_worker_record(&worker_ref).unwrap();
-    let after: Value = read_json(&path, "read migrated default guard fixture").unwrap();
-    let guard = serde_json::to_value(&restored.restore_guard).unwrap();
-    assert!(uuid::Uuid::parse_str(guard["observation_token"].as_str().unwrap()).is_ok());
-    let mut expected = serde_json::to_value(crate::runtime::RestoreGuard::default()).unwrap();
-    expected["observation_token"] = after["restore_guard"]["observation_token"].clone();
-    assert_eq!(guard, expected);
-    assert_eq!(guard, after["restore_guard"]);
-    assert_eq!(after["execution_state"]["execution"]["request"], request);
-}
-
-#[test]
-fn schema_v20_disabled_memory_migrates_subject_snapshot_without_rewriting_create_evidence() {
+fn retained_schema_disabled_memory_migrates_subject_snapshot_without_rewriting_create_evidence() {
     let (_temp, root, worker_ref, mut record, mut runtime) = fixture(json!({"profile":{
         "enabled":false, "staging_tools":false,
         "resident":{"inject_summary":true}, "extraction":{"enabled":true},
@@ -203,6 +182,7 @@ fn schema_v20_disabled_memory_migrates_subject_snapshot_without_rewriting_create
     let restored = opened.store.read_worker_record(&worker_ref).unwrap();
     assert_eq!(restored.worker_ref, worker_ref);
     record["schema_version"] = json!(SCHEMA_VERSION);
+    record["cancel_results"] = json!({});
     assert_eq!(
         read_json::<Value>(&worker.join(WORKER_FILE), "read migrated Worker").unwrap(),
         record
@@ -253,7 +233,7 @@ fn schema_v20_disabled_memory_migrates_subject_snapshot_without_rewriting_create
 }
 
 #[test]
-fn schema_v20_enabled_or_ambiguous_memory_is_diagnosed_not_converted_to_subject_execution() {
+fn retained_schema_enabled_or_ambiguous_memory_is_diagnosed_not_converted_to_subject_execution() {
     for memory in [
         json!({"profile":{"enabled":true}}),
         json!({"profile":{}}),
@@ -288,6 +268,7 @@ fn schema_v20_enabled_or_ambiguous_memory_is_diagnosed_not_converted_to_subject_
             .is_err()
         );
         record["schema_version"] = json!(SCHEMA_VERSION);
+        record["cancel_results"] = json!({});
         assert_eq!(
             read_json::<Value>(&worker.join(WORKER_FILE), "read unavailable Worker").unwrap(),
             record
@@ -330,7 +311,7 @@ fn memory_retirement_owner_conflict_and_bad_snapshot_leave_original_tree_unchang
 // covered separately; this crossing targets the unavailable-worker connection.
 #[test]
 fn retained_runtime_and_manifest_versions_preserve_root_memory_as_unavailable() {
-    for runtime_version in [20, 21] {
+    for runtime_version in [21, 22] {
         for manifest_version in [3, 4, 5] {
             let (_temp, root, worker_ref, _, _) = fixture(json!({"profile":{"enabled":false}}));
             let worker =
@@ -373,6 +354,7 @@ fn retained_runtime_and_manifest_versions_preserve_root_memory_as_unavailable() 
                 json!([diagnostic])
             );
             record["schema_version"] = json!(SCHEMA_VERSION);
+            record["cancel_results"] = json!({});
             assert_eq!(
                 read_json::<Value>(&worker.join(WORKER_FILE), "read retired Worker").unwrap(),
                 record
@@ -394,7 +376,7 @@ fn retained_runtime_and_manifest_versions_preserve_root_memory_as_unavailable() 
 
 #[test]
 fn unsupported_manifest_envelopes_fail_normal_startup_without_rewriting_the_tree() {
-    for runtime_version in [20, 21] {
+    for runtime_version in [21, 22] {
         // Lower-level bounds cover the full invalid shape table. These cases
         // connect retired/future versions and both former unversioned fallbacks.
         for shape in ["retired", "future", "raw", "unversioned"] {

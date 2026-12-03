@@ -825,6 +825,58 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         response(outcome)
     }
 
+    async fn cancel_worker_operation(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, runtime_api::RuntimeApiError> {
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.cancel_worker_operation_scoped(&scope, &worker_ref, request),
+            None => runtime.cancel_worker_operation(&worker_ref, request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                503,
+                "cancel_result_unavailable",
+                "Cancellation admission result is unavailable; query the same request",
+            )
+            .with_control(runtime_api::control_failure::RuntimeControlCause::ResultUnavailable)
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)
+    }
+
+    async fn worker_cancel_outcome(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, runtime_api::RuntimeApiError> {
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.worker_cancel_outcome_scoped(&scope, &worker_ref, request),
+            None => runtime.worker_cancel_outcome(&worker_ref, request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                503,
+                "cancel_result_unavailable",
+                "Cancellation admission result is unavailable; query the same request",
+            )
+            .with_control(runtime_api::control_failure::RuntimeControlCause::ResultUnavailable)
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)
+    }
+
     async fn cancel_worker(
         &self,
         worker_id: String,

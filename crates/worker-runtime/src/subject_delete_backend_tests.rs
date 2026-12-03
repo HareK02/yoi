@@ -1122,6 +1122,7 @@ fn subject_delete_stopped_catalog_without_stop_history_never_restarts_execution(
     runtime
         .test_runtime_store()
         .write_worker_record(&crate::fs_store::PersistedWorkerRecord {
+            cancel_results: Default::default(),
             workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
             restore_guard: crate::runtime::RestoreGuard::default(),
             worker_ref: worker_ref.clone(),

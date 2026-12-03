@@ -834,6 +834,248 @@ pub struct WorkerLifecycleRequest {
     pub stop_intent: Option<WorkerStopIntent>,
 }
 
+/// A fenced cancellation request. Exact replay never dispatches another command.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(try_from = "WorkerCancelRequestWire")]
+pub struct WorkerCancelRequest {
+    pub request_id: String,
+    pub expected_observation_token: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkerCancelRequestWire {
+    request_id: String,
+    expected_observation_token: String,
+    reason: Option<String>,
+}
+
+impl WorkerCancelRequest {
+    /// Shared input contract for direct Runtime callers and the HTTP boundary.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let identity = |value: &str| {
+            !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        };
+        if !identity(&self.request_id)
+            || !identity(&self.expected_observation_token)
+            || self
+                .reason
+                .as_ref()
+                .is_some_and(|reason| reason.len() > 512 || reason.chars().any(char::is_control))
+        {
+            return Err("Invalid bounded Cancel request");
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<WorkerCancelRequestWire> for WorkerCancelRequest {
+    type Error = &'static str;
+    fn try_from(wire: WorkerCancelRequestWire) -> Result<Self, Self::Error> {
+        let request = Self {
+            request_id: wire.request_id,
+            expected_observation_token: wire.expected_observation_token,
+            reason: wire.reason,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerCancelStage {
+    Admission,
+    ExecutionLookup,
+    ControllerAdmission,
+    CommandObservation,
+}
+
+/// Cancellation admission evidence, never execution termination or cleanup proof.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    try_from = "WorkerCancelOutcomeWire"
+)]
+pub enum WorkerCancelOutcome {
+    NotFound,
+    /// No command was sent because the observed Worker was already stopped.
+    AlreadyStopped,
+    Unconfirmed {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Rejected {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Accepted {
+        command: Option<protocol::WorkerCommandResult>,
+    },
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum WorkerCancelOutcomeWire {
+    NotFound,
+    AlreadyStopped,
+    Unconfirmed {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Rejected {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Accepted {
+        // Required on the wire; stopped no-command results have their own state.
+        command: protocol::WorkerCommandResult,
+    },
+}
+
+impl TryFrom<WorkerCancelOutcomeWire> for WorkerCancelOutcome {
+    type Error = &'static str;
+    fn try_from(wire: WorkerCancelOutcomeWire) -> Result<Self, Self::Error> {
+        let outcome = match wire {
+            WorkerCancelOutcomeWire::NotFound => Self::NotFound,
+            WorkerCancelOutcomeWire::AlreadyStopped => Self::AlreadyStopped,
+            WorkerCancelOutcomeWire::Unconfirmed {
+                cause,
+                stage,
+                command,
+            } => Self::Unconfirmed {
+                cause,
+                stage,
+                command,
+            },
+            WorkerCancelOutcomeWire::Rejected {
+                cause,
+                stage,
+                command,
+            } => Self::Rejected {
+                cause,
+                stage,
+                command,
+            },
+            WorkerCancelOutcomeWire::Accepted { command } => Self::Accepted {
+                command: Some(command),
+            },
+        };
+        outcome.validate()?;
+        Ok(outcome)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(try_from = "WorkerCancelResultWire")]
+pub struct WorkerCancelResult {
+    pub request_id: String,
+    pub replayed: bool,
+    pub outcome: WorkerCancelOutcome,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkerCancelResultWire {
+    request_id: String,
+    replayed: bool,
+    outcome: WorkerCancelOutcome,
+}
+
+impl WorkerCancelOutcome {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::Accepted { command } = self {
+            if !matches!(command, Some(protocol::WorkerCommandResult::Acknowledged { acknowledgement })
+                if acknowledgement.command == protocol::WorkerCommandKind::Cancel
+                    && acknowledgement.disposition == protocol::WorkerCommandDisposition::Accepted)
+            {
+                return Err("Accepted Cancel requires matching Controller admission evidence");
+            }
+        }
+        if let Self::Rejected { command, .. } | Self::Unconfirmed { command, .. } = self {
+            if matches!(command, Some(protocol::WorkerCommandResult::Acknowledged { acknowledgement })
+                if acknowledgement.command == protocol::WorkerCommandKind::Cancel
+                    && acknowledgement.disposition == protocol::WorkerCommandDisposition::Accepted)
+            {
+                return Err("Matching Cancel admission evidence must be represented as Accepted");
+            }
+        }
+        use protocol::{WorkerCommandKind as K, WorkerCommandResult as R};
+        let command = match self {
+            Self::Rejected { command, .. }
+            | Self::Unconfirmed { command, .. }
+            | Self::Accepted { command } => command,
+            Self::NotFound | Self::AlreadyStopped => return Ok(()),
+        };
+        if matches!(self, Self::Rejected { .. })
+            && command.as_ref().is_some_and(|command| match command {
+                R::Acknowledged { acknowledgement } => acknowledgement.command != K::Cancel,
+                R::NotDelivered { command, .. } | R::Unconfirmed { command, .. } => {
+                    *command != K::Cancel
+                }
+            })
+        {
+            return Err("Unrelated command evidence cannot establish Cancel rejection");
+        }
+        if let Self::Rejected { cause, command, .. } = self {
+            if error_contract::FailureCause::identity(cause).category
+                == error_contract::Category::Unknown
+                || matches!(
+                    command,
+                    Some(protocol::WorkerCommandResult::Unconfirmed { .. })
+                )
+            {
+                return Err("Unconfirmed Cancel evidence cannot establish rejection");
+            }
+        }
+        if let Self::Unconfirmed {
+            command: Some(protocol::WorkerCommandResult::Acknowledged { acknowledgement }),
+            ..
+        } = self
+        {
+            if acknowledgement.command == protocol::WorkerCommandKind::Cancel {
+                return Err(
+                    "Matching Cancel acknowledgement must retain its known admission result",
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WorkerCancelResult {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.request_id.trim().is_empty()
+            || self.request_id.len() > 512
+            || self.request_id.chars().any(char::is_control)
+            || (self.replayed && matches!(self.outcome, WorkerCancelOutcome::NotFound))
+        {
+            return Err("Invalid Cancel result identity or replay");
+        }
+        self.outcome.validate()
+    }
+}
+
+impl TryFrom<WorkerCancelResultWire> for WorkerCancelResult {
+    type Error = &'static str;
+    fn try_from(wire: WorkerCancelResultWire) -> Result<Self, Self::Error> {
+        let result = Self {
+            request_id: wire.request_id,
+            replayed: wire.replayed,
+            outcome: wire.outcome,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+}
+
 /// Fences a normal Worker stop to the observed lifecycle, not a Subject ledger.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1811,6 +2053,21 @@ pub trait RuntimeApi {
         #[body] request: WorkerLifecycleRequest,
     ) -> Result<WorkerStopOutcome, RuntimeApiError>;
 
+    #[post("/v1/workers/{worker_id}/cancel/operations", status = 200, error_status = 400, additional_error_statuses = [409])]
+    async fn cancel_worker_operation(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RuntimeApiError>;
+
+    /// Exact retained-result lookup; never dispatches cancellation.
+    #[post("/v1/workers/{worker_id}/cancel/outcome", status = 200, error_status = 400, additional_error_statuses = [409])]
+    async fn worker_cancel_outcome(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RuntimeApiError>;
+
     #[post("/v1/workers/{worker_id}/cancel", status = 200, error_status = 400)]
     async fn cancel_worker(
         &self,
@@ -2102,6 +2359,104 @@ pub const REMAINING_RUNTIME_ROUTES: &[RemainingRuntimeRoute] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_wire_contract_requires_identity_and_preserves_unknown_admission_evidence() {
+        for invalid in [
+            serde_json::json!({"reason":"legacy"}),
+            serde_json::json!({"request_id":"cancel-a"}),
+            serde_json::json!({"request_id":"cancel-a", "expected_observation_token":"observed", "stop_intent":null}),
+        ] {
+            assert!(serde_json::from_value::<WorkerCancelRequest>(invalid).is_err());
+        }
+        let request = serde_json::json!({"request_id":"cancel-a", "expected_observation_token":"observed", "reason":null});
+        assert_eq!(
+            serde_json::to_value(
+                serde_json::from_value::<WorkerCancelRequest>(request.clone()).unwrap()
+            )
+            .unwrap(),
+            request
+        );
+        let value = serde_json::json!({
+            "request_id":"cancel-a", "replayed":true,
+            "outcome":{"state":"unconfirmed", "cause":"result_unavailable", "stage":"command_observation",
+                "command":{"kind":"unconfirmed", "command":"cancel", "command_id":7,
+                    "delivery":"enqueued", "reason":"timed_out"}}
+        });
+        let result: WorkerCancelResult = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), value);
+        for extra in ["execution_ended", "cleanup_complete"] {
+            let mut invalid = value["outcome"].clone();
+            invalid[extra] = serde_json::json!(true);
+            assert!(serde_json::from_value::<WorkerCancelOutcome>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn cancel_wire_validation_bounds_controls_and_admission_invariants() {
+        for field in ["request_id", "expected_observation_token", "reason"] {
+            let mut value = serde_json::json!({
+                "request_id":"cancel-a", "expected_observation_token":"observed", "reason":null
+            });
+            value[field] = "x".repeat(512).into();
+            assert!(serde_json::from_value::<WorkerCancelRequest>(value.clone()).is_ok());
+            for invalid in [
+                "x".repeat(513),
+                "line\ncontrol".into(),
+                "nul\0control".into(),
+                "unicode\u{85}control".into(),
+            ] {
+                value[field] = invalid.into();
+                assert!(serde_json::from_value::<WorkerCancelRequest>(value.clone()).is_err());
+            }
+        }
+        for outcome in [
+            serde_json::json!({"state":"already_stopped"}),
+            serde_json::json!({"state":"accepted", "command": {
+                "kind":"acknowledged", "acknowledgement": {
+                    "command_id":7, "command":"cancel", "disposition":"accepted",
+                    "state":protocol::WorkerStateSnapshot::initial()
+                }
+            }}),
+        ] {
+            let value =
+                serde_json::json!({"request_id":"cancel-a", "replayed":true, "outcome":outcome});
+            let decoded: WorkerCancelResult = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
+        for outcome in [
+            serde_json::json!({"state":"rejected", "cause":"result_unavailable", "stage":"admission", "command":null}),
+            serde_json::json!({"state":"rejected", "cause":"execution_rejected", "stage":"command_observation", "command": {
+                "kind":"unconfirmed", "command":"cancel", "command_id":null, "delivery":"unknown", "reason":"timed_out"
+            }}),
+            serde_json::json!({"state":"unconfirmed", "cause":"result_unavailable", "stage":"command_observation", "command": {
+                "kind":"acknowledged", "acknowledgement": {
+                    "command_id":7, "command":"cancel", "disposition":"invalid_state",
+                    "state":protocol::WorkerStateSnapshot::initial()
+                }
+            }}),
+            serde_json::json!({"state":"not_found"}),
+            serde_json::json!({"state":"accepted", "command":null}),
+            serde_json::json!({"state":"accepted", "command": {
+                "kind":"acknowledged", "acknowledgement": {
+                    "command_id":7, "command":"compact", "disposition":"accepted",
+                    "state":protocol::WorkerStateSnapshot::initial()
+                }
+            }}),
+        ] {
+            assert!(
+                serde_json::from_value::<WorkerCancelResult>(serde_json::json!({
+                    "request_id":"cancel-a", "replayed":true, "outcome":outcome
+                }))
+                .is_err()
+            );
+        }
+        // These reexports must remain usable by server-api's derived schemas.
+        let _ = schemars::schema_for!(WorkerCancelRequest);
+        let _ = schemars::schema_for!(WorkerCancelStage);
+        let _ = schemars::schema_for!(WorkerCancelOutcome);
+        let _ = schemars::schema_for!(WorkerCancelResult);
+    }
 
     #[test]
     fn trusted_notify_source_round_trips_and_omitted_source_defaults_to_none() {
@@ -2609,6 +2964,28 @@ mod tests {
         ) -> Result<WorkerStopOutcome, RuntimeApiError> {
             Err(test_error(501))
         }
+        async fn cancel_worker_operation(
+            &self,
+            _worker_id: String,
+            request: WorkerCancelRequest,
+        ) -> Result<WorkerCancelResult, RuntimeApiError> {
+            Ok(WorkerCancelResult {
+                request_id: request.request_id,
+                replayed: false,
+                outcome: WorkerCancelOutcome::AlreadyStopped,
+            })
+        }
+        async fn worker_cancel_outcome(
+            &self,
+            _worker_id: String,
+            request: WorkerCancelRequest,
+        ) -> Result<WorkerCancelResult, RuntimeApiError> {
+            Ok(WorkerCancelResult {
+                request_id: request.request_id,
+                replayed: false,
+                outcome: WorkerCancelOutcome::NotFound,
+            })
+        }
         async fn cancel_worker(
             &self,
             _worker_id: String,
@@ -2903,6 +3280,27 @@ mod tests {
         assert!(serde_json::from_value::<SubjectReleaseSessionCaptureRequest>(wire).is_err());
         let summary = client.runtime_summary().await.unwrap();
         assert_eq!(summary.runtime.display_name.as_deref(), Some("round-trip"));
+        // Generated client/router transport only. Durable operation semantics are
+        // covered by worker-runtime's production Runtime + FsRuntimeStore tests.
+        let cancel = WorkerCancelRequest {
+            request_id: "explicit-cancel-roundtrip".into(),
+            expected_observation_token: "observed".into(),
+            reason: Some("stop this run".into()),
+        };
+        let result = client
+            .cancel_worker_operation("stopped-worker".into(), cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.request_id, cancel.request_id);
+        assert_eq!(result.outcome, WorkerCancelOutcome::AlreadyStopped);
+        assert!(!result.replayed);
+        let missing = client
+            .worker_cancel_outcome("other-worker".into(), cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(missing.request_id, cancel.request_id);
+        assert_eq!(missing.outcome, WorkerCancelOutcome::NotFound);
+        assert!(!missing.replayed);
         let workers = client
             .list_workers(WorkerListQuery {
                 status: Some(WorkerStatusFilter::Stopped),

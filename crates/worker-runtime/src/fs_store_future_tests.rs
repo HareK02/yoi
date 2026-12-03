@@ -32,8 +32,14 @@ fn fixture(source: u32) -> (tempfile::TempDir, PathBuf, WorkerRef) {
     let root = store.root.clone();
     let mut document: Value = read_json(&path, "fixture").unwrap();
     document["schema_version"] = json!(source);
+    if matches!(
+        source,
+        MEMORY_RETIREMENT_SCHEMA_VERSION | FEATURE_INITIALIZATION_SCHEMA_VERSION
+    ) {
+        document.as_object_mut().unwrap().remove("cancel_results");
+    }
     atomic_write_json(&path, &document, "fixture").unwrap();
-    super::tests::write_empty_schema_v20_store(&root);
+    super::tests::write_empty_schema_v21_store(&root);
     let runtime_path = root.join(RUNTIME_FILE);
     let mut runtime: Value = read_json(&runtime_path, "fixture").unwrap();
     runtime["schema_version"] = json!(source);
@@ -67,7 +73,7 @@ fn validate_next(root: &Path) -> Result<(), RuntimeError> {
         .collect::<Vec<_>>();
     if document["schema_version"] != NEXT_SCHEMA
         || document["workspace_owner_index"] != json!(expected)
-        || document["migration_receipts"] != json!(["owner-index-v23"])
+        || document["migration_receipts"] != json!(["owner-index-v24"])
     {
         return Err(runtime_store_corrupt(
             &path,
@@ -137,7 +143,7 @@ fn append_next_step(staging: &Path) -> Result<FsRuntimeStoreMigrationPlan, Runti
             .map(|(workspace, owner)| { json!({"workspace_id":workspace, "owner":owner}) })
             .collect::<Vec<_>>()
     );
-    document["migration_receipts"] = json!(["owner-index-v23"]);
+    document["migration_receipts"] = json!(["owner-index-v24"]);
     document["schema_version"] = json!(NEXT_SCHEMA);
     atomic_write_json(&path, &document, "append next Runtime step")?;
     for entry in fs::read_dir(staging.join(WORKERS_DIR)).unwrap() {
@@ -151,7 +157,11 @@ fn append_next_step(staging: &Path) -> Result<FsRuntimeStoreMigrationPlan, Runti
 
 #[test]
 fn appended_runtime_step_publishes_new_schema_once_preserving_owner_and_data() {
-    for source in [STOP_HISTORY_SCHEMA_VERSION, SCHEMA_VERSION] {
+    for source in [
+        MEMORY_RETIREMENT_SCHEMA_VERSION,
+        FEATURE_INITIALIZATION_SCHEMA_VERSION,
+        SCHEMA_VERSION,
+    ] {
         let (_temp, root, worker) = fixture(source);
         let options = FsRuntimeStoreOptions::new(&root).with_runtime_id("test-runtime");
         let before = tree_bytes(&root);
@@ -190,6 +200,7 @@ fn appended_runtime_step_publishes_new_schema_once_preserving_owner_and_data() {
             .join(WORKER_FILE);
         let mut expected: Value = serde_json::from_slice(&before[&worker_path]).unwrap();
         expected["schema_version"] = json!(NEXT_SCHEMA);
+        expected["cancel_results"] = json!({});
         assert_eq!(
             read_json::<Value>(&root.join(&worker_path), "published next Worker").unwrap(),
             expected
@@ -228,7 +239,7 @@ fn appended_runtime_step_publishes_new_schema_once_preserving_owner_and_data() {
 #[test]
 fn appended_runtime_step_failure_discards_staging_and_retry_preserves_identity() {
     for fail_validation in [false, true] {
-        let (_temp, root, _) = fixture(STOP_HISTORY_SCHEMA_VERSION);
+        let (_temp, root, _) = fixture(MEMORY_RETIREMENT_SCHEMA_VERSION);
         let _owner = acquire_runtime_store_owner_lock(&root).unwrap();
         let before = tree_bytes(&root);
         let plan = next_plan(&root).unwrap();
@@ -291,7 +302,7 @@ fn retained_runtime_startup_composes_manifest_and_session_version_boundaries() {
     use session_store::{LogEntry, WorkerSessionStore};
     // Representative crossings, not the Cartesian product. Local Manifest and
     // Session suites own their version matrices; this tests their Runtime caller.
-    for (runtime_schema, manifest_schema, session_schema) in [(20, 3, 5), (21, 4, 6), (21, 5, 4)] {
+    for (runtime_schema, manifest_schema, session_schema) in [(21, 3, 5), (22, 4, 6), (23, 5, 4)] {
         let (_temp, root, worker) = fixture(runtime_schema);
         let aggregate = root.join(WORKERS_DIR).join(worker.worker_id.to_string());
         let session_root = aggregate.join("session");
