@@ -1898,9 +1898,11 @@ async fn connected_restore_fixture_with_source(
         let read = |path: &std::path::Path| -> Value {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
         };
-        assert_eq!(read(&root.join("runtime.json"))["schema_version"], 21);
+        // Reopen applies both retired-Memory (21) and attachment-expectation (22)
+        // migrations. This already Feature-initialized request must remain frozen.
+        assert_eq!(read(&root.join("runtime.json"))["schema_version"], 22);
         let record = read(&aggregate.join("worker.json"));
-        assert_eq!(record["schema_version"], 21);
+        assert_eq!(record["schema_version"], 22);
         assert_eq!(record["execution_state"]["execution"]["request"], request);
         assert_eq!(
             read(&aggregate.join("metadata.json")),

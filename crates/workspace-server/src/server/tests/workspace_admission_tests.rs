@@ -956,6 +956,7 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
                 &format!("/api/w/{TEST_WORKSPACE_ID}/workers"),
                 json!({
                     "runtime_id": WorkdirlessFixtureRuntime::RUNTIME_ID, "display_name": "callback parent",
+                    "control_operation_id": "create-callback-parent",
                     "profile": "builtin:companion", "initial_submit": [],
                     "feature_connections": [{"feature_id":"builtin:subjektiv","version":1,"payload":{"subject_id":subject.id}}],
                 }),
@@ -978,11 +979,18 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
             )
         };
         let app = f.app.clone();
-        let parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
-        worker_id = tokio::time::timeout(BOUND, entries.recv())
-            .await
-            .expect("create/restore did not reach Runtime")
-            .unwrap();
+        let mut parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+        worker_id = tokio::select! {
+            entered = tokio::time::timeout(BOUND, entries.recv()) => {
+                entered.expect("create/restore did not reach Runtime").unwrap()
+            }
+            response = &mut parent => {
+                let response = response.unwrap();
+                let status = response.status();
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                panic!("create/restore settled before Runtime callback: {status} {}", String::from_utf8_lossy(&body));
+            }
+        };
         // Use the actual deletion start route, not just the admission helper.
         // Cancel it before preflight: this fixture keeps its Workspace assets.
         let request = owner_request(
