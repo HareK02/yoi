@@ -1,6 +1,6 @@
-//! Component tests of the production SQL authority using temporary SQLite files.
-//! The only replaced boundary is the unrelated Workspace catalog schema. These
-//! tests do not assert HTTP owner authentication, Host issuance or Runtime dispatch.
+//! Component tests of the production SQL authority and composed Workspace schema.
+//! Real account and Workspace rows keep membership checks connected to grant binding.
+//! HTTP authentication, Host issuance and Runtime dispatch are outside this boundary.
 
 use super::*;
 use feature_permissions::{PermissionAssignment, PermissionReference, PermissionSetId};
@@ -14,9 +14,34 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
+        let store = crate::store::SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        store
+            .with_conn(|conn| {
+                let now = chrono::Utc::now().to_rfc3339();
+                for account in ["owner", "replacement", "outsider"] {
+                    conn.execute(
+                        "INSERT INTO accounts (account_id, kind, handle, display_name, created_at, updated_at)
+                         VALUES (?1, 'user', ?1, ?1, ?2, ?2)",
+                        params![account, now],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO users (user_id, account_id, handle, display_name, created_at, updated_at)
+                         VALUES (?1, ?1, ?1, ?1, ?2, ?2)",
+                        params![account, now],
+                    )?;
+                }
+                for workspace in ["w", "other"] {
+                    conn.execute(
+                        "INSERT INTO workspaces (workspace_id, owner_account_id, display_name, state, created_at, updated_at)
+                         VALUES (?1, 'owner', ?1, 'active', ?2, ?2)",
+                        params![workspace, now],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, owner_account_id TEXT NOT NULL, state TEXT NOT NULL); INSERT INTO workspaces VALUES('w','owner','active'),('other','owner','active');").unwrap();
-        conn.execute_batch(CURRENT_SCHEMA).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         Self {
             _dir: dir,
             path,
@@ -112,6 +137,19 @@ fn assignment_delegation_keeps_finite_empty_bound_and_rechecks_revoked_parent_af
         account_id: "owner".into(),
     };
     root.issuance_ceiling = None;
+    let mut outsider = root.clone();
+    outsider.source = CoreWorkerGrantSource::Account {
+        account_id: "outsider".into(),
+    };
+    assert!(matches!(
+        bind_core_grant(&f.conn, &outsider),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(
+        core_grant(&f.conn, "w", &root.runtime_id, &root.worker_id)
+            .unwrap()
+            .is_none()
+    );
     f.bind(&root);
     let mut child = grant(&p, "assignment-child");
     child.source = CoreWorkerGrantSource::Delegation {
