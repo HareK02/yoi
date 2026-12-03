@@ -1721,16 +1721,24 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
         &self.workdir
     }
     fn capabilities(&self) -> workdir::WorkdirSessionCapabilities {
-        self.source_policy.as_ref().map_or(self.connection.capabilities, |policy| {
-            self.connection.capabilities.intersection(policy.capabilities)
-        })
+        self.source_policy
+            .as_ref()
+            .map_or(self.connection.capabilities, |policy| {
+                self.connection
+                    .capabilities
+                    .intersection(policy.capabilities)
+            })
     }
 
     fn environment(&self) -> workdir::WorkdirSessionEnvironment {
         let mut environment = workdir::WorkdirSessionEnvironment::root(self.capabilities());
         if let Some(policy) = &self.source_policy {
             environment.scope = Some(policy.allow.clone());
-            environment.restrictions = policy.deny.iter().map(|rule| format!("Deny: {rule:?}")).collect();
+            environment.restrictions = policy
+                .deny
+                .iter()
+                .map(|rule| format!("Deny: {rule:?}"))
+                .collect();
         }
         environment
     }
@@ -23087,15 +23095,18 @@ async fn open_current_worker_workdir_session_locked(
                     .to_string(),
             });
         }
-        let source: WorkdirSessionHandle = Arc::new(ExternalProviderWorkdirSession::new(
-            connection,
-            Some(ExternalProviderAuditContext {
-                store: api.store.clone(),
-                workspace_id: api.config.workspace_id.clone(),
-                actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
-                attachment_alias: link.alias.clone(),
-            }),
-        ).with_source_policy(source_policy));
+        let source: WorkdirSessionHandle = Arc::new(
+            ExternalProviderWorkdirSession::new(
+                connection,
+                Some(ExternalProviderAuditContext {
+                    store: api.store.clone(),
+                    workspace_id: api.config.workspace_id.clone(),
+                    actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
+                    attachment_alias: link.alias.clone(),
+                }),
+            )
+            .with_source_policy(source_policy),
+        );
         let session = workdir::WorkdirToolBroker::with_capabilities(source, effective_capabilities)
             .tool_session();
         let replaced = api
