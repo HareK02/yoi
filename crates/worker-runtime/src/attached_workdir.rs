@@ -53,9 +53,30 @@ impl WorkdirAttachmentSessionOpener for WorkspaceAttachmentOpener {
                 )))
                 .map_err(workspace_workdir_error)?;
             if !response.is_success() {
-                return Err(WorkdirError::Unavailable(
-                    "Current Workdir attachment could not be verified".into(),
-                ));
+                // Inventory has a RepositoryApiError contract, not a session-operation cause.
+                // Accept only its JSON shape; never copy Backend prose into a session error.
+                let valid_error =
+                    response.content_type.as_deref().is_some_and(|media| {
+                        media.split(';').next().is_some_and(|media| {
+                            media.trim().eq_ignore_ascii_case("application/json")
+                        })
+                    }) && serde_json::from_str::<server_api::RepositoryApiError>(&response.body)
+                        .is_ok();
+                if !valid_error {
+                    return Err(WorkdirError::Transport(format!(
+                        "Workdir attachment inventory failure could not be verified (HTTP {})",
+                        response.status,
+                    ))
+                    .with_failure_reason(workdir::WorkdirFailureReason::HttpResponseInvalid));
+                }
+                let message = format!(
+                    "Workdir attachment inventory failed (HTTP {})",
+                    response.status
+                );
+                return Err(match response.status {
+                    401 | 403 => WorkdirError::Denied(message.into()),
+                    _ => WorkdirError::Transport(message),
+                });
             }
             let page: server_api::CurrentWorkerWorkdirAttachmentListResponse =
                 serde_json::from_str(&response.body).map_err(|_| {

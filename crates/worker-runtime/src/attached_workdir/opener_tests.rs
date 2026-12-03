@@ -490,3 +490,90 @@ async fn opener_does_not_supply_missing_mismatched_or_replaced_attachments() {
     );
     assert_eq!(client.operations.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn opener_preserves_inventory_denial_transport_and_invalid_response_without_provider_prose() {
+    let request = || WorkdirAttachmentSessionRequest {
+        alias: WorkdirAttachmentAlias::new("checkout").unwrap(),
+        working_directory_id: "workdir".into(),
+        expected_connection_id: None,
+        capabilities: WorkdirSessionCapabilities::ALL,
+        environment: None,
+    };
+    for (status, body, media, denial, invalid) in [
+        (
+            401,
+            r#"{"error":"Unauthorized","message":"secret-provider-prose"}"#,
+            Some("application/json"),
+            true,
+            false,
+        ),
+        (
+            403,
+            r#"{"error":"Forbidden","message":"secret-provider-prose"}"#,
+            Some("application/json"),
+            true,
+            false,
+        ),
+        (
+            500,
+            r#"{"error":"Internal","message":"secret-provider-prose"}"#,
+            Some("application/json"),
+            false,
+            false,
+        ),
+        (
+            403,
+            "secret-provider-prose",
+            Some("application/json"),
+            false,
+            true,
+        ),
+        (
+            403,
+            r#"{"error":"Forbidden","message":"secret-provider-prose"}"#,
+            None,
+            false,
+            true,
+        ),
+        (
+            200,
+            "secret-provider-prose",
+            Some("application/json"),
+            false,
+            false,
+        ),
+    ] {
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![WorkspaceResponse {
+            status,
+            body: body.into(),
+            content_type: media.map(str::to_owned),
+        }]));
+        let error = WorkspaceAttachmentOpener::new(client.clone())
+            .open(request())
+            .unwrap_err();
+        assert_eq!(
+            matches!(error.classification_source(), WorkdirError::Denied(_)),
+            denial
+        );
+        if !denial {
+            assert!(matches!(
+                error.classification_source(),
+                WorkdirError::Transport(_)
+            ));
+        }
+        if invalid {
+            assert_eq!(
+                error.failure_reason(),
+                Some(workdir::WorkdirFailureReason::HttpResponseInvalid)
+            );
+        }
+        assert!(!error.to_string().contains("secret-provider-prose"));
+        assert_eq!(client.requests().len(), 1);
+    }
+    let client = Arc::new(RecordingWorkspaceClient::new(Vec::new()));
+    assert!(matches!(
+        WorkspaceAttachmentOpener::new(client).open(request()),
+        Err(WorkdirError::Transport(_))
+    ));
+}
