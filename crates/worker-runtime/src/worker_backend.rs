@@ -13129,6 +13129,13 @@ mod tests {
     enum MockResponse {
         Complete(Vec<LlmEvent>),
         Hang(Vec<LlmEvent>),
+        // Block only the external provider's poll, after yielding to the real
+        // Controller's input-commit fence. The finite gate lets admission arrive
+        // after Runtime's observation timeout without replacing its command path.
+        BlockedPoll {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        },
         Gated {
             started: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
@@ -13193,6 +13200,19 @@ mod tests {
                         .flatten(),
                     ))
                 }
+                MockResponse::BlockedPoll { entered, release } => Ok(Box::pin(
+                    futures::stream::once(async move {
+                        tokio::task::yield_now().await;
+                        entered.send(()).expect("provider gate observer");
+                        release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("provider gate must be released within its finite budget");
+                        futures::stream::pending::<Result<LlmEvent, ClientError>>()
+                    })
+                    .flatten(),
+                )),
                 MockResponse::Hang(events) => Ok(Box::pin(
                     futures::stream::iter(events.into_iter().map(Ok))
                         .chain(futures::stream::pending()),

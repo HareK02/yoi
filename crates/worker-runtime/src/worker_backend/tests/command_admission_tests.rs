@@ -426,3 +426,188 @@ fn accepted_command_replay_preserves_idle_and_new_run_through_bridge_and_runtime
     assert_replay(&cancel, 3, WorkerStatus::Running);
     assert!(backend.stop_worker(&detail.worker_ref).is_accepted());
 }
+
+// The real Controller is stalled only by the external model's finite poll gate.
+// Runtime, observe_command, the endpoint queue, late ack stream and aggregate
+// persistence stay connected; no acknowledgement or cancellation is fabricated.
+#[test]
+#[cfg(all(feature = "ws-server", feature = "fs-store"))]
+#[serial_test::serial(worker_allocation)]
+fn cancel_timeout_then_controller_ack_preserves_request_without_recancelling_new_run() {
+    use protocol::{WorkerCommandDelivery, WorkerCommandObservationFailure};
+    use runtime_api::{WorkerCancelOutcome as O, WorkerCancelRequest, WorkerCancelStage as S};
+
+    struct ReleaseOnDrop(Option<std::sync::mpsc::SyncSender<()>>);
+    impl ReleaseOnDrop {
+        fn release(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let repo = create_clean_repo();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let client = MockClient::sequential(vec![
+        MockResponse::BlockedPoll {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+        },
+        MockResponse::Hang(simple_text_events().into_iter().take(2).collect()),
+    ]);
+    let backend = Arc::new(
+        WorkerRuntimeExecutionBackend::new(MockFactory {
+            client: client.clone(),
+            runtime_base: root.path().join("controllers"),
+            cwd: repo.path().to_path_buf(),
+            store_dir: root.path().join("sessions"),
+            worker_metadata_dir: root.path().join("metadata"),
+            observed_cwds: Arc::default(),
+            observed_workspace_clients: Arc::default(),
+        })
+        .unwrap(),
+    );
+    let options = crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("runtime"))
+        .with_runtime_id("late-admission");
+    let runtime =
+        EmbeddedRuntime::with_fs_store_and_execution_backend(options.clone(), backend.clone())
+            .unwrap();
+    // Release before Runtime/adapter teardown even if any assertion fails.
+    let mut gate = ReleaseOnDrop(Some(release_tx));
+    runtime.store_config_bundle(test_bundle()).unwrap();
+    let mut create = create_request("delayed-cancel-admission");
+    create.worker_observation_enabled = true;
+    let detail = runtime.create_worker(create).unwrap();
+    let worker = &detail.worker_ref;
+    runtime
+        .send_input(worker, WorkerInput::user("first run"))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("provider poll reached its gate");
+    wait_for_adapter_state(&backend, worker, WorkerStatus::Running);
+    let request = WorkerCancelRequest {
+        request_id: "cancel-delayed-admission".into(),
+        expected_observation_token: runtime
+            .worker_detail(worker)
+            .unwrap()
+            .restore_observation_token
+            .unwrap(),
+        reason: Some("cancel first run only".into()),
+    };
+    let first = runtime
+        .cancel_worker_operation(worker, request.clone())
+        .unwrap();
+    assert_eq!(first.request_id, request.request_id);
+    assert!(!first.replayed);
+    assert_eq!(first.recording_failure, None);
+    assert_eq!(
+        first.outcome,
+        O::Unconfirmed {
+            cause: C::CommandAcknowledgementTimedOut,
+            stage: S::CommandObservation,
+            command: Some(R::Unconfirmed {
+                command: K::Cancel,
+                command_id: None, // A Host ID does not exist before Controller dequeue.
+                delivery: WorkerCommandDelivery::Unknown,
+                reason: WorkerCommandObservationFailure::TimedOut,
+            }),
+        }
+    );
+    let events = || {
+        runtime
+            .read_worker_observation_events(worker, WorkerObservationCursor::zero())
+            .unwrap()
+    };
+    assert!(!events().iter().any(|event| matches!(&event.payload,
+        Event::CommandAcknowledged { acknowledgement } if acknowledgement.command == K::Cancel)));
+    let saved_path = options
+        .root
+        .join("workers")
+        .join(worker.worker_id.to_string())
+        .join("worker.json");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&saved_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["cancel_results"][&request.request_id]["request"],
+        serde_json::to_value(&request).unwrap()
+    );
+    assert_eq!(
+        saved["cancel_results"][&request.request_id]["outcome"],
+        serde_json::to_value(&first.outcome).unwrap()
+    );
+
+    gate.release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let late_ack = loop {
+        let acknowledgements: Vec<_> = events()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                Event::CommandAcknowledged { acknowledgement }
+                    if acknowledgement.command == K::Cancel =>
+                {
+                    Some(acknowledgement)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            acknowledgements.len() <= 1,
+            "one operation must not issue duplicate commands"
+        );
+        if let Some(ack) = acknowledgements.into_iter().next() {
+            break ack;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late Controller ack was not delivered"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(late_ack.disposition, D::Accepted);
+    assert!(late_ack.command_id > 0);
+    wait_for_adapter_state(&backend, worker, WorkerStatus::Idle);
+    runtime
+        .send_input(worker, WorkerInput::user("newer run must survive replay"))
+        .unwrap();
+    wait_for_adapter_state(&backend, worker, WorkerStatus::Running);
+    for replay in [
+        runtime
+            .worker_cancel_outcome(worker, request.clone())
+            .unwrap(),
+        runtime
+            .cancel_worker_operation(worker, request.clone())
+            .unwrap(),
+    ] {
+        assert_eq!(replay.request_id, request.request_id);
+        assert!(replay.replayed);
+        assert_eq!(
+            replay.outcome, first.outcome,
+            "late independent evidence must not rewrite the receipt"
+        );
+    }
+    assert_eq!(client.call_count.load(Ordering::SeqCst), 2);
+    let current = runtime.worker_detail(worker).unwrap().worker_state.unwrap();
+    assert_eq!(current.catalog_status(), WorkerStatus::Running);
+    assert_eq!(current.last_command_id, late_ack.command_id);
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|event| matches!(&event.payload,
+        Event::CommandAcknowledged { acknowledgement } if acknowledgement.command == K::Cancel))
+            .count(),
+        1
+    );
+    let reread: serde_json::Value = serde_json::from_slice(&fs::read(saved_path).unwrap()).unwrap();
+    assert_eq!(
+        reread["cancel_results"][&request.request_id],
+        saved["cancel_results"][&request.request_id]
+    );
+    assert!(backend.stop_worker(worker).is_accepted());
+}
