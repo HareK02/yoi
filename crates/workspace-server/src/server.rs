@@ -72951,19 +72951,17 @@ mod tests {
         assert_eq!(rejected_input.state, InternalWorkerOperationState::Rejected);
         assert_eq!(rejected_input.disposition, WorkerInputDisposition::Rejected);
         assert!(rejected_input.runtime_run_id.is_none());
-        assert!(rejected_input.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == "embedded_worker_execution_rejected"
-                && diagnostic
-                    .message
-                    .contains("deterministic test backend has no live Worker")
-        }));
-        assert_eq!(
-            restored_execution.take_inputs(),
-            vec![(
-                observation.worker_ref.clone(),
-                "reject input without live Worker".to_string()
-            )]
+        assert!(
+            rejected_input.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "embedded_worker_execution_rejected"
+                    && diagnostic
+                        .message
+                        .contains("Worker has no current Active execution; restore explicitly")
+            }),
+            "input must be rejected before backend dispatch: {:?}",
+            rejected_input.diagnostics
         );
+        assert!(restored_execution.take_inputs().is_empty());
         assert!(
             restored
                 .runtime

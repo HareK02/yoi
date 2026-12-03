@@ -357,7 +357,7 @@ mod plugin_controller_tests {
                 &fs::read(self.aggregate(worker).join("worker.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(saved["execution_state"]["state"], "available");
+            assert_eq!(saved["execution_state"]["state"], "runnable");
             saved["execution_state"]["execution"]["request"].clone()
         }
 
