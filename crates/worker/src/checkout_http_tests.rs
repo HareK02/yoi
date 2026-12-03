@@ -325,6 +325,8 @@ impl HttpFixture {
             OpenWorkdirSessionRequest {
                 session_id: WorkdirSessionId::new(SESSION).unwrap(),
                 owner_worker_id: None,
+                prepared_binding: None,
+                source_policy: None,
             },
         )
         .await
