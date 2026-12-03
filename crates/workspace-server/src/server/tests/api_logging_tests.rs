@@ -97,7 +97,8 @@ async fn request_with_logs(app: Router, request: Request<Body>) -> (StatusCode, 
 #[tokio::test]
 async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
     // Real cleanup route, removal store, embedded Runtime and retention I/O.
-    // A file in place of the receipt directory deterministically fails both attempts.
+    // Only Worker execution is substituted. Receipt identity is read before any
+    // write: a file in place of its directory fails that read in both phases.
     let dir = tempfile::tempdir().unwrap();
     let api = test_api(dir.path()).await;
     let spawned = spawn_workspace_worker_as_owner(
@@ -142,21 +143,8 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
         .unwrap();
     let runtime_root = dir.path().join(".test-embedded-runtime-store");
     let worker_root = runtime_root.join("workers").join(&worker.worker_id);
-    fs::create_dir_all(worker_root.join("session/segments")).unwrap();
-    fs::write(
-        worker_root.join("session/session.json"),
-        serde_json::to_vec(&json!({
-            "schema_version": 1,
-            "session_id": session_store::new_session_id(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        worker_root.join("session/segments/segment-a.jsonl"),
-        b"retention evidence\n",
-    )
-    .unwrap();
+    seed_worker_session_at_root(&worker_root);
+    let session_manifest = fs::read(worker_root.join("session/session.json")).unwrap();
     sync_worker_observation(&api, &api.runtime.worker(&worker).unwrap()).unwrap();
     fs::create_dir_all(runtime_root.join("retention")).unwrap();
     fs::write(
@@ -213,10 +201,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
                 text.contains(&format!("retention {phase} failed")),
                 "{text}"
             );
-            assert!(
-                text.contains("commit pending Worker retention receipt"),
-                "{text}"
-            );
+            assert!(text.contains("read Worker retention receipt"), "{text}");
             assert!(text.contains("os error"), "{text}");
             assert!(text.contains(&worker.worker_id), "{text}");
             assert!(text.contains(&prepared.plan.operation_id), "{text}");
@@ -229,6 +214,10 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
                 .is_some()
         );
         assert!(worker_root.exists());
+        assert_eq!(
+            fs::read(worker_root.join("session/session.json")).unwrap(),
+            session_manifest
+        );
     }
     // Repair only the injected fault: the same saved removal can still complete.
     fs::remove_file(runtime_root.join("retention/operations")).unwrap();

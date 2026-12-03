@@ -43565,9 +43565,9 @@ mod tests {
 
     #[tokio::test]
     async fn session_open_expiry_persists_cleanup_retry_without_deadlocking() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = restored_parent_control_tests::connected_restore_tempdir();
         init_clean_git_workspace(dir.path());
-        let api = test_api(dir.path()).await;
+        let api = test_api_with_attachment_execution(dir.path()).await;
         let Json(created_worker) = create_workspace_worker_as_owner(
             State(api.clone()),
             HeaderMap::new(),
@@ -43713,7 +43713,16 @@ mod tests {
             .store
             .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
             .unwrap()
-            .unwrap();
+            .expect("release failure must have an operation, not only a generation-query intent");
+        let target = owner.operation().request.target.as_ref().unwrap();
+        assert!(
+            target
+                .expected_generation
+                .as_ref()
+                .is_some_and(|g| !g.is_empty())
+        );
+        assert_eq!(target.worker, worker);
+        assert_eq!(target.alias, link.alias);
         assert!(owner.operation().release_confirmed);
         assert!(!owner.operation().runtime_dispatched);
         let saved = owner.operation().failures()[0].clone();
@@ -44450,9 +44459,9 @@ mod tests {
 
     #[tokio::test]
     async fn external_provider_websocket_runs_production_cli_pump_for_images_and_revoke() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = restored_parent_control_tests::connected_restore_tempdir();
         init_clean_git_workspace(dir.path());
-        let api = test_api(dir.path()).await;
+        let api = test_api_with_attachment_execution(dir.path()).await;
         let Json(created_worker) = create_workspace_worker_as_owner(
             State(api.clone()),
             HeaderMap::new(),
@@ -45037,6 +45046,28 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(revoked.status, "revoked");
+        assert_eq!(revoked.cleanup_state, "completed");
+        assert!(
+            revoked.cleanup_failures.is_empty(),
+            "{:?}",
+            revoked.cleanup_failures
+        );
+        let cleanup = api
+            .store
+            .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
+            .unwrap()
+            .expect("revoke must reconcile an observed Runtime generation");
+        assert!(cleanup.operation().release_confirmed);
+        assert!(cleanup.operation().runtime_dispatched);
+        assert!(cleanup.operation().settled);
+        let target = cleanup.operation().request.target.as_ref().unwrap();
+        assert!(
+            target
+                .expected_generation
+                .as_ref()
+                .is_some_and(|g| !g.is_empty())
+        );
+        assert_eq!(target.worker, worker);
         let active_links = api
             .store
             .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
@@ -45053,6 +45084,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(provider_end, yoi::workdir_share::ProviderEnd::Revoked);
+        // The old issued handle stays fenced after the CLI has drained and closed.
+        assert!(
+            broker_session
+                .read(workdir::ReadRequest {
+                    path: workdir::WorkdirPath::new("events.jsonl").unwrap(),
+                    offset: 0,
+                    limit: 10,
+                    max_bytes: 1024,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            broker_session
+                .start_command(workdir::CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
+                    command: "printf must-not-run".to_string(),
+                    timeout_secs: 1,
+                    transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
+                    cwd: workdir::WorkdirPath::root(),
+                    tool_call_id: None,
+                })
+                .await
+                .is_err()
+        );
+        // The Controller was created without live Workdir attachments. The
+        // repository above is a logical DB link, not a materialized live route.
+        // Cleanup must not invent live attachments from that retained link.
+        assert!(
+            api.runtime
+                .worker(&worker)
+                .unwrap()
+                .workdir_attachments
+                .is_empty()
+        );
         server.abort();
     }
 
@@ -64327,6 +64393,44 @@ mod tests {
 
     async fn test_api(workspace_root: impl Into<PathBuf>) -> WorkspaceApi {
         test_api_with_recording_backend(workspace_root).await.0
+    }
+
+    // These cleanup cases need actual execution-owner attachment observation and
+    // revocation, not the deterministic backend's intentionally unsupported path.
+    // Only model I/O is substituted; no test submits a model request.
+    async fn test_api_with_attachment_execution(
+        workspace_root: impl Into<PathBuf>,
+    ) -> WorkspaceApi {
+        #[derive(Clone)]
+        struct UnusedModel;
+        #[async_trait::async_trait]
+        impl agen::llm_client::LlmClient for UnusedModel {
+            fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+                Box::new(self.clone())
+            }
+            async fn stream(
+                &self,
+                _: agen::llm_client::Request,
+            ) -> std::result::Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError>
+            {
+                panic!("attachment cleanup fixture must not call a model")
+            }
+        }
+        let config = test_server_config(workspace_root);
+        let store =
+            Arc::new(SqliteWorkspaceStore::open_api_fixture(&config.database_path).unwrap());
+        seed_test_registered_workspace(store.as_ref(), &config)
+            .await
+            .unwrap();
+        WorkspaceApi::new_with_embedded_configurators(
+            config,
+            store,
+            HostExecutors::default(),
+            |factory| factory.with_spawn_model_client_factory(|| Box::new(UnusedModel)),
+            |_| {},
+        )
+        .await
+        .unwrap()
     }
 
     async fn test_api_with_remote_repository(workspace_root: impl Into<PathBuf>) -> WorkspaceApi {
