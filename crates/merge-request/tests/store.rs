@@ -18,10 +18,10 @@ mod query;
 use chrono::{TimeZone, Utc};
 use merge_request::*;
 use rusqlite::Connection;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[derive(Clone)]
-struct Assignments(Arc<Mutex<CurrentAssignment>>);
-impl AssignmentSource for Assignments {
+struct AllowOpen;
+impl OpenAdmission for AllowOpen {
     fn authorize_open(
         &self,
         workspace_id: &str,
@@ -34,10 +34,6 @@ impl AssignmentSource for Assignments {
             && matches!(repository_id, "R" | "R2")
             && worker.runtime_id == "runtime"
             && worker.worker_id == "coder")
-    }
-
-    fn current_assignment(&self, _: &str, _: &str) -> Result<Option<CurrentAssignment>, String> {
-        Ok(Some(self.0.lock().unwrap().clone()))
     }
 }
 struct Repositories;
@@ -97,19 +93,14 @@ fn fixture() -> (tempfile::TempDir, MergeRequestStore) {
     c.execute_batch("CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY);CREATE TABLE repositories(workspace_id TEXT,repository_id TEXT,PRIMARY KEY(workspace_id,repository_id));CREATE TABLE ticket_current_worker_assignments(workspace_id TEXT,ticket_id TEXT,assignment_id TEXT,runtime_id TEXT,worker_id TEXT,updated_at TEXT,PRIMARY KEY(workspace_id,ticket_id));CREATE TABLE typed_tickets(workspace_id TEXT,ticket_id TEXT,workflow_state TEXT,workflow_state_explicit INTEGER,updated_at TEXT,title TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(workspace_id,ticket_id));CREATE TABLE typed_ticket_targets(workspace_id TEXT,ticket_id TEXT,ordinal INTEGER,repository_key TEXT,ref_selector TEXT,access TEXT);CREATE TABLE typed_ticket_events(workspace_id TEXT,ticket_id TEXT,event_index INTEGER,kind TEXT,author TEXT,at TEXT,from_state TEXT,to_state TEXT,heading TEXT,body TEXT,event_ref TEXT NOT NULL DEFAULT '',PRIMARY KEY(workspace_id,ticket_id,event_index),UNIQUE(workspace_id,ticket_id,event_ref));CREATE TABLE typed_ticket_event_attributes(workspace_id TEXT,ticket_id TEXT,event_index INTEGER,key TEXT,value TEXT,PRIMARY KEY(workspace_id,ticket_id,event_index,key));INSERT INTO workspaces VALUES('W');INSERT INTO repositories VALUES('W','R');INSERT INTO repositories VALUES('W','R2');INSERT INTO ticket_current_worker_assignments VALUES('W','T','A','runtime','coder','t');INSERT INTO typed_tickets VALUES('W','T','inprogress',1,'t','Title','Requirements');CREATE VIEW ticket_active_worker_assignments AS SELECT current.* FROM ticket_current_worker_assignments current JOIN typed_tickets ticket ON ticket.workspace_id=current.workspace_id AND ticket.ticket_id=current.ticket_id WHERE ticket.workflow_state NOT IN ('done','closed');").unwrap();
     c.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,kind,body,event_ref) VALUES('W','T',-1,'comment','Requirements','T:-1')",[]).unwrap();
     drop(c);
-    let a = Assignments(Arc::new(Mutex::new(CurrentAssignment {
-        assignment_id: "A".into(),
-        ticket_id: "T".into(),
-        runtime_id: "runtime".into(),
-        worker_id: "coder".into(),
-    })));
+    let a = AllowOpen;
     let s = MergeRequestStore::open(&p, Arc::new(a), Arc::new(Repositories)).unwrap();
     (d, s)
 }
 #[test]
 fn concurrent_open_serializes_the_conflict_snapshot_instead_of_upgrading_read_locks() {
     struct SynchronizedAssignments(Arc<std::sync::Barrier>);
-    impl AssignmentSource for SynchronizedAssignments {
+    impl OpenAdmission for SynchronizedAssignments {
         fn authorize_open(
             &self,
             _: &str,
@@ -119,14 +110,6 @@ fn concurrent_open_serializes_the_conflict_snapshot_instead_of_upgrading_read_lo
         ) -> Result<bool, String> {
             self.0.wait();
             Ok(true)
-        }
-
-        fn current_assignment(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<CurrentAssignment>, String> {
-            panic!("OPEN must not consult the Ticket Worker pointer")
         }
     }
     // Independent connections share a file, like MR and Subject history writers.
@@ -355,7 +338,7 @@ fn completion_admission_fences_commit_and_receipt_replay_without_duplicate_event
         target_ref_after: "after".into(),
         strategy: MergeStrategy::FastForward,
         resolution: ConflictResolution::None,
-        auth: auth(),
+        auth: mr_auth(&store, "MR", "R"),
         now: at(5),
     };
     let calls = std::cell::Cell::new(0);
@@ -431,7 +414,7 @@ fn integration_preserves_selectors_ticket_state_and_assignment_and_replays_its_m
             target_ref_after: "new-target-ref".into(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth(),
+            auth: mr_auth(&s, "MR", "R"),
             now: at(5),
         })
         .unwrap();
@@ -462,7 +445,7 @@ fn integration_preserves_selectors_ticket_state_and_assignment_and_replays_its_m
             target_ref_after: merged.target_ref_after.clone(),
             strategy: merged.strategy,
             resolution: merged.resolution,
-            auth: auth(),
+            auth: mr_auth(&s, "MR", "R"),
             now: at(6),
         })
         .unwrap();
@@ -516,7 +499,7 @@ fn integration_post_failure_rolls_back_and_same_operation_recovers_with_legacy_e
         target_ref_after: "after".into(),
         strategy: MergeStrategy::FastForward,
         resolution: ConflictResolution::None,
-        auth: auth(),
+        auth: mr_auth(&store, "MR", "R"),
         now: at(5),
     };
     let connection = Connection::open(dir.path().join("db")).unwrap();
@@ -671,7 +654,7 @@ fn same_selector_source_advancement_requires_fresh_review_and_preserves_target_o
             approval_event_id: second.event_id.clone(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth(),
+            auth: mr_auth(&s, "MR", "R"),
             now: at(5),
         })
         .unwrap();
@@ -791,7 +774,7 @@ fn completion_rejects_superseded_approval_for_same_subject() {
         target_ref_after: "after".into(),
         strategy: MergeStrategy::FastForward,
         resolution: ConflictResolution::None,
-        auth: auth(),
+        auth: mr_auth(&store, "MR", "R"),
         now: at(6),
     });
     assert!(matches!(result, Err(MergeRequestError::NotReady(_))));
@@ -814,7 +797,7 @@ fn completion_cancels_outstanding_grants_and_late_submit_fails() {
             target_ref_after: "after".into(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth(),
+            auth: mr_auth(&store, "MR", "R"),
             now: at(6),
         })
         .unwrap();
@@ -961,7 +944,7 @@ fn first_class_list_and_detail_are_workspace_scoped_and_cursor_bounded() {
 }
 
 #[test]
-fn transactional_completion_rejects_assignment_changed_in_control_plane_db() {
+fn completion_is_independent_of_ticket_assignment_changes() {
     let (dir, store) = fixture();
     open(&store);
     let approval = approve(&store, "subject", "approval");
@@ -978,10 +961,10 @@ fn transactional_completion_rejects_assignment_changed_in_control_plane_db() {
         target_ref_after: "after".into(),
         strategy: MergeStrategy::FastForward,
         resolution: ConflictResolution::None,
-        auth: auth(),
+        auth: mr_auth(&store, "MR", "R"),
         now: at(9),
     });
-    assert!(matches!(result, Err(MergeRequestError::Unauthorized(_))));
+    result.unwrap();
     let state: String = Connection::open(dir.path().join("db"))
         .unwrap()
         .query_row(
@@ -1099,7 +1082,7 @@ fn ticket_rescope_requires_fresh_review_before_merge_and_remains_recoverable() {
         target_ref_after: "target-after".into(),
         strategy: MergeStrategy::FastForward,
         resolution: ConflictResolution::None,
-        auth: auth(),
+        auth: mr_auth(&store, "MR", "R"),
         now: at(5),
     };
     assert!(matches!(
@@ -1160,7 +1143,7 @@ fn ticket_rescope_requires_fresh_review_before_merge_and_remains_recoverable() {
             target_ref_after: "target-after".into(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth(),
+            auth: mr_auth(&store, "MR", "R"),
             now: at(9),
         })
         .unwrap();
@@ -1182,7 +1165,7 @@ fn ticket_rescope_after_integration_accepts_fresh_requirement_attestation() {
             target_ref_after: "target-after".into(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth(),
+            auth: mr_auth(&store, "MR", "R"),
             now: at(5),
         })
         .unwrap();
@@ -1338,7 +1321,7 @@ fn partial_and_full_integration_retain_ticket_state_and_active_assignment() {
             target_ref_after: "target-one-after".into(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth_repo("R"),
+            auth: mr_auth(&store, "MR", "R"),
             now: at(5),
         })
         .unwrap();
@@ -1379,7 +1362,7 @@ fn partial_and_full_integration_retain_ticket_state_and_active_assignment() {
             target_ref_after: "target-two-after".into(),
             strategy: MergeStrategy::FastForward,
             resolution: ConflictResolution::None,
-            auth: auth_repo("R2"),
+            auth: mr_auth(&store, "MR-2", "R2"),
             now: at(7),
         })
         .unwrap();
@@ -1531,7 +1514,7 @@ fn persisted_integration_evidence_rejects_missing_mismatched_revoked_or_late_app
                 target_ref_after: "after".into(),
                 strategy: MergeStrategy::FastForward,
                 resolution: ConflictResolution::None,
-                auth: auth(),
+                auth: mr_auth(&store, "MR", "R"),
                 now: at(5),
             })
             .unwrap();

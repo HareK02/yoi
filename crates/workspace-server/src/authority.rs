@@ -106,25 +106,7 @@ struct AuthorityMergeRequestSource {
     store: SqliteWorkspaceStore,
 }
 
-impl merge_request::AssignmentSource for AuthorityMergeRequestSource {
-    fn current_assignment(
-        &self,
-        workspace_id: &str,
-        ticket_id: &str,
-    ) -> std::result::Result<Option<merge_request::CurrentAssignment>, String> {
-        self.store
-            .get_current_ticket_worker_assignment(workspace_id, ticket_id)
-            .map(|assignment| {
-                assignment.map(|assignment| merge_request::CurrentAssignment {
-                    assignment_id: assignment.assignment_id,
-                    ticket_id: ticket_id.to_string(),
-                    runtime_id: assignment.worker.runtime_id,
-                    worker_id: assignment.worker.worker_id,
-                })
-            })
-            .map_err(|error| error.to_string())
-    }
-}
+impl merge_request::OpenAdmission for AuthorityMergeRequestSource {}
 
 impl merge_request::RepositorySource for AuthorityMergeRequestSource {
     fn repository_belongs_to_workspace(

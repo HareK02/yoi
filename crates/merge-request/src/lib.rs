@@ -636,14 +636,7 @@ pub struct TicketCompletionEvent {
     pub completed_by: WorkerIdentity,
     pub created_at: DateTime<Utc>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CurrentAssignment {
-    pub assignment_id: String,
-    pub ticket_id: String,
-    pub runtime_id: String,
-    pub worker_id: String,
-}
-pub trait AssignmentSource: Send + Sync {
+pub trait OpenAdmission: Send + Sync {
     /// Host admission for OPEN, independent of Ticket participation and MR ownership.
     /// The Host must bind `worker` to its authenticated caller and check the current
     /// `merge_request.open` permission for this Ticket and Repository. A related
@@ -658,13 +651,6 @@ pub trait AssignmentSource: Send + Sync {
     ) -> Result<bool, String> {
         Ok(false)
     }
-
-    /// Legacy completion/adoption fence only; OPEN must not consult this pointer.
-    fn current_assignment(
-        &self,
-        workspace_id: &str,
-        ticket_id: &str,
-    ) -> Result<Option<CurrentAssignment>, String>;
 }
 pub trait RepositorySource: Send + Sync {
     fn repository_belongs_to_workspace(
@@ -695,17 +681,17 @@ pub enum MergeRequestError {
 
 /// SQLite storage for Workspace/Repository-scoped MR records and thread events.
 /// External authority owns Git operations and source observation; this store checks Host open
-/// admission, MR ownership, legacy completion assignments, and review evidence.
+/// admission, MR ownership at completion, and review evidence.
 /// Ticket completion decisions are not this store's responsibility.
 pub struct MergeRequestStore {
     conn: Arc<Mutex<Connection>>,
-    assignments: Arc<dyn AssignmentSource>,
+    open_admission: Arc<dyn OpenAdmission>,
     repositories: Arc<dyn RepositorySource>,
 }
 impl MergeRequestStore {
     pub fn open(
         path: impl AsRef<Path>,
-        assignments: Arc<dyn AssignmentSource>,
+        open_admission: Arc<dyn OpenAdmission>,
         repositories: Arc<dyn RepositorySource>,
     ) -> Result<Self, MergeRequestError> {
         let conn = Connection::open(path)?;
@@ -713,7 +699,7 @@ impl MergeRequestStore {
         migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            assignments,
+            open_admission,
             repositories,
         })
     }
@@ -1216,7 +1202,7 @@ impl MergeRequestStore {
                 "operation fingerprint mismatch".into(),
             ));
         }
-        self.current_assignment_auth(&i.auth, &i.ticket_id, &mr.repository_id)?;
+        self.current_worker_auth(&i.auth, &mr)?;
         if !mr.state.is_open() {
             return Err(MergeRequestError::Conflict(
                 "Merge Request is not open".into(),
@@ -1261,7 +1247,7 @@ impl MergeRequestStore {
     }
 
     /// Records externally performed integration results with the approved source.
-    /// Rechecks assignments, Ticket content/state, and valid approval before commit.
+    /// Rechecks open_admission, Ticket content/state, and valid approval before commit.
     /// Replay with the same operation ID and all inputs returns the same result; reuse with different inputs is rejected.
     pub fn complete(&self, i: CompleteMergeRequest) -> Result<MergeEvent, MergeRequestError> {
         self.complete_with_admission(i, |_| Ok(()))
@@ -1313,19 +1299,7 @@ impl MergeRequestStore {
                 "Merge Request is not open".into(),
             ));
         }
-        let assignment_is_current: bool = transaction.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM ticket_current_worker_assignments
-                 WHERE workspace_id=?1 AND ticket_id=?2 AND assignment_id=?3
-             )",
-            params![i.auth.workspace_id, i.ticket_id, i.auth.assignment_id],
-            |row| row.get(0),
-        )?;
-        if !assignment_is_current {
-            return Err(MergeRequestError::Unauthorized(
-                "completion assignment changed before commit".into(),
-            ));
-        }
+        self.current_worker_auth(&i.auth, &mr)?;
         let MergeRequestState::Integration { started_by } = &mr.state else {
             return Err(MergeRequestError::NotReady(
                 "Merge Request has no confirmed integration entry".into(),
@@ -1351,7 +1325,7 @@ impl MergeRequestStore {
             ));
         }
         // Case openness is not an integration phase. Exact source approval,
-        // current Ticket content and active assignment fencing above remain
+        // current Ticket content and MR Worker ownership fencing above remain
         // the independent MR integration guards.
         let issued_grants = {
             let mut statement = transaction.prepare(
@@ -1698,30 +1672,13 @@ impl MergeRequestStore {
         nonempty("runtime_id", &a.runtime_id)?;
         nonempty("worker_id", &a.worker_id)?;
         if !self
-            .assignments
+            .open_admission
             .authorize_open(&a.workspace_id, ticket_id, repository_id, &a.actor())
             .map_err(MergeRequestError::Operation)?
         {
             return Err(MergeRequestError::Unauthorized(
                 "Host denied merge_request.open for this Worker, Ticket and Repository".into(),
             ));
-        }
-        Ok(())
-    }
-    fn current_assignment_auth(
-        &self,
-        a: &MergeRequestAuth,
-        t: &str,
-        r: &str,
-    ) -> Result<(), MergeRequestError> {
-        self.repo(a, r)?;
-        let x = self
-            .assignments
-            .current_assignment(&a.workspace_id, t)
-            .map_err(MergeRequestError::Operation)?
-            .ok_or_else(|| MergeRequestError::Unauthorized("no assignment".into()))?;
-        if x.assignment_id != a.assignment_id {
-            return Err(MergeRequestError::Unauthorized("stale assignment".into()));
         }
         Ok(())
     }

@@ -1,5 +1,5 @@
 //! Ownership component tests use the real store and temporary SQLite. Ticket
-//! assignment and repository admission are fixture boundaries, not live services.
+//! history is retained evidence; Host/repository admission is a fixture boundary.
 use super::*;
 
 fn worker(name: &str) -> WorkerIdentity {
@@ -263,15 +263,7 @@ fn owner_continues_through_integration_and_transfer_preserves_pending_and_effect
 #[test]
 fn review_actions_reject_stale_identity_and_operation_even_after_aba_without_ticket_dependence() {
     struct NoTicketAssignments;
-    impl AssignmentSource for NoTicketAssignments {
-        fn current_assignment(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<CurrentAssignment>, String> {
-            Err("Ticket assignment must not be consulted after open".into())
-        }
-    }
+    impl OpenAdmission for NoTicketAssignments {}
     let (dir, original) = fixture();
     open(&original);
     let old_auth = mr_auth(&original, "MR", "R");
@@ -363,12 +355,7 @@ fn concurrent_transfers_using_same_observation_commit_only_one_owner() {
             let barrier = barrier.clone();
             let path = dir.path().join("db");
             std::thread::spawn(move || {
-                let assignments = Assignments(Arc::new(Mutex::new(CurrentAssignment {
-                    assignment_id: "unused".into(),
-                    ticket_id: "T".into(),
-                    runtime_id: "runtime".into(),
-                    worker_id: "unused".into(),
-                })));
+                let assignments = AllowOpen;
                 let store =
                     MergeRequestStore::open(path, Arc::new(assignments), Arc::new(Repositories))
                         .unwrap();
@@ -423,12 +410,7 @@ fn review_request_rechecks_owner_after_preflight_before_transactional_write() {
         transfer,
         changed: AtomicBool::new(false),
     };
-    let assignments = Assignments(Arc::new(Mutex::new(CurrentAssignment {
-        assignment_id: "unused".into(),
-        ticket_id: "T".into(),
-        runtime_id: "runtime".into(),
-        worker_id: "unused".into(),
-    })));
+    let assignments = AllowOpen;
     let store = MergeRequestStore::open(
         dir.path().join("db"),
         Arc::new(assignments),
@@ -447,4 +429,55 @@ fn review_request_rechecks_owner_after_preflight_before_transactional_write() {
             .any(|e| matches!(e, MergeRequestThreadEvent::ReviewRequested(_)))
     );
     assert!(store.authorize_review_submission("MR", "racing").is_err());
+}
+
+#[test]
+fn completion_uses_current_mr_owner_without_ticket_pointer_and_rejects_aba_or_forged_actor() {
+    let (dir, store) = fixture();
+    open(&store);
+    let approval = approve(&store, "source", "approved");
+    let original = super::integration::completion(&store, &approval);
+    Connection::open(dir.path().join("db"))
+        .unwrap()
+        .execute("DELETE FROM ticket_current_worker_assignments", [])
+        .unwrap();
+    let to_b = transfer(&store, "to-b", Some("b"));
+    store.set_worker(to_b, |_| Ok(())).unwrap();
+    assert!(matches!(
+        store.validate_completion(&original),
+        Err(MergeRequestError::Unauthorized(_))
+    ));
+    let back = transfer(&store, "back-to-coder", Some("coder"));
+    store.set_worker(back, |_| Ok(())).unwrap();
+    assert!(matches!(
+        store.complete(original),
+        Err(MergeRequestError::Unauthorized(_))
+    ));
+    let current = super::integration::completion(&store, &approval);
+    let mut forged = current.clone();
+    forged.auth.worker_id = "not-the-owner".into();
+    assert!(matches!(
+        store.complete(forged),
+        Err(MergeRequestError::Unauthorized(_))
+    ));
+    let merged = store.complete(current.clone()).unwrap();
+    assert_eq!(store.complete(current).unwrap(), merged);
+}
+
+#[test]
+fn completion_rechecks_mr_owner_inside_the_commit_transaction() {
+    let (_dir, store) = fixture();
+    open(&store);
+    let approval = approve(&store, "source", "approved");
+    let input = super::integration::completion(&store, &approval);
+    let before = store.get_by_id("W", "MR").unwrap();
+    let result = store.complete_with_admission(input.clone(), |connection| {
+        if !connection.is_autocommit() {
+            connection.execute("UPDATE merge_request_thread_events SET payload_json=json_set(payload_json,'$.worker.worker_id','different-owner') WHERE kind='worker_assigned'", [])?;
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(MergeRequestError::Unauthorized(_))));
+    assert_eq!(store.get_by_id("W", "MR").unwrap(), before);
+    store.complete(input).unwrap();
 }

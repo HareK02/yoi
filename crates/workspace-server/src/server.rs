@@ -18805,6 +18805,7 @@ async fn apply_set_ticket_assignment(
     assigned_by: String,
     source: Option<crate::store::TicketOrchestratorAssignmentSourceContext>,
 ) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
+    let historical_worker_replay_only = source.is_some();
     let prep_api = api.clone();
     let prep_workspace = workspace_id.clone();
     let (ticket, role, operation_id, expected_assignment_id, record, workdir_bindings) = api
@@ -18818,6 +18819,13 @@ async fn apply_set_ticket_assignment(
             let role = parse_ticket_assignment_role(&role)?;
             let operation_id =
                 require_ticket_assignment_value("operation_id", request.operation_id)?;
+            // Only accepted legacy intents retain their exact recovery path. New
+            // participation and connection intents have separate public owners.
+            if role == TicketAssignmentRole::Worker && historical_worker_replay_only
+                && api.store.get_ticket_assignment_operation(&workspace_id, &operation_id)?.is_none()
+            {
+                return Err(Error::InvalidInput("Worker assignment is retired; record involvement with TicketRelatedWorkerAdd and manage connections with WorkerWorkdirChange".into()).into());
+            }
             let expected_assignment_id = request
                 .expected_assignment_id
                 .map(|value| require_ticket_assignment_value("expected_assignment_id", value))
@@ -20359,11 +20367,11 @@ fn require_workspace_access(workspace_id: &str, api: &WorkspaceApi) -> ApiResult
 }
 
 #[derive(Clone)]
-struct MergeRequestAssignmentSource {
+struct MergeRequestOpenAdmission {
     api: WorkspaceApi,
 }
 
-impl merge_request::AssignmentSource for MergeRequestAssignmentSource {
+impl merge_request::OpenAdmission for MergeRequestOpenAdmission {
     fn authorize_open(
         &self,
         workspace_id: &str,
@@ -20395,24 +20403,6 @@ impl merge_request::AssignmentSource for MergeRequestAssignmentSource {
         )
         .map(|grant| grant.is_some())
         .map_err(|error| error.to_string())
-    }
-    fn current_assignment(
-        &self,
-        workspace_id: &str,
-        ticket_id: &str,
-    ) -> std::result::Result<Option<merge_request::CurrentAssignment>, String> {
-        self.api
-            .store
-            .get_current_ticket_worker_assignment(workspace_id, ticket_id)
-            .map(|value| {
-                value.map(|assignment| merge_request::CurrentAssignment {
-                    assignment_id: assignment.assignment_id,
-                    ticket_id: ticket_id.to_string(),
-                    runtime_id: assignment.worker.runtime_id,
-                    worker_id: assignment.worker.worker_id,
-                })
-            })
-            .map_err(|error| error.to_string())
     }
 }
 
@@ -20483,7 +20473,7 @@ fn merge_request_store(
     require_workspace_access(workspace_id, api)?;
     merge_request::MergeRequestStore::open(
         api.config.database_path.clone(),
-        Arc::new(MergeRequestAssignmentSource { api: api.clone() }),
+        Arc::new(MergeRequestOpenAdmission { api: api.clone() }),
         Arc::new(MergeRequestRepositorySource {
             workspace_id: workspace_id.to_string(),
             reader: api.repository_reader(),
@@ -69643,52 +69633,6 @@ mod tests {
                 .find(|candidate| candidate.worker_id == worker_id)
                 .unwrap();
             assert_eq!(candidate.blocking_reason, None, "state={state}");
-        }
-    }
-
-    #[tokio::test]
-    async fn merge_request_assignment_authority_retains_closed_and_reopened_ticket_context() {
-        let workspace = tempfile::tempdir().unwrap();
-        let api = test_api(workspace.path()).await;
-        let worker_id = seed_cleanup_worker(&api, 3, "normal");
-        let ticket_id = "terminal-mr-responsibility";
-        seed_cleanup_worker_assignment(&api, &worker_id, ticket_id);
-        let source = MergeRequestAssignmentSource { api: api.clone() };
-        assert!(
-            merge_request::AssignmentSource::current_assignment(
-                &source,
-                &api.config.workspace_id,
-                ticket_id,
-            )
-            .unwrap()
-            .is_some()
-        );
-        let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
-        crate::store::configure_sqlite(&conn).unwrap();
-        for (state, status) in [("closed", "closed"), ("open", "open")] {
-            conn.execute(
-                "UPDATE typed_tickets SET workflow_state = ?1, status = ?2
-                 WHERE workspace_id = ?3 AND ticket_id = ?4",
-                rusqlite::params![state, status, api.config.workspace_id, ticket_id],
-            )
-            .unwrap();
-            assert!(
-                api.store
-                    .get_current_ticket_worker_assignment(&api.config.workspace_id, ticket_id)
-                    .unwrap()
-                    .is_some(),
-                "terminal responsibility must remain visible: {state}"
-            );
-            assert!(
-                merge_request::AssignmentSource::current_assignment(
-                    &source,
-                    &api.config.workspace_id,
-                    ticket_id,
-                )
-                .unwrap()
-                .is_some(),
-                "MR operations retain current implementation context: {state}"
-            );
         }
     }
 

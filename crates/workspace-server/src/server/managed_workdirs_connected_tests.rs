@@ -461,6 +461,7 @@ impl Fixture {
                     "worker.list",
                     "worker.observe",
                     "worker.workdir_connections",
+                    "ticket.assignment.assign",
                 ],
             ),
             child_assignment.clone(),
@@ -1271,4 +1272,36 @@ async fn prepared_source_requires_exact_pending_child_and_is_inert_until_connect
         "terminal operation cannot reacquire a different live source"
     );
     assert_eq!(f.ticket_snapshot(), before);
+}
+
+#[tokio::test]
+async fn retired_worker_assignment_cannot_create_a_new_compound_resource_intent() {
+    let f = Fixture::new(true).await;
+    let before = f.ticket_snapshot();
+    let link = f.current_link("checkout");
+    let calls = f.runtime.calls();
+    let (status, body) = request(&f.api, worker_source_request(
+        &f.identity, &f.source, "PUT",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}/assignments/worker", f.ticket),
+        serde_json::to_vec(&json!({
+            "operation_id":"retired-compound-intent", "expected_assignment_id":null,
+            "principal":{"kind":"worker","runtime_id":f.child.runtime_id,"worker_id":f.child.worker_id},
+            "workdir_bindings":[]
+        })).unwrap(),
+    )).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("Worker assignment is retired"),
+        "{body}"
+    );
+    assert_eq!(f.ticket_snapshot(), before);
+    assert_eq!(f.current_link("checkout"), link);
+    assert_eq!(f.runtime.calls(), calls);
+    assert!(
+        f.api
+            .store
+            .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "retired-compound-intent")
+            .unwrap()
+            .is_none()
+    );
 }

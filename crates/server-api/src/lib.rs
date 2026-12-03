@@ -9334,10 +9334,8 @@ pub struct TicketRelationSearchRequest {
     pub kind: Option<ticket::TicketRelationKind>,
 }
 
-/// Selected existing live Workdir attachment, including its current connection
-/// identity. The Workspace authority validates the selection against live
-/// attachments; callers must select them explicitly, and use an empty list
-/// only when the Worker has no live Workdirs.
+/// Exact attachment selection retained for replay of accepted legacy Worker claims.
+/// New connection intents use the managed Worker Workdir operations, not Ticket assignment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
@@ -9351,7 +9349,8 @@ pub struct TicketWorkerAttachmentBinding {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct SetTicketRoleAssignmentRequest {
-    /// Observed delegation required for Orchestrator Ticket starts; manual starts omit it.
+    /// Observed delegation for replay of accepted legacy Worker starts.
+    /// New Subject delegations omit it; new Worker claims are retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_assignment_id: Option<String>,
 

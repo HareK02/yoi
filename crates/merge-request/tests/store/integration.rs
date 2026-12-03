@@ -1,5 +1,5 @@
 //! Component coverage uses the real MR store and a temporary SQLite database.
-//! Assignment/provider boundaries use the shared fixture; no Git side effects run.
+//! Host/provider boundaries use the shared fixture; no Git side effects run.
 use super::*;
 
 fn submit(token: &str, source: &str, decision: ReviewDecision) -> SubmitMergeRequestReview {
@@ -25,7 +25,7 @@ fn ready(store: &MergeRequestStore, source: &str) -> bool {
         .unwrap()
         .ready
 }
-pub(super) fn completion(review: &ReviewEvent) -> CompleteMergeRequest {
+pub(super) fn completion(store: &MergeRequestStore, review: &ReviewEvent) -> CompleteMergeRequest {
     CompleteMergeRequest {
         merge_request_id: "MR".into(),
         ticket_id: "T".into(),
@@ -36,7 +36,7 @@ pub(super) fn completion(review: &ReviewEvent) -> CompleteMergeRequest {
         target_ref_after: review.subject_ref.clone(),
         strategy: MergeStrategy::FastForward,
         resolution: ConflictResolution::None,
-        auth: auth(),
+        auth: mr_auth(store, "MR", "R"),
         now: at(8),
     }
 }
@@ -87,7 +87,7 @@ fn phase_tracks_first_valid_approval_not_current_readiness() {
     assert_eq!(saved.phase(), MergeRequestPhase::Integration);
     assert_eq!(saved.state.started_by(), Some(first.event_id.as_str()));
     let final_review = approve(&store, "three", "final");
-    let merged = store.complete(completion(&final_review)).unwrap();
+    let merged = store.complete(completion(&store, &final_review)).unwrap();
     let saved = store.get("W", "T").unwrap();
     assert_eq!(saved.phase(), MergeRequestPhase::Completed);
     assert_eq!(
@@ -221,12 +221,7 @@ fn concurrent_approvals_keep_one_entry_and_both_review_events() {
     for token in ["first", "second"] {
         let second = MergeRequestStore::open(
             dir.path().join("db"),
-            Arc::new(Assignments(Arc::new(Mutex::new(CurrentAssignment {
-                assignment_id: "A".into(),
-                ticket_id: "T".into(),
-                runtime_id: "runtime".into(),
-                worker_id: "coder".into(),
-            })))),
+            Arc::new(AllowOpen),
             Arc::new(Repositories),
         )
         .unwrap();

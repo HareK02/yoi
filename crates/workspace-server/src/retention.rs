@@ -2763,7 +2763,7 @@ mod tests {
             conn.execute("INSERT INTO worker_create_reservations(workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,created_at,updated_at) VALUES('w','allocation-old',?1,'r','fingerprint','created','created','created')", [worker_id().to_string()])?;
             conn.execute("INSERT INTO ticket_worker_assignments(workspace_id,ticket_id,assignment_id,runtime_id,worker_id,assigned_by,assigned_at) VALUES('w','ticket-old','assignment-old','r','1','test','t')", [])?;
             conn.execute("DELETE FROM worker_registry WHERE workspace_id='w' AND runtime_id='r' AND worker_id='1'", [])?;
-            conn.execute("DELETE FROM typed_tickets WHERE workspace_id='w' AND ticket_id='ticket-old'", [])?;
+            // Current involvement evidence outlives Worker removal; retain its Ticket.
             Ok(())
         }).unwrap();
         let p = s.plan_worker_removal(&req(), &inv()).unwrap();
@@ -2864,6 +2864,11 @@ mod tests {
             |row| row.get(0),
         ).map_err(StoreError::from)).unwrap();
         assert_eq!(historical, 1);
+        let involvement: i64 = s.with_conn(|conn| conn.query_row(
+            "SELECT count(*) FROM typed_ticket_related_workers WHERE workspace_id='w' AND ticket_id='ticket-old' AND worker_id='1'",
+            [], |row| row.get(0),
+        ).map_err(StoreError::from)).unwrap();
+        assert_eq!(involvement, 1);
     }
     fn install_current_assignment(
         s: &SqliteWorkspaceStore,

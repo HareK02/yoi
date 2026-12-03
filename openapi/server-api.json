@@ -15006,7 +15006,7 @@
             "type": "string"
           },
           "orchestrator_assignment_id": {
-            "description": "Observed delegation required for Orchestrator Ticket starts; manual starts omit it.",
+            "description": "Observed delegation for replay of accepted legacy Worker starts.\nNew Subject delegations omit it; new Worker claims are retired.",
             "type": [
               "string",
               "null"
@@ -21655,7 +21655,7 @@
       },
       "TicketWorkerAttachmentBinding": {
         "additionalProperties": false,
-        "description": "Selected existing live Workdir attachment, including its current connection\nidentity. The Workspace authority validates the selection against live\nattachments; callers must select them explicitly, and use an empty list\nonly when the Worker has no live Workdirs.",
+        "description": "Exact attachment selection retained for replay of accepted legacy Worker claims.\nNew connection intents use the managed Worker Workdir operations, not Ticket assignment.",
         "properties": {
           "alias": {
             "type": "string"
@@ -26037,7 +26037,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:f656dffc7e9913b18c859cd69f898d7fde62076b1c9115b309609ae761c2b0bd"
+    "x-yoi-source-digest": "sha256:801cf39b98a15b2fcf6b3b8236710664177053976aa7672cb9a78194ae5c43e2"
   },
   "openapi": "3.1.0",
   "paths": {

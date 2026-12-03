@@ -5,7 +5,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct OpenHost(Arc<AtomicBool>);
-impl AssignmentSource for OpenHost {
+impl OpenAdmission for OpenHost {
     fn authorize_open(
         &self,
         workspace_id: &str,
@@ -24,10 +24,6 @@ impl AssignmentSource for OpenHost {
                 ),
                 ("R", "runtime", "coder") | ("R2", "runtime-two", "coder-two")
             ))
-    }
-
-    fn current_assignment(&self, _: &str, _: &str) -> Result<Option<CurrentAssignment>, String> {
-        panic!("OPEN and MR-owned review must not consult the Ticket Worker pointer")
     }
 }
 
@@ -245,20 +241,7 @@ fn admission_is_scoped_to_actual_worker_ticket_and_repository_and_rechecked_at_c
 #[test]
 fn legacy_assignment_without_explicit_host_open_admission_fails_closed() {
     struct LegacyOnly;
-    impl AssignmentSource for LegacyOnly {
-        fn current_assignment(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<CurrentAssignment>, String> {
-            Ok(Some(CurrentAssignment {
-                assignment_id: "A".into(),
-                ticket_id: "T".into(),
-                runtime_id: "runtime".into(),
-                worker_id: "coder".into(),
-            }))
-        }
-    }
+    impl OpenAdmission for LegacyOnly {}
     let (dir, _original) = fixture();
     let store = MergeRequestStore::open(
         dir.path().join("db"),
@@ -274,7 +257,7 @@ fn legacy_assignment_without_explicit_host_open_admission_fails_closed() {
 }
 
 #[test]
-fn open_without_ticket_assignment_id_does_not_bypass_legacy_completion_fence() {
+fn open_auth_is_not_a_current_mr_owner_operation_for_completion() {
     let (_dir, store) = fixture();
     let open_auth = MergeRequestAuth {
         assignment_id: String::new(),
