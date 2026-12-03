@@ -40,6 +40,7 @@ struct RuntimeState {
 struct ConnectionRuntime {
     inner: WorkdirlessFixtureRuntime,
     state: Arc<Mutex<RuntimeState>>,
+    sources: Arc<Mutex<HashMap<String, workdir::LocalWorkdirSession>>>,
     journal: Option<Arc<crate::SqliteWorkspaceStore>>,
 }
 
@@ -133,6 +134,34 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         self.inner
             .authorize_working_directory_repository_access(request)
     }
+    fn open_prepared_workdir_session<'a>(
+        &'a self,
+        binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<WorkdirSessionHandle, workdir::WorkdirError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            // Controlled provider boundary for journal/fencing tests. The separate
+            // logical_provider_factory_tests exercises the real Runtime factory.
+            let source = self
+                .sources
+                .lock()
+                .unwrap()
+                .get(&binding.working_directory_id)
+                .cloned()
+                .ok_or_else(|| {
+                    workdir::WorkdirError::Unavailable("fixture provider missing".into())
+                })?;
+            Ok(Arc::new(source.with_source_policy(&binding.source_policy)?)
+                as WorkdirSessionHandle)
+        })
+    }
+
     fn replace_worker_workspace_api(
         &self,
         worker: &str,
@@ -506,6 +535,18 @@ impl Fixture {
             (&docs, "docs", test_repository_id_by_key(&api, "docs")),
         ] {
             runtime.inner.set_workdir_repository(id, &repository);
+            let provider_root = dir.path().join("connection-provider").join(id);
+            fs::create_dir_all(&provider_root).unwrap();
+            fs::write(provider_root.join("README.md"), "owned provider fixture\n").unwrap();
+            runtime.sources.lock().unwrap().insert(
+                id.clone(),
+                workdir::LocalWorkdirSession::external_read_write(
+                    workdir::Workdir::new(id),
+                    &provider_root,
+                    workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
+                )
+                .unwrap(),
+            );
             api.store
                 .upsert_workdir_registry(&WorkdirRegistryRecord {
                     workspace_id: TEST_WORKSPACE_ID.into(),

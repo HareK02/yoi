@@ -12100,6 +12100,7 @@ mod tests {
         workdir_id: &'static str,
         requests: Mutex<Vec<worker::WorkspaceRequest>>,
         available: bool,
+        open_status: u16,
     }
 
     impl WorkspaceClient for RestoreInventoryClient {
@@ -12117,6 +12118,13 @@ mod tests {
             request: worker::WorkspaceRequest,
         ) -> Result<worker::WorkspaceResponse, worker::WorkspaceClientError> {
             let inventory = request.path.contains("/workdir-attachments?");
+            let open = request.path.ends_with("/workdir-session/open");
+            if open {
+                let body: workdir::workspace::WorkspaceWorkdirSessionOpenRequest =
+                    serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                assert_eq!(body.target_workdir, "checkout");
+                assert_eq!(body.expected_connection_id, "fresh-connection");
+            }
             self.requests.lock().unwrap().push(request);
             if self.available && inventory {
                 return Ok(worker::WorkspaceResponse {
@@ -12128,6 +12136,24 @@ mod tests {
                             "connection_id":"fresh-connection", "capabilities":WorkdirSessionCapabilities::READ_ONLY,
                         }], "next_offset":null, "digest":"inventory",
                     }).to_string(),
+                });
+            }
+            if self.available && open {
+                let environment = workdir::WorkdirSessionEnvironment {
+                    cwd: workdir::WorkdirPath::root(),
+                    scope: Some(vec![workdir::WorkdirToolScopeRule {
+                        target: workdir::WorkdirPath::root(),
+                        permission: workdir::WorkdirToolScopePermission::Read,
+                        recursive: true,
+                        symlink_policy: manifest::SymlinkPolicy::Resolved,
+                    }]),
+                    capabilities: WorkdirSessionCapabilities::READ_ONLY,
+                    restrictions: vec!["current provider read ceiling".into()],
+                };
+                return Ok(worker::WorkspaceResponse {
+                    status: self.open_status,
+                    content_type: Some("application/json".into()),
+                    body: serde_json::to_string(&environment).unwrap(),
                 });
             }
             Err(worker::WorkspaceClientError::Unavailable(
@@ -12142,6 +12168,7 @@ mod tests {
             workdir_id: "remote-workdir",
             requests: Mutex::default(),
             available: true,
+            open_status: 200,
         });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
 
@@ -12173,6 +12200,7 @@ mod tests {
             workdir_id: "saved-ssh-workdir",
             requests: Mutex::default(),
             available: true,
+            open_status: 200,
         });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
         let deferred = deferred_workdir::DeferredWorkdirSession::handle(
@@ -12193,7 +12221,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        assert_eq!(client.requests.lock().unwrap().len(), 2);
         let session = router.session(&alias).unwrap();
         assert_eq!(session.attachment_connection_id(), Some("fresh-connection"));
         assert_eq!(session.workdir().id().as_str(), "saved-ssh-workdir");
@@ -12213,13 +12241,22 @@ mod tests {
                 .is_err()
         );
         let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert!(session.environment().scope.is_some());
+        assert_eq!(
+            session.environment().restrictions,
+            vec!["current provider read ceiling"]
+        );
         assert_eq!(
             requests[1].path,
+            "/api/w/workspace-a/workers/self/workdir-session/open"
+        );
+        assert_eq!(
+            requests[2].path,
             "/api/w/workspace-a/workers/self/workdir-session/operations"
         );
         let operation: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
-            serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
+            serde_json::from_str(requests[2].body.as_deref().unwrap()).unwrap();
         assert_eq!(operation.expected_connection_id, "fresh-connection");
     }
 
@@ -12229,6 +12266,7 @@ mod tests {
             workdir_id: "saved-workdir",
             requests: Mutex::default(),
             available: false,
+            open_status: 200,
         });
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
         let deferred = deferred_workdir::DeferredWorkdirSession::handle(
@@ -12250,6 +12288,43 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn restore_rechecks_current_provider_policy_and_connection_before_exposing_saved_route() {
+        for status in [403, 409] {
+            let client = Arc::new(RestoreInventoryClient {
+                workdir_id: "saved-workdir",
+                requests: Mutex::default(),
+                available: true,
+                open_status: status,
+            });
+            let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
+            let deferred = deferred_workdir::DeferredWorkdirSession::handle(
+                "saved-workdir",
+                WorkdirSessionCapabilities::READ_ONLY,
+                || panic!("denied current source cannot fall back to saved local authority"),
+            );
+            let result = restored_workdir_router(
+                &BTreeMap::new(),
+                &[LogicalWorkdirAttachment {
+                    alias: alias.clone(),
+                    working_directory_id: "saved-workdir".into(),
+                    capabilities: WorkdirSessionCapabilities::READ_ONLY,
+                }],
+                &BTreeMap::from([(alias, deferred)]),
+                &[],
+                client.clone(),
+                None,
+            );
+            assert!(
+                result.is_err(),
+                "current provider response {status} must prevent restore"
+            );
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].path.ends_with("/workdir-session/open"));
+        }
     }
 
     #[test]
