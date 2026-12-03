@@ -104,7 +104,7 @@ const session = {
   pending_submissions: { notification_count: 0, head_id: null, submissions: [] },
   entries,
 };
-const state = { state_sequence: 0, last_command_id: 0, state: { kind: "idle" } };
+const state = { state_sequence: 0, last_command_id: 0, state: { kind: "idle" }, flow: { kind: "none" } };
 const worker = {
   worker_id: workerId,
   runtime_id: runtimeId,
@@ -398,6 +398,8 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
               selector,
               snapshot: selector.topic === "worker_protocol"
                 ? { topic: "worker_protocol", data: { worker_id: workerId, events: [snapshot] } }
+                : selector.topic === "workspace_workdirs"
+                ? { topic: "workspace_workdirs", data: { workdirs: [] } }
                 : { topic: "workers", data: { workers: [] } },
             },
           },
@@ -505,6 +507,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
                 submission_request_id,
                 submission_id: `accepted-${submission_request_id}`,
                 disposition: "started",
+                outcome: { stage: "accepted" },
               },
             });
             // A held admission models an in-flight run; immediate fixture runs
@@ -515,6 +518,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
                 snapshot: {
                   state_sequence: ++state.state_sequence,
                   last_command_id: 0,
+                  flow: { kind: "none" },
                   state: submitMode === "hold"
                     ? { kind: "busy", state: { kind: "run", state: "running" } }
                     : { kind: "idle" },
