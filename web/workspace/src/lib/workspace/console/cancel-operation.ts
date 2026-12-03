@@ -34,6 +34,7 @@ export type CancelResultView = Pick<WorkerCancelResult, "request_id" | "replayed
   cause: RuntimeControlCause | null;
   stage: WorkerCancelStage | null;
   command: CancelCommandEvidence | null;
+  recordingFailure: RuntimeControlCause | null;
 };
 
 export function cancelTargetKey(target: CancelTarget): string {
@@ -124,7 +125,11 @@ export function parseCancelResult(value: unknown, requestId: string): CancelResu
   const allowed = new Set(state === "rejected" || state === "unconfirmed"
     ? ["state", "cause", "stage", "command"]
     : state === "accepted" ? ["state", "command"] : ["state"]);
-  if (Object.keys(raw).some((key) => !["request_id", "replayed", "outcome"].includes(key)) ||
+  const recordingFailure = raw.recording_failure == null ? null : parseRuntimeControl(raw.recording_failure).control ?? null;
+  if (raw.recording_failure != null && (!recordingFailure || raw.replayed || state === "not_found")) {
+    throw new Error("Invalid cancellation recording evidence");
+  }
+  if (Object.keys(raw).some((key) => !["request_id", "replayed", "outcome", "recording_failure"].includes(key)) ||
     Object.keys(outcome).some((key) => !allowed.has(key))) {
     throw new Error("Invalid cancellation response fields");
   }
@@ -149,6 +154,7 @@ export function parseCancelResult(value: unknown, requestId: string): CancelResu
     cause,
     stage,
     command,
+    recordingFailure,
   };
 }
 
@@ -164,7 +170,9 @@ export async function readCancelResult(response: Response, requestId: string): P
 }
 
 export function cancelResultMessage(result: CancelResultView): string {
-  const replay = result.replayed ? " Saved result." : "";
+  const replay = result.recordingFailure
+    ? ` Final recording failed or is unconfirmed: ${result.recordingFailure}. This response preserves observed admission, not a saved receipt; lookup may still contain earlier unknown evidence. Do not resend cancellation.`
+    : result.replayed ? " Saved result." : "";
   const command = result.command
     ? ` Command ${result.command.commandId ?? "ID unavailable"}${result.command.command === "cancel" ? "" : ` (${result.command.command}, not Cancel evidence)`}: ${result.command.disposition ?? result.command.kind}.`
     : " No command evidence returned.";
@@ -180,6 +188,56 @@ export function cancelResultMessage(result: CancelResultView): string {
     case "not_found":
       return "No saved cancellation result found. This is not proof of no effect. Keep the original request for read-only reconciliation.";
   }
+}
+
+export type CancelAttempt = {
+  operation: CancelOperation;
+  result: CancelResultView | null;
+  message: string;
+  busy: boolean;
+  preAdmissionRefusal: "cancel_observation_stale" | null;
+};
+
+export function beginCancelAttempt(operation: CancelOperation, previous: CancelAttempt | null, lookupOnly: boolean): CancelAttempt {
+  return {
+    operation, result: previous?.result ?? null,
+    preAdmissionRefusal: previous?.preAdmissionRefusal ?? null,
+    message: lookupOnly ? "Reading saved cancellation outcome…" : "Requesting cancellation admission…",
+    busy: true,
+  };
+}
+
+export function settleCancelAttempt(attempt: CancelAttempt, result: CancelResultView): CancelAttempt {
+  // A canonical unknown after failed final recording does not erase an ack
+  // already observed in this page. Keep both the receipt and its recording limit.
+  if (attempt.result?.recordingFailure && ["accepted", "rejected", "already_stopped"].includes(attempt.result.state)
+    && ["unconfirmed", "not_found"].includes(result.state)) {
+    return { ...attempt, busy: false,
+      message: `${cancelResultMessage(attempt.result)} Latest lookup has no retained admission evidence. ${cancelResultMessage(result)}` };
+  }
+  const message = attempt.preAdmissionRefusal && result.state === "not_found"
+    ? `Original request was refused before admission: ${attempt.preAdmissionRefusal}. ${cancelResultMessage(result)} An explicit new cancellation obtains a fresh fence.`
+    : cancelResultMessage(result);
+  return { ...attempt, result, message, busy: false };
+}
+
+export function failCancelAttempt(attempt: CancelAttempt, error: unknown, lookupOnly: boolean): CancelAttempt {
+  let refusal = attempt.preAdmissionRefusal;
+  if (!lookupOnly && error instanceof RuntimeControlHttpError && error.receipt.kind === "problem") {
+    const details = error.receipt.problem.yoi_failure.details;
+    const cause = typeof details === "string" ? details : details.cause;
+    const command = typeof details === "string" ? null : details.command;
+    if (cause === "cancel_observation_stale" && command == null) refusal = cause;
+  }
+  return { ...attempt, preAdmissionRefusal: refusal, busy: false, message: refusal
+    ? `Cancel was refused before admission because the observation is stale. No command was issued for this request. Keep its evidence; explicitly allow a new cancellation to obtain a fresh fence.${lookupOnly ? ` Latest lookup failed: ${cancelFailureMessage(error)}` : ""}`
+    : attempt.result ? `${cancelResultMessage(attempt.result)} Latest lookup failed: ${cancelFailureMessage(error)}`
+    : cancelFailureMessage(error) };
+}
+
+export function canStartNewCancellation(attempt: CancelAttempt): boolean {
+  return !attempt.busy && (attempt.preAdmissionRefusal === "cancel_observation_stale"
+    || ["accepted", "already_stopped", "rejected"].includes(attempt.result?.state ?? ""));
 }
 
 export function cancelFailureMessage(error: unknown): string {

@@ -29,16 +29,18 @@
     import WorkerContextStatus from "#lib/workspace/console/WorkerContextStatus.svelte";
     import { resolveWorkerControlShortcut } from "#lib/workspace/console/worker-control-shortcuts.ts";
     import {
-        cancelFailureMessage,
+        beginCancelAttempt,
+        canStartNewCancellation,
+        failCancelAttempt,
+        settleCancelAttempt,
         cancelOperationPath,
         cancelRequestInit,
-        cancelResultMessage,
         cancelTargetKey,
         createCancelOperation,
         readCancelObservationToken,
         readCancelResult,
+        type CancelAttempt,
         type CancelOperation,
-        type CancelResultView,
     } from "#lib/workspace/console/cancel-operation.ts";
     import {
         consoleWorkerViews,
@@ -272,13 +274,8 @@
     let reloadToken = $state(0);
 
     type ConsoleTarget = WorkerSessionTarget;
-    type CancelDisplay = {
-        operation: CancelOperation;
-        result: CancelResultView | null;
-        message: string;
-        busy: boolean;
-    };
-    let cancellations = $state.raw<Record<string, CancelDisplay>>({});
+    let cancellations = $state.raw<Record<string, CancelAttempt>>({});
+    let cancellationHistory = $state.raw<Record<string, CancelAttempt[]>>({});
     let preparingCancellation = $state.raw<string[]>([]);
     const cancellationKey = $derived(consoleTarget ? cancelTargetKey(consoleTarget) : "");
     const cancellation = $derived(cancellations[cancellationKey] ?? null);
@@ -914,26 +911,14 @@
         const key = operation.targetKey;
         const previous = cancellations[key];
         if (previous?.busy) return;
-        cancellations = { ...cancellations, [key]: {
-            operation,
-            result: previous?.result ?? null,
-            message: lookupOnly ? "Reading saved cancellation outcome…" : "Requesting cancellation admission…",
-            busy: true,
-        } };
+        const attempt = beginCancelAttempt(operation, previous ?? null, lookupOnly);
+        cancellations = { ...cancellations, [key]: attempt };
         try {
             const response = await fetch(cancelOperationPath(operation, lookupOnly), cancelRequestInit(operation));
             const result = await readCancelResult(response, operation.request.request_id);
-            cancellations = { ...cancellations, [key]: {
-                operation, result, message: cancelResultMessage(result), busy: false,
-            } };
+            cancellations = { ...cancellations, [key]: settleCancelAttempt(attempt, result) };
         } catch (error) {
-            cancellations = { ...cancellations, [key]: {
-                operation,
-                // 照会失敗は既知の証拠を消さず、新しい取消の根拠にもならない。
-                result: previous?.result ?? null,
-                message: cancelFailureMessage(error),
-                busy: false,
-            } };
+            cancellations = { ...cancellations, [key]: failCancelAttempt(attempt, error, lookupOnly) };
         }
     }
 
@@ -966,8 +951,9 @@
     }
 
     function allowNewCancellation() {
-        if (!cancellation || cancellation.busy ||
-            !["accepted", "already_stopped", "rejected"].includes(cancellation.result?.state ?? "")) return;
+        if (!cancellation || !canStartNewCancellation(cancellation)) return;
+        cancellationHistory = { ...cancellationHistory,
+            [cancellationKey]: [...(cancellationHistory[cancellationKey] ?? []), cancellation] };
         const next = { ...cancellations };
         delete next[cancellationKey];
         cancellations = next;
@@ -2298,7 +2284,7 @@
                 <button type="button" disabled={cancellation.busy}
                     onclick={() => { if (cancellation) void requestCancellation(cancellation.operation, true); }}
                 >Check cancellation outcome</button>
-                {#if !cancellation.busy && (cancellation.result?.state === "accepted" || cancellation.result?.state === "already_stopped" || cancellation.result?.state === "rejected")}
+                {#if canStartNewCancellation(cancellation)}
                     <button type="button" onclick={allowNewCancellation}>Allow a new cancellation</button>
                 {/if}
             </div>
@@ -2307,10 +2293,24 @@
                 <dl>
                     <dt>Request ID</dt><dd><code>{cancellation.operation.request.request_id}</code></dd>
                     <dt>Read-only query</dt><dd><code>POST {cancelOperationPath(cancellation.operation, true)}</code></dd>
+                    <dt>Exact request body</dt><dd><code>{cancellation.operation.body}</code></dd>
                 </dl>
                 <p>The check sends the exact original request, including its observation token. It does not retry Cancel or Restore. This page retains the request while open; no automatic cancellation or cleanup follows.</p>
             </details>
         </section>
+    {/if}
+    {#if (cancellationHistory[cancellationKey]?.length ?? 0) > 0}
+        <details class="cancellation-status">
+            <summary>Previous cancellation requests</summary>
+            {#each cancellationHistory[cancellationKey] as previous (previous.operation.request.request_id)}
+                <p>{previous.message}</p>
+                <dl>
+                    <dt>Request ID</dt><dd><code>{previous.operation.request.request_id}</code></dd>
+                    <dt>Read-only query</dt><dd><code>POST {cancelOperationPath(previous.operation, true)}</code></dd>
+                    <dt>Exact request body</dt><dd><code>{previous.operation.body}</code></dd>
+                </dl>
+            {/each}
+        </details>
     {/if}
     <form class="console-composer" onsubmit={sendMessage}>
         <div

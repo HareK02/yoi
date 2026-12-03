@@ -979,6 +979,10 @@ pub struct WorkerCancelResult {
     pub request_id: String,
     pub replayed: bool,
     pub outcome: WorkerCancelOutcome,
+    /// Final recording failed after observing this outcome. It is not a saved receipt;
+    /// lookup may still return the earlier durable unknown, and must not redispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_failure: Option<control_failure::RuntimeControlCause>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -987,6 +991,7 @@ struct WorkerCancelResultWire {
     request_id: String,
     replayed: bool,
     outcome: WorkerCancelOutcome,
+    recording_failure: Option<control_failure::RuntimeControlCause>,
 }
 
 impl WorkerCancelOutcome {
@@ -1056,6 +1061,8 @@ impl WorkerCancelResult {
             || self.request_id.len() > 512
             || self.request_id.chars().any(char::is_control)
             || (self.replayed && matches!(self.outcome, WorkerCancelOutcome::NotFound))
+            || (self.recording_failure.is_some()
+                && (self.replayed || matches!(self.outcome, WorkerCancelOutcome::NotFound)))
         {
             return Err("Invalid Cancel result identity or replay");
         }
@@ -1070,6 +1077,7 @@ impl TryFrom<WorkerCancelResultWire> for WorkerCancelResult {
             request_id: wire.request_id,
             replayed: wire.replayed,
             outcome: wire.outcome,
+            recording_failure: wire.recording_failure,
         };
         result.validate()?;
         Ok(result)
@@ -2971,6 +2979,7 @@ mod tests {
         ) -> Result<WorkerCancelResult, RuntimeApiError> {
             Ok(WorkerCancelResult {
                 request_id: request.request_id,
+                recording_failure: None,
                 replayed: false,
                 outcome: WorkerCancelOutcome::AlreadyStopped,
             })
@@ -2982,6 +2991,7 @@ mod tests {
         ) -> Result<WorkerCancelResult, RuntimeApiError> {
             Ok(WorkerCancelResult {
                 request_id: request.request_id,
+                recording_failure: None,
                 replayed: false,
                 outcome: WorkerCancelOutcome::NotFound,
             })

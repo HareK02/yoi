@@ -1662,6 +1662,16 @@ fn tool_output(
         let result: server_api::WorkerCancelResult = serde_json::from_str(&response.body)
             .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?;
         use server_api::WorkerCancelOutcome as O;
+        if let Some(cause) = result.recording_failure {
+            let mut error = worker_tool_failure(cause, B::Observation, &result);
+            if let ToolError::ExecutionFailure(output) = &mut error {
+                output.summary = format!(
+                    "Observed Cancel admission evidence is retained in this response, but final recording failed; this is not a saved receipt. Do not resend cancellation. {}",
+                    output.summary
+                );
+            }
+            return Err(error);
+        }
         let summary = match &result.outcome {
             O::AlreadyStopped => {
                 "Worker was already stopped; no Cancel command was issued. This does not prove an earlier cancellation or cleanup succeeded"
@@ -2008,6 +2018,7 @@ mod tests {
                 } else if let Some(cancel) = cancel_request {
                     serde_json::to_string(&server_api::WorkerCancelResult {
                         request_id: cancel.request_id,
+                        recording_failure: None,
                         replayed: false,
                         outcome: server_api::WorkerCancelOutcome::Accepted {
                             command: Some(protocol::WorkerCommandResult::Acknowledged {
@@ -3742,6 +3753,48 @@ mod tests {
         assert!(requests[0].path.ends_with("/cancel"));
         assert!(requests[1].path.ends_with("/cancel/outcome"));
         assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_keeps_observed_ack_when_final_recording_failed() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        *client.cancel_response.lock().unwrap() = Some(WorkspaceResponse {
+            status: 200, content_type: None,
+            body: serde_json::json!({
+                "request_id":"cancel-recording-failed", "replayed":false, "recording_failure":"persistence_failed",
+                "outcome":{"state":"accepted", "command":{"kind":"acknowledged", "acknowledgement":{
+                    "command":"cancel", "command_id":42, "disposition":"accepted", "state":protocol::WorkerStateSnapshot::initial()
+                }}}
+            }).to_string(),
+        });
+        let error = WorkspaceWorkerTool {
+            operation: WorkerOperation::Cancel,
+            control: test_control(client.clone()),
+            runtime_worker_control: true,
+        }
+        .execute(
+            &serde_json::json!({
+                "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
+                "request_id":"cancel-recording-failed", "expected_observation_token":"observed"
+            })
+            .to_string(),
+            ToolExecutionContext::direct(),
+        )
+        .await
+        .unwrap_err();
+        let ToolError::ExecutionFailure(output) = error else {
+            panic!("typed result lost: {error:?}")
+        };
+        assert!(output.summary.contains("not a saved receipt"));
+        let body: serde_json::Value =
+            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(body["result"]["outcome"]["state"], "accepted");
+        assert_eq!(
+            body["result"]["outcome"]["command"]["acknowledgement"]["command_id"],
+            42
+        );
+        assert_eq!(body["result"]["recording_failure"], "persistence_failed");
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 // Runtime entrypoints, the production FsRuntimeStore and reopen are connected here.
 // Only the execution backend is substituted; no live Worker or environment is used.
 use super::*;
+use crate::execution::WorkerExecutionOutcome;
 use runtime_api::{WorkerCancelOutcome as O, WorkerCancelRequest, WorkerCancelStage as S};
 
 fn fixture() -> (
@@ -289,60 +290,102 @@ fn cancel_initial_write_failure_does_not_dispatch_and_uncertain_admission_only_r
 }
 
 #[test]
-fn cancel_failed_final_recording_retains_unknown_across_restart_and_never_redispatches() {
-    let (_temp, options, runtime, backend, worker) = fixture();
-    let request = request(&runtime, &worker, "result-write");
-    let store = runtime_store(&runtime);
-    *backend.before_cancel_result.lock().unwrap() = Some(Box::new(move || {
-        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
-    }));
-    assert!(
-        runtime
+fn cancel_failed_final_recording_returns_observed_ack_separately_from_durable_unknown() {
+    for disposition in [
+        protocol::WorkerCommandDisposition::Accepted,
+        protocol::WorkerCommandDisposition::InvalidState,
+    ] {
+        let (_temp, options, runtime, backend, worker) = fixture();
+        let request = request(&runtime, &worker, "result-write");
+        let command = protocol::WorkerCommandResult::Acknowledged {
+            acknowledgement: protocol::WorkerCommandAcknowledgement {
+                command_id: 42,
+                command: protocol::WorkerCommandKind::Cancel,
+                disposition,
+                state: protocol::WorkerStateSnapshot::initial(),
+            },
+        };
+        let mut configured = WorkerExecutionResult::accepted(WorkerExecutionOperation::Cancel);
+        configured.command = Some(command.clone());
+        *backend.cancel_result.lock().unwrap() = Some(configured);
+        let store = runtime_store(&runtime);
+        *backend.before_cancel_result.lock().unwrap() = Some(Box::new(move || {
+            store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
+        }));
+        let observed = runtime
             .cancel_worker_operation(&worker, request.clone())
-            .is_err()
-    );
-    assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 1);
-    let replay = runtime
-        .cancel_worker_operation(&worker, request.clone())
-        .unwrap();
-    assert!(matches!(
-        replay.outcome,
-        O::Unconfirmed {
-            cause: RuntimeControlCause::ResultUnavailable,
-            command: None,
-            stage: S::Admission
+            .unwrap();
+        assert_eq!(
+            observed.recording_failure,
+            Some(RuntimeControlCause::PersistenceFailed)
+        );
+        match &observed.outcome {
+            O::Accepted { command: actual }
+                if disposition == protocol::WorkerCommandDisposition::Accepted =>
+            {
+                assert_eq!(actual.as_ref(), Some(&command))
+            }
+            O::Rejected {
+                command: actual,
+                cause: RuntimeControlCause::CommandInvalidState,
+                ..
+            } if disposition == protocol::WorkerCommandDisposition::InvalidState => {
+                assert_eq!(actual.as_ref(), Some(&command))
+            }
+            other => panic!("observed acknowledgement was erased: {other:?}"),
         }
-    ));
-    assert!(replay.replayed);
-    assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 1);
-    // A later, explicitly chosen operation is allowed on the same lifecycle.
-    // It does not change the original unknown evidence or resume that operation.
-    let mut fresh_key = request.clone();
-    fresh_key.request_id = "explicit-later-operation".into();
-    let later = runtime.cancel_worker_operation(&worker, fresh_key).unwrap();
-    assert!(!later.replayed);
-    assert!(matches!(later.outcome, O::Accepted { command: Some(_) }));
-    assert_eq!(
-        runtime
-            .worker_cancel_outcome(&worker, request.clone())
+        assert_eq!(
+            serde_json::from_value::<runtime_api::WorkerCancelResult>(
+                serde_json::to_value(&observed).unwrap()
+            )
             .unwrap(),
-        replay
-    );
-    assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 2);
-    drop(runtime);
-    let backend = Arc::new(TestExecutionBackend::default());
-    let reopened = Runtime::with_fs_store_and_execution_backend(options, backend.clone()).unwrap();
-    assert_eq!(
-        reopened
-            .worker_cancel_outcome(&worker, request.clone())
-            .unwrap(),
-        replay
-    );
-    assert_eq!(
-        reopened.cancel_worker_operation(&worker, request).unwrap(),
-        replay
-    );
-    assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 0);
+            observed
+        );
+        let replay = runtime
+            .cancel_worker_operation(&worker, request.clone())
+            .unwrap();
+        assert!(matches!(
+            replay.outcome,
+            O::Unconfirmed {
+                command: None,
+                stage: S::Admission,
+                ..
+            }
+        ));
+        assert!(replay.replayed);
+        assert_eq!(replay.recording_failure, None);
+        assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 1);
+        let mut later = request.clone();
+        later.request_id = "explicit-later-operation".into();
+        assert!(
+            !runtime
+                .cancel_worker_operation(&worker, later)
+                .unwrap()
+                .replayed
+        );
+        assert_eq!(
+            runtime
+                .worker_cancel_outcome(&worker, request.clone())
+                .unwrap(),
+            replay
+        );
+        assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 2);
+        drop(runtime);
+        let backend = Arc::new(TestExecutionBackend::default());
+        let reopened =
+            Runtime::with_fs_store_and_execution_backend(options, backend.clone()).unwrap();
+        assert_eq!(
+            reopened
+                .worker_cancel_outcome(&worker, request.clone())
+                .unwrap(),
+            replay
+        );
+        assert_eq!(
+            reopened.cancel_worker_operation(&worker, request).unwrap(),
+            replay
+        );
+        assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]
@@ -353,9 +396,16 @@ fn cancel_uncertain_final_write_is_reconciled_from_the_saved_result_without_disp
     *backend.before_cancel_result.lock().unwrap() = Some(Box::new(move || {
         store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::AfterRename);
     }));
+    let observed = runtime
+        .cancel_worker_operation(&worker, request.clone())
+        .unwrap();
+    assert_eq!(
+        observed.recording_failure,
+        Some(RuntimeControlCause::PersistenceOutcomeUnknown)
+    );
     assert!(matches!(
-        runtime.cancel_worker_operation(&worker, request.clone()),
-        Err(RuntimeError::StoreCommitOutcomeUnknown { .. })
+        &observed.outcome,
+        O::Accepted { command: Some(_) }
     ));
     assert_eq!(backend.cancel_count.load(Ordering::SeqCst), 1);
     let saved = runtime

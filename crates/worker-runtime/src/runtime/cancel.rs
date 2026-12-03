@@ -29,6 +29,7 @@ impl CancelRequestResult {
         Ok(WorkerCancelResult {
             request_id: request.request_id.clone(),
             replayed: true,
+            recording_failure: None,
             outcome: self.outcome.clone(),
         })
     }
@@ -143,6 +144,7 @@ impl Runtime {
             None => Ok(WorkerCancelResult {
                 request_id: request.request_id,
                 replayed: false,
+                recording_failure: None,
                 outcome: WorkerCancelOutcome::NotFound,
             }),
         }
@@ -222,21 +224,31 @@ impl Runtime {
             }
             Err(error) => cancel_failure_outcome(&error),
         };
-        let mut state = self.lock()?;
-        let mut candidate = state.worker(worker_ref)?.clone();
-        candidate
-            .cancel_results
-            .get_mut(&request.request_id)
-            .expect("durable Cancel admission")
-            .outcome = outcome.clone();
-        // If final publication fails, the previously durable unknown evidence
-        // remains authoritative. An exact retry must not redispatch cancellation.
-        state.persist_worker_record_with_fence(&candidate)?;
-        state.workers.insert(worker_ref.worker_id, candidate);
+        let recording = (|| -> Result<(), RuntimeError> {
+            let mut state = self.lock()?;
+            let mut candidate = state.worker(worker_ref)?.clone();
+            candidate
+                .cancel_results
+                .get_mut(&request.request_id)
+                .expect("durable Cancel admission")
+                .outcome = outcome.clone();
+            state.persist_worker_record_with_fence(&candidate)?;
+            state.workers.insert(worker_ref.worker_id, candidate);
+            Ok(())
+        })();
+        // Storage failure does not erase a Controller disposition we observed.
+        // Only the response carries this unsaved evidence; canonical lookup still
+        // refreshes the existing write fence and never dispatches or repairs a command.
+        let recording_failure = recording.err().map(|error| error.control_cause());
+        if let Some(cause) = recording_failure {
+            tracing::warn!(worker_id = %worker_ref.worker_id, request_id = %request.request_id,
+                cause = cause.reason(), "Cancel outcome observed but final recording failed");
+        }
         Ok(WorkerCancelResult {
             request_id: request.request_id,
             replayed: false,
             outcome,
+            recording_failure,
         })
     }
 }

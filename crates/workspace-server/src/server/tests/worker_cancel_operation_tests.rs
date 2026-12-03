@@ -84,6 +84,7 @@ impl CancelRuntime {
                 .unwrap_or(request.request_id),
             replayed,
             outcome,
+            recording_failure: None,
         }
     }
 }

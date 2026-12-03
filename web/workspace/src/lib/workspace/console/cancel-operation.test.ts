@@ -1,6 +1,10 @@
 declare const Deno: { test(name: string, fn: () => void | Promise<void>): void };
 import { deepStrictEqual, strictEqual, throws, rejects, match, doesNotMatch } from "node:assert/strict";
 import {
+  beginCancelAttempt,
+  canStartNewCancellation,
+  failCancelAttempt,
+  settleCancelAttempt,
   CANCEL_RESULT_MAX_BYTES,
   cancelFailureMessage,
   cancelOperationPath,
@@ -12,6 +16,9 @@ import {
   readCancelObservationToken,
   readCancelResult,
 } from "./cancel-operation.ts";
+
+import { runtimeControlHttpError } from "../failure/runtime-control.ts";
+import { controlProblem, controlProblemResponse } from "../failure/runtime-control.test-fixtures.ts";
 
 const target = { workspaceId: "workspace/a", runtimeId: "runtime b", workerId: "worker/c" };
 const requestId = "stable-public-request";
@@ -102,6 +109,53 @@ Deno.test("unrelated acknowledgement remains evidence, never Cancel admission", 
   throws(() => parseCancelResult(receipt({
     state: "unconfirmed", cause: "result_unavailable", stage: "command_observation", command: command("invalid_state"),
   }), requestId));
+});
+
+Deno.test("known admission survives failed recording and a weaker canonical lookup", () => {
+  const operation = createCancelOperation(target, "observed", requestId);
+  for (const state of ["accepted", "rejected"]) {
+    const outcome = state === "accepted" ? { state, command: command("accepted") } : {
+      state, cause: "command_invalid_state", stage: "controller_admission", command: command("invalid_state"),
+    };
+    const result = parseCancelResult({ ...receipt(outcome), recording_failure: "persistence_failed" }, requestId);
+    const observed = settleCancelAttempt(beginCancelAttempt(operation, null, false), result);
+    match(observed.message, /not a saved receipt/);
+    const queried = settleCancelAttempt(beginCancelAttempt(operation, observed, true), parseCancelResult(receipt({
+      state: "unconfirmed", cause: "result_unavailable", stage: "admission", command: null,
+    }, true), requestId));
+    strictEqual(queried.result, result);
+    strictEqual(queried.result?.state, state);
+    match(queried.message, /Latest lookup has no retained admission evidence/);
+    const failedLookup = failCancelAttempt(beginCancelAttempt(operation, observed, true), new Error("lost lookup"), true);
+    strictEqual(failedLookup.result, result);
+    match(failedLookup.message, /not a saved receipt/);
+    match(failedLookup.message, /Latest lookup failed/);
+    throws(() => parseCancelResult({ ...receipt(outcome, true), recording_failure: "persistence_failed" }, requestId));
+  }
+});
+
+Deno.test("typed stale fence refusal allows only explicit fresh cancellation and retains original lookup input", async () => {
+  const operation = createCancelOperation(target, "old-fence", requestId);
+  const error = await runtimeControlHttpError(controlProblemResponse(controlProblem("cancel_observation_stale")));
+  const refused = failCancelAttempt(beginCancelAttempt(operation, null, false), error, false);
+  strictEqual(refused.preAdmissionRefusal, "cancel_observation_stale");
+  strictEqual(canStartNewCancellation(refused), true);
+  const lookup = beginCancelAttempt(operation, refused, true);
+  strictEqual(lookup.operation.body, operation.body);
+  const missing = settleCancelAttempt(lookup, parseCancelResult(receipt({ state: "not_found" }), requestId));
+  strictEqual(canStartNewCancellation(missing), true);
+  strictEqual(missing.preAdmissionRefusal, "cancel_observation_stale");
+  strictEqual(missing.operation, operation);
+  // The next operation is constructed only by an explicit later user action.
+  const fresh = createCancelOperation(target, "fresh-fence", "explicit-new-request");
+  strictEqual(fresh.request.expected_observation_token, "fresh-fence");
+  strictEqual(missing.operation.request.expected_observation_token, "old-fence");
+  for (const unknown of [new Error("409 Conflict"), await runtimeControlHttpError(controlProblemResponse(controlProblem())),
+    await runtimeControlHttpError(new Response("invalid", { status: 409 }))]) {
+    strictEqual(canStartNewCancellation(failCancelAttempt(beginCancelAttempt(operation, null, false), unknown, false)), false);
+  }
+  strictEqual(canStartNewCancellation(settleCancelAttempt(beginCancelAttempt(operation, null, true), parseCancelResult(receipt({ state: "not_found" }), requestId))), false);
+  strictEqual(canStartNewCancellation(failCancelAttempt(beginCancelAttempt(operation, null, true), error, true)), false);
 });
 
 Deno.test("HTTP readers enforce bounded decode and preserve the current observation token", async () => {
