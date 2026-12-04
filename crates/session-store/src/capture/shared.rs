@@ -3,6 +3,14 @@
 use super::*;
 
 impl CapturedHistoryEntry {
+    // Portable bodies are authoritative: their Item projection omits canonical
+    // descriptors, raw-field distinctions and attachment counts.
+    fn portable_body(&self) -> Option<&CaptureBody> {
+        (self.history.is_none() && self.source.is_none())
+            .then(|| self.dto.get().map(|dto| &dto.body))
+            .flatten()
+    }
+
     pub(super) fn item(&self) -> Option<Cow<'_, Item>> {
         if let Some((history, position)) = &self.history {
             let entry = &history.entries()[*position];
@@ -52,6 +60,17 @@ impl CapturedHistoryEntry {
     }
 
     pub(super) fn attachment_count(&self) -> usize {
+        if let Some(count) = self.attachment_count_override {
+            return count;
+        }
+        if let Some(body) = self.portable_body() {
+            return match body {
+                CaptureBody::ToolResult {
+                    attachment_count, ..
+                } => *attachment_count,
+                _ => 0,
+            };
+        }
         if let Some((history, position)) = &self.history {
             match &history.entries()[*position].item {
                 Item::ToolResult { attachments, .. } => attachments.len(),
@@ -76,18 +95,25 @@ impl CapturedHistoryEntry {
                 .history
                 .as_ref()
                 .map(|(history, position)| &history.entries()[*position]);
+            let mut body = CaptureBody::project(
+                self.item().expect("projected item").as_ref(),
+                &self.origin,
+                history.is_some_and(|h| h.annotation.input_metadata.is_some())
+                    || self.source.is_some(),
+            )
+            .expect("public projection");
+            if let CaptureBody::ToolResult {
+                attachment_count, ..
+            } = &mut body
+            {
+                *attachment_count = self.attachment_count();
+            }
             CaptureEntryDto {
                 entry_id: self.entry_id.0.clone(),
                 order: self.order,
                 source: self.source(),
                 policy: self.policy(),
-                body: CaptureBody::project(
-                    self.item().expect("projected item").as_ref(),
-                    &self.origin,
-                    history.is_some_and(|h| h.annotation.input_metadata.is_some())
-                        || self.source.is_some(),
-                )
-                .expect("public projection"),
+                body,
             }
         })
     }
@@ -118,7 +144,16 @@ impl CapturedHistoryEntry {
         }
     }
     pub(super) fn public_system_text(&self) -> Option<&str> {
-        let (history, position) = self.history.as_ref()?;
+        let Some((history, position)) = self.history.as_ref() else {
+            return match self.item.as_ref() {
+                Some(Item::Message {
+                    role: Role::System,
+                    content,
+                    ..
+                }) if content.len() == 1 => Some(content[0].as_text()),
+                _ => None,
+            };
+        };
         let entry = &history.entries()[*position];
         if !matches!(
             entry.item,
@@ -137,6 +172,9 @@ impl CapturedHistoryEntry {
             .map(|p| p.body.as_str())
     }
     pub(super) fn fields(&self) -> Vec<(RawField, &str)> {
+        if let Some(body) = self.portable_body() {
+            return body.fields();
+        }
         if let Some(text) = self.public_system_text() {
             return vec![(RawField::PublicSystem, text)];
         }
@@ -165,6 +203,9 @@ impl CapturedHistoryEntry {
         }
     }
     pub(super) fn metadata(&self, field: RawField) -> CaptureBodyMetadata {
+        if let Some(body) = self.portable_body() {
+            return body.metadata(field);
+        }
         if self.public_system_text().is_some() {
             return CaptureBodyMetadata::PublicSystem;
         }
@@ -341,6 +382,31 @@ impl SessionCapture {
 }
 
 impl CapturedHistoryEntry {
+    pub(super) fn selected(&self, order: u64) -> Self {
+        if self.history.is_some() {
+            return Self {
+                use_policy: self.use_policy,
+                item: None,
+                history: self.history.clone(),
+                order,
+                segment: self.segment.clone(),
+                entry_id: self.entry_id.clone(),
+                origin: self.origin.clone(),
+                dto: OnceLock::new(),
+                original: self.original.clone(),
+                source: self.source.clone(),
+                policy_override: self.policy_override,
+                attachment_count_override: self.attachment_count_override,
+            };
+        }
+        let mut selected = self.clone();
+        selected.order = order;
+        if let Some(dto) = selected.dto.get_mut() {
+            dto.order = order;
+        }
+        selected
+    }
+
     pub(super) fn portable(dto: CaptureEntryDto) -> Self {
         Self {
             use_policy: Some(protocol::SessionEntryUsePolicy {
@@ -357,6 +423,7 @@ impl CapturedHistoryEntry {
             original: None,
             source: None,
             policy_override: None,
+            attachment_count_override: None,
         }
     }
     pub(super) fn source(&self) -> CaptureSource {

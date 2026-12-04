@@ -280,6 +280,7 @@ struct CapturedHistoryEntry {
     original: Option<Arc<CapturedHistoryEntry>>,
     source: Option<CaptureSource>,
     policy_override: Option<CaptureUsePolicy>,
+    attachment_count_override: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -287,6 +288,8 @@ pub struct SessionCapture {
     session_id: String,
     segment_id: String,
     capture_id: String,
+    // Serde export retains explicit portable admission limits, never a wire field.
+    export_limits: CaptureLimits,
     view_entry_count: u64,
     entries: Arc<Vec<CapturedHistoryEntry>>,
     overview: Vec<OverviewItem>,
@@ -314,6 +317,12 @@ impl SessionCapture {
                     observation_readable: entry.use_policy.is_none_or(|p| p.observation_readable),
                 };
                 let explicit = entry.use_policy.is_some();
+                let attachment_count = match &entry.data {
+                    SessionSnapshotEntryData::ToolResult { attachments, .. } => {
+                        Some(attachments.len())
+                    }
+                    _ => None,
+                };
                 let body = match entry.data {
                     SessionSnapshotEntryData::RunCompleted { result } => {
                         policy.memory_evidence = false;
@@ -398,6 +407,7 @@ impl SessionCapture {
                                 derived_from: entry.derived_from,
                             }),
                             policy_override: Some(policy),
+                            attachment_count_override: attachment_count,
                         });
                     }
                 };
@@ -468,6 +478,7 @@ impl SessionCapture {
                         derived_from: Vec::new(),
                     }),
                     policy_override: Some(CaptureUsePolicy::PUBLIC),
+                    attachment_count_override: None,
                 })
             })
             .collect();
@@ -584,6 +595,7 @@ impl SessionCapture {
                 original: None,
                 source: None,
                 policy_override: None,
+                attachment_count_override: None,
             });
         }
         Self::build_with_limits(
@@ -806,6 +818,7 @@ impl SessionCapture {
             session_id,
             segment_id,
             capture_id,
+            export_limits: CaptureLimits::default(),
             view_entry_count,
             entries: Arc::new(entries),
             overview,

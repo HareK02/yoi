@@ -813,12 +813,14 @@ impl SessionCapture {
             entries,
         };
         wire.validate(limits)?;
-        Self::from_projected(
+        let mut capture = Self::from_projected(
             wire.session_id,
             wire.segment_id,
             wire.view_entry_count,
             wire.entries,
-        )
+        )?;
+        capture.export_limits = limits;
+        Ok(capture)
     }
 
     pub fn validate(&self, limits: CaptureLimits) -> Result<(), CaptureError> {
@@ -856,12 +858,14 @@ impl SessionCapture {
     }
     pub fn decode(bytes: &[u8], limits: CaptureLimits) -> Result<Self, CaptureError> {
         let wire = CaptureWire::decode(bytes, limits)?;
-        Self::from_projected(
+        let mut capture = Self::from_projected(
             wire.session_id,
             wire.segment_id,
             wire.view_entry_count,
             wire.entries,
-        )
+        )?;
+        capture.export_limits = limits;
+        Ok(capture)
     }
 
     /// Select fixed view positions. UI order is rebased, while every original
@@ -871,35 +875,37 @@ impl SessionCapture {
             return Err(CaptureError::InvalidRange);
         }
         let entries = self
-            .entries()
+            .entries
+            .iter()
             .filter(|entry| range.contains(&entry.order))
-            .map(|entry| {
-                let mut entry = entry.clone();
-                entry.order -= range.start;
-                entry
-            })
+            .map(|entry| entry.selected(entry.order - range.start))
             .collect();
-        Self::from_projected(
+        let mut selected = Self::build(
             self.session_id.clone(),
             self.segment_id.clone(),
             range.end - range.start,
             entries,
-        )
+        )?;
+        selected.export_limits = self.export_limits;
+        Ok(selected)
     }
 
-    /// Host-owned target selection may exclude entries without renumbering either
-    /// the fixed view or its original sources. No source I/O or business policy is applied.
-    pub fn retain_entries(&self, mut include: impl FnMut(&CaptureEntryDto) -> bool) -> Self {
-        Self::from_projected(
+    /// Select by immutable entry ID without materializing transport bodies or
+    /// renumbering the fixed view and original source coordinates.
+    pub fn retain_entries(&self, mut include: impl FnMut(&str) -> bool) -> Self {
+        let mut selected = Self::build(
             self.session_id.clone(),
             self.segment_id.clone(),
             self.view_entry_count,
-            self.entries()
-                .filter(|entry| include(entry))
-                .cloned()
+            self.entries
+                .iter()
+                .filter(|entry| include(&entry.entry_id.0))
+                .map(|entry| entry.selected(entry.order))
                 .collect(),
         )
-        .expect("subset of validated capture")
+        .expect("subset of validated capture");
+        selected.export_limits = self.export_limits;
+        selected
     }
 
     pub fn scoped_ref(
@@ -1281,7 +1287,7 @@ fn resource(
 
 impl Serialize for SessionCapture {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.export_preflight(CaptureLimits::default())
+        self.export_preflight(self.export_limits)
             .map_err(serde::ser::Error::custom)?;
         use serde::ser::{SerializeSeq, SerializeStruct};
         struct Entries<'a>(&'a SessionCapture);

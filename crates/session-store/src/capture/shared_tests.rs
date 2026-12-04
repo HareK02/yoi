@@ -284,3 +284,248 @@ fn adopted_views_reject_hidden_metadata_and_uncommitted_version_collisions() {
     );
     assert_eq!(after.evidence_for("Etool").unwrap().segment_id, "parent");
 }
+
+#[test]
+fn native_public_system_and_attachment_roundtrips_preserve_identity_and_raw_fields() {
+    let mut public = history_entry("public", "PRIVATE_MODEL_BODY".into());
+    public.item = Item::system_message("PRIVATE_MODEL_BODY");
+    public.annotation.input_metadata = Some(
+        crate::HistoryInputMetadata::new(
+            crate::HistoryInputUsePolicy {
+                recording_material: crate::InputEvidenceUse::Include,
+                memory_evidence: crate::InputEvidenceUse::Include,
+                observation: crate::InputObservationUse::Readable,
+                compaction: crate::InputCompactionUse::Retain,
+            },
+            None,
+            Some(crate::PublicSystemItem {
+                kind: "notice".into(),
+                body: "PUBLIC_BODY".into(),
+                presentation: crate::PublicSystemPresentation::Context,
+            }),
+        )
+        .unwrap(),
+    );
+    let mut tool = history_entry("tool", String::new());
+    tool.item = Item::tool_result_item_with_attachments(
+        "call",
+        "summary",
+        Some("content".into()),
+        false,
+        vec![agen::tool::Attachment::Image(
+            agen::tool::ImageAttachment::new("image/png", vec![1, 2, 3]),
+        )],
+    );
+    let native = SessionCapture::from_complete_history("s", "seg", vec![public, tool]).unwrap();
+    let portable = SessionCapture::decode(
+        &native.encode(CaptureLimits::default()).unwrap(),
+        CaptureLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(native.capture_id(), portable.capture_id());
+    for capture in [&native, &portable] {
+        let reference = capture
+            .scoped_ref(&SessionEntryRef::parse("Epublic").unwrap())
+            .unwrap();
+        assert_eq!(
+            capture
+                .read_raw(
+                    &reference,
+                    CapturePurpose::Observation,
+                    RawField::PublicSystem,
+                    0,
+                    100
+                )
+                .unwrap()
+                .text,
+            "PUBLIC_BODY"
+        );
+        let page = capture
+            .slice(CapturePurpose::Observation, None, 10, 8192)
+            .unwrap();
+        assert_eq!(page.slice().items[0].field, RawField::PublicSystem);
+        assert!(matches!(
+            page.slice().items[0].metadata,
+            CaptureBodyMetadata::PublicSystem
+        ));
+        assert!(page.slice().items.iter().any(|item| matches!(
+            item.metadata,
+            CaptureBodyMetadata::ToolResult {
+                attachment_count: 1,
+                ..
+            }
+        )));
+        assert!(
+            capture
+                .read(ReadSelector::Id("Etool"), ReadOptions::default())
+                .entries[0]
+                .text
+                .contains("attachments: 1")
+        );
+    }
+    let mut changed = portable.entries().cloned().collect::<Vec<_>>();
+    let CaptureBody::ToolResult {
+        attachment_count, ..
+    } = &mut changed[1].body
+    else {
+        panic!("tool")
+    };
+    *attachment_count = 2;
+    let changed =
+        SessionCapture::from_entries("s", "seg", 2, changed, CaptureLimits::default()).unwrap();
+    assert_ne!(portable.capture_id(), changed.capture_id());
+}
+
+#[test]
+fn partial_canonical_identity_binds_offset_descriptor_and_boundary() {
+    use crate::public_material::*;
+    let segment = crate::SegmentId::now_v7();
+    let descriptor = PublicMaterialDescriptor {
+        identity: PublicMaterialIdentity {
+            segment_id: segment,
+            entry_ref: "Eboundary".into(),
+        },
+        canonical_order: 0,
+        origin: PublicMaterialOrigin::HostRunBoundary,
+        sha256: "a".repeat(64),
+        total_bytes: 100,
+    };
+    let entry = CaptureEntryDto {
+        entry_id: "boundary".into(),
+        order: 0,
+        source: CaptureSource {
+            segment_id: segment.to_string(),
+            entry_index: 0,
+            provenance: SessionEntryProvenance::LegacyUnknown,
+            history_origin: None,
+            derived_from: vec![],
+        },
+        policy: CaptureUsePolicy {
+            recording_material: true,
+            memory_evidence: false,
+            observation_readable: false,
+        },
+        body: CaptureBody::CanonicalPublic {
+            descriptor,
+            byte_offset: 2,
+            text: "fragment".into(),
+            boundary: Some(PublicRunBoundary::Yielded),
+        },
+    };
+    let capture = |entry| {
+        SessionCapture::from_entries("s", "view", 1, vec![entry], CaptureLimits::default()).unwrap()
+    };
+    let original = capture(entry.clone());
+    let reference = original
+        .scoped_ref(&SessionEntryRef::parse("Eboundary").unwrap())
+        .unwrap();
+    assert_eq!(
+        original
+            .read_raw(
+                &reference,
+                CapturePurpose::Recording,
+                RawField::CanonicalPublic,
+                0,
+                100
+            )
+            .unwrap()
+            .text,
+        "fragment"
+    );
+    let page = original
+        .slice(CapturePurpose::Recording, None, 1, 4096)
+        .unwrap();
+    assert_eq!(page.slice().items[0].field, RawField::CanonicalPublic);
+    assert!(matches!(
+        page.slice().items[0].metadata,
+        CaptureBodyMetadata::CanonicalPublic { byte_offset: 2, .. }
+    ));
+    for axis in 0..3 {
+        let mut changed = entry.clone();
+        let CaptureBody::CanonicalPublic {
+            descriptor,
+            byte_offset,
+            boundary,
+            ..
+        } = &mut changed.body
+        else {
+            unreachable!()
+        };
+        match axis {
+            0 => *byte_offset = 3,
+            1 => descriptor.total_bytes = 101,
+            _ => *boundary = Some(PublicRunBoundary::Resumed),
+        };
+        let changed = capture(changed);
+        assert_ne!(changed.capture_id(), original.capture_id());
+        assert!(matches!(
+            changed.read_raw(
+                &reference,
+                CapturePurpose::Recording,
+                RawField::CanonicalPublic,
+                0,
+                100
+            ),
+            Err(CaptureError::ForeignReference)
+        ));
+    }
+    let roundtrip = SessionCapture::decode(
+        &original.encode(CaptureLimits::default()).unwrap(),
+        CaptureLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(original.capture_id(), roundtrip.capture_id());
+}
+
+#[test]
+fn tiny_empty_and_id_selection_retain_native_handles_without_transport_materialization() {
+    let history = Arc::new(History::from_entries(vec![
+        history_entry("old", "λ".repeat(5 * 1024 * 1024)),
+        history_entry("selected", "selected proof".into()),
+        history_entry("new", "z".repeat(10 * 1024 * 1024)),
+    ]));
+    let full = SessionCapture::from_history_view("s", "seg", history.clone()).unwrap();
+    let tiny = full.select_order_range(1..2).unwrap();
+    let empty = full.select_order_range(2..2).unwrap();
+    let retained = full.retain_entries(|id| id == "selected");
+    assert!(empty.entries.is_empty());
+    for (capture, order) in [(&tiny, 0), (&retained, 1)] {
+        assert_eq!(capture.entries.len(), 1);
+        let entry = &capture.entries[0];
+        assert_eq!(entry.order, order);
+        assert_eq!(entry.source_index(), 1);
+        assert!(Arc::ptr_eq(&entry.history.as_ref().unwrap().0, &history));
+        assert!(entry.dto.get().is_none());
+        assert!(
+            capture
+                .read(ReadSelector::Id("Eselected"), ReadOptions::default())
+                .entries[0]
+                .text
+                .contains("selected proof")
+        );
+    }
+    assert!(full.entries.iter().all(|entry| entry.dto.get().is_none()));
+    // Even an earlier explicit export of the selected entry cannot force its
+    // obsolete order/body cache into a newly selected native view.
+    full.entries[1].dto();
+    let selected_again = full.select_order_range(1..2).unwrap();
+    assert!(selected_again.entries[0].dto.get().is_none());
+    assert_eq!(selected_again.entries().next().unwrap().order, 0);
+}
+
+#[test]
+fn serde_export_honors_explicit_portable_admission_limits_without_changing_wire() {
+    let limits = CaptureLimits {
+        max_identity_bytes: 128 * 1024,
+        ..Default::default()
+    };
+    let capture =
+        SessionCapture::from_entries("日本語\\\"".repeat(10000), "seg", 0, vec![], limits).unwrap();
+    assert!(capture.encode(CaptureLimits::default()).is_err());
+    let bytes = serde_json::to_vec(&capture).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 5);
+    let restored = SessionCapture::decode(&bytes, limits).unwrap();
+    assert_eq!(capture.capture_id(), restored.capture_id());
+    assert!(serde_json::to_vec(&restored).is_ok());
+}

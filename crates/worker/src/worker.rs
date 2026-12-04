@@ -9132,7 +9132,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         .map_err(|error| {
             WorkerError::InvalidState(format!("capture compaction exploration: {error}"))
         })?
-        .retain_entries(|entry| summarised_ids.contains(entry.entry_id.as_str()));
+        .retain_entries(|entry_id| summarised_ids.contains(entry_id));
         let items_to_summarise = entries_to_summarise
             .iter()
             .map(|entry| entry.item.clone())

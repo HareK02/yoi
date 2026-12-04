@@ -862,7 +862,7 @@ fn fixed_history_selection_preserves_original_coordinates_and_checks_private_pos
         SessionCapture::from_entries("s", "seg", 2, invalid, CaptureLimits::default()).is_err()
     );
     assert_eq!(
-        full.retain_entries(|entry| entry.entry_id == "selected")
+        full.retain_entries(|entry_id| entry_id == "selected")
             .entries()
             .next()
             .unwrap()
@@ -870,4 +870,76 @@ fn fixed_history_selection_preserves_original_coordinates_and_checks_private_pos
         original.source
     );
     assert_eq!(full.view_entry_count(), 4);
+}
+
+#[test]
+fn projected_attachment_metadata_and_public_system_fields_survive_portable_export() {
+    let entry = |id: &str, data| SessionSnapshotEntry {
+        entry_id: id.into(),
+        timestamp: 0,
+        provenance: SessionEntryProvenance::LegacyUnknown,
+        derived_from: vec![],
+        use_policy: Some(protocol::SessionEntryUsePolicy {
+            observation_readable: true,
+            memory_evidence: false,
+        }),
+        data,
+    };
+    let capture = SessionCapture::from_session_snapshot(
+        "s",
+        "seg",
+        SessionSnapshot {
+            pending_submissions: Default::default(),
+            entries: vec![
+                entry(
+                    "tool",
+                    SessionSnapshotEntryData::ToolResult {
+                        call_id: "call".into(),
+                        summary: "image evidence".into(),
+                        content: None,
+                        is_error: false,
+                        attachments: vec![protocol::SessionToolAttachment {
+                            attachment_id: "image-ref".into(),
+                            media_type: "image/png".into(),
+                            byte_len: 3,
+                        }],
+                    },
+                ),
+                entry(
+                    "public",
+                    SessionSnapshotEntryData::SystemItem {
+                        item_kind: "notice".into(),
+                        content: "public context".into(),
+                        data: None,
+                    },
+                ),
+            ],
+        },
+    )
+    .unwrap();
+    let imported = SessionCapture::decode(
+        &capture.encode(CaptureLimits::default()).unwrap(),
+        CaptureLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(capture.capture_id(), imported.capture_id());
+    for view in [&capture, &imported] {
+        let page = view
+            .slice(CapturePurpose::Observation, None, 10, 8192)
+            .unwrap();
+        assert!(matches!(
+            page.slice().items[0].metadata,
+            CaptureBodyMetadata::ToolResult {
+                attachment_count: 1,
+                ..
+            }
+        ));
+        assert_eq!(page.slice().items[1].field, RawField::PublicSystem);
+        assert!(
+            view.read(ReadSelector::Id("Etool"), ReadOptions::default())
+                .entries[0]
+                .text
+                .contains("attachments: 1")
+        );
+    }
 }
