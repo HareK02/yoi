@@ -612,3 +612,67 @@ fn native_selection_preserves_explicit_nondefault_read_admission_limits() {
         assert!(view.entries.iter().all(|entry| entry.dto.get().is_none()));
     }
 }
+
+#[test]
+fn native_serde_export_charges_escaped_bodies_metadata_and_the_complete_envelope() {
+    for text in ["", "λ🙂", "\0\"\\\n"] {
+        let mut capture = SessionCapture::from_history_view(
+            "s\"\\λ",
+            "seg\"\\λ",
+            Arc::new(History::from_entries(vec![history_entry(
+                "proof",
+                text.into(),
+            )])),
+        )
+        .unwrap();
+        let expected = capture.encode(CaptureLimits::default()).unwrap();
+        for (limit, allowed) in [
+            (expected.len() - 1, false),
+            (expected.len(), true),
+            (expected.len() + 1, true),
+        ] {
+            capture.export_limits.max_bytes = limit;
+            let result = serde_json::to_vec(&capture);
+            if allowed {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("dimension=encoded_bytes"), "{error}");
+                assert!(error.contains(&format!("limit={limit}")), "{error}");
+            }
+        }
+    }
+    let capture = SessionCapture::from_history_view(
+        "s",
+        "seg",
+        Arc::new(History::from_entries(vec![history_entry(
+            "large",
+            format!("ESCAPED_BODY{}", "\0".repeat(4 * 1024 * 1024)),
+        )])),
+    )
+    .unwrap();
+    let error = serde_json::to_vec(&capture).unwrap_err().to_string();
+    assert!(error.contains("dimension=encoded_bytes"), "{error}");
+    assert!(!error.contains("ESCAPED_BODY"));
+    assert!(matches!(
+        capture.encode(CaptureLimits::default()),
+        Err(CaptureError::ResourceLimit {
+            dimension: "encoded_bytes",
+            ..
+        })
+    ));
+    assert!(
+        capture
+            .read(
+                ReadSelector::Id("Elarge"),
+                ReadOptions {
+                    max_bytes: 128,
+                    ..Default::default()
+                }
+            )
+            .entries[0]
+            .text
+            .len()
+            <= 128
+    );
+}

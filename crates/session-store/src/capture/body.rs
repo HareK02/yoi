@@ -1291,6 +1291,18 @@ impl Serialize for SessionCapture {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.export_preflight(self.export_limits)
             .map_err(serde::ser::Error::custom)?;
+        let wire = CaptureExport(self);
+        // This explicit export pays for JSON escaping and the complete envelope;
+        // acquisition and small reads never run this serialization pass.
+        json_size(&wire, self.export_limits.max_bytes).map_err(serde::ser::Error::custom)?;
+        wire.serialize(serializer)
+    }
+}
+
+struct CaptureExport<'a>(&'a SessionCapture);
+impl Serialize for CaptureExport<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let capture = self.0;
         use serde::ser::{SerializeSeq, SerializeStruct};
         struct Entries<'a>(&'a SessionCapture);
         impl Serialize for Entries<'_> {
@@ -1304,10 +1316,10 @@ impl Serialize for SessionCapture {
         }
         let mut state = serializer.serialize_struct("SessionCapture", 5)?;
         state.serialize_field("version", &CAPTURE_VERSION)?;
-        state.serialize_field("session_id", &self.session_id)?;
-        state.serialize_field("segment_id", &self.segment_id)?;
-        state.serialize_field("view_entry_count", &self.view_entry_count)?;
-        state.serialize_field("entries", &Entries(self))?;
+        state.serialize_field("session_id", &capture.session_id)?;
+        state.serialize_field("segment_id", &capture.segment_id)?;
+        state.serialize_field("view_entry_count", &capture.view_entry_count)?;
+        state.serialize_field("entries", &Entries(capture))?;
         state.end()
     }
 }
