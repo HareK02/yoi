@@ -188,8 +188,18 @@ impl WorkdirSession for Provider {
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, WorkdirError> {
         self.local.grep(request).await
     }
-    async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
-        self.local.start_command(request).await
+    async fn authorize_scope_path(
+        &self,
+        request: WorkdirScopeAuthorizationRequest,
+    ) -> Result<(), WorkdirError> {
+        self.local.authorize_scope_path(request).await
+    }
+    async fn start_command(&self, _request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
+        let reference = workdir::diagnostic::current().unwrap();
+        self.observe("command_start", Fault::Busy);
+        self.simultaneous_reads.wait().await;
+        assert_eq!(workdir::diagnostic::current(), Some(reference));
+        Err(Self::error(Fault::Busy))
     }
     async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {
         self.local.command_status(handle).await
@@ -292,6 +302,7 @@ impl LlmClient for Model {
 struct Harness {
     server: tokio::task::JoinHandle<()>,
     _root: tempfile::TempDir,
+    remote: WorkdirSessionHandle,
     provider: Arc<Provider>,
     authorization: Arc<Authorization>,
     engine: Option<agen::Engine<Model>>,
@@ -309,6 +320,7 @@ impl Harness {
         for name in ["success.txt", "concurrent-success.txt"] {
             std::fs::write(root.path().join(name), "representative public file\n").unwrap();
         }
+        std::fs::create_dir(root.path().join("cwd")).unwrap();
         let local: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::materialized_bound(
             Workdir::new("diagnostic-workdir"),
             root.path().into(),
@@ -402,7 +414,7 @@ impl Harness {
         let mut engine = agen::Engine::new(model.clone());
         engine.register_tools([
             tools::read_tool(remote.clone(), tracker.clone()),
-            tools::write_tool(remote, tracker),
+            tools::write_tool(remote.clone(), tracker),
         ]);
         let dispatch = engine.tool_server_handle();
         dispatch.flush_pending();
@@ -411,6 +423,7 @@ impl Harness {
         Self {
             server,
             _root: root,
+            remote,
             provider,
             authorization,
             engine: Some(engine),
@@ -671,4 +684,117 @@ async fn registered_tools_through_signed_runtime_http_retain_safe_diagnostics_in
         assert_eq!(workdir::diagnostic::current(), None);
         assert_eq!(workdir::diagnostic::correlation(), None);
     }).await.expect("bounded Tool -> HTTP -> model -> saved Session diagnostic consumer");
+}
+
+// Cwd routing introduces a retained command-start task before the signed HTTP
+// boundary. Two independent scoped routes share one provider and interleave there.
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_cwd_bash_start_failures_keep_tool_and_operation_context_through_retained_spawn()
+{
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
+    tracing::callsite::rebuild_interest_cache();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let harness = Harness::new().await;
+        let router = Arc::new(WorkdirSessionRouter::new());
+        for alias in ["first", "second"] {
+            router
+                .attach_at_cwd(
+                    WorkdirAttachmentAlias::new(alias).unwrap(),
+                    harness.remote.clone(),
+                    WorkdirPath::new("cwd").unwrap(),
+                )
+                .unwrap();
+        }
+        let mut engine = agen::Engine::new(harness.model.clone());
+        engine.register_tools([tools::routed_bash_tool(
+            router,
+            tools::bash_output::BashOutputView::new(),
+        )]);
+        let dispatch = engine.tool_server_handle();
+        dispatch.flush_pending();
+        let call = |alias: &'static str| {
+            let dispatch = dispatch.clone();
+            async move {
+                let input =
+                    json!({"command": SECRET, "cwd":".", "timeout":1, "target_workdir":alias})
+                        .to_string();
+                let error = dispatch
+                    .call_tool(
+                        "Bash",
+                        &input,
+                        ToolExecutionContext::new(alias, "cwd-diagnostic-consumer", 0),
+                    )
+                    .await
+                    .unwrap_err();
+                let ToolServerError::ExecutionResult(result) = error else {
+                    panic!("expected typed provider failure")
+                };
+                *result
+            }
+        };
+        let (first, second) = tokio::join!(call("first"), call("second"));
+        let first_ref = failure(
+            &first,
+            "unavailable",
+            "provider_busy",
+            "provider_lock",
+            &logs,
+        );
+        let second_ref = failure(
+            &second,
+            "unavailable",
+            "provider_busy",
+            "provider_lock",
+            &logs,
+        );
+        assert_ne!(first_ref, second_ref);
+        assert_ne!(tool_root(&first), tool_root(&second));
+        let observations = harness.provider.observations.lock().unwrap().clone();
+        assert_eq!(
+            observations.len(),
+            2,
+            "no hidden start retry or actual command execution"
+        );
+        for reference in [first_ref, second_ref] {
+            assert_eq!(
+                observations
+                    .iter()
+                    .filter(
+                        |event| event.operation == "command_start" && event.reference == reference
+                    )
+                    .count(),
+                1
+            );
+            assert_eq!(
+                harness
+                    .authorization
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(operation, candidate)| *operation == "command_start"
+                        && *candidate == reference)
+                    .count(),
+                1
+            );
+        }
+        let fields = logs.fields();
+        for (result, reference, generation) in [(&first, first_ref, 0), (&second, second_ref, 1)] {
+            assert!(
+                fields
+                    .iter()
+                    .any(|event| event["event"] == "workdir_operation_failed"
+                        && event["operation_ref"] == reference.to_string()
+                        && event["operation"] == "command_start"
+                        && event["generation"] == generation)
+            );
+            assert_safe(&serde_json::to_string(result).unwrap());
+        }
+        assert_safe(&logs.text());
+        assert_eq!(workdir::diagnostic::current(), None);
+        assert_eq!(workdir::diagnostic::correlation(), None);
+    })
+    .await
+    .expect("bounded scoped Bash start diagnostic consumer");
 }

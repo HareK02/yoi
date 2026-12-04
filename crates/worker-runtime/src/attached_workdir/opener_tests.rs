@@ -477,13 +477,15 @@ async fn host_opened_routed_write_and_command_use_provider_coordinates_and_rejec
     *client.current.lock().unwrap() =
         Some(("replacement-connection", WorkdirSessionCapabilities::ALL));
     let before = client.operations.load(Ordering::SeqCst);
+    let error = session
+        .stat(StatRequest {
+            path: WorkdirPath::new("file.txt").unwrap(),
+        })
+        .await
+        .unwrap_err();
     assert!(matches!(
-        session
-            .stat(StatRequest {
-                path: WorkdirPath::new("file.txt").unwrap()
-            })
-            .await,
-        Err(WorkdirError::Conflict(_))
+        error.classification_source(),
+        WorkdirError::Conflict(_)
     ));
     assert_eq!(client.operations.load(Ordering::SeqCst), before);
     router.close_all().await.unwrap();

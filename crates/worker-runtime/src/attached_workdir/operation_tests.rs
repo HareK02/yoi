@@ -123,19 +123,22 @@ async fn attached_checkout_mutations_preserve_known_rejection_and_lost_outcomes(
         },
     };
     for _ in 0..2 {
+        let error = session.checkout_execute(request.clone()).await.unwrap_err();
         assert!(matches!(
-            session.checkout_execute(request.clone()).await,
-            Err(WorkdirError::OutcomeUnknown(_))
+            error.classification_source(),
+            WorkdirError::OutcomeUnknown(_)
         ));
     }
+    let error = session.checkout_execute(request.clone()).await.unwrap_err();
     assert!(matches!(
-        session.checkout_execute(request.clone()).await,
-        Err(WorkdirError::Conflict(_))
+        error.classification_source(),
+        WorkdirError::Conflict(_)
     ));
     // Missing response simulates the Workspace client losing the provider result.
+    let error = session.checkout_execute(request).await.unwrap_err();
     assert!(matches!(
-        session.checkout_execute(request).await,
-        Err(WorkdirError::OutcomeUnknown(_))
+        error.classification_source(),
+        WorkdirError::OutcomeUnknown(_)
     ));
     let calls = client.requests();
     assert_eq!(calls.len(), 4);
@@ -202,15 +205,25 @@ async fn attached_session_keeps_operation_results_when_audit_persistence_failed(
     ] {
         let (result, notices) =
             workdir::audit::capture(session.checkout_execute(request.clone())).await;
+        let error = result.unwrap_err();
         match expected_outcome {
             workdir::http::WorkdirAuditOperationOutcome::Failed { .. } => {
-                assert!(matches!(result, Err(WorkdirError::Denied(_))))
+                assert!(matches!(
+                    error.classification_source(),
+                    WorkdirError::Denied(_)
+                ))
             }
             workdir::http::WorkdirAuditOperationOutcome::Unknown => {
-                assert!(matches!(result, Err(WorkdirError::OutcomeUnknown(_))))
+                assert!(matches!(
+                    error.classification_source(),
+                    WorkdirError::OutcomeUnknown(_)
+                ))
             }
             workdir::http::WorkdirAuditOperationOutcome::NotDispatched => {
-                assert!(matches!(result, Err(WorkdirError::NotDispatched)))
+                assert!(matches!(
+                    error.classification_source(),
+                    WorkdirError::NotDispatched
+                ))
             }
             workdir::http::WorkdirAuditOperationOutcome::Succeeded => unreachable!(),
         }
@@ -275,7 +288,10 @@ async fn attached_session_preserves_typed_provider_validation_error() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(error, WorkdirError::InvalidArgument(_)));
+    assert!(matches!(
+        error.classification_source(),
+        WorkdirError::InvalidArgument(_)
+    ));
 }
 
 #[tokio::test]

@@ -1377,7 +1377,8 @@ mod client {
             let stat = StatRequest {
                 path: crate::WorkdirPath::new("file").unwrap(),
             };
-            let error = remote.stat(stat.clone()).await.unwrap_err();
+            let reference = crate::diagnostic::OperationRef::fresh();
+            let error = crate::diagnostic::scope(reference, remote.stat(stat.clone())).await.unwrap_err();
             assert!(matches!(
                 error,
                 WorkdirError::Unavailable(message) if message == "authorization rejected request 2"
@@ -1399,7 +1400,7 @@ mod client {
                         "POST".to_string(),
                         "/v1/workdir-sessions/s/operations".to_string(),
                         serde_json::to_vec(&WorkdirSessionOperationRequest {
-                            operation_ref: None,
+                            operation_ref: Some(reference),
                             operation: WorkdirSessionOperation::Stat(stat),
                         })
                         .unwrap(),

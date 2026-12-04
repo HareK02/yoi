@@ -113,6 +113,25 @@ pub(crate) async fn operation<T>(
     .await
 }
 
+// Capture before spawning: task-locals are otherwise absent in the retained task.
+// Missing values remain missing; this never creates operation identity or authority.
+pub(crate) fn inherit<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
+    let operation = current();
+    let tool = correlation();
+    async move {
+        let operation = async move {
+            match operation {
+                Some(reference) => scope(reference, future).await,
+                None => future.await,
+            }
+        };
+        match tool {
+            Some(reference) => tool_scope(reference, operation).await,
+            None => operation.await,
+        }
+    }
+}
+
 pub fn current() -> Option<OperationRef> {
     REFERENCE.try_with(|reference| *reference).ok()
 }

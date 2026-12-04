@@ -1602,11 +1602,11 @@ impl WorkdirSession for ScopedWorkdirSession {
         let owner = self.self_ref.upgrade().ok_or(WorkdirError::SessionClosed)?;
         // Retain the session and admission guard through registration even if
         // the transport/caller drops its start future after provider acceptance.
-        tokio::spawn(async move { owner.start_command_owned(request).await })
-            .await
-            .map_err(|error| {
-                WorkdirError::Unavailable(format!("command start task failed: {error}"))
-            })?
+        tokio::spawn(crate::diagnostic::inherit(async move {
+            owner.start_command_owned(request).await
+        }))
+        .await
+        .map_err(|error| WorkdirError::Unavailable(format!("command start task failed: {error}")))?
     }
 
     async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {

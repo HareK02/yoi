@@ -80,9 +80,10 @@ async fn restored_proxy_retries_then_pins_source_and_current_ceiling_without_met
     assert_eq!(client.calls.load(Ordering::SeqCst), 5);
     assert_eq!(inner.operations.load(Ordering::SeqCst), 1);
     session.close().await.unwrap();
+    let error = session.read(read_request()).await.unwrap_err();
     assert!(matches!(
-        session.read(read_request()).await,
-        Err(WorkdirError::SessionClosed)
+        error.classification_source(),
+        WorkdirError::SessionClosed
     ));
     assert_eq!(client.calls.load(Ordering::SeqCst), 5);
 }
@@ -110,9 +111,10 @@ async fn unused_restored_proxy_can_be_managed_but_close_never_connects() {
     let unopened = opener.deferred(opening_request(&inner));
     unopened.close().await.unwrap();
     assert!(unopened.backend_owned_attachment_connection().is_none());
+    let error = unopened.read(read_request()).await.unwrap_err();
     assert!(matches!(
-        unopened.read(read_request()).await,
-        Err(WorkdirError::SessionClosed)
+        error.classification_source(),
+        WorkdirError::SessionClosed
     ));
     assert_eq!(client.calls.load(Ordering::SeqCst), 2);
 }
