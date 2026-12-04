@@ -1,10 +1,14 @@
 //! Runtime-owned Workspace proxy for file, command, checkout and scope operations.
 //!
-//! The opener is bound to an authenticated Worker's client. It resolves the current durable
-//! attachment before constructing a handle; every dispatch pins that connection again at the
-//! Backend boundary. Neither the Worker nor a delegated router constructs execution transport.
+//! The opener is bound to an authenticated Worker's client. Fresh attachment admission resolves
+//! the current durable source immediately; restored handles defer that step until first use.
+//! Every dispatch pins that connection again at the Backend boundary. Neither the Worker nor a
+//! delegated router constructs execution transport.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use async_trait::async_trait;
 use workdir::http::{
@@ -104,22 +108,42 @@ impl WorkspaceAttachmentOpener {
             ));
         }
         let environment = proof.environment;
-        Ok(Arc::new(WorkspaceAttachedWorkdirSession {
-            client: self.client.clone(),
-            target_workdir: proof.alias,
-            connection_id: proof.connection.connection_id,
-            workdir: Workdir::new(proof.connection.working_directory_id),
-            capabilities: desired.capabilities,
-            environment,
-        }))
+        Ok(WorkspaceAttachedWorkdirSession::opened(
+            self.client.clone(),
+            proof.alias,
+            proof.connection.working_directory_id,
+            desired.capabilities,
+            WorkspaceAttachmentSource {
+                connection_id: proof.connection.connection_id,
+                environment,
+            },
+        ))
     }
 }
 
-impl WorkdirAttachmentSessionOpener for WorkspaceAttachmentOpener {
-    fn open(
+impl WorkspaceAttachmentOpener {
+    /// Saved identity is not source admission. Only first use (including an explicit
+    /// managed replacement) resolves current authority and pins its connection.
+    pub(crate) fn deferred(
         &self,
         request: WorkdirAttachmentSessionRequest,
-    ) -> Result<WorkdirSessionHandle, WorkdirError> {
+    ) -> WorkdirSessionHandle {
+        Arc::new(WorkspaceAttachedWorkdirSession {
+            client: self.client.clone(),
+            target_workdir: request.alias.to_string(),
+            workdir: Workdir::new(&request.working_directory_id),
+            capabilities: request.capabilities,
+            request,
+            source: OnceLock::new(),
+            opening: Mutex::new(()),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn resolve_source(
+        &self,
+        request: &WorkdirAttachmentSessionRequest,
+    ) -> Result<WorkspaceAttachmentSource, WorkdirError> {
         let workspace = self
             .client
             .workspace_id()
@@ -225,14 +249,10 @@ impl WorkdirAttachmentSessionOpener for WorkspaceAttachmentOpener {
                     .intersection(item.capabilities)
                     .intersection(environment.capabilities);
                 environment.capabilities = capabilities;
-                return Ok(Arc::new(WorkspaceAttachedWorkdirSession {
-                    client: self.client.clone(),
-                    target_workdir: request.alias.to_string(),
+                return Ok(WorkspaceAttachmentSource {
                     connection_id: item.connection_id,
-                    workdir: Workdir::new(request.working_directory_id),
-                    capabilities,
                     environment,
-                }));
+                });
             }
             match page.next_offset {
                 Some(next) if next > offset => offset = next,
@@ -251,18 +271,91 @@ impl WorkdirAttachmentSessionOpener for WorkspaceAttachmentOpener {
     }
 }
 
+impl WorkdirAttachmentSessionOpener for WorkspaceAttachmentOpener {
+    fn open(
+        &self,
+        request: WorkdirAttachmentSessionRequest,
+    ) -> Result<WorkdirSessionHandle, WorkdirError> {
+        let source = self.resolve_source(&request)?;
+        Ok(WorkspaceAttachedWorkdirSession::opened(
+            self.client.clone(),
+            request.alias.to_string(),
+            request.working_directory_id,
+            request.capabilities,
+            source,
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct WorkspaceAttachmentSource {
+    connection_id: String,
+    environment: workdir::WorkdirSessionEnvironment,
+}
+
 #[derive(Debug)]
 struct WorkspaceAttachedWorkdirSession {
     client: Arc<dyn WorkspaceClient>,
     target_workdir: String,
-    connection_id: String,
     workdir: Workdir,
     capabilities: WorkdirSessionCapabilities,
-    environment: workdir::WorkdirSessionEnvironment,
+    request: WorkdirAttachmentSessionRequest,
+    source: OnceLock<WorkspaceAttachmentSource>,
+    opening: Mutex<()>,
+    closed: AtomicBool,
 }
 
 impl WorkspaceAttachedWorkdirSession {
+    fn opened(
+        client: Arc<dyn WorkspaceClient>,
+        alias: String,
+        workdir_id: String,
+        capabilities: WorkdirSessionCapabilities,
+        source: WorkspaceAttachmentSource,
+    ) -> WorkdirSessionHandle {
+        Arc::new(Self {
+            client,
+            request: WorkdirAttachmentSessionRequest {
+                alias: workdir::WorkdirAttachmentAlias::new(&alias)
+                    .expect("validated attachment alias"),
+                working_directory_id: workdir_id.clone(),
+                expected_connection_id: Some(source.connection_id.clone()),
+                capabilities,
+                environment: None,
+            },
+            target_workdir: alias,
+            workdir: Workdir::new(workdir_id),
+            capabilities,
+            source: OnceLock::from(source),
+            opening: Mutex::new(()),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn source(&self) -> Result<&WorkspaceAttachmentSource, WorkdirError> {
+        let _opening = self
+            .opening
+            .lock()
+            .map_err(|_| WorkdirError::Unavailable("Workdir source lock unavailable".into()))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(WorkdirError::SessionClosed);
+        }
+        if self.source.get().is_none() {
+            let source = WorkspaceAttachmentOpener {
+                client: self.client.clone(),
+            }
+            .resolve_source(&self.request)?;
+            // Failed opens are not cached. A successful lifetime is never silently
+            // rebound after detach/reuse, even if a later operation is refused.
+            self.source
+                .set(source)
+                .expect("source initialization is serialized");
+        }
+        Ok(self.source.get().expect("source initialized"))
+    }
+
     fn operate(&self, operation: Operation) -> Result<ResultValue, WorkdirError> {
+        let source = self.source()?;
         let workspace = self
             .client
             .workspace_id()
@@ -277,7 +370,7 @@ impl WorkspaceAttachedWorkdirSession {
             serde_json::to_string(
                 &workdir::workspace::WorkspaceWorkdirSessionOperationRequest {
                     target_workdir: self.target_workdir.clone(),
-                    expected_connection_id: self.connection_id.clone(),
+                    expected_connection_id: source.connection_id.clone(),
                     operation,
                 },
             )
@@ -397,17 +490,29 @@ impl WorkdirSession for WorkspaceAttachedWorkdirSession {
         &self.workdir
     }
     fn attachment_connection_id(&self) -> Option<&str> {
-        Some(&self.connection_id)
+        self.source
+            .get()
+            .map(|source| source.connection_id.as_str())
     }
     fn backend_owned_attachment_connection(&self) -> Option<&str> {
-        Some(&self.connection_id)
+        // This is an explicit managed-source operation, not environment/history
+        // reconstruction. Resolve even an unused restored route before replacement.
+        self.source()
+            .ok()
+            .map(|source| source.connection_id.as_str())
     }
     fn capabilities(&self) -> WorkdirSessionCapabilities {
-        self.capabilities
-            .intersection(self.environment.capabilities)
+        self.source.get().map_or(self.capabilities, |source| {
+            self.capabilities
+                .intersection(source.environment.capabilities)
+        })
     }
     fn environment(&self) -> workdir::WorkdirSessionEnvironment {
-        let mut environment = self.environment.clone();
+        let mut environment = self.source.get().map(|source| source.environment.clone()).unwrap_or_else(|| {
+            let mut environment = workdir::WorkdirSessionEnvironment::root(self.capabilities);
+            environment.restrictions.push("Deferred Workspace source: current authority and scope are checked on first use and every operation".into());
+            environment
+        });
         environment.capabilities = self.capabilities();
         environment
     }
@@ -608,6 +713,11 @@ impl WorkdirSession for WorkspaceAttachedWorkdirSession {
         }
     }
     async fn close(&self) -> Result<(), WorkdirError> {
+        let _opening = self
+            .opening
+            .lock()
+            .map_err(|_| WorkdirError::Unavailable("Workdir source lock unavailable".into()))?;
+        self.closed.store(true, Ordering::Release);
         Ok(())
     }
 }

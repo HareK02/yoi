@@ -2142,4 +2142,6 @@ mod restore_candidate {
     }
 
     include!("worker_backend_restore_publication_tests.rs");
+    include!("worker_backend_restore_offline_workdir_tests.rs");
+    include!("worker_backend_restore_offline_process_tests.rs");
 }

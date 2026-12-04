@@ -2221,6 +2221,32 @@ fn restored_workdir_router(
     workspace_client: Arc<dyn WorkspaceClient>,
     worker_scope: Option<manifest::SharedScope>,
 ) -> Result<Arc<WorkdirSessionRouter>, String> {
+    workdir_router(
+        local_attachments,
+        logical_attachments,
+        deferred_sessions,
+        claims,
+        workspace_client,
+        worker_scope,
+        LogicalWorkdirOpening::Deferred,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum LogicalWorkdirOpening {
+    Immediate,
+    Deferred,
+}
+
+fn workdir_router(
+    local_attachments: &BTreeMap<WorkdirAttachmentAlias, WorkingDirectoryBinding>,
+    logical_attachments: &[crate::catalog::LogicalWorkdirAttachment],
+    deferred_sessions: &BTreeMap<WorkdirAttachmentAlias, WorkdirSessionHandle>,
+    claims: &[crate::catalog::WorkingDirectoryAttachmentClaim],
+    workspace_client: Arc<dyn WorkspaceClient>,
+    worker_scope: Option<manifest::SharedScope>,
+    opening: LogicalWorkdirOpening,
+) -> Result<Arc<WorkdirSessionRouter>, String> {
     let mut local_capabilities = local_attachments
         .keys()
         .map(|alias| {
@@ -2287,19 +2313,23 @@ fn restored_workdir_router(
             }
             continue;
         }
+        let request = workdir::WorkdirAttachmentSessionRequest {
+            alias: attachment.alias.clone(),
+            working_directory_id: attachment.working_directory_id.clone(),
+            expected_connection_id: None,
+            capabilities: attachment.capabilities,
+            environment: None,
+        };
+        let source = match opening {
+            LogicalWorkdirOpening::Immediate => router
+                .open_attachment(request)
+                .map_err(|error| format!("open logical Workdir attachment: {error}"))?,
+            LogicalWorkdirOpening::Deferred => {
+                WorkspaceAttachmentOpener::new(workspace_client.clone()).deferred(request)
+            }
+        };
         router
-            .attach(
-                attachment.alias.clone(),
-                router
-                    .open_attachment(workdir::WorkdirAttachmentSessionRequest {
-                        alias: attachment.alias.clone(),
-                        working_directory_id: attachment.working_directory_id.clone(),
-                        expected_connection_id: None,
-                        capabilities: attachment.capabilities,
-                        environment: None,
-                    })
-                    .map_err(|error| format!("open logical Workdir attachment: {error}"))?,
-            )
+            .attach(attachment.alias.clone(), source)
             .map_err(|error| {
                 format!(
                     "bind logical Workdir attachment `{}`: {error}",
@@ -2862,13 +2892,14 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             worker,
             &request.request.feature_initialization,
         )?;
-        let sessions = restored_workdir_router(
+        let sessions = workdir_router(
             &request.workdir_attachments,
             &logical_attachments,
             &BTreeMap::new(),
             &request.request.workdir_attachments,
             worker.workspace_client_handle(),
             has_local_filesystem.then(|| worker.scope().clone()),
+            LogicalWorkdirOpening::Immediate,
         )?;
         self.failed_spawn_resources
             .lock()
@@ -12282,16 +12313,27 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         // Explicit Workspace ownership must not turn local even with a standalone client.
         claim.provider = crate::catalog::WorkdirAttachmentProvider::Workspace;
+        let workspace_router = restored_workdir_router(
+            &BTreeMap::new(),
+            &logical,
+            &sessions,
+            &[claim],
+            client,
+            None,
+        )
+        .unwrap();
         assert!(
-            restored_workdir_router(
-                &BTreeMap::new(),
-                &logical,
-                &sessions,
-                &[claim],
-                client,
-                None,
-            )
-            .is_err()
+            workspace_router
+                .session(&alias)
+                .unwrap()
+                .read(workdir::ReadRequest {
+                    path: workdir::WorkdirPath::new("file.txt").unwrap(),
+                    offset: 0,
+                    limit: 10,
+                    max_bytes: 1024,
+                })
+                .await
+                .is_err()
         );
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         router.close_all().await.unwrap();
@@ -12324,9 +12366,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(client.requests.lock().unwrap().len(), 2);
+        assert!(client.requests.lock().unwrap().is_empty());
         let session = router.session(&alias).unwrap();
-        assert_eq!(session.attachment_connection_id(), Some("fresh-connection"));
+        assert_eq!(session.attachment_connection_id(), None);
         assert_eq!(session.workdir().id().as_str(), "saved-ssh-workdir");
         assert_eq!(
             session.capabilities(),
@@ -12363,8 +12405,8 @@ mod tests {
         assert_eq!(operation.expected_connection_id, "fresh-connection");
     }
 
-    #[test]
-    fn restore_does_not_rebuild_logical_handle_from_unverified_saved_attachment() {
+    #[tokio::test]
+    async fn restore_retains_identity_but_unavailable_source_is_refused_at_first_use() {
         let client = Arc::new(RestoreInventoryClient {
             workdir_id: "saved-workdir",
             requests: Mutex::default(),
@@ -12389,12 +12431,24 @@ mod tests {
             client.clone(),
             None,
         );
-        assert!(result.is_err());
+        let session = result.unwrap().resolve(None).unwrap().session;
+        assert!(client.requests.lock().unwrap().is_empty());
+        assert!(
+            session
+                .read(workdir::ReadRequest {
+                    path: workdir::WorkdirPath::new("README.md").unwrap(),
+                    offset: 0,
+                    limit: 10,
+                    max_bytes: 1024,
+                })
+                .await
+                .is_err()
+        );
         assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
 
-    #[test]
-    fn restore_rechecks_current_provider_policy_and_connection_before_exposing_saved_route() {
+    #[tokio::test]
+    async fn restored_source_rechecks_current_provider_policy_and_connection_at_first_use() {
         for status in [403, 409] {
             let client = Arc::new(RestoreInventoryClient {
                 workdir_id: "saved-workdir",
@@ -12420,10 +12474,21 @@ mod tests {
                 client.clone(),
                 None,
             );
-            assert!(
-                result.is_err(),
-                "current provider response {status} must prevent restore"
-            );
+            let session = result.unwrap().resolve(None).unwrap().session;
+            assert!(client.requests.lock().unwrap().is_empty());
+            let error = session
+                .read(workdir::ReadRequest {
+                    path: workdir::WorkdirPath::new("README.md").unwrap(),
+                    offset: 0,
+                    limit: 10,
+                    max_bytes: 1024,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                (status, error.classification_source()),
+                (403, workdir::WorkdirError::Denied(_)) | (409, workdir::WorkdirError::Conflict(_))
+            ));
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
             assert!(requests[1].path.ends_with("/workdir-session/open"));

@@ -2,6 +2,8 @@
 //! Runtime adapter -> isolated local provider. Only Workspace transport/inventory is substituted;
 //! signed Backend identity, storage and stale-connection dispatch have Server-owned tests.
 use super::*;
+#[path = "deferred_tests.rs"]
+mod deferred_tests;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use workdir::{
     WorkdirAttachmentAlias, WorkdirAttachmentSessionRequest, WorkdirPath, WorkdirSessionRouter,

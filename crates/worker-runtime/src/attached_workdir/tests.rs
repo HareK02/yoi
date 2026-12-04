@@ -23,14 +23,16 @@ mod operation_tests;
 impl WorkspaceAttachedWorkdirSession {
     fn handle(client: Arc<dyn WorkspaceClient>, alias: &str) -> WorkdirSessionHandle {
         let capabilities = WorkdirSessionCapabilities::ALL;
-        Arc::new(Self {
+        Self::opened(
             client,
-            target_workdir: alias.into(),
-            connection_id: "fixture-connection".into(),
-            workdir: Workdir::new("fixture-workdir"),
+            alias.into(),
+            "fixture-workdir".into(),
             capabilities,
-            environment: workdir::WorkdirSessionEnvironment::root(capabilities),
-        })
+            WorkspaceAttachmentSource {
+                connection_id: "fixture-connection".into(),
+                environment: workdir::WorkdirSessionEnvironment::root(capabilities),
+            },
+        )
     }
 }
 
