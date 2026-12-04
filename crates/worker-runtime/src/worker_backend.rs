@@ -11229,7 +11229,48 @@ mod tests {
     async fn profile_factory_pending_subjektiv_restore_requires_operation_owned_launch_material() {
         let root = tempfile::tempdir().unwrap();
         let runtime_store = root.path().join("runtime");
+        let options = crate::fs_store::FsRuntimeStoreOptions::new(&runtime_store)
+            .with_runtime_id("runtime-subjektiv-test");
+        let runtime = EmbeddedRuntime::with_fs_store(options.clone()).unwrap();
         let mut request = saved_subjektiv_restore_fixture(&runtime_store, false).await;
+        // Save the catalog through its normal writer, then cold-open before
+        // repair. The Workspace-backed pending Session must not be materialized
+        // by discovery, just as the unassigned pending failure fixtures must not.
+        runtime
+            .test_runtime_store()
+            .write_worker_record(&crate::fs_store::PersistedWorkerRecord {
+                workdir_attachments_guard: Default::default(),
+                restore_guard: Default::default(),
+                worker_ref: request.worker_ref.clone(),
+                worker_id: request.worker_ref.worker_id,
+                profile: request.request.profile.clone(),
+                display_name: None,
+                profile_source: request.request.profile_source.reference(),
+                config_bundle: request.request.config_bundle.clone(),
+                created_at_ms: None,
+                status: crate::catalog::WorkerStatus::Stopped,
+                last_finished_submission_request_id: None,
+                execution_state: crate::fs_store::PersistedWorkerExecutionState::Stopped(Some(
+                    crate::fs_store::PersistedWorkerExecution {
+                        request: request.request.clone(),
+                        binding: None,
+                    },
+                )),
+                workspace_id: Some("workspace-saved-subjektiv".into()),
+                workdir_attachments: Vec::new(),
+                logical_workdir_attachments: Vec::new(),
+            })
+            .unwrap();
+        drop(runtime);
+        let runtime = EmbeddedRuntime::with_fs_store(options).unwrap();
+        assert!(
+            !runtime_store
+                .join("workers")
+                .join(request.worker_ref.worker_id.to_string())
+                .join("session/session.json")
+                .exists()
+        );
+        drop(runtime);
         let factory = ProfileRuntimeWorkerFactory::new(root.path())
             .with_runtime_store_dir(&runtime_store)
             .with_runtime_id("runtime-subjektiv-test");

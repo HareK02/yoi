@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod frozen_archive;
+#[cfg(test)]
+mod pending_discovery_tests;
 
 const ARCHIVE_SCHEMA_VERSION: u32 = 1;
 const OPERATION_SCHEMA_VERSION: u32 = 2;
@@ -190,6 +192,16 @@ pub(crate) fn unmaterialized_session(
     worker_dir: &Path,
     workspace_id: &str,
 ) -> Result<Option<session_store::SessionId>, RuntimeError> {
+    unmaterialized_session_for_owner(worker_dir, Some(workspace_id))
+}
+
+// Discovery may see a legitimate unassigned Worker before its first head. The
+// expected owner comes from worker.json, not from the metadata being proved.
+// Public retention inventory still requires a concrete Workspace above.
+fn unmaterialized_session_for_owner(
+    worker_dir: &Path,
+    workspace_id: Option<&str>,
+) -> Result<Option<session_store::SessionId>, RuntimeError> {
     let metadata_path = worker_dir.join("metadata.json");
     let bytes = match fs::read(&metadata_path) {
         Ok(bytes) => bytes,
@@ -204,7 +216,7 @@ pub(crate) fn unmaterialized_session(
     };
     let metadata: session_store::WorkerMetadata = serde_json::from_slice(&bytes)
         .map_err(|_| RuntimeError::InvalidRequest("Pending Session metadata is invalid".into()))?;
-    if metadata.workspace_id.as_deref() != Some(workspace_id) {
+    if metadata.workspace_id.as_deref() != workspace_id {
         return Ok(None);
     }
     let Some(active) = metadata.active.filter(|active| active.segment_id.is_none()) else {
@@ -3447,14 +3459,13 @@ fn migration_session_roots(
         // aggregate can still own historical materialized external Sessions.
         let identity = aggregate_session_id(aggregate)?;
         if let Some(identity) = identity {
-            let metadata: session_store::WorkerMetadata = read_json(
-                &aggregate.join("metadata.json"),
+            let owner: WorkerAggregateSnapshot = read_json(
+                &aggregate.join("worker.json"),
                 "read pending migration owner",
             )?;
-            let workspace = metadata.workspace_id.as_deref().ok_or_else(|| {
-                external_corrupt(aggregate, "pending migration Workspace unavailable")
-            })?;
-            if unmaterialized_session(aggregate, workspace)? != Some(identity) {
+            if unmaterialized_session_for_owner(aggregate, owner.workspace_id.as_deref())?
+                != Some(identity)
+            {
                 return Err(external_corrupt(
                     aggregate,
                     "primary Session manifest missing",
