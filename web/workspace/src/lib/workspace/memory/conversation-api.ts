@@ -85,6 +85,7 @@ export function parseConversationMessage(
     "id",
     "conversation_id",
     "sequence",
+    "created_at",
     "sender",
     "text",
     "reply_to",
@@ -109,10 +110,12 @@ export function parseConversationMessage(
     if (s.subject_id !== scope.subjectId) invalid();
     sender = { kind, subject_id: scope.subjectId };
   } else invalid();
+  if (v.created_at !== null && typeof v.created_at !== "string") invalid();
   return {
     id: text(v.id),
     conversation_id: conversationId,
     sequence: v.sequence,
+    created_at: v.created_at,
     sender,
     text: text(v.text, CHAT_LIMITS.maxTextBytes),
     reply_to: reference(v.reply_to),

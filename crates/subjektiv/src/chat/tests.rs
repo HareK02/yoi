@@ -132,6 +132,12 @@ fn ack_loss_reopens_and_replays_original_results_after_new_input() {
         request.reply_to = Some(first.id.clone());
         request.work_ref = Some("T-766".into());
         let answer = store.chat_send_message(&subject, &request).unwrap();
+        assert!(first.created_at.is_some());
+        assert!(answer.created_at.is_some());
+        assert_eq!(
+            page(&store, &c).messages,
+            vec![first.clone(), answer.clone()]
+        );
         store
             .chat_append_user_message("alice", &c.id, &user("next", "later input"))
             .unwrap();
@@ -150,6 +156,20 @@ fn ack_loss_reopens_and_replays_original_results_after_new_input() {
         answer
     );
     let p = page(&store, &c);
+    assert_eq!(p.messages[..2], [first.clone(), answer.clone()]);
+    // Both history readers retain the append result, including time, across a cursor boundary.
+    let query = ChatMessagePageQuery {
+        after_sequence: Some(first.sequence),
+        limit: Some(1),
+    };
+    for paged in [
+        store.chat_messages_for_account("alice", &c.id, &query),
+        store.chat_messages_for_subject(&c.subject_id, &c.id, &query),
+    ] {
+        let paged = paged.unwrap();
+        assert_eq!(paged.messages, vec![answer.clone()]);
+        assert!(paged.has_more);
+    }
     let last = &p.messages[2];
     assert_eq!(
         p.conversation.last_user_message_id.as_deref(),
@@ -174,6 +194,70 @@ fn ack_loss_reopens_and_replays_original_results_after_new_input() {
             .chat_messages_for_subject(&c.subject_id, &c.id, &ChatMessagePageQuery::default())
             .unwrap(),
         p
+    );
+}
+
+#[test]
+fn saved_message_identity_projects_only_representable_uuid_v7_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let c = create(&store, "alice", &subject, "create");
+    let cases = [
+        (
+            "01890f3e-8a7b-7abc-8def-0123456789ab",
+            Some("2023-07-01T02:18:24.251Z"),
+        ),
+        (
+            "00000000-0000-7000-8000-000000000000",
+            Some("1970-01-01T00:00:00.000Z"),
+        ),
+        (
+            "e677d21f-dbff-7000-8000-000000000000",
+            Some("9999-12-31T23:59:59.999Z"),
+        ),
+        ("e677d21f-dc00-7000-8000-000000000000", None),
+        ("ffffffff-ffff-7fff-bfff-ffffffffffff", None),
+        ("01890f3e-8a7b-7abc-0def-0123456789ab", None), // Not the RFC UUID variant.
+        ("01890f3e-8a7b-4abc-8def-0123456789ab", None),
+        ("1ee7f2ab-e83a-1234-8def-0123456789ab", None), // v1 has time, but not v7 time.
+        ("1ee7f2ab-e83a-6234-8def-0123456789ab", None), // Likewise v6.
+        ("00000000-0000-0000-0000-000000000000", None),
+        ("legacy-message", None),
+    ];
+    // Existing rows need no migration. Seed identities append cannot issue, retaining real
+    // membership/immutability constraints; production page/replay paths perform the projection.
+    store
+        .database
+        .transaction(|tx| {
+            for (index, (id, _)) in cases.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO chat_messages
+                     (id,conversation_id,sequence,sender_kind,sender_id,text,operation_id)
+                     VALUES (?1,?2,?3,'subject',?4,'public answer',?5)",
+                    params![id, c.id, index + 1, subject, format!("saved-{index}")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let history = page(&store, &c);
+    assert_eq!(history.messages.len(), cases.len());
+    for (index, (message, (id, expected))) in history.messages.iter().zip(cases).enumerate() {
+        assert_eq!(&message.id, id);
+        assert_eq!(message.created_at.as_deref(), expected, "identity {id}");
+        assert_eq!(
+            store
+                .chat_send_message(&subject, &send(&c, &format!("saved-{index}"), None))
+                .unwrap(),
+            *message
+        );
+    }
+    assert_eq!(
+        store
+            .chat_messages_for_subject(&subject, &c.id, &ChatMessagePageQuery::default())
+            .unwrap(),
+        history
     );
 }
 

@@ -52,6 +52,7 @@ function message(sequence = 1) {
     id: `m${sequence}`,
     conversation_id: conversation.id,
     sequence,
+    created_at: "2026-11-01T05:30:00.000Z",
     sender: { kind: "user", account_id: scope.accountId },
     text: attempt.text,
     reply_to: null,
@@ -228,5 +229,17 @@ Deno.test("HTTP rejection and saved-message delivery failure never become an acc
     const result = await sendConversationInput(fetchFn, scope, attempt, signal);
     assert(result.delivery.state === delivery.state);
     assert(result.message.sender.kind === "user");
+  }
+});
+
+Deno.test("saved timestamp is passed through without replacing null or accepting a missing wire field", () => {
+  for (const created_at of ["2026-11-01T05:30:00.000Z", null, "", "invalid timestamp"]) {
+    const parsed = parseConversationMessage({ ...message(), created_at }, scope, conversation.id);
+    assert(parsed.created_at === created_at);
+  }
+  const missing: Record<string, unknown> = message();
+  delete missing.created_at;
+  for (const invalid of [missing, { ...message(), created_at: 42 }, { ...message(), created_at: {} }]) {
+    rejects(() => parseConversationMessage(invalid, scope, conversation.id));
   }
 });

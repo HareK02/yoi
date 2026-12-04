@@ -6,7 +6,7 @@ import { ConversationMessagingClient } from './conversation-messaging.ts';
 const scope = { workspaceId: 'w', subjectId: 's', accountId: 'a' };
 const conversation = { id: 'c', subject_id: 's', participant_account_id: 'a', last_user_message_id: null };
 function message(sequence: number): ChatMessage {
-  return { id: `m-${sequence}`, conversation_id: 'c', sequence, sender: { kind: 'subject', subject_id: 's' }, text: `reply ${sequence}`, reply_to: null, work_ref: null, operation_id: `op-${sequence}`, last_user_message_id: null };
+  return { id: `m-${sequence}`, conversation_id: 'c', sequence, created_at: "2026-11-01T05:30:00.000Z", sender: { kind: 'subject', subject_id: 's' }, text: `reply ${sequence}`, reply_to: null, work_ref: null, operation_id: `op-${sequence}`, last_user_message_id: null };
 }
 function page(messages: ChatMessage[] = []): ChatMessagePage { return { conversation, messages, has_more: false }; }
 async function flush() { for (let n = 0; n < 12; n++) await Promise.resolve(); }
@@ -126,4 +126,27 @@ Deno.test('the shared Unicode corpus passes Rust-compatible frame, conversation 
     saveConversationAttempt(storage, scope, attempt);
     assertEquals(readConversationAttempt(storage, scope), attempt);
   }
+});
+
+Deno.test('saved identity retains its timestamp across live, additional page, reconnect and conflicting duplicates', async () => {
+  const f = fixture();
+  const first = message(1);
+  const second = { ...message(2), created_at: '2026-11-01T06:30:00.000Z' };
+  const third = { ...message(3), created_at: null };
+  f.handler = async command => {
+    if (command.kind === 'open') return { kind: 'opened', conversation };
+    if (command.kind === 'subscribe') return { kind: 'subscribed', subscription_id: 'sub', selector: command.selector, page: page(command.selector.after_sequence ? [] : [first]) };
+    if (command.kind === 'history') return { kind: 'history', page: page([third]) };
+    throw new Error('unexpected command');
+  };
+  f.listener.onStatus('open'); await flush();
+  f.listener.onEvent({ kind: 'messages', subscription_id: 'sub', page: page([first, second]) });
+  await f.client.refresh();
+  assertEquals(f.pages.at(-1), [first, second, third]);
+  f.listener.onStatus('closed'); f.listener.onStatus('open'); await flush();
+  assertEquals(f.pages.at(-1), [first, second, third]);
+  f.listener.onEvent({ kind: 'messages', subscription_id: 'sub', page: page([{ ...first, created_at: second.created_at }]) });
+  assertEquals(f.errors.length, 1);
+  assertEquals(f.pages.at(-1), [first, second, third]);
+  f.client.close();
 });
