@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod checkout;
+pub mod diagnostic;
 pub use checkout::{
     CheckoutObservation, CheckoutOperation, CheckoutOutput, CheckoutRequest, CheckoutResult,
     CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult,
@@ -445,7 +446,14 @@ impl From<&str> for WorkdirDenial {
 #[serde(rename_all = "snake_case")]
 pub enum WorkdirFailureReason {
     SessionClosed,
+    AttachmentRevoked,
+    AttachmentAdmissionClosed,
     ProviderUnavailable,
+    ProviderBusy,
+    ProviderLockPoisoned,
+    ProviderCapacityReached,
+    ProviderIoFailed,
+    ProviderIoTimeout,
     ProviderGrantExpired,
     ProviderAdmissionClosed,
     ProviderDispatchRejected,
@@ -485,7 +493,14 @@ impl WorkdirFailureReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SessionClosed => "session_closed",
+            Self::AttachmentRevoked => "attachment_revoked",
+            Self::AttachmentAdmissionClosed => "attachment_admission_closed",
             Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderBusy => "provider_busy",
+            Self::ProviderLockPoisoned => "provider_lock_poisoned",
+            Self::ProviderCapacityReached => "provider_capacity_reached",
+            Self::ProviderIoFailed => "provider_io_failed",
+            Self::ProviderIoTimeout => "provider_io_timeout",
             Self::ProviderGrantExpired => "provider_grant_expired",
             Self::ProviderAdmissionClosed => "provider_admission_closed",
             Self::ProviderDispatchRejected => "provider_dispatch_rejected",
@@ -526,8 +541,12 @@ impl WorkdirFailureReason {
     pub const fn stage(self) -> WorkdirFailureStage {
         use WorkdirFailureStage as Stage;
         match self {
-            Self::SessionClosed => Stage::Session,
-            Self::ProviderUnavailable => Stage::Provider,
+            Self::SessionClosed | Self::AttachmentRevoked | Self::AttachmentAdmissionClosed => {
+                Stage::Session
+            }
+            Self::ProviderUnavailable | Self::ProviderCapacityReached => Stage::Provider,
+            Self::ProviderBusy | Self::ProviderLockPoisoned => Stage::ProviderLock,
+            Self::ProviderIoFailed | Self::ProviderIoTimeout => Stage::ProviderIo,
             Self::ProviderGrantExpired | Self::ProviderAdmissionClosed => Stage::ProviderAdmission,
             Self::ProviderDispatchRejected => Stage::ProviderDispatch,
             Self::ProviderResponseLost | Self::ProviderOperationTimeout => Stage::ProviderResponse,
@@ -567,6 +586,8 @@ impl WorkdirFailureReason {
 pub enum WorkdirFailureStage {
     Session,
     Provider,
+    ProviderLock,
+    ProviderIo,
     ProviderAdmission,
     ProviderDispatch,
     ProviderResponse,
@@ -585,6 +606,8 @@ impl WorkdirFailureStage {
         match self {
             Self::Session => "session",
             Self::Provider => "provider",
+            Self::ProviderLock => "provider_lock",
+            Self::ProviderIo => "provider_io",
             Self::ProviderAdmission => "provider_admission",
             Self::ProviderDispatch => "provider_dispatch",
             Self::ProviderResponse => "provider_response",
@@ -602,6 +625,12 @@ impl WorkdirFailureStage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkdirError {
+    #[error("{source}")]
+    OperationContext {
+        operation_ref: diagnostic::OperationRef,
+        #[source]
+        source: Box<WorkdirError>,
+    },
     #[error("{source}")]
     FailureContext {
         reason: WorkdirFailureReason,
@@ -730,10 +759,30 @@ impl WorkdirError {
     /// and `denial_reason`: enrichment must not alter behavior or retry policy.
     pub fn classification_source(&self) -> &Self {
         let mut error = self;
-        while let Self::DenialContext { source, .. } | Self::FailureContext { source, .. } = error {
+        while let Self::DenialContext { source, .. }
+        | Self::FailureContext { source, .. }
+        | Self::OperationContext { source, .. } = error
+        {
             error = source;
         }
         error
+    }
+
+    pub fn with_operation_ref(self, operation_ref: diagnostic::OperationRef) -> Self {
+        Self::OperationContext {
+            operation_ref,
+            source: Box::new(self),
+        }
+    }
+
+    pub fn operation_ref(&self) -> Option<diagnostic::OperationRef> {
+        match self {
+            Self::OperationContext { operation_ref, .. } => Some(*operation_ref),
+            Self::FailureContext { source, .. } | Self::DenialContext { source, .. } => {
+                source.operation_ref()
+            }
+            _ => None,
+        }
     }
 
     pub fn with_failure_reason(self, reason: WorkdirFailureReason) -> Self {
@@ -746,7 +795,9 @@ impl WorkdirError {
     pub fn failure_reason(&self) -> Option<WorkdirFailureReason> {
         match self {
             Self::FailureContext { reason, .. } => Some(*reason),
-            Self::DenialContext { source, .. } => source.failure_reason(),
+            Self::DenialContext { source, .. } | Self::OperationContext { source, .. } => {
+                source.failure_reason()
+            }
             Self::SessionClosed => Some(WorkdirFailureReason::SessionClosed),
             Self::Unavailable(_) => Some(WorkdirFailureReason::ProviderUnavailable),
             _ => None,
@@ -766,7 +817,9 @@ impl WorkdirError {
         match self {
             Self::Denied(denial) => denial.reason,
             Self::DenialContext { reason, .. } => Some(*reason),
-            Self::FailureContext { source, .. } => source.denial_reason(),
+            Self::FailureContext { source, .. } | Self::OperationContext { source, .. } => {
+                source.denial_reason()
+            }
             Self::OutOfScope(_) => Some(Reason::PathOutOfScope),
             Self::SymlinkOutOfScope { .. } => Some(Reason::SymlinkTargetOutOfScope),
             Self::ReadOnly(_) => Some(Reason::PathReadOnly),

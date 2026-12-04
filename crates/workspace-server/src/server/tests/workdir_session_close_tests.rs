@@ -427,6 +427,7 @@ impl Fixture {
             }),
             Self::worker_headers(&link.worker),
             Json(WorkspaceWorkdirSessionOperationRequest {
+                operation_ref: None,
                 target_workdir: link.alias.clone(),
                 expected_connection_id: link.connection_id.clone(),
                 operation,

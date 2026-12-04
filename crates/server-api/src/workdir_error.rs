@@ -24,6 +24,7 @@ mod tests {
         use workdir::http::WorkdirTransportErrorCode as Code;
         for classification in [Code::Unavailable, Code::Denied, Code::OutcomeUnknown] {
             let details = WorkdirFailureDetails {
+                operation_ref: Some(workdir::diagnostic::OperationRef::fresh()),
                 operation: WorkdirFailureOperation::SessionOpen,
                 classification,
                 denial_reason: None,
@@ -53,6 +54,7 @@ mod tests {
                 WorkdirHttpApiError::decode_received(502, response.content_type, &wire).unwrap();
             assert_eq!(decoded.status_code(), 502);
             assert_eq!(decoded.details(), Some(&details));
+            assert_eq!(decoded.legacy().operation_ref, details.operation_ref);
             assert!(
                 WorkdirHttpApiError::decode_received(
                     classification.http_status(),
@@ -62,6 +64,35 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn legacy_transport_keeps_only_a_typed_operation_reference() {
+        let reference = workdir::diagnostic::OperationRef::fresh();
+        let transport = workdir::http::WorkdirTransportError {
+            operation_ref: Some(reference),
+            code: workdir::http::WorkdirTransportErrorCode::Unavailable,
+            message: "Workdir session is unavailable".into(),
+            denial_reason: None,
+            failure_reason: Some(workdir::WorkdirFailureReason::ProviderUnavailable),
+        };
+        let mut body = serde_json::to_value(transport).unwrap();
+        let decoded = WorkdirHttpApiError::decode_received(
+            503,
+            "application/json",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.legacy().operation_ref, Some(reference));
+        body["operation_ref"] = serde_json::json!("private-path-or-credential-not-a-reference");
+        assert!(
+            WorkdirHttpApiError::decode_received(
+                503,
+                "application/json",
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -132,6 +163,7 @@ impl WorkdirHttpApiError {
         projected: ProjectedFailure<Browser, WorkdirFailureDetails>,
     ) -> Self {
         let details = *projected.details();
+        legacy.operation_ref = details.operation_ref;
         let response =
             api_macros::http::problem_response(&projected, &WorkdirHttpBoundary, "", budget())
                 .expect("fixed boundary budget accommodates the static fallback");
@@ -194,6 +226,7 @@ impl WorkdirHttpApiError {
                             ));
                         legacy.denial_reason = details.denial_reason;
                         legacy.failure_reason = details.failure_reason;
+                        legacy.operation_ref = details.operation_ref;
                         legacy.failure_details = Some(details);
                         legacy
                     } else {
@@ -202,6 +235,7 @@ impl WorkdirHttpApiError {
                             message: "Workdir operation failed".into(),
                             denial_reason: details.denial_reason,
                             failure_reason: details.failure_reason,
+                            operation_ref: details.operation_ref,
                         })
                     };
                     legacy.audit_failures = wire.audit_failures;

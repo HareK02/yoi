@@ -129,9 +129,14 @@ struct RoutedSessionState {
 impl RoutedSessionState {
     fn enter(&self) -> Result<ActiveOperation<'_>, WorkdirError> {
         if self.revoked.load(Ordering::Acquire) || self.detached.load(Ordering::Acquire) {
-            return Err(WorkdirError::Unavailable(
-                "Workdir attachment is detached".to_string(),
-            ));
+            return Err(
+                WorkdirError::Unavailable("Workdir attachment is detached".to_string())
+                    .with_failure_reason(if self.revoked.load(Ordering::Acquire) {
+                        crate::WorkdirFailureReason::AttachmentRevoked
+                    } else {
+                        crate::WorkdirFailureReason::AttachmentAdmissionClosed
+                    }),
+            );
         }
         if self.exclusive.load(Ordering::Acquire) {
             return Err(WorkdirError::Conflict(
@@ -147,9 +152,14 @@ impl RoutedSessionState {
         }
         if self.revoked.load(Ordering::Acquire) || self.detached.load(Ordering::Acquire) {
             self.active_operations.fetch_sub(1, Ordering::AcqRel);
-            return Err(WorkdirError::Unavailable(
-                "Workdir attachment is detaching".to_string(),
-            ));
+            return Err(
+                WorkdirError::Unavailable("Workdir attachment is detaching".to_string())
+                    .with_failure_reason(if self.revoked.load(Ordering::Acquire) {
+                        crate::WorkdirFailureReason::AttachmentRevoked
+                    } else {
+                        crate::WorkdirFailureReason::AttachmentAdmissionClosed
+                    }),
+            );
         }
         Ok(ActiveOperation(self))
     }
@@ -291,121 +301,240 @@ impl WorkdirSession for RoutedWorkdirSession {
         &self,
         request: WorkdirScopeAuthorizationRequest,
     ) -> Result<(), WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().authorize_scope_path(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::AuthorizeScope,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().authorize_scope_path(request).await
+            },
+        )
+        .await
     }
 
     async fn scope_rules_overlap(
         &self,
         request: WorkdirScopeOverlapRequest,
     ) -> Result<bool, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().scope_rules_overlap(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::ScopeRulesOverlap,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().scope_rules_overlap(request).await
+            },
+        )
+        .await
     }
 
     async fn checkout_search(
         &self,
         request: crate::CheckoutSearchRequest,
     ) -> Result<crate::CheckoutSearchResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().checkout_search(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CheckoutSearch,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().checkout_search(request).await
+            },
+        )
+        .await
     }
 
     async fn checkout_observe(
         &self,
         path: crate::WorkdirPath,
     ) -> Result<crate::CheckoutObservation, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().checkout_observe(path).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CheckoutObserve,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().checkout_observe(path).await
+            },
+        )
+        .await
     }
     async fn checkout_execute(
         &self,
         request: crate::CheckoutRequest,
     ) -> Result<crate::CheckoutResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().checkout_execute(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CheckoutExecute,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().checkout_execute(request).await
+            },
+        )
+        .await
     }
 
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().stat(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::Stat,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().stat(request).await
+            },
+        )
+        .await
     }
 
     async fn read(&self, request: ReadRequest) -> Result<ReadResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().read(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::Read,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().read(request).await
+            },
+        )
+        .await
     }
 
     async fn read_bytes(&self, request: ReadBytesRequest) -> Result<ReadBytesResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().read_bytes(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::ReadBytes,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().read_bytes(request).await
+            },
+        )
+        .await
     }
 
     async fn write(&self, request: WriteRequest) -> Result<WriteResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().write(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::Write,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().write(request).await
+            },
+        )
+        .await
     }
 
     async fn edit(&self, request: EditRequest) -> Result<EditResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().edit(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::Edit,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().edit(request).await
+            },
+        )
+        .await
     }
 
     async fn list(&self, request: ListRequest) -> Result<ListResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().list(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::List,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().list(request).await
+            },
+        )
+        .await
     }
 
     async fn glob(&self, request: GlobRequest) -> Result<GlobResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().glob(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::Glob,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().glob(request).await
+            },
+        )
+        .await
     }
 
     async fn grep(&self, request: GrepRequest) -> Result<GrepResult, WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().grep(request).await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::Grep,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().grep(request).await
+            },
+        )
+        .await
     }
 
     async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
-        let _active = self.state.enter()?;
-        let handle = self.inner().start_command(request).await?;
-        self.state
-            .active_commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(handle.clone());
-        Ok(handle)
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CommandStart,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                let handle = self.inner().start_command(request).await?;
+                self.state
+                    .active_commands
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(handle.clone());
+                Ok(handle)
+            },
+        )
+        .await
     }
 
     async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {
-        let _active = self.state.enter()?;
-        let status = self.inner().command_status(handle.clone()).await?;
-        self.state.mark_terminal(&handle, status);
-        Ok(status)
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CommandStatus,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                let status = self.inner().command_status(handle.clone()).await?;
+                self.state.mark_terminal(&handle, status);
+                Ok(status)
+            },
+        )
+        .await
     }
 
     async fn command_output(
         &self,
         request: CommandOutputRequest,
     ) -> Result<CommandOutput, WorkdirError> {
-        let _active = self.state.enter()?;
-        let handle = request.handle.clone();
-        let output = self.inner().command_output(request).await?;
-        if let Some(terminal) = &output.terminal {
-            self.state.mark_terminal(&handle, terminal.status);
-        }
-        Ok(output)
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CommandOutput,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                let handle = request.handle.clone();
+                let output = self.inner().command_output(request).await?;
+                if let Some(terminal) = &output.terminal {
+                    self.state.mark_terminal(&handle, terminal.status);
+                }
+                Ok(output)
+            },
+        )
+        .await
     }
 
     async fn cancel_command(&self, handle: CommandHandle) -> Result<(), WorkdirError> {
-        let _active = self.state.enter()?;
-        self.inner().cancel_command(handle.clone()).await?;
-        self.state
-            .active_commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&handle);
-        Ok(())
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CommandCancel,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().cancel_command(handle.clone()).await?;
+                self.state
+                    .active_commands
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&handle);
+                Ok(())
+            },
+        )
+        .await
     }
 
     fn subscribe_command_events(&self) -> Option<broadcast::Receiver<CommandEvent>> {
@@ -419,12 +548,19 @@ impl WorkdirSession for RoutedWorkdirSession {
     }
 
     async fn close(&self) -> Result<(), WorkdirError> {
-        if self.state.is_busy() {
-            return Err(WorkdirError::Conflict(
-                "Workdir attachment has active operations or commands".to_string(),
-            ));
-        }
-        self.inner().close().await
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::SessionClose,
+            self.state.generation,
+            async {
+                if self.state.is_busy() {
+                    return Err(WorkdirError::Conflict(
+                        "Workdir attachment has active operations or commands".to_string(),
+                    ));
+                }
+                self.inner().close().await
+            },
+        )
+        .await
     }
 }
 

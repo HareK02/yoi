@@ -256,6 +256,7 @@ impl AuditHttpFixture {
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         let expected_operation = workdir::failure::WorkdirFailureOperation::from(&operation);
         let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+            operation_ref: None,
             target_workdir: "attachment".into(),
             expected_connection_id: self.fixture.connection_id("1"),
             operation,
@@ -836,6 +837,7 @@ async fn unmapped_checkout_refuses_before_external_dispatch_or_audit() {
         },
     });
     let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+        operation_ref: None,
         target_workdir: "attachment".into(),
         expected_connection_id: f.connection_id("1"),
         operation,

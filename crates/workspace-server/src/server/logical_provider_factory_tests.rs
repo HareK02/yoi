@@ -488,6 +488,7 @@ impl Fixture {
                 &self.source,
                 "/workers/self/workdir-session/operations",
                 serde_json::to_value(server_api::CurrentWorkerWorkdirOperationRequest {
+                    operation_ref: None,
                     target_workdir: ALIAS.into(),
                     expected_connection_id: connection.into(),
                     operation,
@@ -587,6 +588,7 @@ impl Fixture {
                 &self.child,
                 "/workers/self/workdir-session/operations",
                 serde_json::to_value(server_api::CurrentWorkerWorkdirOperationRequest {
+                    operation_ref: None,
                     target_workdir: ALIAS.into(),
                     expected_connection_id: connection.connection_id.clone(),
                     operation,

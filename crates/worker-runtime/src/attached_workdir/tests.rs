@@ -90,6 +90,7 @@ fn error_response(
         content_type: Some("application/json".into()),
         status,
         body: serde_json::to_string(&workdir::http::WorkdirTransportError {
+            operation_ref: None,
             failure_reason: None,
             denial_reason: None,
             code,

@@ -135,6 +135,8 @@ impl From<&WorkdirSessionOperation> for WorkdirFailureOperation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkdirFailureDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub operation: WorkdirFailureOperation,
     pub classification: WorkdirTransportErrorCode,
     pub denial_reason: Option<WorkdirDenialReason>,
@@ -178,10 +180,12 @@ impl WorkdirFailureDetails {
             .failure_reason
             .map(|reason| reason.stage().as_str())
             .unwrap_or("operation");
-        disclosure
-            .context
-            .operations
-            .push(OperationContext::new(self.operation.as_str(), stage)?);
+        let mut context = OperationContext::new(self.operation.as_str(), stage)?;
+        context.operation_ref = self.operation_ref.map(|reference| reference.to_string());
+        disclosure.context.operations.push(context);
+        disclosure.context.correlation = crate::diagnostic::correlation()
+            .map(|reference| error_contract::CorrelationRef::new(reference.to_string()))
+            .transpose()?;
         Ok(disclosure)
     }
 }
@@ -250,6 +254,7 @@ impl WorkdirFailure {
         Self {
             details: WorkdirFailureDetails {
                 operation,
+                operation_ref: transport.operation_ref,
                 classification: transport.code,
                 denial_reason: transport.denial_reason,
                 failure_reason: transport.failure_reason,
@@ -267,6 +272,7 @@ impl WorkdirFailure {
         Self {
             details: WorkdirFailureDetails {
                 operation,
+                operation_ref: transport.operation_ref,
                 classification: transport.code,
                 denial_reason: transport.denial_reason,
                 failure_reason: transport.failure_reason,
@@ -309,8 +315,8 @@ macro_rules! project_for {
                 if !visibility.can_view_cause {
                     return Err(ContractError::ProjectionUnavailable);
                 }
-                // Do not copy received explanation, arbitrary context or
-                // correlations. Only closed local facts can be redisclosed.
+                // Do not copy received explanation or arbitrary context. The
+                // domain-owned canonical operation reference can be redisclosed.
                 self.disclosure()
             }
         }
@@ -336,7 +342,24 @@ fn failure_explanation(reason: WorkdirFailureReason) -> &'static str {
     use WorkdirFailureReason as Reason;
     match reason {
         Reason::SessionClosed => "the Workdir session is closed",
-        Reason::ProviderUnavailable => "the Workdir provider is unavailable",
+        Reason::AttachmentRevoked => "the Workdir attachment has been revoked",
+        Reason::AttachmentAdmissionClosed => {
+            "the Workdir attachment is detaching or detached and is not accepting operations"
+        }
+        Reason::ProviderUnavailable => {
+            "the Workdir provider is unavailable; its lower-level cause is unknown"
+        }
+        Reason::ProviderBusy => {
+            "the filesystem provider lock could not be acquired because it is held by another operation"
+        }
+        Reason::ProviderLockPoisoned => {
+            "the filesystem provider lock is poisoned; the protected state is not confirmed"
+        }
+        Reason::ProviderCapacityReached => "the provider operation capacity is reached",
+        Reason::ProviderIoFailed => {
+            "the filesystem provider observed an I/O failure; no more specific cause is disclosed"
+        }
+        Reason::ProviderIoTimeout => "the filesystem provider observed an I/O timeout",
         Reason::ProviderGrantExpired => "the Workdir provider grant expired",
         Reason::ProviderAdmissionClosed => "the Workdir provider is no longer accepting operations",
         Reason::ProviderDispatchRejected => "the Workdir provider rejected dispatch",

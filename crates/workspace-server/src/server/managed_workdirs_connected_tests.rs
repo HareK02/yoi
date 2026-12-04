@@ -1238,6 +1238,7 @@ async fn prepared_source_requires_exact_pending_child_and_is_inert_until_connect
             "POST",
             &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations"),
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+                operation_ref: None,
                 target_workdir: "checkout".into(),
                 expected_connection_id: connection,
                 operation: WorkdirSessionOperation::Stat(workdir::StatRequest {

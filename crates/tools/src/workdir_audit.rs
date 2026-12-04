@@ -35,8 +35,23 @@ impl Tool for AuditTool {
         input: &str,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
-        let (result, receipts) = workdir::audit::capture(self.tool.execute(input, ctx)).await;
-        finish(result, &receipts, error_contract::MAX_FAILURE_BYTES)
+        let reference = workdir::diagnostic::OperationRef::fresh();
+        workdir::diagnostic::tool_scope(reference, async {
+            let (result, receipts) = workdir::audit::capture(self.tool.execute(input, ctx)).await;
+            let mut result = finish(result, &receipts, error_contract::MAX_FAILURE_BYTES);
+            tracing::debug!(event = "workdir_tool_result", correlation = %reference,
+                failed = result.is_err(), "Workdir Tool result prepared; Session persistence is separate");
+            match &mut result {
+                Ok(output)
+                | Err(ToolError::ExecutionFailure(output))
+                | Err(ToolError::Cancelled(output))
+                | Err(ToolError::Interrupted(output)) => {
+                    output.summary.push_str(&format!(" Workdir Tool correlation: {reference}."));
+                }
+                _ => {}
+            }
+            result
+        }).await
     }
     async fn cancel(&self, call_id: &str) -> Result<(), ToolError> {
         self.tool.cancel(call_id).await

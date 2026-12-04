@@ -355,6 +355,17 @@ impl WorkspaceAttachedWorkdirSession {
     }
 
     fn operate(&self, operation: Operation) -> Result<ResultValue, WorkdirError> {
+        let reference =
+            workdir::diagnostic::current().unwrap_or_else(workdir::diagnostic::OperationRef::fresh);
+        self.operate_with_reference(operation, reference)
+            .map_err(|error| error.with_operation_ref(reference))
+    }
+
+    fn operate_with_reference(
+        &self,
+        operation: Operation,
+        reference: workdir::diagnostic::OperationRef,
+    ) -> Result<ResultValue, WorkdirError> {
         let source = self.source()?;
         let workspace = self
             .client
@@ -369,6 +380,7 @@ impl WorkspaceAttachedWorkdirSession {
             ),
             serde_json::to_string(
                 &workdir::workspace::WorkspaceWorkdirSessionOperationRequest {
+                    operation_ref: Some(reference),
                     target_workdir: self.target_workdir.clone(),
                     expected_connection_id: source.connection_id.clone(),
                     operation,
@@ -397,6 +409,22 @@ impl WorkspaceAttachedWorkdirSession {
                 ))
                 .with_failure_reason(workdir::WorkdirFailureReason::HttpResponseInvalid)
             })?;
+            // A decoded UUID is safe syntax, not proof that it belongs to this request.
+            // Reject a foreign correlation before publishing audit receipts or causes.
+            if error
+                .legacy()
+                .operation_ref
+                .is_some_and(|received| received != reference)
+                || error
+                    .details()
+                    .and_then(|details| details.operation_ref)
+                    .is_some_and(|received| received != reference)
+            {
+                return Err(WorkdirError::Transport(
+                    "Workspace Workdir failure reference did not match".into(),
+                )
+                .with_failure_reason(workdir::WorkdirFailureReason::HttpResponseInvalid));
+            }
             if error.details().is_some_and(|details| {
                 details.operation != expected_operation
                     && details.operation != workdir::failure::WorkdirFailureOperation::SessionOpen
@@ -414,6 +442,7 @@ impl WorkspaceAttachedWorkdirSession {
                     message: "Workspace Workdir operation failed".into(),
                     denial_reason: details.denial_reason,
                     failure_reason: details.failure_reason,
+                    operation_ref: Some(reference),
                 }
                 .into_workdir_error());
             }
@@ -423,6 +452,7 @@ impl WorkspaceAttachedWorkdirSession {
                     message: "Workspace Workdir operation failed".into(),
                     denial_reason: legacy.denial_reason,
                     failure_reason: legacy.failure_reason,
+                    operation_ref: Some(reference),
                 }
                 .into_workdir_error(),
                 None => WorkdirError::Transport(format!(

@@ -337,6 +337,9 @@ pub struct WorkdirOperationApiError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<workdir::http::WorkdirTransportErrorCode>,
     pub message: String,
+    /// Safe diagnostic correlation only; never an authority or retry key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<workdir::diagnostic::OperationRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<Diagnostic>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -365,6 +368,8 @@ pub struct WorkdirOperationLogContext {
     pub worker_id_hash: Option<String>,
     pub workdir_id_hash: Option<String>,
     pub attachment_alias_hash: String,
+    pub connection_id_hash: Option<String>,
+    pub operation_ref: Option<workdir::diagnostic::OperationRef>,
 }
 
 impl WorkdirOperationApiError {
@@ -373,6 +378,7 @@ impl WorkdirOperationApiError {
             error: Some(error.error),
             code: None,
             message: error.message,
+            operation_ref: None,
             diagnostics: Some(error.diagnostics),
             audit_failures: Vec::new(),
             status: error.status,
@@ -389,6 +395,7 @@ impl WorkdirOperationApiError {
             error: None,
             code: Some(error.code),
             message: error.message,
+            operation_ref: error.operation_ref,
             diagnostics: None,
             audit_failures: Vec::new(),
             status,
@@ -8446,6 +8453,8 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CurrentWorkerWorkdirOperationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<workdir::diagnostic::OperationRef>,
     pub target_workdir: String,
     pub expected_connection_id: String,
     pub operation: workdir::http::WorkdirSessionOperation,
@@ -16519,6 +16528,7 @@ mod workdir_error_diagnostic_tests {
     #[test]
     fn workdir_internal_diagnostics_never_enter_public_error_body_or_schema() {
         let mut error = WorkdirOperationApiError::provider(workdir::http::WorkdirTransportError {
+            operation_ref: None,
             failure_reason: None,
             code: workdir::http::WorkdirTransportErrorCode::Denied,
             message: "Workdir operation was denied".to_string(),

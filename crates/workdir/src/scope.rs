@@ -700,6 +700,9 @@ enum ScopedCommandStartOutcome {
 // Generic I/O, availability and transport errors do not prove absence of effects.
 fn definitive_start_rejection(error: &WorkdirError) -> Option<WorkdirError> {
     Some(match error {
+        // A replayed rejection is a new observation, not the prior request's
+        // diagnostic identity. The current caller supplies its own reference.
+        WorkdirError::OperationContext { source, .. } => definitive_start_rejection(source)?,
         WorkdirError::FailureContext { reason, source } => {
             definitive_start_rejection(source)?.with_failure_reason(*reason)
         }

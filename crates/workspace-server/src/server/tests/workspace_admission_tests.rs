@@ -168,6 +168,7 @@ impl Fixture {
 
     fn operation(&self, worker: &str) -> Request<Body> {
         let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+            operation_ref: None,
             target_workdir: "attachment".into(),
             expected_connection_id: self.connection_id(worker),
             operation: WorkdirSessionOperation::Read(workdir::ReadRequest {

@@ -276,6 +276,8 @@ pub struct WorkspaceWorkdirSessionOpenRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceWorkdirSessionOperationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<crate::diagnostic::OperationRef>,
     /// Worker-local attachment alias selected by the calling tool router.
     pub target_workdir: String,
     /// Durable attachment lifetime expected by the Host-created operation handle.

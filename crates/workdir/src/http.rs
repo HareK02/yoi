@@ -165,6 +165,8 @@ pub enum WorkdirSessionOperation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkdirSessionOperationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub operation: WorkdirSessionOperation,
 }
 
@@ -394,6 +396,8 @@ impl WorkdirTransportErrorCode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkdirTransportError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub code: WorkdirTransportErrorCode,
     pub message: String,
     /// Internal provider diagnostics. Public response boundaries may omit this.
@@ -408,6 +412,14 @@ impl WorkdirTransportError {
     pub fn from_workdir_error(error: &WorkdirError) -> Self {
         use WorkdirTransportErrorCode as Code;
         let (code, message) = match error {
+            WorkdirError::OperationContext {
+                operation_ref,
+                source,
+            } => {
+                let mut transport = Self::from_workdir_error(source);
+                transport.operation_ref = Some(*operation_ref);
+                return transport;
+            }
             WorkdirError::FailureContext { reason, source } => {
                 let mut transport = Self::from_workdir_error(source);
                 transport.failure_reason = Some(*reason);
@@ -432,6 +444,7 @@ impl WorkdirTransportError {
             ),
             WorkdirError::Unsupported(capability) => {
                 return Self {
+                    operation_ref: crate::diagnostic::current(),
                     code: Code::Unsupported,
                     message: format!("Workdir capability {capability:?} is not available"),
                     denial_reason: None,
@@ -491,6 +504,7 @@ impl WorkdirTransportError {
             }
         };
         Self {
+            operation_ref: crate::diagnostic::current(),
             code,
             message: message.to_string(),
             denial_reason: error.denial_reason(),
@@ -549,6 +563,11 @@ impl WorkdirTransportError {
         };
         let error = if let Some(reason) = self.failure_reason {
             error.with_failure_reason(reason)
+        } else {
+            error
+        };
+        let error = if let Some(reference) = self.operation_ref {
+            error.with_operation_ref(reference)
         } else {
             error
         };
@@ -748,7 +767,13 @@ mod client {
                     "operations",
                 ],
             )?;
-            let operation = WorkdirSessionOperationRequest { operation };
+            let operation_ref = Some(
+                crate::diagnostic::current().unwrap_or_else(crate::diagnostic::OperationRef::fresh),
+            );
+            let operation = WorkdirSessionOperationRequest {
+                operation,
+                operation_ref,
+            };
             let body = serde_json::to_vec(&operation)
                 .map_err(|error| WorkdirError::Unavailable(error.to_string()))?;
             let token = self
@@ -764,7 +789,16 @@ mod client {
                 .send()
                 .await
                 .map_err(http_unavailable)?;
-            decode_response(response).await
+            let result: Result<WorkdirSessionOperationResult, WorkdirError> =
+                decode_response(response).await;
+            result.map_err(|error| {
+                if error.operation_ref().is_some() && error.operation_ref() != operation_ref {
+                    WorkdirError::Transport("Workdir response diagnostic reference mismatch".into())
+                        .with_failure_reason(crate::WorkdirFailureReason::HttpResponseInvalid)
+                } else {
+                    error
+                }
+            })
         }
 
         fn mismatch(expected: &str) -> WorkdirError {
@@ -1365,6 +1399,7 @@ mod client {
                         "POST".to_string(),
                         "/v1/workdir-sessions/s/operations".to_string(),
                         serde_json::to_vec(&WorkdirSessionOperationRequest {
+                            operation_ref: None,
                             operation: WorkdirSessionOperation::Stat(stat),
                         })
                         .unwrap(),
@@ -1510,6 +1545,7 @@ mod tests {
             (WorkdirTransportErrorCode::Internal, 500, "operation failed"),
         ] {
             let transport = WorkdirTransportError {
+                operation_ref: None,
                 failure_reason: None,
                 code,
                 denial_reason: None,

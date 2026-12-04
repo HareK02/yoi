@@ -7,7 +7,16 @@ use workdir::http::{
 };
 
 fn problem(code: Code, operation: WorkdirFailureOperation) -> WorkspaceResponse {
+    problem_with_reference(code, operation, None)
+}
+
+fn problem_with_reference(
+    code: Code,
+    operation: WorkdirFailureOperation,
+    operation_ref: Option<workdir::diagnostic::OperationRef>,
+) -> WorkspaceResponse {
     let details = WorkdirFailureDetails {
+        operation_ref,
         operation,
         classification: code,
         denial_reason: None,
@@ -29,6 +38,7 @@ fn problem(code: Code, operation: WorkdirFailureOperation) -> WorkspaceResponse 
         ))
     } else {
         server_api::WorkdirOperationApiError::provider(WorkdirTransportError {
+            operation_ref,
             code,
             message: "provider-secret /private/path".into(),
             denial_reason: None,
@@ -51,6 +61,115 @@ fn problem(code: Code, operation: WorkdirFailureOperation) -> WorkspaceResponse 
         content_type: Some(error_contract::problem::PROBLEM_CONTENT_TYPE.into()),
         body: serde_json::to_string(&error).unwrap(),
     }
+}
+
+#[tokio::test]
+async fn operation_reference_is_sent_checked_and_recovered_without_trusting_foreign_failures() {
+    for projected in [false, true] {
+        for case in ["matching", "missing", "foreign", "malformed"] {
+            let expected = workdir::diagnostic::OperationRef::fresh();
+            let received = match case {
+                "matching" => Some(expected),
+                "missing" => None,
+                _ => Some(workdir::diagnostic::OperationRef::fresh()),
+            };
+            let mut response = if projected {
+                problem_with_reference(
+                    Code::OutcomeUnknown,
+                    WorkdirFailureOperation::Stat,
+                    received,
+                )
+            } else {
+                WorkspaceResponse {
+                    status: Code::OutcomeUnknown.http_status(),
+                    content_type: Some("application/json".into()),
+                    body: serde_json::to_string(&WorkdirTransportError {
+                        operation_ref: received,
+                        code: Code::OutcomeUnknown,
+                        message: "provider-secret /private/path".into(),
+                        denial_reason: None,
+                        failure_reason: Some(workdir::WorkdirFailureReason::ProviderResponseLost),
+                    })
+                    .unwrap(),
+                }
+            };
+            if case == "malformed" {
+                let mut body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+                if projected {
+                    body["yoi_failure"]["details"]["operation_ref"] =
+                        json!("private-not-a-reference");
+                } else {
+                    body["operation_ref"] = json!("private-not-a-reference");
+                }
+                response.body = body.to_string();
+            }
+            let client = Arc::new(RecordingWorkspaceClient::new(vec![response]));
+            let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "checkout");
+            let (result, receipts) = workdir::diagnostic::scope(
+                expected,
+                workdir::audit::capture(session.stat(StatRequest {
+                    path: workdir::WorkdirPath::root(),
+                })),
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert_eq!(error.operation_ref(), Some(expected), "{case}");
+            assert_eq!(
+                error.failure_reason(),
+                Some(if matches!(case, "foreign" | "malformed") {
+                    workdir::WorkdirFailureReason::HttpResponseInvalid
+                } else {
+                    workdir::WorkdirFailureReason::ProviderResponseLost
+                }),
+                "{case}"
+            );
+            if matches!(case, "foreign" | "malformed") {
+                assert!(
+                    receipts.is_empty(),
+                    "unmatched receipt must not be published"
+                );
+            } else {
+                assert_eq!(receipts.len(), usize::from(projected));
+            }
+            assert!(!error.to_string().contains("private"));
+            let requests = client.requests();
+            assert_eq!(requests.len(), 1, "no retry");
+            let request: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
+                serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+            assert_eq!(request.operation_ref, Some(expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_adapter_operations_keep_distinct_references_when_legacy_failures_omit_them() {
+    async fn run(reference: workdir::diagnostic::OperationRef) {
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![problem(
+            Code::Unavailable,
+            WorkdirFailureOperation::Stat,
+        )]));
+        let session = WorkspaceAttachedWorkdirSession::handle(client.clone(), "checkout");
+        workdir::diagnostic::scope(reference, async {
+            tokio::task::yield_now().await;
+            let error = session
+                .stat(StatRequest {
+                    path: workdir::WorkdirPath::root(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.operation_ref(), Some(reference));
+            let requests = client.requests();
+            let request: serde_json::Value =
+                serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+            assert_eq!(request["operation_ref"], reference.to_string());
+        })
+        .await;
+    }
+    let first = workdir::diagnostic::OperationRef::fresh();
+    let second = workdir::diagnostic::OperationRef::fresh();
+    assert_ne!(first, second);
+    tokio::join!(run(first), run(second));
+    assert_eq!(workdir::diagnostic::current(), None);
 }
 
 #[tokio::test]

@@ -47,6 +47,7 @@ fn source_cause(error: &Error, operation: Op) -> Option<Cause> {
                 classification: transport.code,
                 denial_reason: transport.denial_reason,
                 failure_reason: transport.failure_reason,
+                operation_ref: transport.operation_ref,
             }));
         }
         Error::WorkdirSessionCloseFailed { failure, .. } => {

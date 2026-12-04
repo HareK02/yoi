@@ -49,10 +49,12 @@ impl WorkdirCleanupFailure {
                         classification: transport.code,
                         denial_reason: transport.denial_reason,
                         failure_reason: transport.failure_reason,
+                        operation_ref: transport.operation_ref,
                     }
                 })
                 .collect(),
             Self::RegistryUnavailable => vec![WorkdirFailureDetails {
+                operation_ref: None,
                 operation: WorkdirFailureOperation::SessionClose,
                 classification: WorkdirTransportErrorCode::Internal,
                 denial_reason: None,
@@ -60,6 +62,7 @@ impl WorkdirCleanupFailure {
             }],
             Self::AttachmentProjection(_) => vec![WorkdirFailureDetails {
                 operation: WorkdirFailureOperation::AttachmentProjection,
+                operation_ref: None,
                 classification: WorkdirTransportErrorCode::Internal,
                 denial_reason: None,
                 failure_reason: Some(WorkdirFailureReason::AttachmentProjectionUnavailable),

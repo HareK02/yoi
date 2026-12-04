@@ -1711,7 +1711,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .inner
             .checkout_lock
             .try_lock()
-            .map_err(|_| WorkdirError::Unavailable("checkout provider busy".into()))?;
+            .map_err(provider_lock_error)?;
         let provider_root = self.checkout_root()?;
         let mut inner = self.checkout_access();
         inner.pinned_root = Some(provider_root);
@@ -1760,7 +1760,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .inner
             .checkout_lock
             .try_lock()
-            .map_err(|_| WorkdirError::Unavailable("checkout provider busy".into()))?;
+            .map_err(provider_lock_error)?;
         let root = self.checkout_root().map_err(|error| match error {
             WorkdirError::Io { source, .. } => checkout_observe_io(&path, source),
             error => error,
@@ -1797,7 +1797,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .inner
             .checkout_lock
             .try_lock()
-            .map_err(|_| WorkdirError::Unavailable("checkout provider busy".into()))?;
+            .map_err(provider_lock_error)?;
         let path = request.target;
         let root = self
             .checkout_root()
@@ -1983,7 +1983,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .inner
             .checkout_lock
             .try_lock()
-            .map_err(|_| WorkdirError::Unavailable("filesystem provider busy".into()))?;
+            .map_err(provider_lock_error)?;
         self.ensure_capability(WorkdirSessionCapability::Read)?;
         let logical = request.path.clone();
         self.validate_operation_path(&request.path)?;
@@ -2018,7 +2018,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .inner
             .checkout_lock
             .try_lock()
-            .map_err(|_| WorkdirError::Unavailable("filesystem provider busy".into()))?;
+            .map_err(provider_lock_error)?;
         self.ensure_capability(WorkdirSessionCapability::Write)?;
         let logical = request.path.clone();
         self.validate_operation_path(&request.path)?;
@@ -2033,7 +2033,7 @@ impl WorkdirSession for LocalWorkdirSession {
             .inner
             .checkout_lock
             .try_lock()
-            .map_err(|_| WorkdirError::Unavailable("filesystem provider busy".into()))?;
+            .map_err(provider_lock_error)?;
         self.ensure_capability(WorkdirSessionCapability::Edit)?;
         let logical = request.path.clone();
         self.validate_operation_path(&request.path)?;
@@ -2098,7 +2098,8 @@ impl WorkdirSession for LocalWorkdirSession {
             if starts.len() >= 4096 {
                 return Err(WorkdirError::Unavailable(
                     "session command start identity capacity reached".into(),
-                ));
+                )
+                .with_failure_reason(crate::WorkdirFailureReason::ProviderCapacityReached));
             }
         }
         let id = self.inner.next_command_id.fetch_add(1, Ordering::Relaxed);
@@ -2124,7 +2125,8 @@ impl WorkdirSession for LocalWorkdirSession {
             } else {
                 return Err(WorkdirError::Unavailable(
                     "command transport capacity reached; drain existing commands".into(),
-                ));
+                )
+                .with_failure_reason(crate::WorkdirFailureReason::ProviderCapacityReached));
             }
         }
         let mut resources = self
@@ -2286,6 +2288,23 @@ fn checkout_io(path: &WorkdirPath, error: std::io::Error) -> WorkdirError {
     }
 }
 
+fn provider_lock_error<T>(error: std::sync::TryLockError<T>) -> WorkdirError {
+    let reason = match error {
+        std::sync::TryLockError::WouldBlock => crate::WorkdirFailureReason::ProviderBusy,
+        std::sync::TryLockError::Poisoned(_) => crate::WorkdirFailureReason::ProviderLockPoisoned,
+    };
+    tracing::warn!(
+        event = "workdir_provider_observation",
+        provider_kind = "local_filesystem",
+        operation_ref = crate::diagnostic::current().map(tracing::field::display),
+        reason = reason.as_str(),
+        stage = reason.stage().as_str(),
+        "Filesystem provider lock acquisition failed"
+    );
+    WorkdirError::Unavailable("filesystem provider lock is unavailable".into())
+        .with_failure_reason(reason)
+}
+
 fn sanitize_error(error: WorkdirError, logical: &WorkdirPath) -> WorkdirError {
     let path = PathBuf::from(logical.as_str());
     match error {
@@ -2326,10 +2345,23 @@ fn sanitize_error(error: WorkdirError, logical: &WorkdirPath) -> WorkdirError {
                 source: Box::new(WorkdirError::OutOfScope(path)),
             }
         }
-        WorkdirError::Io { source, .. } => WorkdirError::Unavailable(format!(
-            "I/O operation failed for {logical}: {}",
-            source.kind()
-        )),
+        WorkdirError::Io { source, .. } => {
+            let reason = if source.kind() == std::io::ErrorKind::TimedOut {
+                crate::WorkdirFailureReason::ProviderIoTimeout
+            } else {
+                crate::WorkdirFailureReason::ProviderIoFailed
+            };
+            tracing::warn!(
+                event = "workdir_provider_observation",
+                provider_kind = "local_filesystem",
+                operation_ref = crate::diagnostic::current().map(tracing::field::display),
+                reason = reason.as_str(),
+                stage = reason.stage().as_str(),
+                "Filesystem provider I/O failed"
+            );
+            WorkdirError::Unavailable("filesystem provider I/O failed".into())
+                .with_failure_reason(reason)
+        }
         other => other,
     }
 }
@@ -2518,6 +2550,10 @@ fn broken_symlink_error(path: &Path, info: &SymlinkInfo) -> WorkdirError {
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+#[path = "local/diagnostic_tests.rs"]
+mod diagnostic_tests;
 
 #[cfg(test)]
 mod tests {

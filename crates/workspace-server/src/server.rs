@@ -15918,7 +15918,14 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::WorkdirHttpApiError,
     > {
         let operation = workdir::failure::WorkdirFailureOperation::from(&request.operation);
+        let reference = request
+            .operation_ref
+            .unwrap_or_else(workdir::diagnostic::OperationRef::fresh);
         let fallback_log = server_api::WorkdirOperationLogContext {
+            operation_ref: Some(reference),
+            connection_id_hash: Some(crate::worker_source::diagnostic_id_hash(
+                &request.expected_connection_id,
+            )),
             operation: workdir_operation_label(&request.operation),
             stage: "worker_identity",
             workspace_id_hash: crate::worker_source::diagnostic_id_hash(&workspace_id),
@@ -15937,10 +15944,12 @@ impl server_api::ServerApi for ServerApiContractService {
                 AxumPath(ScopedWorkspacePath { workspace_id }),
                 current_worker_contract_headers(&context).map_err(|error| {
                     let mut error = server_api::WorkdirOperationApiError::api(error);
+                    error.operation_ref = Some(reference);
                     error.workdir_log = Some(fallback_log);
                     server_api::WorkdirHttpApiError::from(error)
                 })?,
                 Json(WorkspaceWorkdirSessionOperationRequest {
+                    operation_ref: Some(reference),
                     target_workdir: request.target_workdir,
                     expected_connection_id: request.expected_connection_id,
                     operation: request.operation,
@@ -16355,6 +16364,8 @@ async fn log_failed_api_response(request: Request, next: Next) -> Response {
             path = workdir_path.as_deref().unwrap_or(event.path),
             operation = context.map(|ctx| ctx.operation),
             workdir_stage = context.map(|ctx| ctx.stage),
+            operation_ref = context.and_then(|ctx| ctx.operation_ref).map(tracing::field::display),
+            connection_id_hash = context.and_then(|ctx| ctx.connection_id_hash.as_deref()),
             workspace_id_hash = context.map(|ctx| ctx.workspace_id_hash.as_str()),
             runtime_id_hash = context.and_then(|ctx| ctx.runtime_id_hash.as_deref()),
             worker_id_hash = context.and_then(|ctx| ctx.worker_id_hash.as_deref()),
@@ -23202,10 +23213,14 @@ async fn open_current_worker_workdir_session_locked(
             },
             source_policy,
         ),
-        tracing::info_span!("backend_workdir_session", runtime_id = %runtime_id,
-            worker_runtime_id = %worker.runtime_id, worker_id = %worker.worker_id,
-            attachment_connection_id = %link.connection_id, attachment_alias = %link.alias,
-            workdir_id = %workdir.workdir_id),
+        tracing::info_span!("backend_workdir_session",
+            operation_ref = workdir::diagnostic::current().map(tracing::field::display),
+            runtime_id_hash = %crate::worker_source::diagnostic_id_hash(runtime_id),
+            worker_runtime_id_hash = %crate::worker_source::diagnostic_id_hash(&worker.runtime_id),
+            worker_id_hash = %crate::worker_source::diagnostic_id_hash(&worker.worker_id),
+            connection_id_hash = %crate::worker_source::diagnostic_id_hash(&link.connection_id),
+            attachment_alias_hash = %crate::worker_source::diagnostic_id_hash(&link.alias),
+            workdir_id_hash = %crate::worker_source::diagnostic_id_hash(&workdir.workdir_id)),
     )
     .await
     .map_err(|error| error.into_error())?;
@@ -24239,6 +24254,7 @@ impl InternalWorkdirOperationError {
                             classification: transport.code,
                             denial_reason: transport.denial_reason,
                             failure_reason: transport.failure_reason,
+                            operation_ref: transport.operation_ref,
                         })
                     }
                     _ => None,
@@ -24247,12 +24263,17 @@ impl InternalWorkdirOperationError {
                     server_api::WorkdirOperationApiError::api(error.into_repository_api_error());
                 error.denial_reason = failure_details.and_then(|details| details.denial_reason);
                 error.failure_reason = failure_details.and_then(|details| details.failure_reason);
+                error.operation_ref = failure_details.and_then(|details| details.operation_ref);
                 error.failure_details = failure_details;
                 error
             }
             Self::Provider(error) => server_api::WorkdirOperationApiError::provider(error),
             Self::Contextual { error, context } => {
                 let mut error = error.into_contract_error();
+                error.operation_ref = context.operation_ref.or(error.operation_ref);
+                if let Some(details) = &mut error.failure_details {
+                    details.operation_ref = error.operation_ref;
+                }
                 error.workdir_log = Some(context);
                 error
             }
@@ -24294,6 +24315,7 @@ fn project_workdir_http_error(
                 classification,
                 denial_reason: error.denial_reason,
                 failure_reason: error.failure_reason,
+                operation_ref: error.operation_ref,
             }
         }
     };
@@ -24351,13 +24373,20 @@ async fn scoped_execute_current_worker_workdir_operation(
     headers: HeaderMap,
     Json(request): Json<WorkspaceWorkdirSessionOperationRequest>,
 ) -> std::result::Result<Json<WorkdirSessionOperationResult>, InternalWorkdirOperationError> {
+    let reference = request
+        .operation_ref
+        .unwrap_or_else(workdir::diagnostic::OperationRef::fresh);
     let mut context = server_api::WorkdirOperationLogContext {
+        operation_ref: Some(reference),
+        connection_id_hash: Some(crate::worker_source::diagnostic_id_hash(
+            &request.expected_connection_id,
+        )),
         operation: workdir_operation_label(&request.operation),
         workspace_id_hash: crate::worker_source::diagnostic_id_hash(&path.workspace_id),
         attachment_alias_hash: crate::worker_source::diagnostic_id_hash(&request.target_workdir),
         ..Default::default()
     };
-    let result = async {
+    let result = workdir::diagnostic::scope(reference, async {
     context.stage = "workspace_scope";
     validate_workspace_scope(&api, &path.workspace_id)?;
     context.stage = "worker_identity";
@@ -24490,7 +24519,7 @@ async fn scoped_execute_current_worker_workdir_operation(
         }
     };
     Ok(Json(result))
-    }.await;
+    }).await;
     result.map_err(|error| InternalWorkdirOperationError::Contextual {
         error: Box::new(error),
         context,
@@ -31064,6 +31093,7 @@ async fn serve_external_workdir_provider(
                     if revoking || (connection.access_fenced.load(Ordering::Acquire)
                         && !matches!(&operation, WorkdirSessionOperation::CommandCancel(_))) {
                         let _ = response.send(Err(WorkdirTransportError {
+                            operation_ref: None,
                             failure_reason: None,
                             denial_reason: None,
                             code: workdir::http::WorkdirTransportErrorCode::Unavailable,
@@ -31078,6 +31108,7 @@ async fn serve_external_workdir_provider(
                     };
                     if pending.len() >= pending_limit {
                         let _ = response.send(Err(WorkdirTransportError {
+                            operation_ref: None,
                             failure_reason: None,
                             denial_reason: None,
                             code: workdir::http::WorkdirTransportErrorCode::Unavailable,
@@ -31090,6 +31121,7 @@ async fn serve_external_workdir_provider(
                         Ok(operation) => operation,
                         Err(message) => {
                             let _ = response.send(Err(WorkdirTransportError {
+                                operation_ref: None,
                                 failure_reason: None,
                                 denial_reason: None,
                                 code: workdir::http::WorkdirTransportErrorCode::InvalidRequest,
@@ -31166,6 +31198,7 @@ async fn serve_external_workdir_provider(
                                             Err(error.into_transport_error())
                                         }
                                         ExternalWorkdirOperationOutcome::Cancelled => Err(WorkdirTransportError {
+                                            operation_ref: None,
                                             failure_reason: None,
                                             denial_reason: None,
                                             code: workdir::http::WorkdirTransportErrorCode::Unavailable,
@@ -42967,6 +43000,7 @@ mod tests {
         assert!(matches!(operation, WorkdirSessionOperation::Read(_)));
         response
             .send(Err(WorkdirTransportError {
+                operation_ref: None,
                 failure_reason: None,
                 denial_reason: None,
                 code: workdir::http::WorkdirTransportErrorCode::NotFound,
@@ -47750,6 +47784,7 @@ mod tests {
             ),
         ] {
             let response = InternalWorkdirOperationError::Provider(WorkdirTransportError {
+                operation_ref: None,
                 failure_reason: None,
                 denial_reason: None,
                 code,
@@ -47775,6 +47810,7 @@ mod tests {
             workdir_operation_transport_error(workdir::WorkdirError::InvalidGlob("[".to_string()));
         let remote = workdir_operation_transport_error(
             WorkdirTransportError {
+                operation_ref: None,
                 failure_reason: None,
                 denial_reason: None,
                 code: workdir::http::WorkdirTransportErrorCode::InvalidRequest,

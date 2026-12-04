@@ -37,8 +37,9 @@ fn rewrite_refs(value: &mut Value) {
     }
 }
 
-// Disclose only closed enums and closed objects composed from them. Refuse free
-// text or maps rather than silently widening the domain allowlist in Web.
+// Disclose closed enums/objects and explicitly bounded patterned scalars from trusted
+// Rust schemas. Refuse free text or maps rather than widening the Web allowlist.
+// Patterns are generator input owned by Rust types, never received request data.
 fn field_contract(schema: &Value, schemas: &Map<String, Value>) -> Result<Value, Box<dyn Error>> {
     if let Some(reference) = schema["$ref"].as_str() {
         let name = reference
@@ -56,6 +57,29 @@ fn field_contract(schema: &Value, schemas: &Map<String, Value>) -> Result<Value,
     }
     if let Some(value) = schema["const"].as_str() {
         return Ok(json!([value]));
+    }
+    if schema["type"] == "string" {
+        let pattern = schema["pattern"]
+            .as_str()
+            .filter(|pattern| !pattern.is_empty())
+            .ok_or("domain string requires a nonempty trusted pattern")?;
+        // Both bounds must be explicit nonnegative integers representable exactly in
+        // the generated JavaScript contract; a pattern alone does not bound text.
+        const MAX_JS_INTEGER: u64 = 9_007_199_254_740_991;
+        let min_length = schema["minLength"]
+            .as_u64()
+            .filter(|length| *length <= MAX_JS_INTEGER)
+            .ok_or("domain patterned string requires an explicit minimum length")?;
+        let max_length = schema["maxLength"]
+            .as_u64()
+            .filter(|length| *length <= MAX_JS_INTEGER)
+            .ok_or("domain patterned string requires an explicit maximum length")?;
+        if min_length > max_length {
+            return Err("domain patterned string length bounds are inverted".into());
+        }
+        return Ok(json!({
+            "string_pattern": pattern, "min_length": min_length, "max_length": max_length,
+        }));
     }
     if let Some(branches) = schema["anyOf"]
         .as_array()
@@ -87,7 +111,10 @@ fn field_contract(schema: &Value, schemas: &Map<String, Value>) -> Result<Value,
             json!({"fields":fields, "required":schema["required"].as_array().cloned().unwrap_or_default()}),
         );
     }
-    Err(format!("domain details are no longer a closed-enum allowlist: {schema}").into())
+    Err(format!(
+        "domain details are no longer a closed allowlist or bounded patterned scalar: {schema}"
+    )
+    .into())
 }
 
 #[derive(Default)]
@@ -233,6 +260,72 @@ fn generate() -> Result<String, Box<dyn Error>> {
         "// @generated from Rust domain cause schemas and FailureCause identity. Do not edit.\n// Regenerate/check: cargo run -q -p yoi-workspace-server --example generate_domain_failure_types -- [--check]\n\n{types}\nexport type DomainFailureDetails = {names};\n\nexport const DOMAIN_FAILURE_CONTRACTS = {} as const;\n",
         serde_json::to_string_pretty(&artifacts.contracts)?
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_operation_reference_schema_produces_a_bounded_pattern_contract() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(workdir::diagnostic::OperationRef)).unwrap();
+        let contract = field_contract(&schema, &Map::new()).unwrap();
+        assert_eq!(
+            contract,
+            json!({
+                "string_pattern": schema["pattern"], "min_length": 36, "max_length": 36,
+            })
+        );
+        assert!(
+            contract["string_pattern"]
+                .as_str()
+                .unwrap()
+                .starts_with('^')
+        );
+        assert!(contract["string_pattern"].as_str().unwrap().ends_with('$'));
+        // Exercise the actual optional field/reference closure, not just a hand-built scalar.
+        let mut artifacts = Artifacts::default();
+        artifacts
+            .register::<WorkdirFailureDetails>(
+                json!({"operation":"read", "classification":"unavailable"}),
+                "classification",
+                &["failure_reason", "denial_reason", "classification"],
+            )
+            .unwrap();
+        let optional = artifacts.contracts["workdir"]["fields"]["operation_ref"]["any_of"]
+            .as_array()
+            .unwrap();
+        assert_eq!(optional.len(), 2);
+        assert!(optional.contains(&contract));
+        assert!(optional.contains(&json!([null])));
+    }
+
+    #[test]
+    fn free_unbounded_or_invalid_string_schemas_are_rejected() {
+        for schema in [
+            json!({"type":"string"}),
+            json!({"type":"string", "minLength":0, "maxLength":36}),
+            json!({"type":"string", "pattern":"^a$"}),
+            json!({"type":"string", "pattern":"^a$", "minLength":1}),
+            json!({"type":"string", "pattern":"^a$", "maxLength":1}),
+            json!({"type":"string", "pattern":"", "minLength":1, "maxLength":36}),
+            json!({"type":"string", "pattern":"^a$", "minLength":2, "maxLength":1}),
+            json!({"type":"string", "pattern":"^a$", "minLength":-1, "maxLength":36}),
+            json!({"type":"string", "pattern":"^a$", "minLength":1, "maxLength":1.5}),
+            json!({"type":"string", "pattern":"^a$", "minLength":1, "maxLength":9_007_199_254_740_992_u64}),
+        ] {
+            assert!(
+                field_contract(&schema, &Map::new()).is_err(),
+                "accepted {schema}"
+            );
+        }
+        // Existing closed enums remain unchanged and do not need scalar bounds.
+        assert_eq!(
+            field_contract(&json!({"type":"string", "enum":["known"]}), &Map::new()).unwrap(),
+            json!(["known"])
+        );
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

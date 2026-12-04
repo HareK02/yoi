@@ -510,6 +510,7 @@ mod offline_process {
                 operations.fetch_add(1, Ordering::SeqCst);
                 if mode == 409 {
                     let error = server_api::WorkdirOperationApiError::provider(WorkdirTransportError {
+                        operation_ref: None,
                         code: WorkdirTransportErrorCode::Conflict,
                         message: "isolated replacement connection".into(),
                         denial_reason: None,

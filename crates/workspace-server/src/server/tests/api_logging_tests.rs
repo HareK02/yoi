@@ -575,6 +575,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             "POST",
             &format!("{path}?token=query-secret"),
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+                operation_ref: None,
                 target_workdir: "checkout".to_string(),
                 expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
                 operation: WorkdirSessionOperation::CommandStatus(handle.clone()),
@@ -643,6 +644,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             ));
             response
                 .send(Err(WorkdirTransportError {
+                    operation_ref: None,
                     failure_reason: None,
                     denial_reason: reason,
                     code,
@@ -705,6 +707,8 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
         );
     }
     for reason in [
+        workdir::WorkdirFailureReason::ProviderBusy,
+        workdir::WorkdirFailureReason::ProviderUnavailable,
         workdir::WorkdirFailureReason::SessionClosed,
         workdir::WorkdirFailureReason::CommandTerminalMissing,
         workdir::WorkdirFailureReason::HttpTimeout,
@@ -713,12 +717,14 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
         workdir::WorkdirFailureReason::AuthorizationStale,
         workdir::WorkdirFailureReason::RuntimeStopped,
     ] {
+        let reference = workdir::diagnostic::OperationRef::fresh();
         let request = runtime_source_request(
             &identity,
             Some(&fixture.worker.worker_id),
             "POST",
             &path,
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+                operation_ref: Some(reference),
                 target_workdir: "checkout".into(),
                 expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
                 operation: WorkdirSessionOperation::CommandOutput(workdir::CommandOutputRequest {
@@ -745,6 +751,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             ));
             response
                 .send(Err(WorkdirTransportError {
+                    operation_ref: None,
                     code: Code::Unavailable,
                     message: "body-secret /private/provider/path".into(),
                     denial_reason: None,
@@ -772,6 +779,19 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
         assert!(!body.to_string().contains("/private/provider/path"));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["failure_reason"], reason.as_str());
+        assert_eq!(
+            body["yoi_failure"]["details"]["operation_ref"],
+            reference.to_string()
+        );
+        assert_eq!(events[0]["operation_ref"], reference.to_string());
+        assert_eq!(
+            events[0]["connection_id_hash"],
+            crate::worker_source::diagnostic_id_hash(&connection_id(
+                &fixture.api,
+                &fixture.worker,
+                "checkout"
+            ),)
+        );
         assert_eq!(events[0]["failure_stage"], reason.stage().as_str());
         assert_eq!(events[0]["operation"], "command_output");
         assert_eq!(events[0]["workdir_stage"], "provider_dispatch");
@@ -807,6 +827,7 @@ async fn generated_workdir_api_errors_preserve_response_and_log_details() {
     configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
     let body = serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+        operation_ref: None,
         target_workdir: "checkout".to_string(),
         expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
         operation: WorkdirSessionOperation::CommandStatus(CommandHandle("body-secret".to_string())),
@@ -827,8 +848,13 @@ async fn generated_workdir_api_errors_preserve_response_and_log_details() {
     ))
     .into_repository_api_error();
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, serde_json::to_value(expected).unwrap());
+    let mut expected = serde_json::to_value(expected).unwrap();
+    let reference: workdir::diagnostic::OperationRef =
+        serde_json::from_value(body["operation_ref"].clone()).unwrap();
+    expected["operation_ref"] = serde_json::to_value(reference).unwrap();
+    assert_eq!(body, expected);
     assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["operation_ref"], reference.to_string());
     assert_eq!(events[0]["kind"], "workdir_session_operation_api_403");
     assert_eq!(events[0]["message"], "Workdir operation failed");
     assert_eq!(events[0]["operation"], "command_status");

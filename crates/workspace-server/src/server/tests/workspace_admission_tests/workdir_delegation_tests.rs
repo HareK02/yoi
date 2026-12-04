@@ -201,6 +201,7 @@ async fn run_with_external_provider(capabilities: Caps) {
             Some(worker),
             &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations"),
             serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+                operation_ref: None,
                 target_workdir: "attachment".into(),
                 expected_connection_id: f.connection_id(worker),
                 operation,

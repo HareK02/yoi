@@ -107,7 +107,12 @@ impl Drop for Harness {
 }
 impl Harness {
     async fn raw_operation(&self, operation: serde_json::Value) -> reqwest::Response {
-        let body = serde_json::to_vec(&serde_json::json!({"operation": operation})).unwrap();
+        self.raw_body(serde_json::json!({"operation": operation}))
+            .await
+    }
+
+    async fn raw_body(&self, request: serde_json::Value) -> reqwest::Response {
+        let body = serde_json::to_vec(&request).unwrap();
         let token = self
             .authorization
             .bearer_token(
@@ -245,6 +250,56 @@ impl Harness {
             authorization,
         }
     }
+}
+
+#[tokio::test]
+async fn signed_http_operation_failures_keep_each_reference_and_reject_non_reference_text() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let harness = Harness::new().await;
+        let first = workdir::diagnostic::OperationRef::fresh();
+        let second = workdir::diagnostic::OperationRef::fresh();
+        assert_ne!(first, second);
+        let operation = serde_json::to_value(WorkdirSessionOperation::Stat(StatRequest {
+            path: WorkdirPath::new("private-missing-file-marker").unwrap(),
+        }))
+        .unwrap();
+        let first_request = serde_json::json!({"operation_ref": first, "operation": operation});
+        let second_request = serde_json::json!({"operation_ref": second, "operation": operation});
+        let (first_response, second_response) = tokio::join!(
+            harness.raw_body(first_request),
+            harness.raw_body(second_request),
+        );
+        for (response, reference) in [(first_response, first), (second_response, second)] {
+            assert_eq!(response.status().as_u16(), 404);
+            let text = response.text().await.unwrap();
+            assert!(!text.contains("private-missing-file-marker"));
+            let failure: WorkdirTransportError = serde_json::from_str(&text).unwrap();
+            assert_eq!(failure.operation_ref, Some(reference));
+            assert_eq!(failure.code, WorkdirTransportErrorCode::NotFound);
+        }
+        let response = harness
+            .raw_body(serde_json::json!({"operation": operation}))
+            .await;
+        assert_eq!(response.status().as_u16(), 404);
+        let failure: WorkdirTransportError = response.json().await.unwrap();
+        let fresh = failure
+            .operation_ref
+            .expect("old callers get a fresh safe reference");
+        assert_ne!(fresh, first);
+        assert_ne!(fresh, second);
+        let response = harness
+            .raw_body(serde_json::json!({
+                "operation_ref": "private-not-a-reference-marker",
+                "operation": operation,
+            }))
+            .await;
+        assert_eq!(response.status().as_u16(), 400);
+        let text = response.text().await.unwrap();
+        assert!(!text.contains("private-not-a-reference-marker"));
+        assert!(!text.contains("private-missing-file-marker"));
+    })
+    .await
+    .expect("bounded signed HTTP diagnostic checks");
 }
 
 #[tokio::test]

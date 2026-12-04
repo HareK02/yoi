@@ -531,6 +531,8 @@ impl<'de> Deserialize<'de> for ExternalWorkdirOperationResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalWorkdirOperationError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_ref: Option<crate::diagnostic::OperationRef>,
     code: crate::http::WorkdirTransportErrorCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     denial_reason: Option<crate::WorkdirDenialReason>,
@@ -543,6 +545,7 @@ impl ExternalWorkdirOperationError {
     /// text never crosses the External Workdir trust boundary.
     pub fn from_transport_error(error: WorkdirTransportError) -> Self {
         Self {
+            operation_ref: error.operation_ref,
             code: error.code,
             denial_reason: error.denial_reason,
             failure_reason: error.failure_reason,
@@ -551,6 +554,7 @@ impl ExternalWorkdirOperationError {
 
     pub fn into_transport_error(self) -> WorkdirTransportError {
         WorkdirTransportError {
+            operation_ref: self.operation_ref,
             failure_reason: self.failure_reason,
             code: self.code,
             denial_reason: self.denial_reason,
@@ -811,6 +815,7 @@ mod tests {
         ] {
             let external =
                 ExternalWorkdirOperationError::from_transport_error(WorkdirTransportError {
+                    operation_ref: None,
                     failure_reason: None,
                     code: Code::Denied,
                     message: "/home/operator/private provider-secret".repeat(4096),
@@ -838,6 +843,7 @@ mod tests {
     #[test]
     fn provider_failures_are_closed_and_drop_provider_authored_diagnostics() {
         let error = ExternalWorkdirOperationError::from_transport_error(WorkdirTransportError {
+            operation_ref: None,
             failure_reason: None,
             code: crate::http::WorkdirTransportErrorCode::Internal,
             denial_reason: None,
