@@ -8,6 +8,17 @@ fn reconnect_fixture(
     EmbeddedRuntime,
     CreateWorkerRequest,
 ) {
+    reconnect_fixture_with_workdir(root, None)
+}
+
+fn reconnect_fixture_with_workdir(
+    root: &Path,
+    repo: Option<&Path>,
+) -> (
+    Arc<WorkerRuntimeExecutionBackend<MockFactory>>,
+    EmbeddedRuntime,
+    CreateWorkerRequest,
+) {
     let backend = Arc::new(
         WorkerRuntimeExecutionBackend::new(MockFactory {
             client: MockClient::new(vec![]),
@@ -18,7 +29,8 @@ fn reconnect_fixture(
             observed_cwds: Arc::default(),
             observed_workspace_clients: Arc::default(),
         })
-        .unwrap(),
+        .unwrap()
+        .with_working_directory_materializer(RuntimeGitMaterializer::new(root.join("workdirs"))),
     );
     let runtime = EmbeddedRuntime::with_fs_store_and_execution_backend(
         crate::fs_store::FsRuntimeStoreOptions::new(root.join("runtime")),
@@ -26,7 +38,13 @@ fn reconnect_fixture(
     )
     .unwrap();
     runtime.store_config_bundle(test_bundle()).unwrap();
-    let request = create_request("retained child");
+    let mut request = create_request("retained child");
+    if let Some(repo) = repo {
+        request.workdir_attachment_requests = vec![WorkingDirectoryAttachmentRequest {
+            alias: workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
+            working_directory: working_directory_request(repo),
+        }];
+    }
     runtime.create_worker(request.clone()).unwrap();
     (backend, runtime, request)
 }
@@ -472,4 +490,161 @@ async fn expired_reconnect_destination_retains_streams_until_same_bridge_resumes
             .contains("event stream closed")
     );
     drop((events, logs, new_logs));
+}
+
+#[test]
+fn cold_reconnect_keeps_materialized_workdir_authority_and_original_input_controller() {
+    require_restore_test_environment();
+    let root = tempfile::tempdir().unwrap();
+    let repo = create_clean_repo();
+    let (backend, runtime, request) =
+        reconnect_fixture_with_workdir(root.path(), Some(repo.path()));
+    let worker = WorkerRef::new(request.worker_id);
+    let original = backend.workers.lock().unwrap()[&worker].clone();
+    let context = reconnect_binding(&original)
+        .state
+        .lock()
+        .unwrap()
+        .context
+        .clone();
+    let before = runtime.worker_detail(&worker).unwrap();
+    let logical = crate::runtime::logical_workdir_attachments_from_statuses(
+        &before.workdir_attachments,
+        &request.workdir_attachments,
+    );
+    assert_eq!(logical.len(), 1);
+    assert_eq!(
+        logical[0].capabilities,
+        workdir::WorkdirSessionCapabilities::ALL
+    );
+    let cwd = backend.factory.observed_cwds.lock().unwrap()[0].clone();
+    assert!(cwd.starts_with(root.path().join("workdirs")));
+    assert!(cwd.join("README.md").is_file());
+    drop(runtime);
+    wait_for_expired_destination(&context);
+    let reopened = EmbeddedRuntime::with_fs_store_and_execution_backend(
+        crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("runtime")),
+        backend.clone(),
+    )
+    .unwrap();
+    let after = reopened.worker_detail(&worker).unwrap();
+    assert_eq!(
+        crate::runtime::logical_workdir_attachments_from_statuses(
+            &after.workdir_attachments,
+            &request.workdir_attachments
+        ),
+        logical
+    );
+    assert_eq!(after.workdir_attachments, before.workdir_attachments);
+    assert!(
+        original
+            .handle
+            .same_controller(&backend.workers.lock().unwrap()[&worker].handle)
+    );
+    assert_eq!(
+        backend.factory.observed_cwds.lock().unwrap().as_slice(),
+        &[cwd]
+    );
+    let mut events = original.handle.subscribe();
+    reopened
+        .send_input(&worker, WorkerInput::user("retained-workdir-input"))
+        .unwrap();
+    backend
+        .run_on_adapter_runtime(async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(
+                        events.recv().await.map_err(|e| e.to_string())?,
+                        Event::RunEnd { .. }
+                    ) {
+                        return Ok::<(), String>(());
+                    }
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .unwrap();
+    let Event::Snapshot { session, .. } = original.handle.snapshot_event() else {
+        unreachable!()
+    };
+    assert_eq!(session.entries.iter().filter(|entry| matches!(&entry.data,
+        protocol::SessionSnapshotEntryData::UserInput { segments } if segments == &vec![Segment::text("retained-workdir-input")])).count(), 1);
+    reopened.stop_worker(&worker, None).unwrap();
+    assert_eq!(
+        reopened
+            .execution_termination(&worker)
+            .unwrap()
+            .unwrap()
+            .execution_id,
+        original.tasks.execution_id
+    );
+    assert!(original.tasks.tasks.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unconfirmed_reconnect_retains_original_scope_until_destination_expiry_and_reopen() {
+    require_restore_test_environment();
+    let root = tempfile::tempdir().unwrap();
+    let (backend, runtime, request) = reconnect_fixture(root.path());
+    let worker = WorkerRef::new(request.worker_id);
+    let original = backend.workers.lock().unwrap()[&worker].clone();
+    let binding = reconnect_binding(&original);
+    let old = binding.state.lock().unwrap().context.clone();
+    drop(runtime);
+    wait_for_expired_destination(&old);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *binding.sync_gate.lock().unwrap() = Some(crate::execution::RestoreTestGate {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    // This real constructor installs the new Runtime projection/context, but it
+    // cannot return a controllable Runtime before the bridge confirms readiness.
+    let outcome = EmbeddedRuntime::with_fs_store_and_execution_backend(
+        crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("runtime")),
+        backend.clone(),
+    );
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        outcome.is_err(),
+        "unconfirmed synchronization must not expose a ready Runtime"
+    );
+    assert!(!binding.state.lock().unwrap().ready);
+    assert!(!original.shutdown_requested.load(Ordering::Acquire));
+    assert!(!original.handle.protocol_is_closed());
+    assert!(
+        original
+            .handle
+            .same_controller(&backend.workers.lock().unwrap()[&worker].handle)
+    );
+    let uncertain_context = binding.state.lock().unwrap().context.clone();
+    original.handle.alert(
+        protocol::AlertLevel::Warn,
+        protocol::AlertSource::Worker,
+        "during-reconnect".into(),
+    );
+    release_tx.send(()).unwrap();
+    wait_for_expired_destination(&uncertain_context);
+    let recovered = EmbeddedRuntime::with_fs_store_and_execution_backend(
+        crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("runtime")),
+        backend.clone(),
+    )
+    .unwrap();
+    assert!(binding.state.lock().unwrap().ready);
+    let current = backend.workers.lock().unwrap()[&worker].clone();
+    assert_eq!(current.tasks.execution_id, original.tasks.execution_id);
+    assert!(Arc::ptr_eq(&current.tasks.tasks, &original.tasks.tasks));
+    assert!(current.handle.same_controller(&original.handle));
+    assert!(old.publish_protocol_event(Event::Shutdown).is_err());
+    recovered.stop_worker(&worker, None).unwrap();
+    assert!(original.tasks.tasks.lock().unwrap().is_empty());
+    assert_eq!(
+        recovered
+            .execution_termination(&worker)
+            .unwrap()
+            .unwrap()
+            .execution_id,
+        original.tasks.execution_id
+    );
 }

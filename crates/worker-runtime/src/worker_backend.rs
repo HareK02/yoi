@@ -3779,6 +3779,8 @@ struct RuntimeObservationBinding {
     state: Mutex<RuntimeObservationBindingState>,
     changed: tokio::sync::Notify,
     settled: std::sync::Condvar,
+    #[cfg(test)]
+    sync_gate: Mutex<Option<crate::execution::RestoreTestGate<()>>>,
 }
 
 #[cfg(feature = "ws-server")]
@@ -3799,6 +3801,8 @@ impl RuntimeObservationBinding {
             }),
             changed: tokio::sync::Notify::new(),
             settled: std::sync::Condvar::new(),
+            #[cfg(test)]
+            sync_gate: Mutex::default(),
         }
     }
 
@@ -3854,6 +3858,13 @@ impl RuntimeObservationBinding {
         resubscribe: &mut impl FnMut() -> WorkerProtocolSessionStreams,
         held: &mut Option<Event>,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        if !self.state.lock().unwrap().ready {
+            let gate = self.sync_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait(());
+            }
+        }
         let mut state = self
             .state
             .lock()
@@ -6904,6 +6915,13 @@ where
                 return Err("retained execution reconnect admission identity mismatch".into());
             }
         }
+        let mut expected_logical = crate::runtime::logical_workdir_attachments_from_statuses(
+            &execution.workdir_attachments,
+            &request.request.workdir_attachments,
+        );
+        expected_logical.sort_by(|a, b| a.alias.cmp(&b.alias));
+        let mut observed_logical = request.logical_workdir_attachments.clone();
+        observed_logical.sort_by(|a, b| a.alias.cmp(&b.alias));
         let desired = request
             .logical_workdir_attachments
             .iter()
@@ -6917,8 +6935,7 @@ where
         if execution.shutdown_requested.load(Ordering::Acquire)
             || execution.handle.protocol_is_closed()
             || execution.tasks.has_cleanup_candidates()?
-            || request.request.workspace_workdir_attachments()
-                != request.logical_workdir_attachments
+            || expected_logical != observed_logical
             || execution.workdir_attachments != request.workdir_attachments
             || !execution.handle.workdir_attachments_conform_to(&desired)
             || self.pending_spawn_exists(&request.worker_ref)?
@@ -13902,6 +13919,15 @@ mod tests {
             )
             .await
             .map_err(|err| err.to_string())?;
+            let sessions = restored_workdir_router(
+                &request.workdir_attachments,
+                &request.request.workspace_workdir_attachments(),
+                &BTreeMap::new(),
+                &request.request.workdir_attachments,
+                worker.workspace_client_handle(),
+                only_workdir.map(|_| worker.scope().clone()),
+            )?;
+            worker.bind_workdir_sessions(sessions);
             if save_restore_source {
                 worker
                     .engine_mut()
