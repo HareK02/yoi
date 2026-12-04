@@ -656,6 +656,18 @@ async fn registered_tools_through_signed_runtime_http_retain_safe_diagnostics_in
             assert!(!log_text.contains(secret), "token, JTI or signing key leaked to diagnostics");
             assert!(model_results.iter().all(|result| !result.contains(secret)), "token, JTI or signing key leaked to model results");
         }
+        // Emit only the already-checked public failure and its allowlisted matching
+        // events, so a reviewer can actually resolve the saved reference in this run.
+        let report: Value = serde_json::from_str(model_result.content.as_deref().unwrap()).unwrap();
+        let matched: Vec<_> = logs.fields().into_iter().filter(|event| {
+            event["operation_ref"] == model_ref.to_string()
+                && matches!(event["event"].as_str(), Some("workdir_operation_failed" | "workdir_provider_failure"))
+        }).collect();
+        assert_eq!(matched.len(), 2);
+        let evidence = json!({"model_summary": model_result.summary, "failure": report["failure"], "matched_diagnostics": matched});
+        let evidence = serde_json::to_string(&evidence).unwrap();
+        assert_safe(&evidence);
+        println!("safe_diagnostic_evidence={evidence}");
         assert_eq!(workdir::diagnostic::current(), None);
         assert_eq!(workdir::diagnostic::correlation(), None);
     }).await.expect("bounded Tool -> HTTP -> model -> saved Session diagnostic consumer");

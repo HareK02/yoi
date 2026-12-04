@@ -21977,7 +21977,14 @@
         "description": "Bounded operational diagnostics, never provider text, paths or credentials.\nReasons describe an observation, not retry permission or proof of no effects.",
         "enum": [
           "session_closed",
+          "attachment_revoked",
+          "attachment_admission_closed",
           "provider_unavailable",
+          "provider_busy",
+          "provider_lock_poisoned",
+          "provider_capacity_reached",
+          "provider_io_failed",
+          "provider_io_timeout",
           "provider_grant_expired",
           "provider_admission_closed",
           "provider_dispatch_rejected",
@@ -22061,6 +22068,16 @@
               },
               "operation": {
                 "$ref": "#/components/schemas/WorkdirFailureOperation"
+              },
+              "operation_ref": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkdirOperationRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -22293,6 +22310,12 @@
           "working_directory_cleanup_changes_present",
           "working_directory_cleanup_changes_unknown"
         ],
+        "type": "string"
+      },
+      "WorkdirOperationRef": {
+        "maxLength": 36,
+        "minLength": 36,
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
       },
       "WorkdirTransportErrorCode": {
@@ -26037,7 +26060,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:801cf39b98a15b2fcf6b3b8236710664177053976aa7672cb9a78194ae5c43e2"
+    "x-yoi-source-digest": "sha256:876997bbe3c20b4488dc7da1fcd2b061e3da1ed87323e41d6a2e23186f880643"
   },
   "openapi": "3.1.0",
   "paths": {
