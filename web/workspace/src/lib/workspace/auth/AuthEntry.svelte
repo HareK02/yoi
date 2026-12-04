@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { loginWithLegacyPasskey, loginWithPasskey, registerPasskey, logout } from './api.ts';
+  import { loginWithPasskey, registerPasskey, logout } from './api.ts';
   import { CLEAR_RETURN_EVENT } from './session-state.ts';
   import { BrowserAuth } from './browser-session.svelte.ts';
   import { loadRegistrationPolicy } from './hosting.ts';
@@ -14,7 +14,6 @@
   const auth = new BrowserAuth();
   let handle = $state('');
   let displayName = $state('');
-  let legacyOpen = $state(false);
   let policy = $state<boolean | null>(null);
   let policyLoading = $state(true);
   let policyError = $state('');
@@ -35,10 +34,10 @@
     }
   }
 
-  async function submit(legacy = false) {
+  async function submit() {
     const registering = mode === 'register';
     if (auth.busy || auth.session.kind !== 'ready' || auth.actor ||
-        ((registering || legacy) && !handle.trim()) ||
+        (registering && !handle.trim()) ||
         (registering && (policy !== true || !displayName.trim()))) return;
     const id = handle.trim();
     const name = displayName.trim();
@@ -46,7 +45,7 @@
       registering ? 'Waiting for new account registration…' : 'Waiting for passkey login…',
       registering ? 'New account registered.' : 'Logged in.',
       (signal) => registering ? registerPasskey(id, name, signal)
-        : legacy ? loginWithLegacyPasskey(id, signal) : loginWithPasskey(signal),
+        : loginWithPasskey(signal),
     );
     if (confirmed && auth.actor) {
       await goto(destination, { replaceState: true });
@@ -105,17 +104,6 @@
         <button class="primary" type="submit" disabled={auth.busy}>Log in with passkey</button>
         <p class="muted">Choose a passkey and verify with your device. No account ID is needed.</p>
       </form>
-      <details class="legacy-login" bind:open={legacyOpen}>
-        <summary>Use an older key with account ID</summary>
-        <form onsubmit={(event) => { event.preventDefault(); void submit(true); }}>
-          <p class="muted">If an older key is not listed or cannot sign in above, use compatibility login. After login, open <a href="/account">Account</a> to inspect keys and verify migration. Adding with the same older-key authenticator may be excluded; use a different saved-key provider or authenticator. Keep older keys until normal ID-free login to the intended account is tested.</p>
-          <label>Account ID (handle)
-            <input bind:value={handle} required maxlength="128" autocomplete="username" autocapitalize="off" spellcheck="false" disabled={auth.busy} aria-describedby="legacy-id-help" />
-          </label>
-          <p id="legacy-id-help" class="muted">Use your account ID, not your display name. This only signs in with an existing key; it does not register one.</p>
-          <button type="submit" disabled={auth.busy || !handle.trim()}>Log in with older key</button>
-        </form>
-      </details>
     {:else if policy === true}
       <form onsubmit={(event) => { event.preventDefault(); void submit(); }}>
         <label>Account ID (handle)

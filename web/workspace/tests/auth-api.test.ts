@@ -5,7 +5,7 @@ declare const Deno: {
 import {
   addPasskey,
   loadWhoami,
-  loginWithLegacyPasskey,
+  loginWithPasskey,
   readBoundedAuthResponseJson,
   registerPasskey,
 } from "../src/lib/workspace/auth/api.ts";
@@ -13,7 +13,7 @@ import {
 import {
   authUser,
   credentialFixture,
-  legacyLoginOptions as loginOptions,
+  loginOptions,
   registrationOptions,
 } from "../src/lib/workspace/auth/api.test-fixtures.ts";
 
@@ -141,11 +141,7 @@ async function withBrowserBoundary(
           },
           get: (options: CredentialRequestOptions) => {
             calls.get++;
-            assertEquals([
-              ...new Uint8Array(
-                options.publicKey!.allowCredentials![0].id as ArrayBuffer,
-              ),
-            ], [7, 8, 9]);
+            assertEquals(options.publicKey!.allowCredentials, []);
             return Promise.resolve(credentialFixture(true));
           },
         },
@@ -270,21 +266,7 @@ Deno.test("existing-handle registration rejection never starts WebAuthn or retri
   assertEquals(paths, ["/api/auth/passkeys/registration/options"]);
 });
 
-Deno.test("compatibility login requires a nonempty explicit handle before HTTP or WebAuthn", async () => {
-  await withBrowserBoundary(() => {
-    throw new Error("Unexpected HTTP request");
-  }, async (calls) => {
-    for (const handle of ["", "  ", "\n\t"]) {
-      await assertRejects(
-        loginWithLegacyPasskey(handle),
-        "User handle is required for legacy passkey login.",
-      );
-    }
-    assertEquals(calls, { create: 0, get: 0 });
-  });
-});
-
-Deno.test("login sends the explicit trimmed handle and serializes the assertion", async () => {
+Deno.test("login omits account selection and serializes the assertion", async () => {
   const requests: { path: string; init: RequestInit }[] = [];
   await withBrowserBoundary(async (input, init) => {
     requests.push({ path: String(input), init: init! });
@@ -295,7 +277,7 @@ Deno.test("login sends the explicit trimmed handle and serializes the assertion"
       },
     );
   }, async (calls) => {
-    assertEquals(await loginWithLegacyPasskey(" alice "), {
+    assertEquals(await loginWithPasskey(), {
       user: authUser,
       authentication_reference: "fixture-authentication",
     });
@@ -306,7 +288,6 @@ Deno.test("login sends the explicit trimmed handle and serializes the assertion"
     "/api/auth/passkeys/login/complete",
   ]);
   assertEquals(JSON.parse(String(requests[0].init.body)), {
-    handle: "alice",
     browser_origin: "https://yoi.example",
   });
   const complete = JSON.parse(String(requests[1].init.body));

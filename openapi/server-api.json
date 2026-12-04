@@ -6606,15 +6606,9 @@
       },
       "PasskeyLoginOptionsRequest": {
         "additionalProperties": false,
-        "description": "Normal discoverable login omits the handle: the authenticator selects a credential.\nAn explicit handle selects legacy identified-account login, for non-resident keys or\nkeys registered with an old random WebAuthn user handle. This never adds a key or\nfalls back to another identity. Authenticate first, then enroll an RK from Account.\nExisting challenge states are short-lived and are not migrated to the new ceremony.",
+        "description": "The authenticator selects a credential without a preselected account.",
         "properties": {
           "browser_origin": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "handle": {
             "type": [
               "string",
               "null"
@@ -26045,7 +26039,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:326454bcd67a3cf6dfbb024537c7bb3e3edde9433cb5ea2e446dc9473b60ec20"
+    "x-yoi-source-digest": "sha256:07f5921b39e62dca728456c4973a5a76227c2115a13a0975c3c72d9f90dd7a3f"
   },
   "openapi": "3.1.0",
   "paths": {

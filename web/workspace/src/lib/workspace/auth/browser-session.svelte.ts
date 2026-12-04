@@ -300,7 +300,7 @@ export class BrowserAuth {
       if (result.status === "saved" && sameUser(result.user, before.actor)) {
         this.additionSaved = true;
         this.status =
-          "This addition saved a key to your account. Your current session was checked; the session issued by completion is not confirmed. Test ID-free login with that key before retiring older-key access.";
+          "This addition saved a key to your account. Your current session was checked; the session issued by completion is not confirmed. Test ID-free login with that key in a separate browser profile.";
       } else {this.status =
           "The addition result is still unknown. Completion may still be in flight. Do not add another key yet; check again or use the registered-key list and ID-free login to verify access.";}
     } catch {

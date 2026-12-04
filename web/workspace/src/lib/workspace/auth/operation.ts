@@ -112,7 +112,7 @@ export function operationErrorMessage(error: AuthOperationError): string {
     "cancelled-or-unavailable":
       "The browser did not complete verification. It may have been cancelled, timed out, or found no usable key; the browser does not distinguish these reasons.",
     excluded:
-      "The authenticator reported an existing key (duplicate exclusion). Keep the older key and choose a different device, security key, or passkey provider; do not delete your only working key.",
+      "The authenticator reported an existing key (duplicate exclusion). Keep the working key and choose a different device, security key, or passkey provider; do not delete your only working key.",
     unsupported:
       "This browser or key cannot complete this passkey operation. Use a supported device that can save passkeys and verify with a PIN or biometrics.",
     environment:

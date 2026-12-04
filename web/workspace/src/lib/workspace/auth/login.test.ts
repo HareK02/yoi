@@ -5,11 +5,10 @@ declare const Deno: {
 };
 
 import { AuthOperationError } from "./operation.ts";
-import { loginWithLegacyPasskey, loginWithPasskey } from "./api.ts";
+import { loginWithPasskey } from "./api.ts";
 import {
   authUser,
   credentialFixture,
-  legacyLoginOptions,
   loginOptions,
 } from "./api.test-fixtures.ts";
 
@@ -60,9 +59,8 @@ async function boundary(
       value: (input: string, init: RequestInit) => {
         state.requests.push({ path: String(input), init });
         if (String(input).endsWith("/options")) {
-          const body = JSON.parse(String(init.body));
           return Promise.resolve(
-            Response.json(body.handle ? legacyLoginOptions : loginOptions),
+            Response.json(loginOptions),
           );
         }
         return Promise.resolve(
@@ -85,24 +83,18 @@ async function boundary(
   }
 }
 
-for (const legacy of [false, true]) {
-  Deno.test(`${legacy ? "explicit compatibility" : "discoverable"} login selects only its intended options and serializes assertion`, async () => {
+  Deno.test("discoverable login omits account selection and serializes assertion", async () => {
     await boundary(async (state) => {
       const signal = new AbortController().signal;
       state.credential = async (options) => {
         equal(options.signal, signal);
         equal(options.publicKey?.userVerification, "required");
         const allowed = options.publicKey?.allowCredentials;
-        if (legacy) {
-          equal(allowed?.length, 1);
-          equal([...new Uint8Array(allowed![0].id as ArrayBuffer)], [7, 8, 9]);
-        } else equal(allowed, []);
+        equal(allowed, []);
         return credentialFixture(true);
       };
       equal(
-        await (legacy
-          ? loginWithLegacyPasskey(" alice ", signal)
-          : loginWithPasskey(signal)),
+        await loginWithPasskey(signal),
         { user: authUser, authentication_reference: "fixture-authentication" },
       );
       equal(state.requests.map(({ path }) => path), [
@@ -110,7 +102,6 @@ for (const legacy of [false, true]) {
         "/api/auth/passkeys/login/complete",
       ]);
       equal(JSON.parse(String(state.requests[0].init.body)), {
-        ...(legacy ? { handle: "alice" } : {}),
         browser_origin: "https://yoi.example",
       });
       equal(state.requests.map(({ init }) => init.credentials), [
@@ -123,7 +114,7 @@ for (const legacy of [false, true]) {
       equal(complete.credential.response.userHandle, null);
     });
   });
-  Deno.test(`${legacy ? "compatibility" : "discoverable"} login cancellation and late aborted credential never send completion`, async () => {
+  Deno.test("discoverable login cancellation and late aborted credential never send completion", async () => {
     for (const late of [false, true]) {
       await boundary(async (state) => {
         const controller = new AbortController();
@@ -132,9 +123,7 @@ for (const legacy of [false, true]) {
           return late ? credentialFixture(true) : null;
         };
         try {
-          await (legacy
-            ? loginWithLegacyPasskey("alice", controller.signal)
-            : loginWithPasskey(controller.signal));
+          await loginWithPasskey(controller.signal);
           throw new Error("Unexpected login success");
         } catch (error) {
           if (!(error instanceof AuthOperationError)) throw error;
@@ -146,21 +135,3 @@ for (const legacy of [false, true]) {
       });
     }
   });
-}
-
-Deno.test("explicit compatibility rejects empty handles before HTTP or WebAuthn", async () => {
-  await boundary(async (state) => {
-    for (const handle of ["", "  ", "\n\t"]) {
-      try {
-        await loginWithLegacyPasskey(handle);
-        throw new Error("Unexpected login success");
-      } catch (error) {
-        equal(
-          (error as Error).message,
-          "User handle is required for legacy passkey login.",
-        );
-      }
-    }
-    equal(state.requests, []);
-  });
-});

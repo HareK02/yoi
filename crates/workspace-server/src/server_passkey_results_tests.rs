@@ -342,12 +342,6 @@ async fn own_key_list_is_safe_and_only_verified_normal_login_marks_confirmation(
         .get_authenticated("/api/auth/passkeys", Some(&other_cookie), None)
         .await;
     assert_ne!(other["keys"][0]["key_reference"], reference);
-    assert_eq!(f.login("owner", &mut key).await, owner);
-    let (_, legacy) = f
-        .get_authenticated("/api/auth/passkeys", Some(&cookie), None)
-        .await;
-    assert!(legacy["keys"][0]["last_used_at"].is_string());
-    assert!(legacy["keys"][0]["normal_login_verified_at"].is_null());
     // Rejected normal assertion does not produce confirmation metadata.
     let mut invalid = f.discoverable_request(&mut key).await;
     invalid.credential.response.signature = vec![0u8; 64].into();
