@@ -844,6 +844,15 @@ impl Store for WorkerSessionStore {
         parse_session_log_jsonl(&fs::read(path)?, session_id, segment_id)
     }
 
+    fn read_all_bounded(
+        &self,
+        session_id: SessionId,
+        segment_id: SegmentId,
+        max_bytes: u64,
+    ) -> Result<(Vec<LogEntry>, u64), StoreError> {
+        self.read_all_read_only_bounded(session_id, segment_id, max_bytes)
+    }
+
     fn list_sessions(&self) -> Result<Vec<SessionId>, StoreError> {
         Ok(self.session_id()?.into_iter().collect())
     }

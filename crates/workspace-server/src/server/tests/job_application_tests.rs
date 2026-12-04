@@ -152,7 +152,7 @@ async fn consolidation_consumes_same_deletion_boundary_without_journal_state() {
 struct RecordingFixture {
     fixture: Fixture,
     job_id: String,
-    chunks: Vec<session_store::capture::CaptureDto>,
+    chunks: Vec<session_store::capture::SessionCapture>,
 }
 
 impl RecordingFixture {

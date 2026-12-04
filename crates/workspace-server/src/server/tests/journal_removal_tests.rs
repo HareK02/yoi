@@ -1074,8 +1074,8 @@ fn assert_retained_recording(
                     .unwrap();
                 let entry = slice
                     .capture
-                    .entries
-                    .first()
+                    .entries()
+                    .next()
                     .expect("retained original remains readable");
                 let session_store::capture::CaptureBody::CanonicalPublic {
                     descriptor: actual,
@@ -1689,8 +1689,7 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
     assert!(
         inputs.iter().any(|(_, input)| input
             .capture
-            .entries
-            .iter()
+            .entries()
             .map(|entry| match &entry.body {
                 session_store::capture::CaptureBody::CanonicalPublic { text, .. } => text.len(),
                 _ => 0,
@@ -1725,7 +1724,7 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
         assert!(!store.journal_retention_required(&host).unwrap());
         let mut selected = inputs
             .iter()
-            .filter(|(_, input)| input.capture.session_id == attr.session_id)
+            .filter(|(_, input)| input.capture.session_id() == attr.session_id)
             .flat_map(|(_, input)| input.selected_ranges.clone())
             .collect::<Vec<_>>();
         selected.sort_by_key(|range| (range.source.order, range.bytes.start));
@@ -1745,13 +1744,13 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
         assert_eq!(next, (member.end.canonical_order, member.end.byte_offset));
         let mut pieces = inputs
             .iter()
-            .filter(|(_, input)| input.capture.session_id == attr.session_id)
+            .filter(|(_, input)| input.capture.session_id() == attr.session_id)
             .flat_map(|(_, input)| {
                 input
                     .selected_ranges
                     .iter()
                     .cloned()
-                    .zip(input.capture.entries.iter().cloned())
+                    .zip(input.capture.entries().cloned())
             })
             .collect::<Vec<_>>();
         pieces.sort_by_key(|(range, _)| (range.source.order, range.bytes.start));
@@ -2347,15 +2346,9 @@ async fn physical_archive_publication_failure_holds_source_then_restarts_origina
     f.wait_for_input().await;
     f.assert_removed_with_pending_recording();
     let (job_id, input) = f.model.inputs.lock().unwrap()[0].clone();
-    assert!(
-        input
-            .capture
-            .entries
-            .iter()
-            .any(|entry| matches!(&entry.body,
+    assert!(input.capture.entries().any(|entry| matches!(&entry.body,
         session_store::capture::CaptureBody::CanonicalPublic { text, .. }
-            if text.contains("record once; resume physical retention only")))
-    );
+            if text.contains("record once; resume physical retention only"))));
     f.model.set(ModelAction::Record);
     f.wait_recorded().await;
     let completed = f.prepared();
@@ -2748,7 +2741,7 @@ async fn pending_original_model_and_accepted_queue_are_not_stopped_or_discarded_
         .lock()
         .unwrap()
         .iter()
-        .flat_map(|(_, input)| input.capture.entries.iter())
+        .flat_map(|(_, input)| input.capture.entries())
         .filter_map(|entry| match &entry.body {
             session_store::capture::CaptureBody::CanonicalPublic { text, .. } => Some(text.clone()),
             _ => None,

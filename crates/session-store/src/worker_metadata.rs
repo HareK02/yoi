@@ -1084,6 +1084,16 @@ where
     ) -> Result<Vec<crate::LogEntry>, crate::StoreError> {
         self.session_store.read_all(session_id, segment_id)
     }
+    fn read_all_bounded(
+        &self,
+        session_id: SessionId,
+        segment_id: SegmentId,
+        max_bytes: u64,
+    ) -> Result<(Vec<crate::LogEntry>, u64), crate::StoreError> {
+        self.session_store
+            .read_all_bounded(session_id, segment_id, max_bytes)
+    }
+
     fn list_sessions(&self) -> Result<Vec<SessionId>, crate::StoreError> {
         self.session_store.list_sessions()
     }

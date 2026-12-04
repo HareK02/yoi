@@ -3283,13 +3283,14 @@ mod tests {
             assert_eq!(request.max_entries, 3);
             assert_eq!(request.max_serialized_bytes, 128 * 1024);
             Ok(session_store::capture::RecordingCaptureSlice {
-                capture: session_store::capture::CaptureDto {
-                    version: 1,
-                    session_id: request.session_id.to_string(),
-                    segment_id: request.active_segment_id.unwrap().to_string(),
-                    view_entry_count: 11,
-                    entries: Vec::new(),
-                },
+                capture: session_store::capture::SessionCapture::from_entries(
+                    request.session_id.to_string(),
+                    request.active_segment_id.unwrap().to_string(),
+                    11,
+                    Vec::new(),
+                    Default::default(),
+                )
+                .unwrap(),
                 next: None,
             })
         }
@@ -3438,11 +3439,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            captured.capture.session_id,
+            captured.capture.session_id(),
             release_capture.session_id.to_string()
         );
         assert_eq!(
-            captured.capture.segment_id,
+            captured.capture.segment_id(),
             release_capture.active_segment_id.unwrap().to_string()
         );
         assert!(captured.next.is_none());

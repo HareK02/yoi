@@ -100,7 +100,7 @@ impl ConnectedJournalModel {
             input_json,
             "render preserves the exact persisted JSON bytes"
         );
-        assert!(frozen.capture.entries.iter().all(|entry| matches!(
+        assert!(frozen.capture.entries().all(|entry| matches!(
             &entry.body, session_store::capture::CaptureBody::CanonicalPublic { text, .. } if !text.is_empty())));
         let ranges = serde_json::to_value(&frozen.selected_ranges).unwrap();
         // Runtime Controllers deliberately retain alias-routed core schemas for their
@@ -580,7 +580,7 @@ async fn backend_real_runtime_journal_release_and_next_body_persisted_startup() 
         let attempt = crate::backend_job::attempt_id(&saved.request.job_id, saved.current_attempt);
         assert_eq!(*rendered, original.worker_input(&attempt).unwrap());
         let input = subjektiv::journal::recording::JournalInput::decode(&original.input).unwrap();
-        assert_eq!(input.capture.session_id, old_attr.session_id);
+        assert_eq!(input.capture.session_id(), old_attr.session_id);
         assert!(actual.contains("User chose B rather than A"));
         assert!(actual.contains("Partial B implementation"));
     }

@@ -138,6 +138,9 @@ pub(crate) fn restore_history_entries(
                     .iter_mut()
                     .find(|existing| existing.annotation.entry_id == entry.metadata.entry_id)
                     .ok_or_else(|| "tool result correction target is missing".to_string())?;
+                if target.annotation != entry.metadata {
+                    return Err("tool result correction changed immutable metadata".into());
+                }
                 if !matches!((&target.item, &entry.item), (Item::ToolResult { call_id, .. }, session_store::LoggedItem::ToolResult { call_id: replacement, .. }) if call_id == replacement)
                 {
                     return Err("tool result correction changed call identity".to_string());

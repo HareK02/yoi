@@ -205,7 +205,7 @@ async fn explicit_release_hands_off_unadmitted_multisession_history_without_wait
         assert!(
             inputs
                 .iter()
-                .filter(|(_, input)| input.capture.session_id == retained.session_id)
+                .filter(|(_, input)| input.capture.session_id() == retained.session_id)
                 .count()
                 >= 2,
             "one Session must continue across immutable Job inputs"
@@ -216,9 +216,9 @@ async fn explicit_release_hands_off_unadmitted_multisession_history_without_wait
                 let mut fragments = Vec::new();
                 for (_, input) in inputs
                     .iter()
-                    .filter(|(_, input)| input.capture.session_id == member.session_id)
+                    .filter(|(_, input)| input.capture.session_id() == member.session_id)
                 {
-                    for entry in &input.capture.entries {
+                    for entry in input.capture.entries() {
                         if entry.order != descriptor.canonical_order {
                             continue;
                         }

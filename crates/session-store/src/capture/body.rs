@@ -7,6 +7,8 @@ use serde::de::Error as _;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+#[path = "export_budget.rs"]
+mod export_budget;
 
 pub const CAPTURE_VERSION: u32 = 1;
 
@@ -233,7 +235,7 @@ impl CaptureBody {
         })
     }
 
-    fn fields(&self) -> Vec<(RawField, &str)> {
+    pub(super) fn fields(&self) -> Vec<(RawField, &str)> {
         match self {
             Self::CanonicalPublic { text, .. } => vec![(RawField::CanonicalPublic, text)],
             Self::Message { content, .. } => content
@@ -266,7 +268,7 @@ impl CaptureBody {
         }
     }
 
-    fn metadata(&self, field: RawField) -> CaptureBodyMetadata {
+    pub(super) fn metadata(&self, field: RawField) -> CaptureBodyMetadata {
         match self {
             Self::CanonicalPublic {
                 descriptor,
@@ -351,7 +353,7 @@ pub struct CaptureEntryDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CaptureDto {
+struct CaptureWire {
     pub version: u32,
     pub session_id: String,
     pub segment_id: String,
@@ -385,8 +387,16 @@ impl Default for CaptureLimits {
 pub enum CaptureError {
     #[error("unsupported capture representation version")]
     UnsupportedVersion,
-    #[error("capture exceeds caller resource limits")]
-    ResourceLimit,
+    #[error(
+        "capture resource limit: phase={phase}, dimension={dimension}, limit={limit}, used={used}, lower_bound={lower_bound}"
+    )]
+    ResourceLimit {
+        phase: &'static str,
+        dimension: &'static str,
+        limit: usize,
+        used: usize,
+        lower_bound: bool,
+    },
     #[error("invalid capture: {0}")]
     Invalid(&'static str),
     #[error("reference or cursor belongs to another capture/session/purpose")]
@@ -397,8 +407,15 @@ pub enum CaptureError {
     PolicyDenied,
     #[error("invalid entry range or UTF-8 byte offset")]
     InvalidRange,
-    #[error("budget cannot fit the next item and continuation metadata")]
-    BudgetTooSmall,
+    #[error(
+        "capture budget too small: phase={phase}, dimension={dimension}, limit={limit}, used_at_least={used_at_least}"
+    )]
+    BudgetTooSmall {
+        phase: &'static str,
+        dimension: &'static str,
+        limit: usize,
+        used_at_least: usize,
+    },
     #[error("invalid capture JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -425,27 +442,45 @@ impl Write for ByteCounter {
 
 pub(super) fn json_size<T: Serialize>(value: &T, limit: usize) -> Result<usize, CaptureError> {
     let mut counter = ByteCounter { bytes: 0, limit };
-    serde_json::to_writer(&mut counter, value).map_err(|_| CaptureError::ResourceLimit)?;
+    serde_json::to_writer(&mut counter, value).map_err(|_| CaptureError::ResourceLimit {
+        phase: "serialize",
+        dimension: "encoded_bytes",
+        limit,
+        used: counter.bytes,
+        lower_bound: true,
+    })?;
     Ok(counter.bytes)
 }
 
 fn identity(value: &str, limits: CaptureLimits) -> Result<(), CaptureError> {
-    if value.is_empty()
-        || value.len() > limits.max_identity_bytes
-        || value.chars().any(char::is_control)
-    {
+    if value.len() > limits.max_identity_bytes {
+        return Err(resource(
+            "portable",
+            "identity_bytes",
+            limits.max_identity_bytes,
+            value.len(),
+            false,
+        ));
+    }
+    if value.is_empty() || value.chars().any(char::is_control) {
         return Err(CaptureError::Invalid("identity"));
     }
     Ok(())
 }
 
-impl CaptureDto {
+impl CaptureWire {
     pub fn validate(&self, limits: CaptureLimits) -> Result<(), CaptureError> {
         if self.version != CAPTURE_VERSION {
             return Err(CaptureError::UnsupportedVersion);
         }
         if self.entries.len() > limits.max_entries {
-            return Err(CaptureError::ResourceLimit);
+            return Err(resource(
+                "import",
+                "entries",
+                limits.max_entries,
+                self.entries.len(),
+                false,
+            ));
         }
         identity(&self.session_id, limits)?;
         identity(&self.segment_id, limits)?;
@@ -484,7 +519,13 @@ impl CaptureDto {
                 return Err(CaptureError::Invalid("unusable retained entry"));
             }
             if entry.source.derived_from.len() > limits.max_derivation_sources {
-                return Err(CaptureError::ResourceLimit);
+                return Err(resource(
+                    "import",
+                    "derivation_sources",
+                    limits.max_derivation_sources,
+                    entry.source.derived_from.len(),
+                    false,
+                ));
             }
             for source in &entry.source.derived_from {
                 identity(source, limits)?;
@@ -497,7 +538,13 @@ impl CaptureDto {
             }
             for (_, text) in entry.body.fields() {
                 if text.len() > limits.max_text_bytes {
-                    return Err(CaptureError::ResourceLimit);
+                    return Err(resource(
+                        "import",
+                        "text_bytes",
+                        limits.max_text_bytes,
+                        text.len(),
+                        false,
+                    ));
                 }
             }
             match &entry.body {
@@ -603,20 +650,17 @@ impl CaptureDto {
 
     pub fn decode(bytes: &[u8], limits: CaptureLimits) -> Result<Self, CaptureError> {
         if bytes.len() > limits.max_bytes {
-            return Err(CaptureError::ResourceLimit);
+            return Err(resource(
+                "decode",
+                "encoded_bytes",
+                limits.max_bytes,
+                bytes.len(),
+                false,
+            ));
         }
         let dto: Self = serde_json::from_slice(bytes)?;
         dto.validate(limits)?;
         Ok(dto)
-    }
-
-    pub(super) fn fingerprint(&self) -> String {
-        // These DTOs have only finite, infallibly serializable JSON primitives.
-        let bytes = serde_json::to_vec(self).expect("capture DTO serialization");
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
     }
 }
 
@@ -750,31 +794,74 @@ impl SessionCapture {
         &self.capture_id
     }
 
-    pub fn to_dto(&self) -> CaptureDto {
-        CaptureDto {
+    pub fn view_entry_count(&self) -> u64 {
+        self.view_entry_count
+    }
+
+    pub fn from_entries(
+        session_id: impl Into<String>,
+        segment_id: impl Into<String>,
+        view_entry_count: u64,
+        entries: Vec<CaptureEntryDto>,
+        limits: CaptureLimits,
+    ) -> Result<Self, CaptureError> {
+        let wire = CaptureWire {
+            version: CAPTURE_VERSION,
+            session_id: session_id.into(),
+            segment_id: segment_id.into(),
+            view_entry_count,
+            entries,
+        };
+        wire.validate(limits)?;
+        Self::from_projected(
+            wire.session_id,
+            wire.segment_id,
+            wire.view_entry_count,
+            wire.entries,
+        )
+    }
+
+    pub fn validate(&self, limits: CaptureLimits) -> Result<(), CaptureError> {
+        if self.entries.len() > limits.max_entries {
+            return Err(resource(
+                "export",
+                "entries",
+                limits.max_entries,
+                self.entries.len(),
+                false,
+            ));
+        }
+        self.export_preflight(limits)?;
+        // Portable validation is explicit; ordinary acquisition/read/search do not call it.
+        let wire = CaptureWire {
             version: CAPTURE_VERSION,
             session_id: self.session_id.clone(),
             segment_id: self.segment_id.clone(),
             view_entry_count: self.view_entry_count,
-            entries: self.entries.iter().map(|e| e.dto.clone()).collect(),
-        }
-    }
-
-    pub fn try_from_dto(dto: CaptureDto, limits: CaptureLimits) -> Result<Self, CaptureError> {
-        dto.validate(limits)?;
-        Ok(Self::from_projected(
-            dto.session_id,
-            dto.segment_id,
-            dto.view_entry_count,
-            dto.entries,
-        ))
+            entries: self.entries().cloned().collect(),
+        };
+        wire.validate(limits)
     }
 
     pub fn encode(&self, limits: CaptureLimits) -> Result<Vec<u8>, CaptureError> {
-        self.to_dto().encode(limits)
+        self.validate(limits)?;
+        CaptureWire {
+            version: CAPTURE_VERSION,
+            session_id: self.session_id.clone(),
+            segment_id: self.segment_id.clone(),
+            view_entry_count: self.view_entry_count,
+            entries: self.entries().cloned().collect(),
+        }
+        .encode(limits)
     }
     pub fn decode(bytes: &[u8], limits: CaptureLimits) -> Result<Self, CaptureError> {
-        Self::try_from_dto(CaptureDto::decode(bytes, limits)?, limits)
+        let wire = CaptureWire::decode(bytes, limits)?;
+        Self::from_projected(
+            wire.session_id,
+            wire.segment_id,
+            wire.view_entry_count,
+            wire.entries,
+        )
     }
 
     /// Select fixed view positions. UI order is rebased, while every original
@@ -792,12 +879,12 @@ impl SessionCapture {
                 entry
             })
             .collect();
-        Ok(Self::from_projected(
+        Self::from_projected(
             self.session_id.clone(),
             self.segment_id.clone(),
             range.end - range.start,
             entries,
-        ))
+        )
     }
 
     /// Host-owned target selection may exclude entries without renumbering either
@@ -812,6 +899,7 @@ impl SessionCapture {
                 .cloned()
                 .collect(),
         )
+        .expect("subset of validated capture")
     }
 
     pub fn scoped_ref(
@@ -843,10 +931,10 @@ impl SessionCapture {
                 SessionEntryRef::from_history_entry_id(&entry.entry_id) == reference.entry_ref
             })
             .ok_or(CaptureError::UnknownReference)?;
-        if !entry.dto.policy.allows(purpose) {
+        if !entry.policy().allows(purpose) {
             return Err(CaptureError::PolicyDenied);
         }
-        Ok(&entry.dto)
+        Ok(entry.dto())
     }
 
     pub fn checked_range(
@@ -863,7 +951,7 @@ impl SessionCapture {
         Ok(self
             .entries
             .iter()
-            .map(|entry| &entry.dto)
+            .map(|entry| entry.dto())
             .filter(|entry| {
                 entry.order >= start && entry.order <= end && entry.policy.allows(purpose)
             })
@@ -871,6 +959,15 @@ impl SessionCapture {
     }
 
     pub(super) fn validate_search(&self, options: &SearchOptions) -> Result<(), CaptureError> {
+        if options.query.len() > 64 * 1024 {
+            return Err(resource(
+                "search",
+                "query_bytes",
+                64 * 1024,
+                options.query.len(),
+                false,
+            ));
+        }
         let from = options
             .from
             .as_ref()
@@ -929,9 +1026,18 @@ impl SessionCapture {
         offset: usize,
         max_bytes: usize,
     ) -> Result<RawRead, CaptureError> {
-        let entry = self.resolve_ref(reference, purpose)?;
+        if reference.session_id != self.session_id || reference.capture_id != self.capture_id {
+            return Err(CaptureError::ForeignReference);
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| SessionEntryRef::from_history_entry_id(&e.entry_id) == reference.entry_ref)
+            .ok_or(CaptureError::UnknownReference)?;
+        if !entry.policy().allows(purpose) {
+            return Err(CaptureError::PolicyDenied);
+        }
         let text = entry
-            .body
             .fields()
             .into_iter()
             .find(|(f, _)| *f == field)
@@ -945,7 +1051,16 @@ impl SessionCapture {
             end -= 1;
         }
         if end == offset && offset < text.len() {
-            return Err(CaptureError::BudgetTooSmall);
+            return Err(budget(
+                "read",
+                "utf8_bytes",
+                max_bytes,
+                text[offset..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(0),
+            ));
         }
         Ok(RawRead {
             reference: reference.clone(),
@@ -977,9 +1092,7 @@ impl SessionCapture {
 
     fn normalize_cursor(&self, mut cursor: CaptureCursor) -> Option<CaptureCursor> {
         while let Some(entry) = self.entries.get(cursor.entry_position) {
-            if entry.dto.policy.allows(cursor.purpose)
-                && cursor.field_index < entry.dto.body.fields().len()
-            {
+            if entry.policy().allows(cursor.purpose) && cursor.field_index < entry.fields().len() {
                 return Some(cursor);
             }
             cursor.entry_position += 1;
@@ -999,7 +1112,7 @@ impl SessionCapture {
         max_bytes: usize,
     ) -> Result<BudgetedCaptureSlice, CaptureError> {
         if max_items == 0 {
-            return Err(CaptureError::BudgetTooSmall);
+            return Err(budget("slice", "items", max_items, 1));
         }
         let start = if let Some(cursor) = cursor {
             if cursor.session_id != self.session_id
@@ -1012,10 +1125,10 @@ impl SessionCapture {
                 .entries
                 .get(cursor.entry_position)
                 .ok_or(CaptureError::InvalidRange)?;
-            if !entry.dto.policy.allows(purpose) {
+            if !entry.policy().allows(purpose) {
                 return Err(CaptureError::PolicyDenied);
             }
-            let fields = entry.dto.body.fields();
+            let fields = entry.fields();
             let text = fields
                 .get(cursor.field_index)
                 .ok_or(CaptureError::InvalidRange)?
@@ -1036,26 +1149,37 @@ impl SessionCapture {
             next_cursor: start,
         };
         if json_size(&slice, max_bytes).is_err() {
-            return Err(CaptureError::BudgetTooSmall);
+            return Err(budget(
+                "slice",
+                "encoded_bytes",
+                max_bytes,
+                max_bytes.saturating_add(1),
+            ));
         }
         while slice.items.len() < max_items {
             let Some(current) = slice.next_cursor.clone() else {
                 break;
             };
-            let dto = &self.entries[current.entry_position].dto;
-            let fields = dto.body.fields();
+            let entry = &self.entries[current.entry_position];
+            let fields = entry.fields();
             let (field, text) = fields[current.field_index];
+            json_size(&entry.identity_source(), max_bytes).map_err(|error| match error {
+                CaptureError::ResourceLimit { used, .. } => {
+                    budget("slice", "metadata_bytes", max_bytes, used)
+                }
+                other => other,
+            })?;
             let reference = ScopedSessionEntryRef {
                 session_id: self.session_id.clone(),
                 capture_id: self.capture_id.clone(),
-                entry_ref: SessionEntryRef(format!("E{}", dto.entry_id)),
+                entry_ref: SessionEntryRef(format!("E{}", entry.entry_id.0)),
             };
             let item = CaptureSliceItem {
                 reference,
-                order: dto.order,
-                source: dto.source.clone(),
-                policy: dto.policy,
-                metadata: dto.body.metadata(field),
+                order: entry.order,
+                source: entry.source(),
+                policy: entry.policy(),
+                metadata: entry.metadata(field),
                 field,
                 offset: current.byte_offset,
                 total_bytes: text.len(),
@@ -1110,7 +1234,12 @@ impl SessionCapture {
                 slice.items.pop();
                 slice.next_cursor = Some(current);
                 if slice.items.is_empty() {
-                    return Err(CaptureError::BudgetTooSmall);
+                    return Err(budget(
+                        "slice",
+                        "encoded_bytes",
+                        max_bytes,
+                        max_bytes.saturating_add(1),
+                    ));
                 }
                 break;
             };
@@ -1123,8 +1252,91 @@ impl SessionCapture {
         }
         let json = serde_json::to_vec(&slice)?;
         if json.len() > max_bytes {
-            return Err(CaptureError::BudgetTooSmall);
+            return Err(budget(
+                "slice",
+                "encoded_bytes",
+                max_bytes,
+                max_bytes.saturating_add(1),
+            ));
         }
         Ok(BudgetedCaptureSlice { slice, json })
+    }
+}
+
+fn resource(
+    phase: &'static str,
+    dimension: &'static str,
+    limit: usize,
+    used: usize,
+    lower_bound: bool,
+) -> CaptureError {
+    CaptureError::ResourceLimit {
+        phase,
+        dimension,
+        limit,
+        used,
+        lower_bound,
+    }
+}
+
+impl Serialize for SessionCapture {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.export_preflight(CaptureLimits::default())
+            .map_err(serde::ser::Error::custom)?;
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct Entries<'a>(&'a SessionCapture);
+        impl Serialize for Entries<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.entries.len()))?;
+                for entry in self.0.entries() {
+                    seq.serialize_element(entry)?;
+                }
+                seq.end()
+            }
+        }
+        let mut state = serializer.serialize_struct("SessionCapture", 5)?;
+        state.serialize_field("version", &CAPTURE_VERSION)?;
+        state.serialize_field("session_id", &self.session_id)?;
+        state.serialize_field("segment_id", &self.segment_id)?;
+        state.serialize_field("view_entry_count", &self.view_entry_count)?;
+        state.serialize_field("entries", &Entries(self))?;
+        state.end()
+    }
+}
+impl<'de> Deserialize<'de> for SessionCapture {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CaptureWire::deserialize(deserializer)?;
+        wire.validate(CaptureLimits::default())
+            .map_err(D::Error::custom)?;
+        Self::from_projected(
+            wire.session_id,
+            wire.segment_id,
+            wire.view_entry_count,
+            wire.entries,
+        )
+        .map_err(D::Error::custom)
+    }
+}
+impl PartialEq for SessionCapture {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.segment_id == other.segment_id
+            && self.view_entry_count == other.view_entry_count
+            && self.entries().eq(other.entries())
+    }
+}
+impl Eq for SessionCapture {}
+
+pub(super) fn budget(
+    phase: &'static str,
+    dimension: &'static str,
+    limit: usize,
+    used_at_least: usize,
+) -> CaptureError {
+    CaptureError::BudgetTooSmall {
+        phase,
+        dimension,
+        limit,
+        used_at_least,
     }
 }

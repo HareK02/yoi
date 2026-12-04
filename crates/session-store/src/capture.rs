@@ -22,22 +22,27 @@
 //! separately construct bounded body-bearing inputs. Admission descriptors are not
 //! sufficient Job inputs; saved recording DTOs are read/sliced without live storage.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     LoggedSessionHistoryMetadata as SessionHistoryMetadata,
     LoggedSessionHistoryOrigin as HistoryOrigin,
 };
 mod body;
+mod identity;
 mod recording;
+mod shared;
 use agen::{HistoryEntry, Item, Role};
 pub use body::*;
+pub use identity::CaptureReadLimits;
 use protocol::{
     SessionContentPart, SessionEntryProvenance, SessionMessageRole, SessionSnapshot,
     SessionSnapshotEntryData,
 };
 pub use recording::*;
 use serde::{Deserialize, Serialize};
+use shared::{BoundedText, RenderedText};
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 50;
@@ -170,7 +175,6 @@ pub struct ReferenceEntry {
     pub tool_name: Option<String>,
     pub label: String,
     pub summary: String,
-    search_text: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -263,16 +267,22 @@ pub struct SessionEntryEvidence {
     pub excerpt: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CapturedHistoryEntry {
     use_policy: Option<protocol::SessionEntryUsePolicy>,
     item: Option<Item>,
+    history: Option<(Arc<agen::History<SessionHistoryMetadata>>, usize)>,
+    order: u64,
+    segment: String,
     entry_id: crate::LoggedSessionHistoryEntryId,
     origin: SessionEntryProvenance,
-    dto: CaptureEntryDto,
+    dto: OnceLock<CaptureEntryDto>,
+    original: Option<Arc<CapturedHistoryEntry>>,
+    source: Option<CaptureSource>,
+    policy_override: Option<CaptureUsePolicy>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionCapture {
     session_id: String,
     segment_id: String,
@@ -288,9 +298,11 @@ impl SessionCapture {
         session_id: impl Into<String>,
         segment_id: impl Into<String>,
         snapshot: SessionSnapshot,
-    ) -> Self {
+    ) -> Result<Self, CaptureError> {
+        let session_id = session_id.into();
         let segment_id = segment_id.into();
         let view_entry_count = snapshot.entries.len() as u64;
+        check_entry_budget(snapshot.entries.len(), CaptureReadLimits::default())?;
         let entries = snapshot
             .entries
             .into_iter()
@@ -352,13 +364,47 @@ impl SessionCapture {
                             }
                             _ => return None,
                         };
-                        CaptureBody::project(&item, &entry.provenance, explicit)?
+                        if !policy.any() {
+                            return None;
+                        }
+                        if let Item::Message { role, .. } = &item {
+                            message_reference_kind(
+                                &entry.provenance,
+                                role,
+                                explicit.then_some(protocol::SessionEntryUsePolicy {
+                                    observation_readable: policy.observation_readable,
+                                    memory_evidence: policy.memory_evidence,
+                                }),
+                            )?;
+                        }
+                        return Some(CapturedHistoryEntry {
+                            use_policy: Some(protocol::SessionEntryUsePolicy {
+                                observation_readable: policy.observation_readable,
+                                memory_evidence: policy.memory_evidence,
+                            }),
+                            item: Some(item),
+                            history: None,
+                            order: index as u64,
+                            segment: segment_id.clone(),
+                            entry_id: crate::LoggedSessionHistoryEntryId(entry.entry_id),
+                            origin: entry.provenance.clone(),
+                            dto: OnceLock::new(),
+                            original: None,
+                            source: Some(CaptureSource {
+                                segment_id: segment_id.clone(),
+                                entry_index: index as u64,
+                                provenance: entry.provenance,
+                                history_origin: None,
+                                derived_from: entry.derived_from,
+                            }),
+                            policy_override: Some(policy),
+                        });
                     }
                 };
                 if !policy.any() {
                     return None;
                 }
-                Some(CaptureEntryDto {
+                Some(CapturedHistoryEntry::portable(CaptureEntryDto {
                     entry_id: entry.entry_id,
                     order: index as u64,
                     source: CaptureSource {
@@ -370,41 +416,62 @@ impl SessionCapture {
                     },
                     policy,
                     body,
-                })
+                }))
             })
             .collect();
-        Self::from_projected(session_id.into(), segment_id, view_entry_count, entries)
+        Self::build(session_id, segment_id, view_entry_count, entries)
     }
 
     pub fn new(
         session_id: impl Into<String>,
         segment_id: impl Into<String>,
         items: Vec<Item>,
-    ) -> Self {
+    ) -> Result<Self, CaptureError> {
         let segment_id = segment_id.into();
-        let view_entry_count = items.len() as u64;
+        let session_id = session_id.into();
+        let count = items.len() as u64;
+        check_entry_budget(items.len(), CaptureReadLimits::default())?;
         let entries = items
             .into_iter()
             .enumerate()
-            .filter_map(|(index, item)| {
+            .filter_map(|(position, item)| {
                 let origin = SessionEntryProvenance::LegacyUnknown;
-                let body = CaptureBody::project(&item, &origin, false)?;
-                Some(CaptureEntryDto {
-                    entry_id: format!("{index:08}"),
-                    order: index as u64,
-                    source: CaptureSource {
+                if matches!(
+                    item,
+                    Item::Reasoning { .. }
+                        | Item::AssistantResponseBoundary { .. }
+                        | Item::Message {
+                            role: Role::System,
+                            ..
+                        }
+                ) {
+                    return None;
+                }
+                Some(CapturedHistoryEntry {
+                    use_policy: Some(protocol::SessionEntryUsePolicy {
+                        observation_readable: true,
+                        memory_evidence: true,
+                    }),
+                    item: Some(item),
+                    history: None,
+                    order: position as u64,
+                    segment: segment_id.clone(),
+                    entry_id: crate::LoggedSessionHistoryEntryId(format!("{position:08}")),
+                    origin: origin.clone(),
+                    dto: OnceLock::new(),
+                    original: None,
+                    source: Some(CaptureSource {
                         segment_id: segment_id.clone(),
-                        entry_index: index as u64,
+                        entry_index: position as u64,
                         provenance: origin,
                         history_origin: None,
                         derived_from: Vec::new(),
-                    },
-                    policy: CaptureUsePolicy::PUBLIC,
-                    body,
+                    }),
+                    policy_override: Some(CaptureUsePolicy::PUBLIC),
                 })
             })
             .collect();
-        Self::from_projected(session_id.into(), segment_id, view_entry_count, entries)
+        Self::build(session_id, segment_id, count, entries)
     }
 
     /// Project a complete Host-fixed history whose source positions start at zero.
@@ -414,62 +481,118 @@ impl SessionCapture {
         session_id: impl Into<String>,
         segment_id: impl Into<String>,
         entries: Vec<HistoryEntry<SessionHistoryMetadata>>,
-    ) -> Self {
+    ) -> Result<Self, CaptureError> {
+        Self::from_history_view(
+            session_id,
+            segment_id,
+            Arc::new(agen::History::from_entries(entries)),
+        )
+    }
+
+    /// Retain the common Session history's immutable read view, without copying bodies.
+    /// The Host fixes committed history before supplying this handle; no writer guard is retained.
+    pub fn from_history_view(
+        session_id: impl Into<String>,
+        segment_id: impl Into<String>,
+        history: Arc<agen::History<SessionHistoryMetadata>>,
+    ) -> Result<Self, CaptureError> {
+        Self::from_history_view_with_limits(
+            session_id,
+            segment_id,
+            history,
+            CaptureReadLimits::default(),
+        )
+    }
+
+    pub fn from_history_view_with_limits(
+        session_id: impl Into<String>,
+        segment_id: impl Into<String>,
+        history: Arc<agen::History<SessionHistoryMetadata>>,
+        limits: CaptureReadLimits,
+    ) -> Result<Self, CaptureError> {
+        if history.len() > limits.max_entries {
+            return Err(CaptureError::ResourceLimit {
+                phase: "capture",
+                dimension: "entries",
+                limit: limits.max_entries,
+                used: history.len(),
+                lower_bound: false,
+            });
+        }
+        let session_id = session_id.into();
         let segment_id = segment_id.into();
-        let view_entry_count = entries.len() as u64;
-        let entries = entries
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                let origin = public_provenance(&entry.annotation.origin);
-                let mut item = entry.item;
-                let mut explicit = false;
-                let policy = if let Some(input) = entry.annotation.input_metadata {
-                    explicit = true;
-                    if matches!(
-                        item,
-                        Item::Message {
-                            role: Role::System,
-                            ..
-                        }
-                    ) {
-                        // Only the explicit public projection crosses this boundary.
-                        let public = input.public_item()?;
-                        item = Item::system_message(public.body.clone());
-                    } else if input.feature_payload().is_some() || input.public_item().is_some() {
-                        return None;
-                    }
-                    CaptureUsePolicy::from(input.usage())
-                } else {
-                    if matches!(entry.annotation.origin, HistoryOrigin::Provided { .. }) {
-                        return None;
-                    }
-                    CaptureUsePolicy::PUBLIC
-                };
-                if !policy.any() {
-                    return None;
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashMap::<&str, usize>::new();
+        for (position, entry) in history.entries().iter().enumerate() {
+            if let Some(&previous) = seen.get(entry.annotation.entry_id.0.as_str()) {
+                if history.entries()[previous] != *entry {
+                    return Err(CaptureError::Invalid("conflicting entry identity"));
                 }
-                let body = CaptureBody::project(&item, &origin, explicit)?;
-                Some(CaptureEntryDto {
-                    entry_id: entry.annotation.entry_id.0,
-                    order: index as u64,
-                    source: CaptureSource {
-                        segment_id: segment_id.clone(),
-                        entry_index: index as u64,
-                        provenance: origin,
-                        history_origin: Some(entry.annotation.origin),
-                        derived_from: entry
-                            .annotation
-                            .derivation
-                            .map(|d| d.sources.into_iter().map(|id| id.0).collect())
-                            .unwrap_or_default(),
-                    },
-                    policy,
-                    body,
-                })
-            })
-            .collect();
-        Self::from_projected(session_id.into(), segment_id, view_entry_count, entries)
+                continue;
+            }
+            seen.insert(&entry.annotation.entry_id.0, position);
+            let origin = public_provenance(&entry.annotation.origin);
+            let input = entry.annotation.input_metadata.as_ref();
+            let policy = input
+                .map(|i| CaptureUsePolicy::from(i.usage()))
+                .unwrap_or(CaptureUsePolicy::PUBLIC);
+            if !policy.any()
+                || (input.is_none()
+                    && matches!(entry.annotation.origin, HistoryOrigin::Provided { .. }))
+            {
+                continue;
+            }
+            let visible = match &entry.item {
+                Item::Message {
+                    role: Role::System, ..
+                } => input.and_then(|i| i.public_item()).is_some(),
+                Item::Message { role, .. } => {
+                    if input
+                        .is_some_and(|i| i.feature_payload().is_some() || i.public_item().is_some())
+                    {
+                        false
+                    } else {
+                        message_reference_kind(
+                            &origin,
+                            role,
+                            input.map(|_| protocol::SessionEntryUsePolicy {
+                                observation_readable: policy.observation_readable,
+                                memory_evidence: policy.memory_evidence,
+                            }),
+                        )
+                        .is_some()
+                    }
+                }
+                Item::ToolCall { .. } | Item::ToolResult { .. } => true,
+                _ => false,
+            };
+            if !visible {
+                continue;
+            }
+            entries.push(CapturedHistoryEntry {
+                use_policy: Some(protocol::SessionEntryUsePolicy {
+                    observation_readable: policy.observation_readable,
+                    memory_evidence: policy.memory_evidence,
+                }),
+                item: None,
+                history: Some((history.clone(), position)),
+                order: position as u64,
+                segment: segment_id.clone(),
+                entry_id: entry.annotation.entry_id.clone(),
+                origin,
+                dto: OnceLock::new(),
+                original: None,
+                source: None,
+                policy_override: None,
+            });
+        }
+        Self::build_with_limits(
+            session_id,
+            segment_id,
+            history.len() as u64,
+            entries,
+            limits,
+        )
     }
 
     fn from_projected(
@@ -477,38 +600,47 @@ impl SessionCapture {
         segment_id: String,
         view_entry_count: u64,
         dtos: Vec<CaptureEntryDto>,
-    ) -> Self {
-        let dto = CaptureDto {
-            version: CAPTURE_VERSION,
-            session_id: session_id.clone(),
-            segment_id: segment_id.clone(),
-            view_entry_count,
-            entries: dtos,
-        };
-        let capture_id = dto.fingerprint();
-        let entries: Vec<_> = dto
-            .entries
+    ) -> Result<Self, CaptureError> {
+        let entries = dtos
             .into_iter()
-            .map(|dto| CapturedHistoryEntry {
-                use_policy: Some(protocol::SessionEntryUsePolicy {
-                    observation_readable: dto.policy.observation_readable,
-                    memory_evidence: dto.policy.memory_evidence,
-                }),
-                item: dto.body.to_item(),
-                entry_id: crate::LoggedSessionHistoryEntryId(dto.entry_id.clone()),
-                origin: dto.source.provenance.clone(),
-                dto,
-            })
+            .map(CapturedHistoryEntry::portable)
             .collect();
+        Self::build(session_id, segment_id, view_entry_count, entries)
+    }
+
+    fn build(
+        session_id: String,
+        segment_id: String,
+        view_entry_count: u64,
+        entries: Vec<CapturedHistoryEntry>,
+    ) -> Result<Self, CaptureError> {
+        Self::build_with_limits(
+            session_id,
+            segment_id,
+            view_entry_count,
+            entries,
+            CaptureReadLimits::default(),
+        )
+    }
+
+    fn build_with_limits(
+        session_id: String,
+        segment_id: String,
+        view_entry_count: u64,
+        entries: Vec<CapturedHistoryEntry>,
+        limits: CaptureReadLimits,
+    ) -> Result<Self, CaptureError> {
+        let capture_id =
+            identity::fingerprint(&session_id, &segment_id, view_entry_count, &entries, limits)?;
         let mut overview = Vec::new();
         let mut index = Vec::new();
 
         for entry in &entries {
-            let outcome = match &entry.dto.body {
-                CaptureBody::RunError { message, .. } => {
+            let outcome = match entry.dto.get().map(|dto| &dto.body) {
+                Some(CaptureBody::RunError { message, .. }) => {
                     Some((ReferenceKind::RunError, "run error", message.clone()))
                 }
-                CaptureBody::RunCompleted { result } => Some((
+                Some(CaptureBody::RunCompleted { result }) => Some((
                     ReferenceKind::RunCompleted,
                     "run completed",
                     format!("{result:?}"),
@@ -524,19 +656,18 @@ impl SessionCapture {
                     attachment_count: 0,
                     id: id.clone(),
                     origin: entry.origin.clone(),
-                    entry_range: [entry.dto.order; 2],
+                    entry_range: [entry.order; 2],
                     kind,
                     tool_part: None,
                     tool_name: None,
                     label: label.clone(),
                     summary: summary.clone(),
-                    search_text: text,
                 });
-                if entry.dto.policy.observation_readable {
+                if entry.use_policy.is_none_or(|p| p.observation_readable) {
                     overview.push(OverviewItem {
                         id,
                         origin: entry.origin.clone(),
-                        entry_range: [entry.dto.order; 2],
+                        entry_range: [entry.order; 2],
                         kind,
                         label,
                         text: summary,
@@ -545,15 +676,25 @@ impl SessionCapture {
                 }
                 continue;
             }
-            let Some(item) = &entry.item else { continue };
-            let entry_range = [entry.dto.order; 2];
-            let attachment_count = match entry.dto.body {
-                CaptureBody::ToolResult {
-                    attachment_count, ..
-                } => attachment_count,
-                _ => 0,
-            };
-            match item {
+            if let Some(text) = entry.public_system_text() {
+                index.push(ReferenceEntry {
+                    attachment_count: 0,
+                    use_policy: entry.use_policy,
+                    id: SessionEntryRef::from_history_entry_id(&entry.entry_id),
+                    origin: entry.origin.clone(),
+                    entry_range: [entry.order; 2],
+                    kind: ReferenceKind::System,
+                    tool_part: None,
+                    tool_name: None,
+                    label: "system message".into(),
+                    summary: truncate_chars(text, 240),
+                });
+                continue;
+            }
+            let Some(item) = entry.item() else { continue };
+            let entry_range = [entry.order; 2];
+            let attachment_count = entry.attachment_count();
+            match item.as_ref() {
                 Item::Message { role, content, .. } => {
                     let Some(kind) = message_reference_kind(&entry.origin, role, entry.use_policy)
                     else {
@@ -561,9 +702,9 @@ impl SessionCapture {
                     };
                     let text = content
                         .iter()
-                        .map(|p| p.as_text())
-                        .collect::<Vec<_>>()
-                        .join("");
+                        .flat_map(|p| p.as_text().chars())
+                        .take(240)
+                        .collect::<String>();
                     let label = format!("{} message", kind.as_str());
                     let summary = truncate_chars(&text, 240);
                     let id = SessionEntryRef::from_history_entry_id(&entry.entry_id);
@@ -578,7 +719,6 @@ impl SessionCapture {
                         tool_name: None,
                         label: label.clone(),
                         summary: summary.clone(),
-                        search_text: text.clone(),
                     });
                     if entry.use_policy.is_none_or(|p| p.observation_readable)
                         && matches!(kind, ReferenceKind::User | ReferenceKind::Assistant)
@@ -597,7 +737,7 @@ impl SessionCapture {
                 Item::ToolCall {
                     name, arguments, ..
                 } => {
-                    let text = format!("{name}\n{arguments}");
+                    let _ = arguments;
                     index.push(ReferenceEntry {
                         use_policy: entry.use_policy,
                         attachment_count,
@@ -609,7 +749,6 @@ impl SessionCapture {
                         tool_name: Some(name.clone()),
                         label: format!("tool input: {name}"),
                         summary: format!("Tool call {name}"),
-                        search_text: text,
                     });
                 }
                 Item::ToolResult {
@@ -618,15 +757,7 @@ impl SessionCapture {
                     attachments: _,
                     ..
                 } => {
-                    let attachment_marker = if attachment_count == 0 {
-                        String::new()
-                    } else {
-                        format!("\n[{} image attachment(s)]", attachment_count)
-                    };
-                    let text = format!(
-                        "{summary}\n{}{attachment_marker}",
-                        content.as_deref().unwrap_or_default(),
-                    );
+                    let _ = content;
                     index.push(ReferenceEntry {
                         use_policy: entry.use_policy,
                         attachment_count,
@@ -638,7 +769,6 @@ impl SessionCapture {
                         tool_name: None,
                         label: "tool output".to_string(),
                         summary: truncate_chars(summary, 240),
-                        search_text: text,
                     });
                 }
                 Item::AssistantResponseBoundary { .. } | Item::Reasoning { .. } => {}
@@ -666,15 +796,13 @@ impl SessionCapture {
             let current_entry = overview[overview_index].entry_range[0];
             let next_entry = overview[overview_index + 1].entry_range[0];
             overview[overview_index].intervening_entries = index
-                .iter()
-                .filter(|entry| {
-                    let entry_index = entry.entry_range[0];
-                    entry_index > current_entry && entry_index < next_entry
-                })
-                .count();
+                .partition_point(|entry| entry.entry_range[0] < next_entry)
+                .saturating_sub(
+                    index.partition_point(|entry| entry.entry_range[0] <= current_entry),
+                );
         }
 
-        Self {
+        Ok(Self {
             session_id,
             segment_id,
             capture_id,
@@ -682,12 +810,20 @@ impl SessionCapture {
             entries: Arc::new(entries),
             overview,
             index,
-        }
+        })
     }
 
-    /// Public source entries are immutable; callers retain their own business decisions.
+    fn at_order(&self, order: u64) -> Option<&CapturedHistoryEntry> {
+        self.entries
+            .binary_search_by_key(&order, |entry| entry.order)
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+
+    /// Explicit portable-entry access materializes one public body at a time.
+    /// Ordinary read/search/page operations borrow the retained history instead.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &CaptureEntryDto> {
-        self.entries.iter().map(|entry| &entry.dto)
+        self.entries.iter().map(|entry| entry.dto())
     }
 
     pub fn overview(&self) -> &[OverviewItem] {
@@ -706,7 +842,7 @@ impl SessionCapture {
         if self.validate_search(options).is_err() {
             return Vec::new();
         }
-        let query = options.query.trim().to_lowercase();
+        let query = shared::FoldedQuery::new(&options.query.trim().to_lowercase());
         let limit = options
             .limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
@@ -753,7 +889,11 @@ impl SessionCapture {
                     continue;
                 }
             }
-            if !query.is_empty() && !entry.search_text.to_lowercase().contains(&query) {
+            if !query.is_empty()
+                && !self
+                    .at_order(entry.entry_range[0])
+                    .is_some_and(|e| e.contains(&query))
+            {
                 continue;
             }
             if skipped < options.offset {
@@ -816,11 +956,7 @@ impl SessionCapture {
                     }
                 }
             }
-            let Some(captured) = self
-                .entries
-                .iter()
-                .find(|captured| captured.dto.order == entry.entry_range[0])
-            else {
+            let Some(captured) = self.at_order(entry.entry_range[0]) else {
                 continue;
             };
             let remaining = max_bytes.saturating_sub(bytes);
@@ -828,20 +964,9 @@ impl SessionCapture {
                 truncated = true;
                 break;
             }
-            let rendered = match &captured.dto.body {
-                CaptureBody::RunCompleted { result } => {
-                    format!("[{} RunCompleted]\nresult: {result:?}", entry.id)
-                }
-                CaptureBody::RunError { message, failure } => {
-                    format!("[{} RunError]\nfailure: {failure:?}\n{message}", entry.id)
-                }
-                _ => {
-                    let Some(item) = &captured.item else { continue };
-                    render_item(item, entry, options.detail, usize::MAX)
-                }
-            };
-            truncated |= rendered.len() > remaining;
-            let text = truncate_bytes(&rendered, remaining);
+            let rendered = captured.render(entry, options.detail, remaining);
+            truncated |= rendered.truncated;
+            let text = rendered.text;
             bytes = bytes.saturating_add(text.len());
             entries.push(ReadEntry {
                 id: entry.id.clone(),
@@ -868,7 +993,7 @@ impl SessionCapture {
     pub fn evidence_for_tool_call(&self, call_id: &str) -> Option<SessionEntryEvidence> {
         let captured = self.entries.iter().find(|entry| {
             matches!(
-                entry.item.as_ref(),
+                entry.item().as_deref(),
                 Some(Item::ToolCall {
                     call_id: stored_call_id,
                     ..
@@ -876,7 +1001,7 @@ impl SessionCapture {
             )
         })?;
         let reference = self.index.iter().find(|entry| {
-            entry.entry_range[0] == captured.dto.order
+            entry.entry_range[0] == captured.order
                 && entry.kind == ReferenceKind::Tool
                 && entry.tool_part == Some(ToolPart::Input)
         })?;
@@ -888,21 +1013,13 @@ impl SessionCapture {
         if entry.use_policy.is_some_and(|p| !p.memory_evidence) {
             return None;
         }
-        let captured = self
-            .entries
-            .iter()
-            .find(|captured| captured.dto.order == entry.entry_range[0])?;
-        let excerpt = render_item(
-            captured.item.as_ref()?,
-            entry,
-            ReadDetail::Compact,
-            2 * 1024,
-        );
+        let captured = self.at_order(entry.entry_range[0])?;
+        let excerpt = captured.render(entry, ReadDetail::Compact, 2 * 1024).text;
         Some(SessionEntryEvidence {
-            segment_id: captured.dto.source.segment_id.clone(),
+            segment_id: captured.source_segment().to_owned(),
             entry_ref: entry.id.clone(),
             origin: entry.origin.clone(),
-            entry_range: [captured.dto.source.entry_index; 2],
+            entry_range: [captured.source_index(); 2],
             kind: entry.kind,
             tool_part: entry.tool_part,
             label: entry.label.clone(),
@@ -967,61 +1084,59 @@ fn render_item(
     entry: &ReferenceEntry,
     detail: ReadDetail,
     max_bytes: usize,
-) -> String {
-    let text = match item {
+) -> RenderedText {
+    use std::fmt::Write as _;
+    let mut out = BoundedText::new(max_bytes);
+    match item {
         Item::Message { role, content, .. } => {
-            let text = content
-                .iter()
-                .map(|p| p.as_text())
-                .collect::<Vec<_>>()
-                .join("");
-            format!("[{} {:?}] {text}", entry.id, role)
+            let _ = write!(out, "[{} {role:?}] ", entry.id);
+            for part in content {
+                let _ = out.write_str(part.as_text());
+            }
         }
         Item::ToolCall {
             name, arguments, ..
-        } => match detail {
-            ReadDetail::Compact => format!("[{} ToolInput {name}] (arguments omitted)", entry.id),
-            ReadDetail::Full => format!("[{} ToolInput {name}]\narguments: {arguments}", entry.id),
-        },
+        } => {
+            let _ = write!(out, "[{} ToolInput {name}]", entry.id);
+            match detail {
+                ReadDetail::Compact => {
+                    let _ = out.write_str(" (arguments omitted)");
+                }
+                ReadDetail::Full => {
+                    let _ = write!(out, "\narguments: {arguments}");
+                }
+            }
+        }
         Item::ToolResult {
             summary,
             content,
-            attachments: _,
             is_error,
             ..
         } => {
-            let attachment_line = if entry.attachment_count == 0 {
-                String::new()
-            } else {
-                format!("\nattachments: {} image(s)", entry.attachment_count)
-            };
-            match detail {
-                ReadDetail::Compact => format!(
-                    "[{} ToolOutput{}]\nsummary: {summary}\ncontent: (omitted){attachment_line}",
-                    entry.id,
-                    if *is_error { " error" } else { "" },
-                ),
-                ReadDetail::Full => format!(
-                    "[{} ToolOutput{}]\nsummary: {summary}\ncontent: {}{attachment_line}",
-                    entry.id,
-                    if *is_error { " error" } else { "" },
-                    content.as_deref().unwrap_or_default(),
-                ),
+            let _ = write!(
+                out,
+                "[{} ToolOutput{}]\nsummary: {summary}\ncontent: ",
+                entry.id,
+                if *is_error { " error" } else { "" }
+            );
+            let _ = out.write_str(match detail {
+                ReadDetail::Compact => "(omitted)",
+                ReadDetail::Full => content.as_deref().unwrap_or_default(),
+            });
+            if entry.attachment_count > 0 {
+                let _ = write!(out, "\nattachments: {} image(s)", entry.attachment_count);
             }
         }
-        Item::AssistantResponseBoundary { .. } => {
-            format!("[{} Assistant response boundary omitted]", entry.id)
-        }
-        Item::Reasoning { .. } => format!("[{} Reasoning omitted]", entry.id),
-    };
-    truncate_bytes(&text, max_bytes)
+        _ => {}
+    }
+    out.finish()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return "… [truncated]".to_string();
     }
-    if text.chars().count() <= max_chars {
+    if text.chars().take(max_chars.saturating_add(1)).count() <= max_chars {
         return text.to_string();
     }
     let mut out = text.chars().take(max_chars).collect::<String>();
@@ -1029,21 +1144,33 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn truncate_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
+#[cfg(test)]
+mod tests;
+
+impl std::fmt::Debug for SessionCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCapture")
+            .field("session_id", &self.session_id)
+            .field("segment_id", &self.segment_id)
+            .field("capture_id", &self.capture_id)
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
     }
-    let marker = "… [truncated]";
-    let mut end = max_bytes.saturating_sub(marker.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+}
+
+fn check_entry_budget(used: usize, limits: CaptureReadLimits) -> Result<(), CaptureError> {
+    if used > limits.max_entries {
+        Err(CaptureError::ResourceLimit {
+            phase: "capture",
+            dimension: "entries",
+            limit: limits.max_entries,
+            used,
+            lower_bound: false,
+        })
+    } else {
+        Ok(())
     }
-    let mut out = text[..end].to_owned();
-    if max_bytes >= marker.len() {
-        out.push_str(marker);
-    }
-    out
 }
 
 #[cfg(test)]
-mod tests;
+mod shared_tests;

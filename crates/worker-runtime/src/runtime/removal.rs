@@ -1747,8 +1747,8 @@ mod external_source_tests {
         let live =
             capture_fixed_recording_source(&route, member, Default::default(), 100, 65536, &guard)
                 .unwrap();
-        assert_eq!(live.capture.session_id, fixture.session.to_string());
-        assert_eq!(live.capture.entries.len(), 2);
+        assert_eq!(live.capture.session_id(), fixture.session.to_string());
+        assert_eq!(live.capture.entries().count(), 2);
         assert!(live.next.is_none());
         let mut unknown = member.clone();
         unknown.session_id = session_store::new_session_id();

@@ -627,7 +627,7 @@ impl JournalScript {
                 serde_json::to_value(&input.selected_ranges).unwrap(),
                 state["selected_ranges"]
             );
-            for entry in &input.capture.entries {
+            for entry in input.capture.entries() {
                 let (_, offset, text) = input.capture.recording_text(entry.order).unwrap();
                 let key = format!(
                     "{}:{}:{offset}",
@@ -1875,8 +1875,8 @@ async fn saved_body_jobs_process_over_a_hundred_entries_and_utf8_without_live_so
         assert!(
             serde_json::to_vec(&saved.request.input).unwrap().len() <= job::MAX_JOB_INPUT_BYTES
         );
-        assert!(input.capture.entries.len() <= MAX_JOURNAL_RANGES);
-        for entry in &input.capture.entries {
+        assert!(input.capture.entries().count() <= MAX_JOURNAL_RANGES);
+        for entry in input.capture.entries() {
             let (_, offset, text) = input.capture.recording_text(entry.order).unwrap();
             let previous = seen.entry(entry.order).or_default();
             assert_eq!(
@@ -1915,8 +1915,8 @@ async fn saved_body_jobs_process_over_a_hundred_entries_and_utf8_without_live_so
         jobs_processed > 2,
         "entry count and long text both require continuation"
     );
-    assert_eq!(seen.len(), expected.entries.len());
-    for entry in &expected.entries {
+    assert_eq!(seen.len(), expected.entries().count());
+    for entry in expected.entries() {
         assert_eq!(
             seen[&entry.order],
             expected.recording_text(entry.order).unwrap().2

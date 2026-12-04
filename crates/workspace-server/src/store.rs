@@ -138,7 +138,7 @@ const OLDEST_SCHEMA_VERSION: i64 = 146;
 mod backend_job_recording_input;
 pub use backend_job_recording_input::{
     BackendJobRecordingInput, BackendJobRecordingOutcome, BackendJobRecordingScope,
-    MAX_RECORDING_CHUNKS, MAX_RECORDING_INPUT_BYTES,
+    MAX_RECORDING_CHUNK_BYTES, MAX_RECORDING_CHUNKS, MAX_RECORDING_INPUT_BYTES,
 };
 #[path = "backend_job_current.rs"]
 mod backend_job_current;

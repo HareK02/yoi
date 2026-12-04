@@ -30,7 +30,7 @@ mod tests {
                 },
             ),
         ];
-        let capture = SessionCapture::from_complete_history("session", "segment", entries);
+        let capture = SessionCapture::from_complete_history("session", "segment", entries).unwrap();
         let overview = capture.overview();
         assert_eq!(overview.len(), 1);
         assert!(matches!(
@@ -55,8 +55,10 @@ mod tests {
         );
         let expected_ref = SessionEntryRef::from_history_entry_id(&retained.annotation.entry_id);
         let before =
-            SessionCapture::from_complete_history("session", "old", vec![retained.clone()]);
-        let after = SessionCapture::from_complete_history("session", "new", vec![retained]);
+            SessionCapture::from_complete_history("session", "old", vec![retained.clone()])
+                .unwrap();
+        let after =
+            SessionCapture::from_complete_history("session", "new", vec![retained]).unwrap();
         assert_eq!(before.overview()[0].id, expected_ref);
         assert_eq!(after.overview()[0].id, expected_ref);
         assert_eq!(
@@ -97,7 +99,7 @@ mod tests {
             .iter()
             .map(|entry| SessionEntryRef::from_history_entry_id(&entry.annotation.entry_id))
             .collect::<Vec<_>>();
-        let capture = SessionCapture::from_complete_history("session", "segment", entries);
+        let capture = SessionCapture::from_complete_history("session", "segment", entries).unwrap();
         assert!(capture.overview().is_empty());
         assert!(
             capture
@@ -240,12 +242,14 @@ mod tests {
                 session.to_string(),
                 segment.to_string(),
                 restored,
-            ),
+            )
+            .unwrap(),
             SessionCapture::from_session_snapshot(
                 session.to_string(),
                 segment.to_string(),
                 snapshot,
-            ),
+            )
+            .unwrap(),
         ] {
             let hits = capture.search(&SearchOptions {
                 kind: Some(ReferenceKind::System),
@@ -374,10 +378,11 @@ mod tests {
                         session.to_string(),
                         fork.to_string(),
                         restored,
-                    );
+                    )
+                    .unwrap();
                     // Private derived content must be absent even from the saved
                     // body representation, not merely hidden by the UI index.
-                    let encoded = serde_json::to_string(&capture.to_dto()).unwrap();
+                    let encoded = serde_json::to_string(&capture).unwrap();
                     assert!(!encoded.contains("PRIVATE_SYNTHETIC"));
                     let snapshot = public_snapshot::project_session_snapshot(session, &saved);
                     assert!(
@@ -391,7 +396,8 @@ mod tests {
                             session.to_string(),
                             fork.to_string(),
                             snapshot,
-                        ),
+                        )
+                        .unwrap(),
                     ] {
                         assert_eq!(
                             capture
@@ -472,7 +478,8 @@ mod tests {
                 Item::tool_call("c1", "Read", "{\"file\":\"x\"}"),
                 Item::tool_result("c1", "read ok"),
             ],
-        );
+        )
+        .unwrap();
 
         let overview = view.overview();
         assert_eq!(overview.len(), 2);
@@ -490,7 +497,8 @@ mod tests {
                 Item::tool_call("c1", "Read", "{\"file\":\"Cargo.toml\"}"),
                 Item::tool_result_with_content("c1", "read ok", "package metadata"),
             ],
-        );
+        )
+        .unwrap();
 
         let input_hits = view.search(&SearchOptions {
             query: "Cargo.toml".into(),
@@ -532,7 +540,8 @@ mod tests {
                 Item::tool_result_with_content("c1", "ok", "large-content".repeat(100)),
                 Item::assistant_message("two"),
             ],
-        );
+        )
+        .unwrap();
 
         let result = view.read(
             ReadSelector::EntryRange([0, 3]),
@@ -568,7 +577,8 @@ mod tests {
                     agen::tool::ImageAttachment::new("image/png", b"private-image-body".to_vec()),
                 )],
             )],
-        );
+        )
+        .unwrap();
 
         let result = view.read(
             ReadSelector::Id("E00000000"),
@@ -594,7 +604,8 @@ mod tests {
                 Item::reasoning("private chain of thought"),
                 Item::user_message("visible user entry"),
             ],
-        );
+        )
+        .unwrap();
         let hits = view.search(&SearchOptions {
             query: String::new(),
             kind: None,
@@ -625,7 +636,7 @@ mod tests {
         let items = (0..20)
             .map(|index| Item::user_message(format!("message-{index}")))
             .collect::<Vec<_>>();
-        let view = SessionCapture::new("session", "segment-1", items);
+        let view = SessionCapture::new("session", "segment-1", items).unwrap();
         let refs = view
             .overview()
             .iter()
@@ -649,7 +660,8 @@ mod tests {
                 Item::user_message("first"),
                 Item::assistant_message("second"),
             ],
-        );
+        )
+        .unwrap();
         let appended = SessionCapture::new(
             "session",
             "segment-1",
@@ -658,7 +670,8 @@ mod tests {
                 Item::assistant_message("second"),
                 Item::user_message("third"),
             ],
-        );
+        )
+        .unwrap();
         let first_refs = first
             .search(&SearchOptions {
                 query: String::new(),
@@ -695,7 +708,8 @@ mod tests {
 
     #[test]
     fn evidence_projection_uses_entry_range_and_session_entry_ref() {
-        let view = SessionCapture::new("session", "segment-1", vec![Item::user_message("hello")]);
+        let view =
+            SessionCapture::new("session", "segment-1", vec![Item::user_message("hello")]).unwrap();
         let source = view.evidence_for("E00000000").unwrap();
         assert_eq!(source.segment_id, "segment-1");
         assert_eq!(source.entry_range, [0, 0]);
@@ -712,7 +726,8 @@ mod tests {
                 "SubjektivMemoryRemember",
                 r#"{"claim":"remember this"}"#,
             )],
-        );
+        )
+        .unwrap();
         let evidence = view.evidence_for_tool_call("call-remember").unwrap();
         assert_eq!(evidence.entry_ref.as_str(), "E00000000");
         assert_eq!(evidence.tool_part, Some(ToolPart::Input));
@@ -758,7 +773,8 @@ mod tests {
         let restored =
             crate::session_history::restore_history_entries(session, first, &log).unwrap();
         let fixed =
-            SessionCapture::from_complete_history(session.to_string(), first.to_string(), restored);
+            SessionCapture::from_complete_history(session.to_string(), first.to_string(), restored)
+                .unwrap();
         let overview = fixed.overview()[0].clone();
         let evidence = fixed.evidence_for(overview.id.as_str()).unwrap();
         let extract = render_extract_input(&fixed);

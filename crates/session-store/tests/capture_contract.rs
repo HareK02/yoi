@@ -1,4 +1,4 @@
-//! Public consumer boundary: real capture adapters, checked DTO codec and pure readers.
+//! Public consumer boundary: real capture adapters, checked capture codec and pure readers.
 //! No Worker, persistence, live Session provider, or substituted capture implementation.
 
 use agen::{HistoryEntry, Item};
@@ -77,17 +77,25 @@ fn public_consumer_roundtrip_retains_body_original_source_order_origin_and_indep
             Some(HistoryInputMetadata::new(usage(false, false, true), None, None).unwrap()),
         ),
     ];
-    let capture = SessionCapture::from_complete_history("synthetic-session", "selected", entries);
-    let mut dto = capture.to_dto();
+    let capture =
+        SessionCapture::from_complete_history("synthetic-session", "selected", entries).unwrap();
+    let mut entries: Vec<_> = capture.entries().cloned().collect();
     // The checked boundary also accepts entries retained from different original segments.
-    dto.entries[0].source.segment_id = "original-a".into();
-    dto.entries[0].source.entry_index = 80;
-    dto.entries[1].source.segment_id = "original-b".into();
-    dto.entries[1].source.entry_index = 3;
-    let capture = SessionCapture::try_from_dto(dto.clone(), CaptureLimits::default()).unwrap();
+    entries[0].source.segment_id = "original-a".into();
+    entries[0].source.entry_index = 80;
+    entries[1].source.segment_id = "original-b".into();
+    entries[1].source.entry_index = 3;
+    let capture = SessionCapture::from_entries(
+        "synthetic-session",
+        "selected",
+        capture.view_entry_count(),
+        entries,
+        CaptureLimits::default(),
+    )
+    .unwrap();
     let encoded = capture.encode(CaptureLimits::default()).unwrap();
     let restored = SessionCapture::decode(&encoded, CaptureLimits::default()).unwrap();
-    assert_eq!(restored.to_dto(), dto);
+    assert_eq!(restored, capture);
     assert_eq!(restored.capture_id(), capture.capture_id());
     for (id, allowed) in [
         ("Erecording", CapturePurpose::Recording),
@@ -178,7 +186,8 @@ fn common_data_drops_reasoning_raw_system_and_private_payload_even_when_unindexe
             ),
             history("ordinary", Item::user_message("ordinary"), None),
         ],
-    );
+    )
+    .unwrap();
     let encoded = String::from_utf8(capture.encode(CaptureLimits::default()).unwrap()).unwrap();
     let retained_debug = format!("{capture:?}");
     for secret in [
@@ -191,10 +200,10 @@ fn common_data_drops_reasoning_raw_system_and_private_payload_even_when_unindexe
         assert!(!encoded.contains(secret));
         assert!(!retained_debug.contains(secret));
     }
-    assert_eq!(capture.to_dto().entries.len(), 2);
+    assert_eq!(capture.entries().len(), 2);
     assert!(encoded.contains("public notice"));
     // Filtered entries do not renumber the public source positions.
-    assert_eq!(capture.to_dto().entries[0].order, 3);
+    assert_eq!(capture.entries().next().unwrap().order, 3);
     assert_eq!(
         capture.view_order_for_ref(&SessionEntryRef::parse("Eordinary").unwrap()),
         Some(4)
@@ -225,7 +234,8 @@ fn protocol_projection_does_not_invent_recording_permission() {
                 },
             }],
         },
-    );
+    )
+    .unwrap();
     let reference = reference(&capture, "Eprojected");
     assert!(matches!(
         capture.resolve_ref(&reference, CapturePurpose::Recording),
@@ -240,9 +250,9 @@ fn protocol_projection_does_not_invent_recording_permission() {
 }
 
 #[test]
-fn malformed_dtos_and_oversized_representations_are_rejected() {
-    let capture = SessionCapture::new("s", "seg", vec![Item::user_message("body")]);
-    let original = serde_json::to_value(capture.to_dto()).unwrap();
+fn malformed_capture_wire_and_oversized_representations_are_rejected() {
+    let capture = SessionCapture::new("s", "seg", vec![Item::user_message("body")]).unwrap();
+    let original = serde_json::to_value(&capture).unwrap();
     let mut invalids = Vec::new();
     let mut value = original.clone();
     value["version"] = 999.into();
@@ -318,25 +328,156 @@ fn malformed_dtos_and_oversized_representations_are_rejected() {
             })
             .is_err()
     );
-    let mut reversed = capture.to_dto();
-    reversed.view_entry_count = 2;
-    let mut second = reversed.entries[0].clone();
+    let mut reversed: Vec<_> = capture.entries().cloned().collect();
+    let mut second = reversed[0].clone();
     second.entry_id = "second".into();
     second.source.entry_index = 4;
     second.order = 0;
-    reversed.entries[0].order = 1;
-    reversed.entries.push(second);
-    assert!(SessionCapture::try_from_dto(reversed, CaptureLimits::default()).is_err());
-    let mut duplicate_source = capture.to_dto();
-    duplicate_source.view_entry_count = 2;
-    let mut second = duplicate_source.entries[0].clone();
+    reversed[0].order = 1;
+    reversed.push(second);
+    assert!(
+        SessionCapture::from_entries("s", "seg", 2, reversed, CaptureLimits::default()).is_err()
+    );
+    let mut duplicate_source: Vec<_> = capture.entries().cloned().collect();
+    let mut second = duplicate_source[0].clone();
     second.entry_id = "distinct-id".into();
     second.order = 1;
-    duplicate_source.entries.push(second);
+    duplicate_source.push(second);
     assert!(matches!(
-        SessionCapture::try_from_dto(duplicate_source, CaptureLimits::default()),
+        SessionCapture::from_entries("s", "seg", 2, duplicate_source, CaptureLimits::default()),
         Err(CaptureError::Invalid("duplicate source position"))
     ));
+}
+
+#[test]
+fn legacy_v1_wire_keeps_exact_fields_and_preserves_scope() {
+    let capture = SessionCapture::new(
+        "s",
+        "seg",
+        vec![
+            Item::user_message("日本語🙂"),
+            Item::reasoning("private tail"),
+        ],
+    )
+    .unwrap();
+    let mut legacy = serde_json::to_value(&capture).unwrap();
+    assert_eq!(legacy["version"], 1);
+    legacy.as_object_mut().unwrap().remove("capture_id");
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    let decoded = SessionCapture::decode(&bytes, CaptureLimits::default()).unwrap();
+    let deserialized: SessionCapture = serde_json::from_slice(&bytes).unwrap();
+    for restored in [&decoded, &deserialized] {
+        assert_eq!(restored, &capture);
+        assert_eq!(restored.view_entry_count(), 2);
+        assert_eq!(restored.entries().len(), 1);
+        let scoped = reference(restored, "E00000000");
+        let modern_bytes = restored.encode(CaptureLimits::default()).unwrap();
+        let modern: serde_json::Value = serde_json::from_slice(&modern_bytes).unwrap();
+        assert_eq!(modern.as_object().unwrap().len(), 5);
+        assert!(modern.get("capture_id").is_none());
+        let roundtrip = SessionCapture::decode(&modern_bytes, CaptureLimits::default()).unwrap();
+        let serde_roundtrip: SessionCapture = serde_json::from_slice(&modern_bytes).unwrap();
+        for modern in [&roundtrip, &serde_roundtrip] {
+            assert_eq!(modern.capture_id(), restored.capture_id());
+            assert_eq!(
+                modern
+                    .resolve_ref(&scoped, CapturePurpose::Observation)
+                    .unwrap(),
+                restored
+                    .resolve_ref(&scoped, CapturePurpose::Observation)
+                    .unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn utf8_import_and_export_limits_report_structured_usage() {
+    let capture = SessionCapture::new("s", "seg", vec![Item::user_message("🙂")]).unwrap();
+    let entries = capture.entries().cloned().collect();
+    assert!(matches!(
+        SessionCapture::from_entries(
+            "s",
+            "seg",
+            1,
+            entries,
+            CaptureLimits {
+                max_text_bytes: 3,
+                ..CaptureLimits::default()
+            },
+        ),
+        Err(CaptureError::ResourceLimit {
+            phase: "import",
+            dimension: "text_bytes",
+            limit: 3,
+            used: 4,
+            lower_bound: false,
+        })
+    ));
+    assert!(matches!(
+        capture.validate(CaptureLimits {
+            max_entries: 0,
+            ..CaptureLimits::default()
+        }),
+        Err(CaptureError::ResourceLimit {
+            phase: "export",
+            dimension: "entries",
+            limit: 0,
+            used: 1,
+            lower_bound: false,
+        })
+    ));
+    let bytes = capture.encode(CaptureLimits::default()).unwrap();
+    let limit = bytes.len() - 1;
+    assert!(matches!(
+        SessionCapture::decode(
+            &bytes,
+            CaptureLimits {
+                max_bytes: limit,
+                ..CaptureLimits::default()
+            }
+        ),
+        Err(CaptureError::ResourceLimit {
+            phase: "decode",
+            dimension: "encoded_bytes",
+            limit: reported_limit,
+            used,
+            lower_bound: false,
+        }) if reported_limit == limit && used == bytes.len()
+    ));
+    assert!(matches!(
+        capture.encode(CaptureLimits {
+            max_bytes: 1,
+            ..CaptureLimits::default()
+        }),
+        Err(CaptureError::ResourceLimit {
+            phase: "export",
+            dimension: "encoded_bytes",
+            limit: 1,
+            used,
+            lower_bound: true,
+        }) if used > 1
+    ));
+}
+
+#[test]
+fn contradictory_history_origin_is_rejected_at_owned_entry_and_wire_boundaries() {
+    let capture = SessionCapture::new("s", "seg", vec![Item::user_message("body")]).unwrap();
+    let mut entries: Vec<_> = capture.entries().cloned().collect();
+    entries[0].source.history_origin = Some(LoggedSessionHistoryOrigin::LocalHumanInput);
+    assert!(matches!(
+        SessionCapture::from_entries("s", "seg", 1, entries, CaptureLimits::default()),
+        Err(CaptureError::Invalid("origin mismatch"))
+    ));
+    let mut wire = serde_json::to_value(&capture).unwrap();
+    wire["entries"][0]["source"]["history_origin"] =
+        serde_json::to_value(LoggedSessionHistoryOrigin::LocalHumanInput).unwrap();
+    let bytes = serde_json::to_vec(&wire).unwrap();
+    assert!(matches!(
+        SessionCapture::decode(&bytes, CaptureLimits::default()),
+        Err(CaptureError::Invalid("origin mismatch"))
+    ));
+    assert!(serde_json::from_slice::<SessionCapture>(&bytes).is_err());
 }
 
 #[test]
@@ -350,7 +491,8 @@ fn raw_utf8_tool_input_and_result_are_lossless_without_preview_markers() {
             Item::tool_call("call", "tool", arguments.clone()),
             Item::tool_result_item("call", "summary", Some(result.clone()), false),
         ],
-    );
+    )
+    .unwrap();
     for (id, field, expected) in [
         ("E00000000", RawField::ToolArguments, arguments),
         ("E00000001", RawField::ToolContent, result),
@@ -375,7 +517,8 @@ fn raw_utf8_tool_input_and_result_are_lossless_without_preview_markers() {
         }
         assert_eq!(actual, expected);
     }
-    let unicode = SessionCapture::new("s", "seg", vec![Item::tool_call("call", "tool", "🙂")]);
+    let unicode =
+        SessionCapture::new("s", "seg", vec![Item::tool_call("call", "tool", "🙂")]).unwrap();
     let reference = reference(&unicode, "E00000000");
     assert!(matches!(
         unicode.read_raw(
@@ -395,7 +538,7 @@ fn raw_utf8_tool_input_and_result_are_lossless_without_preview_markers() {
             0,
             3
         ),
-        Err(CaptureError::BudgetTooSmall)
+        Err(CaptureError::BudgetTooSmall { .. })
     ));
     assert!(matches!(
         unicode.read_raw(
@@ -416,17 +559,20 @@ fn escaped_json_slice_budget_includes_metadata_and_bound_continuation() {
         "synthetic-session",
         "segment",
         vec![Item::tool_call("call", "tool", body.clone())],
-    );
+    )
+    .unwrap();
     let other_session = SessionCapture::new(
         "other-session",
         "segment",
         vec![Item::tool_call("call", "tool", body.clone())],
-    );
+    )
+    .unwrap();
     let changed = SessionCapture::new(
         "synthetic-session",
         "segment",
         vec![Item::tool_call("call", "tool", "changed")],
-    );
+    )
+    .unwrap();
     let mut cursor = None;
     let mut actual = String::new();
     let budget = 1400;
@@ -462,11 +608,11 @@ fn escaped_json_slice_budget_includes_metadata_and_bound_continuation() {
     assert_eq!(actual, body);
     assert!(matches!(
         capture.slice(CapturePurpose::Recording, None, 1, 8),
-        Err(CaptureError::BudgetTooSmall)
+        Err(CaptureError::BudgetTooSmall { .. })
     ));
     assert!(matches!(
         capture.slice(CapturePurpose::Recording, None, 0, budget),
-        Err(CaptureError::BudgetTooSmall)
+        Err(CaptureError::BudgetTooSmall { .. })
     ));
 }
 
@@ -476,7 +622,7 @@ fn snapshot_immutability_and_scoped_operations_reject_foreign_or_unknown_refs_an
         Item::user_message("before"),
         Item::assistant_message("answer"),
     ];
-    let capture = SessionCapture::new("s", "seg", source.clone());
+    let capture = SessionCapture::new("s", "seg", source.clone()).unwrap();
     let fixed_bytes = capture.encode(CaptureLimits::default()).unwrap();
     let first = reference(&capture, "E00000000");
     let second = reference(&capture, "E00000001");
@@ -498,7 +644,8 @@ fn snapshot_immutability_and_scoped_operations_reject_foreign_or_unknown_refs_an
             Item::user_message("before"),
             Item::assistant_message("answer"),
         ],
-    );
+    )
+    .unwrap();
     assert!(matches!(
         foreign.resolve_ref(&first, CapturePurpose::Observation),
         Err(CaptureError::ForeignReference)
@@ -559,7 +706,8 @@ fn slices_preserve_empty_and_long_result_fields_under_item_and_metadata_budgets(
             Item::tool_result_item("first", summary.clone(), Some(content.clone()), true),
             Item::tool_result_item("empty", "", Some(String::new()), false),
         ],
-    );
+    )
+    .unwrap();
     let mut cursor = None;
     let mut fields: Vec<(String, RawField, String)> = Vec::new();
     loop {
@@ -598,10 +746,11 @@ fn slices_preserve_empty_and_long_result_fields_under_item_and_metadata_budgets(
         "s",
         "seg",
         vec![Item::tool_call("call", "name".repeat(200), "x")],
-    );
+    )
+    .unwrap();
     assert!(matches!(
         metadata_heavy.slice(CapturePurpose::Recording, None, 1, 700),
-        Err(CaptureError::BudgetTooSmall)
+        Err(CaptureError::BudgetTooSmall { .. })
     ));
 }
 
@@ -614,13 +763,22 @@ fn evidence_uses_original_segment_positions_after_roundtrip_and_view_selection()
             Item::user_message("first"),
             Item::assistant_message("second"),
         ],
-    );
-    let mut dto = full.to_dto();
-    dto.entries[0].source.segment_id = "original-a".into();
-    dto.entries[0].source.entry_index = 80;
-    dto.entries[1].source.segment_id = "original-b".into();
-    dto.entries[1].source.entry_index = 3;
-    let encoded = dto.encode(CaptureLimits::default()).unwrap();
+    )
+    .unwrap();
+    let mut entries: Vec<_> = full.entries().cloned().collect();
+    entries[0].source.segment_id = "original-a".into();
+    entries[0].source.entry_index = 80;
+    entries[1].source.segment_id = "original-b".into();
+    entries[1].source.entry_index = 3;
+    let capture = SessionCapture::from_entries(
+        "s",
+        "selected",
+        full.view_entry_count(),
+        entries,
+        CaptureLimits::default(),
+    )
+    .unwrap();
+    let encoded = capture.encode(CaptureLimits::default()).unwrap();
     let restored = SessionCapture::decode(&encoded, CaptureLimits::default()).unwrap();
     for (id, segment, index, order) in [
         ("E00000000", "original-a", 80, 0),
@@ -642,7 +800,8 @@ fn evidence_uses_original_segment_positions_after_roundtrip_and_view_selection()
         CaptureLimits::default(),
     )
     .unwrap();
-    assert_eq!(roundtrip.to_dto(), selected.to_dto());
+    assert_eq!(roundtrip, selected);
+    assert_eq!(roundtrip.capture_id(), selected.capture_id());
     assert_eq!(
         roundtrip.evidence_for("E00000001").unwrap().entry_range,
         [3, 3]
@@ -657,7 +816,7 @@ fn fixed_history_selection_preserves_original_coordinates_and_checks_private_pos
         history("selected", Item::user_message("selected"), None),
         history("private-tail", Item::system_message("PRIVATE"), None),
     ];
-    let full = SessionCapture::from_complete_history("s", "seg", history);
+    let full = SessionCapture::from_complete_history("s", "seg", history).unwrap();
     let suffix = full.select_order_range(1..4).unwrap();
     let original = full
         .entries()
@@ -676,7 +835,7 @@ fn fixed_history_selection_preserves_original_coordinates_and_checks_private_pos
     );
     assert_eq!(selected.source.entry_index, 2);
     assert_eq!(selected.order, 1);
-    assert_eq!(suffix.to_dto().view_entry_count, 3);
+    assert_eq!(suffix.view_entry_count(), 3);
     assert_eq!(
         suffix.evidence_for("Eselected").unwrap().entry_range,
         [2, 2]
@@ -689,16 +848,19 @@ fn fixed_history_selection_preserves_original_coordinates_and_checks_private_pos
         CaptureLimits::default(),
     )
     .unwrap();
-    assert_eq!(restored.to_dto(), suffix.to_dto());
+    assert_eq!(restored, suffix);
+    assert_eq!(restored.capture_id(), suffix.capture_id());
     assert!(full.select_order_range(4..5).is_err());
     let reversed = std::ops::Range { start: 3, end: 2 };
     assert!(full.select_order_range(reversed).is_err());
     let hidden_only = full.select_order_range(3..4).unwrap();
     assert_eq!(hidden_only.entries().len(), 0);
-    assert_eq!(hidden_only.to_dto().view_entry_count, 1);
-    let mut invalid = full.to_dto();
-    invalid.view_entry_count = 2; // the selected entry's view order is outside this extent
-    assert!(SessionCapture::try_from_dto(invalid, CaptureLimits::default()).is_err());
+    assert_eq!(hidden_only.view_entry_count(), 1);
+    // The selected entry's view order is outside this extent.
+    let invalid = full.entries().cloned().collect();
+    assert!(
+        SessionCapture::from_entries("s", "seg", 2, invalid, CaptureLimits::default()).is_err()
+    );
     assert_eq!(
         full.retain_entries(|entry| entry.entry_id == "selected")
             .entries()
@@ -707,5 +869,5 @@ fn fixed_history_selection_preserves_original_coordinates_and_checks_private_pos
             .source,
         original.source
     );
-    assert_eq!(full.to_dto().view_entry_count, 4);
+    assert_eq!(full.view_entry_count(), 4);
 }

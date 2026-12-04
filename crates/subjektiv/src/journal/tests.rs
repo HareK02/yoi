@@ -534,21 +534,20 @@ mod snapshot_inputs {
     use super::*;
     use recording::JournalInput;
     use session_store::capture::{
-        CaptureBody, CaptureDto, CaptureEntryDto, CaptureLimits, CaptureSource, CaptureUsePolicy,
-        RecordingPosition,
+        CaptureBody, CaptureEntryDto, CaptureLimits, CaptureSource, CaptureUsePolicy,
+        RecordingPosition, SessionCapture,
     };
     use session_store::public_material::{
         PublicMaterialDescriptor, PublicMaterialIdentity, PublicMaterialOrigin,
     };
     use transport::{JournalJobRequest as Request, JournalJobResponse as Response};
 
-    fn canonical_capture(session: &str, bodies: &[String]) -> CaptureDto {
-        let capture = CaptureDto {
-            version: 1,
-            session_id: session.into(),
-            segment_id: Uuid::from_u128(3).to_string(),
-            view_entry_count: bodies.len() as u64,
-            entries: bodies
+    fn canonical_capture(session: &str, bodies: &[String]) -> SessionCapture {
+        SessionCapture::from_entries(
+            session.to_owned(),
+            Uuid::from_u128(3).to_string(),
+            bodies.len() as u64,
+            bodies
                 .iter()
                 .enumerate()
                 .map(|(index, body)| {
@@ -592,15 +591,15 @@ mod snapshot_inputs {
                     }
                 })
                 .collect(),
-        };
-        capture.validate(CaptureLimits::default()).unwrap();
-        capture
+            CaptureLimits::default(),
+        )
+        .unwrap()
     }
 
     fn admitted_capture(
         f: &Fixture,
         bodies: &[String],
-    ) -> (JournalHostContext, String, CaptureDto) {
+    ) -> (JournalHostContext, String, SessionCapture) {
         admitted_capture_in_session(f, "canonical-input-session", bodies)
     }
 
@@ -608,7 +607,7 @@ mod snapshot_inputs {
         f: &Fixture,
         session: &str,
         bodies: &[String],
-    ) -> (JournalHostContext, String, CaptureDto) {
+    ) -> (JournalHostContext, String, SessionCapture) {
         let host = session_host(f.store(), &f.host.subject_id, session);
         let capture = canonical_capture(session, bodies);
         let mut journal_id = None;
@@ -716,8 +715,20 @@ mod snapshot_inputs {
         service::execute_snapshot(f.store(), ctx, &request.input_digest().unwrap(), action)
     }
 
-    fn human_metadata(capture: &mut CaptureDto, account_id: &str) {
-        for entry in &mut capture.entries {
+    fn replace_entries(capture: &SessionCapture, entries: Vec<CaptureEntryDto>) -> SessionCapture {
+        SessionCapture::from_entries(
+            capture.session_id().to_owned(),
+            capture.segment_id().to_owned(),
+            capture.view_entry_count(),
+            entries,
+            CaptureLimits::default(),
+        )
+        .unwrap()
+    }
+
+    fn human_metadata(capture: &mut SessionCapture, account_id: &str) {
+        let mut entries: Vec<_> = capture.entries().cloned().collect();
+        for entry in &mut entries {
             let origin = session_store::LoggedSessionHistoryOrigin::HumanInput {
                 account_id: account_id.into(),
             };
@@ -727,6 +738,7 @@ mod snapshot_inputs {
             };
             descriptor.origin = PublicMaterialOrigin::History { origin };
         }
+        *capture = replace_entries(capture, entries);
     }
 
     #[test]
@@ -797,11 +809,12 @@ mod snapshot_inputs {
             assert_eq!(input.capture.recording_text(0).unwrap().2, &body[..end]);
             let mut one_more = input.clone();
             let next = body[end..].chars().next().unwrap();
-            let CaptureBody::CanonicalPublic { text, .. } = &mut one_more.capture.entries[0].body
-            else {
+            let mut entries: Vec<_> = one_more.capture.entries().cloned().collect();
+            let CaptureBody::CanonicalPublic { text, .. } = &mut entries[0].body else {
                 unreachable!()
             };
             text.push(next);
+            one_more.capture = replace_entries(&one_more.capture, entries);
             one_more.selected_ranges[0].bytes.end += next.len_utf8() as u64;
             let oversized = serde_json::to_value(&one_more).unwrap();
             assert!(serde_json::to_vec(&oversized).unwrap().len() > ::job::MAX_JOB_INPUT_BYTES);
@@ -821,10 +834,11 @@ mod snapshot_inputs {
     fn unfit_next_entry_metadata_preserves_the_earlier_complete_prefix() {
         let f = Fixture::new();
         let (host, id, mut capture) = admitted_capture(&f, &["first".into(), "🦀".into()]);
-        let mut next_only = capture.clone();
-        next_only.entries.remove(0);
+        let mut next_only = replace_entries(&capture, capture.entries().skip(1).cloned().collect());
         human_metadata(&mut next_only, &"\\\"\u{1}界".repeat(8_000));
-        capture.entries[1] = next_only.entries.remove(0);
+        let mut entries: Vec<_> = capture.entries().cloned().collect();
+        entries[1] = next_only.entries().next().unwrap().clone();
+        capture = replace_entries(&capture, entries);
         let input = JournalInput::build(f.store(), &host, &id, |_, _, _| Ok(capture)).unwrap();
         assert_eq!(input.selected_ranges.len(), 1);
         assert_eq!(input.capture.recording_text(0).unwrap().2, "first");
@@ -5847,18 +5861,19 @@ fn subject_deletion_fence_denies_all_journal_read_write_binding_and_recovery_pat
 
 #[test]
 fn subject_deletion_during_capture_rejects_even_empty_delayed_input() {
-    use session_store::capture::CaptureDto;
+    use session_store::capture::SessionCapture;
     let f = Fixture::new();
     let result = recording::JournalInput::build(f.store(), &f.host, &f.journal_id, |_, _, _| {
         f.store()
             .begin_subject_deletion(&f.host.subject_id, "delete")?;
-        Ok(CaptureDto {
-            version: 1,
-            session_id: "source-session".into(),
-            segment_id: "segment".into(),
-            view_entry_count: 0,
-            entries: vec![],
-        })
+        Ok(SessionCapture::from_entries(
+            "source-session".to_owned(),
+            "segment".to_owned(),
+            0,
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap())
     });
     subject_deleted(result);
 }

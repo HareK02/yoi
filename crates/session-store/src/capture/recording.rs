@@ -21,7 +21,7 @@ pub struct RecordingPosition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordingCaptureSlice {
-    pub capture: CaptureDto,
+    pub capture: SessionCapture,
     pub next: Option<RecordingPosition>,
 }
 
@@ -94,7 +94,7 @@ pub fn recording_catalog_worker_guarded<T>(
 /// fence publishers, pointer changes, archive moves and erasure. Do not reacquire the
 /// guard or use a separately opened legacy public reader inside the boundary.
 /// All descriptor-only, allocation and callback guarantees of the Worker variant
-/// apply; this function does not construct an unbounded transient `CaptureDto`.
+/// apply; this function does not construct an unbounded transient `SessionCapture`.
 pub fn recording_catalog_fs_guarded<T>(
     sessions_root: &Path,
     session: SessionId,
@@ -126,7 +126,7 @@ pub fn capture_recording_worker_guarded(
     replay_limits: PublicMaterialLimits,
     capture_limits: CaptureLimits,
     guard: &crate::retention::SessionRetentionGuard,
-) -> Result<CaptureDto, PublicMaterialError> {
+) -> Result<SessionCapture, PublicMaterialError> {
     if guard.session_id() != expected_session {
         return Err(PublicMaterialError::Inconsistent);
     }
@@ -140,7 +140,7 @@ pub fn capture_recording_worker_guarded(
     if replay.session_id() != expected_session {
         return Err(PublicMaterialError::Inconsistent);
     }
-    replay.into_recording_dto(capture_limits)
+    replay.into_recording_capture(capture_limits)
 }
 
 /// Standalone convenience entry; Hosts resolving a mutable active pointer should
@@ -152,7 +152,7 @@ pub fn capture_recording_worker(
     retention: &SessionRetentionStore,
     replay_limits: PublicMaterialLimits,
     capture_limits: CaptureLimits,
-) -> Result<CaptureDto, PublicMaterialError> {
+) -> Result<SessionCapture, PublicMaterialError> {
     let guard = retention
         .lock_live(expected_session)
         .map_err(|error| match error {
@@ -205,12 +205,12 @@ pub fn capture_recording_fs_guarded(
     replay_limits: PublicMaterialLimits,
     capture_limits: CaptureLimits,
     guard: &crate::retention::SessionRetentionGuard,
-) -> Result<CaptureDto, PublicMaterialError> {
+) -> Result<SessionCapture, PublicMaterialError> {
     if guard.session_id() != session {
         return Err(PublicMaterialError::Inconsistent);
     }
     CommittedPublicReplay::open_fs_guarded(sessions_root, session, active_segment, replay_limits)?
-        .into_recording_dto(capture_limits)
+        .into_recording_capture(capture_limits)
 }
 
 /// Bounded standalone capture; the caller holds its FsStore retention fence.
@@ -231,7 +231,7 @@ pub fn capture_recording_slice_fs_guarded(
         .recording_slice(start, max_entries, max_serialized_bytes)
 }
 
-impl CaptureDto {
+impl SessionCapture {
     /// Select the oldest canonical prefix fitting both budgets, including JSON
     /// escaping, metadata and continuation. Only immutable owned bytes are read.
     /// A later Job can recapture at `next`; never combine live pages into this value.
@@ -242,25 +242,40 @@ impl CaptureDto {
         max_serialized_bytes: usize,
     ) -> Result<RecordingCaptureSlice, CaptureError> {
         if max_entries == 0 {
-            return Err(CaptureError::BudgetTooSmall);
+            return Err(body::budget("recording_slice", "entries", max_entries, 1));
         }
-        if start.canonical_order > self.view_entry_count {
+        if start.canonical_order > self.view_entry_count() {
             return Err(CaptureError::InvalidRange);
         }
+        let limits = CaptureLimits {
+            max_bytes: max_serialized_bytes,
+            max_text_bytes: max_serialized_bytes,
+            max_entries,
+            ..Default::default()
+        };
+        let mut entries = Vec::new();
         let mut result = RecordingCaptureSlice {
-            capture: CaptureDto {
-                version: self.version,
-                session_id: self.session_id.clone(),
-                segment_id: self.segment_id.clone(),
-                view_entry_count: self.view_entry_count,
-                entries: Vec::new(),
-            },
-            next: (start.canonical_order < self.view_entry_count).then_some(start),
+            capture: SessionCapture::from_entries(
+                self.session_id().to_owned(),
+                self.segment_id().to_owned(),
+                self.view_entry_count(),
+                Vec::new(),
+                CaptureLimits {
+                    max_bytes: usize::MAX,
+                    ..limits
+                },
+            )?,
+            next: (start.canonical_order < self.view_entry_count()).then_some(start),
         };
         if body::json_size(&result, max_serialized_bytes).is_err() {
-            return Err(CaptureError::BudgetTooSmall);
+            return Err(body::budget(
+                "recording_slice",
+                "encoded_bytes",
+                max_serialized_bytes,
+                max_serialized_bytes.saturating_add(1),
+            ));
         }
-        if start.canonical_order == self.view_entry_count {
+        if start.canonical_order == self.view_entry_count() {
             if start.byte_offset != 0 {
                 return Err(CaptureError::InvalidRange);
             }
@@ -273,12 +288,11 @@ impl CaptureDto {
             return Ok(result);
         }
         let first = self
-            .entries
-            .iter()
+            .entries()
             .position(|entry| entry.order == start.canonical_order)
             .ok_or(CaptureError::InvalidRange)?;
         let mut expected_order = start.canonical_order;
-        for entry in self.entries.iter().skip(first).take(max_entries) {
+        for entry in self.entries().skip(first).take(max_entries) {
             if entry.order != expected_order {
                 return Err(CaptureError::InvalidRange);
             }
@@ -321,7 +335,7 @@ impl CaptureDto {
                     boundary: *boundary,
                 },
             };
-            result.capture.entries.push(item);
+            entries.push(item);
             // At most budget bytes are considered before allocating a trial fragment.
             let mut low = 0;
             let mut high = text.len().saturating_sub(local).min(max_serialized_bytes);
@@ -333,7 +347,7 @@ impl CaptureDto {
                     end -= 1;
                 }
                 if let CaptureBody::CanonicalPublic { text: fragment, .. } =
-                    &mut result.capture.entries.last_mut().unwrap().body
+                    &mut entries.last_mut().unwrap().body
                 {
                     *fragment = text[local..end].to_owned();
                 }
@@ -344,12 +358,29 @@ impl CaptureDto {
                         byte_offset: next_offset,
                     })
                 } else {
-                    (entry.order + 1 < self.view_entry_count).then_some(RecordingPosition {
+                    (entry.order + 1 < self.view_entry_count()).then_some(RecordingPosition {
                         canonical_order: entry.order + 1,
                         byte_offset: 0,
                     })
                 };
-                if body::json_size(&result, max_serialized_bytes).is_ok() {
+                // The capture stays empty until fitting finishes. Charge the exact
+                // replacement array without cloning bodies or accepting empty trial text.
+                let fits = body::json_size(&result, max_serialized_bytes)
+                    .and_then(|base| {
+                        let array = body::json_size(&entries, max_serialized_bytes)?;
+                        if base.saturating_add(array.saturating_sub(2)) <= max_serialized_bytes {
+                            Ok(())
+                        } else {
+                            Err(body::budget(
+                                "recording_slice",
+                                "encoded_bytes",
+                                max_serialized_bytes,
+                                max_serialized_bytes.saturating_add(1),
+                            ))
+                        }
+                    })
+                    .is_ok();
+                if fits {
                     low = mid;
                 } else {
                     high = mid - 1;
@@ -360,15 +391,20 @@ impl CaptureDto {
                 end -= 1;
             }
             if end == local {
-                result.capture.entries.pop();
+                entries.pop();
                 result.next = prior_next;
-                if result.capture.entries.is_empty() {
-                    return Err(CaptureError::BudgetTooSmall);
+                if entries.is_empty() {
+                    return Err(body::budget(
+                        "recording_slice",
+                        "encoded_bytes",
+                        max_serialized_bytes,
+                        max_serialized_bytes.saturating_add(1),
+                    ));
                 }
                 break;
             }
             if let CaptureBody::CanonicalPublic { text: fragment, .. } =
-                &mut result.capture.entries.last_mut().unwrap().body
+                &mut entries.last_mut().unwrap().body
             {
                 *fragment = text[local..end].to_owned();
             }
@@ -379,7 +415,7 @@ impl CaptureDto {
                     byte_offset: next_offset,
                 })
             } else {
-                (entry.order + 1 < self.view_entry_count).then_some(RecordingPosition {
+                (entry.order + 1 < self.view_entry_count()).then_some(RecordingPosition {
                     canonical_order: entry.order + 1,
                     byte_offset: 0,
                 })
@@ -389,12 +425,20 @@ impl CaptureDto {
             }
             expected_order = entry.order + 1;
         }
-        body::json_size(&result, max_serialized_bytes).map_err(|_| CaptureError::BudgetTooSmall)?;
-        result.capture.validate(CaptureLimits {
-            max_bytes: max_serialized_bytes,
-            max_text_bytes: max_serialized_bytes,
-            max_entries,
-            ..Default::default()
+        result.capture = SessionCapture::from_entries(
+            self.session_id().to_owned(),
+            self.segment_id().to_owned(),
+            self.view_entry_count(),
+            entries,
+            limits,
+        )?;
+        body::json_size(&result, max_serialized_bytes).map_err(|_| {
+            body::budget(
+                "recording_slice",
+                "encoded_bytes",
+                max_serialized_bytes,
+                max_serialized_bytes.saturating_add(1),
+            )
         })?;
         Ok(result)
     }
@@ -405,8 +449,7 @@ impl CaptureDto {
         order: u64,
     ) -> Result<(&crate::public_material::PublicMaterialDescriptor, u64, &str), CaptureError> {
         let entry = self
-            .entries
-            .iter()
+            .entries()
             .find(|entry| entry.order == order)
             .ok_or(CaptureError::UnknownReference)?;
         if !entry.policy.recording_material {
