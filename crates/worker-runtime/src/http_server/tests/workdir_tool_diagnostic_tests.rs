@@ -92,6 +92,7 @@ struct Observation {
     operation: &'static str,
     reference: OperationRef,
     fault: Fault,
+    call_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -114,6 +115,7 @@ impl Provider {
             operation,
             reference,
             fault,
+            call_id: None,
         });
     }
     fn fault(path: &WorkdirPath) -> Fault {
@@ -194,9 +196,16 @@ impl WorkdirSession for Provider {
     ) -> Result<(), WorkdirError> {
         self.local.authorize_scope_path(request).await
     }
-    async fn start_command(&self, _request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
+    async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
         let reference = workdir::diagnostic::current().unwrap();
         self.observe("command_start", Fault::Busy);
+        self.observations
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|event| event.reference == reference)
+            .unwrap()
+            .call_id = request.tool_call_id;
         self.simultaneous_reads.wait().await;
         assert_eq!(workdir::diagnostic::current(), Some(reference));
         Err(Self::error(Fault::Busy))
@@ -734,16 +743,18 @@ async fn concurrent_cwd_bash_start_failures_keep_tool_and_operation_context_thro
             }
         };
         let (first, second) = tokio::join!(call("first"), call("second"));
+        // A provider-unavailable start reply still cannot prove that no command
+        // was accepted. Keep the existing outcome-unknown policy and typed cause.
         let first_ref = failure(
             &first,
-            "unavailable",
+            "outcome_unknown",
             "provider_busy",
             "provider_lock",
             &logs,
         );
         let second_ref = failure(
             &second,
-            "unavailable",
+            "outcome_unknown",
             "provider_busy",
             "provider_lock",
             &logs,
@@ -753,9 +764,10 @@ async fn concurrent_cwd_bash_start_failures_keep_tool_and_operation_context_thro
         let observations = harness.provider.observations.lock().unwrap().clone();
         assert_eq!(
             observations.len(),
-            2,
-            "no hidden start retry or actual command execution"
+            6,
+            "the existing three same-start-id observations per Bash call are unchanged"
         );
+        assert_eq!(observations.iter().map(|event| event.reference.to_string()).collect::<HashSet<_>>().len(), observations.len());
         for reference in [first_ref, second_ref] {
             assert_eq!(
                 observations
@@ -780,6 +792,17 @@ async fn concurrent_cwd_bash_start_failures_keep_tool_and_operation_context_thro
             );
         }
         let fields = logs.fields();
+        for observation in &observations {
+            let (root, generation) = match observation.call_id.as_deref() {
+                Some("first") => (tool_root(&first), 0),
+                Some("second") => (tool_root(&second), 1),
+                _ => panic!("unexpected scoped caller"),
+            };
+            let events: Vec<_> = fields.iter().filter(|event| event["event"] == "workdir_operation_failed" && event["operation_ref"] == observation.reference.to_string()).collect();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["generation"], generation);
+            assert!(events[0]["correlation"].as_str().unwrap().contains(&root.to_string()));
+        }
         for (result, reference, generation) in [(&first, first_ref, 0), (&second, second_ref, 1)] {
             assert!(
                 fields
@@ -790,8 +813,17 @@ async fn concurrent_cwd_bash_start_failures_keep_tool_and_operation_context_thro
                         && event["generation"] == generation)
             );
             assert_safe(&serde_json::to_string(result).unwrap());
+            let report: Value = serde_json::from_str(result.content.as_deref().unwrap()).unwrap();
+            assert_eq!(report["result"]["mutation"], "outcome_unknown");
+            println!("safe_scoped_start_evidence={}", json!({"operation_ref":reference,"tool_root":tool_root(result),"generation":generation,"classification":report["failure"]["details"]["classification"],"reason":report["failure"]["reason"]}));
         }
-        assert_safe(&logs.text());
+        let logs = logs.text();
+        assert_safe(&logs);
+        let model_results = [serde_json::to_string(&first).unwrap(), serde_json::to_string(&second).unwrap()];
+        for secret in harness.authorization.secrets.lock().unwrap().iter().chain(std::iter::once(&harness.authorization.identity.private_key)) {
+            assert!(!logs.contains(secret));
+            assert!(model_results.iter().all(|result| !result.contains(secret)));
+        }
         assert_eq!(workdir::diagnostic::current(), None);
         assert_eq!(workdir::diagnostic::correlation(), None);
     })

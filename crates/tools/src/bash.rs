@@ -241,7 +241,7 @@ impl BashTool {
         // between provider admission and local registration. This short owner
         // finishes recovery; an unclaimed returned guard then cancels and drains.
         let startup_call_id = call_id.clone();
-        let startup = tokio::spawn(async move {
+        let startup = tokio::spawn(workdir::diagnostic::inherit(async move {
             let call_id = startup_call_id;
             let handle = command_start(&guard.session, request)
                 .await
@@ -283,7 +283,7 @@ impl BashTool {
                 })?;
             }
             Ok::<_, ToolError>((guard, handle))
-        });
+        }));
         let (mut guard, handle) = startup
             .await
             .map_err(|_| ToolError::ExecutionFailed("command startup owner failed".into()))??;

@@ -991,11 +991,15 @@ mod client {
                         Some(reason) => outcome.with_failure_reason(reason),
                         None => outcome,
                     };
-                    Err(match error.denial_reason() {
+                    let outcome = match error.denial_reason() {
                         Some(reason) => WorkdirError::DenialContext {
                             reason,
                             source: Box::new(outcome),
                         },
+                        None => outcome,
+                    };
+                    Err(match error.operation_ref() {
+                        Some(reference) => outcome.with_operation_ref(reference),
                         None => outcome,
                     })
                 }
@@ -1093,8 +1097,12 @@ mod client {
                     let outcome = WorkdirError::OutcomeUnknown(
                         "command start response lost; retain session cleanup ownership and do not retry start".into(),
                     );
-                    Err(match error.failure_reason() {
+                    let outcome = match error.failure_reason() {
                         Some(reason) => outcome.with_failure_reason(reason),
+                        None => outcome,
+                    };
+                    Err(match error.operation_ref() {
+                        Some(reference) => outcome.with_operation_ref(reference),
                         None => outcome,
                     })
                 }
@@ -1378,7 +1386,9 @@ mod client {
                 path: crate::WorkdirPath::new("file").unwrap(),
             };
             let reference = crate::diagnostic::OperationRef::fresh();
-            let error = crate::diagnostic::scope(reference, remote.stat(stat.clone())).await.unwrap_err();
+            let error = crate::diagnostic::scope(reference, remote.stat(stat.clone()))
+                .await
+                .unwrap_err();
             assert!(matches!(
                 error,
                 WorkdirError::Unavailable(message) if message == "authorization rejected request 2"

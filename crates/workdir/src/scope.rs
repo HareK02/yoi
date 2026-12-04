@@ -753,8 +753,12 @@ fn unresolved_start_recovery(error: WorkdirError) -> WorkdirError {
     let unknown = WorkdirError::OutcomeUnknown(
         "prior command start remains unresolved; exact identity recovery failed".into(),
     );
-    match error.failure_reason() {
+    let unknown = match error.failure_reason() {
         Some(reason) => unknown.with_failure_reason(reason),
+        None => unknown,
+    };
+    match error.operation_ref() {
+        Some(reference) => unknown.with_operation_ref(reference),
         None => unknown,
     }
 }

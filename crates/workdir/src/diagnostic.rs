@@ -113,9 +113,9 @@ pub(crate) async fn operation<T>(
     .await
 }
 
-// Capture before spawning: task-locals are otherwise absent in the retained task.
-// Missing values remain missing; this never creates operation identity or authority.
-pub(crate) fn inherit<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
+/// Capture before spawning: task-locals are otherwise absent in the retained task.
+/// Missing values remain missing; this never creates operation identity or authority.
+pub fn inherit<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
     let operation = current();
     let tool = correlation();
     async move {

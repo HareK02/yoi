@@ -629,8 +629,12 @@ impl WorkdirSession for WorkspaceAttachedWorkdirSession {
                 let outcome = WorkdirError::OutcomeUnknown(
                     "checkout mutation response lost; inspect effects before retry".into(),
                 );
-                Err(match error.failure_reason() {
+                let outcome = match error.failure_reason() {
                     Some(reason) => outcome.with_failure_reason(reason),
+                    None => outcome,
+                };
+                Err(match error.operation_ref() {
+                    Some(reference) => outcome.with_operation_ref(reference),
                     None => outcome,
                 })
             }

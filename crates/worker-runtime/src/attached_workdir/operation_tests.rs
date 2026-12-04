@@ -140,8 +140,14 @@ async fn attached_checkout_mutations_preserve_known_rejection_and_lost_outcomes(
         error.classification_source(),
         WorkdirError::OutcomeUnknown(_)
     ));
+    let reference = error
+        .operation_ref()
+        .expect("lost-response conversion retains request identity");
     let calls = client.requests();
     assert_eq!(calls.len(), 4);
+    let last: serde_json::Value =
+        serde_json::from_str(calls.last().unwrap().body.as_deref().unwrap()).unwrap();
+    assert_eq!(last["operation_ref"], reference.to_string());
     for call in calls {
         let body: serde_json::Value = serde_json::from_str(call.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["target_workdir"], "checkout");
