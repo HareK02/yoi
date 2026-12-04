@@ -9,6 +9,7 @@ import {
   prepareTestIsolation,
   resultSummary,
   rustBuildCommand,
+  rustDocTestCommand,
   rustTestCommands,
   shardRustCommand,
 } from "./test.ts";
@@ -135,6 +136,324 @@ Deno.test("compile preparation inherits explicit or absent compiler caches witho
     await Deno.remove(checkout, { recursive: true });
   }
 });
+
+Deno.test("doctest command retains complete Cargo selection and machine compile boundary", async () => {
+  const command = rustDocTestCommand("/repo");
+  assert(
+    command.args.join(" ") ===
+      "test --workspace --exclude yoi-e2e --doc --no-fail-fast --message-format=json",
+  );
+  assert(!command.compilerCache && command.cwd === "/repo");
+});
+
+Deno.test("Cargo preparation and body have separate finite budgets and one success boundary", async () => {
+  const output = await Deno.makeTempDir();
+  const task = (source: string) => ({
+    name: "cargo-fixture",
+    command: Deno.execPath(),
+    args: ["eval", source],
+    cwd: output,
+  });
+  let boundaries = 0;
+  try {
+    const result = await execute(
+      task(
+        `await new Promise(r=>setTimeout(r,600)); await Deno.stdout.write(new TextEncoder().encode('{"reason":"build-')); await new Promise(r=>setTimeout(r,50)); console.log('finished","success":true}'); await new Promise(r=>setTimeout(r,50));`,
+      ),
+      {
+        output,
+        label: "split",
+        timeoutMs: 400,
+        cargoPreparation: { timeoutMs: 3000, onComplete: () => boundaries++ },
+      },
+    );
+    assert(
+      result.code === 0 && result.seconds > 0.4 && boundaries === 1,
+      JSON.stringify(result),
+    );
+    assert(
+      result.cargoPreparation?.complete &&
+        result.cargoPreparation.seconds >= 0.6 &&
+        result.executionSeconds !== undefined,
+    );
+    const timed = await execute(
+      task(
+        `console.log('{"reason":"build-finished","success":true}'); setInterval(()=>console.log('{"reason":"build-finished","success":true}'),50);`,
+      ),
+      {
+        output,
+        label: "body-timeout",
+        timeoutMs: 300,
+        killGraceMs: 50,
+        cargoPreparation: { timeoutMs: 3000, onComplete: () => boundaries++ },
+      },
+    );
+    assert(
+      timed.timedOut && timed.code === 124 &&
+        timed.cargoPreparation?.complete && Number(boundaries) === 2,
+      JSON.stringify(timed),
+    );
+    const prep = await execute(task(`setInterval(()=>{},50);`), {
+      output,
+      label: "prep-timeout",
+      timeoutMs: 3000,
+      killGraceMs: 50,
+      cargoPreparation: { timeoutMs: 300 },
+    });
+    assert(
+      prep.timedOut && prep.code === 124 && !prep.cargoPreparation?.complete &&
+        prep.executionSeconds === undefined,
+    );
+    for (
+      const [index, source] of [
+        `console.log('{"reason":"build-finished","success":false}'); setInterval(()=>{},50);`,
+        `console.log("no boundary");`,
+        `console.log("x".repeat(300)+'{"reason":"build-finished","success":true}');`,
+        `await Deno.stdout.write(new TextEncoder().encode('{"reason":"build-finished","success":true}'));`,
+      ].entries()
+    ) {
+      const failed = await execute(task(source), {
+        output,
+        label: "bad-boundary-" + index,
+        timeoutMs: 300,
+        killGraceMs: 50,
+        cargoPreparation: { timeoutMs: 3000 },
+      });
+      assert(
+        failed.code !== 0 && !failed.cargoPreparation?.complete &&
+          failed.executionSeconds === undefined,
+        JSON.stringify(failed),
+      );
+    }
+  } finally {
+    await Deno.remove(output, { recursive: true });
+  }
+});
+
+for (const phase of ["preparation", "execution"]) {
+  Deno.test(
+    "Cargo cancellation during " + phase + " does not grant later budgets",
+    async () => {
+      const output = await Deno.makeTempDir(), abort = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const source = (phase === "execution"
+          ? `console.log('{"reason":"build-finished","success":true}');`
+          : "") + "setInterval(()=>{},50);";
+        if (phase === "preparation") {
+          timer = setTimeout(() =>
+            abort.abort("SIGTERM"), 200);
+        }
+        const result = await execute({
+          name: "cancel-cargo",
+          command: Deno.execPath(),
+          args: ["eval", source],
+          cwd: output,
+        }, {
+          output,
+          label: "cancel",
+          timeoutMs: 3000,
+          killGraceMs: 50,
+          signal: abort.signal,
+          cargoPreparation: {
+            timeoutMs: 3000,
+            onComplete: () => {
+              timer = setTimeout(() => abort.abort("SIGTERM"), 200);
+            },
+          },
+        });
+        assert(
+          result.cancelled && result.code === 143 && !result.timedOut,
+          JSON.stringify(result),
+        );
+        assert(result.cargoPreparation?.complete === (phase === "execution"));
+      } finally {
+        clearTimeout(timer);
+        await Deno.remove(output, { recursive: true });
+      }
+    },
+  );
+}
+
+Deno.test("real Cargo compile success does not mask a failing doctest body", async () => {
+  const checkout = await Deno.realPath(await Deno.makeTempDir());
+  try {
+    await Deno.mkdir(checkout + "/src");
+    await Deno.writeTextFile(
+      checkout + "/Cargo.toml",
+      '[package]\nname="doctest_phase_contract"\nversion="0.0.0"\nedition="2024"\n[workspace]\n',
+    );
+    await Deno.writeTextFile(
+      checkout + "/src/lib.rs",
+      '/// ```\n/// panic!("body failure must be detected");\n/// ```\npub fn value() {}\n',
+    );
+    const isolation = await prepareTestIsolation(checkout, "doctest-contract");
+    const task = {
+      name: "doctest",
+      command: "cargo",
+      args: ["test", "--doc", "--message-format=json"],
+      cwd: checkout,
+    };
+    const result = await execute(await isolation.wrapCommand(task, "body"), {
+      output: checkout,
+      label: "body",
+      timeoutMs: 30_000,
+      cargoPreparation: { timeoutMs: 30_000 },
+    });
+    assert(
+      result.code !== 0 && !result.timedOut &&
+        result.cargoPreparation?.complete && result.stdout.includes("1 failed"),
+      result.stdout + result.stderr,
+    );
+  } finally {
+    await Deno.remove(checkout, { recursive: true });
+  }
+});
+
+Deno.test("real Cargo compile failure never grants the doctest body budget", async () => {
+  const checkout = await Deno.realPath(await Deno.makeTempDir());
+  try {
+    await Deno.mkdir(checkout + "/src");
+    await Deno.writeTextFile(
+      checkout + "/Cargo.toml",
+      '[package]\nname="doctest_compile_negative"\nversion="0.0.0"\nedition="2024"\n[workspace]\n',
+    );
+    await Deno.writeTextFile(
+      checkout + "/src/lib.rs",
+      'compile_error!("deliberate library failure");',
+    );
+    const isolation = await prepareTestIsolation(checkout, "compile-negative");
+    const result = await execute(
+      await isolation.wrapCommand(rustDocTestCommand(checkout), "compile"),
+      {
+        output: checkout,
+        label: "compile",
+        timeoutMs: 30000,
+        cargoPreparation: { timeoutMs: 30000 },
+      },
+    );
+    assert(
+      result.code !== 0 && !result.timedOut &&
+        !result.cargoPreparation?.complete &&
+        result.executionSeconds === undefined,
+      result.stdout + result.stderr,
+    );
+    assert(
+      (result.stdout + result.stderr).includes("deliberate library failure"),
+    );
+  } finally {
+    await Deno.remove(checkout, { recursive: true });
+  }
+});
+
+for (const compileFailure of [false, true]) {
+  Deno.test(`runner main ${compileFailure ? "rejects failed Rust compilation before bodies" : "connects serial preparation to all selected bodies"}`, async () => {
+    const checkout = await Deno.realPath(await Deno.makeTempDir());
+    try {
+      for (const p of ["tools/web-ux", "web/workspace", "src", "target"]) {
+        await Deno.mkdir(`${checkout}/${p}`, { recursive: true });
+      }
+      await Deno.copyFile(
+        new URL("./test.ts", import.meta.url),
+        checkout + "/tools/test.ts",
+      );
+      await Deno.writeTextFile(
+        checkout + "/Cargo.toml",
+        '[package]\nname="runner_phase_fixture"\nversion="0.0.0"\nedition="2024"\n[workspace]\n',
+      );
+      const source =
+        "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn value() {}\n#[test] fn unit() {}\n" +
+        (compileFailure
+          ? '#[cfg(not(test))] compile_error!("deliberate doc compile failure");\n'
+          : "");
+      await Deno.writeTextFile(checkout + "/src/lib.rs", source);
+      const evalTask = (code: string) => "deno eval " + JSON.stringify(code);
+      await Deno.writeTextFile(
+        checkout + "/web/workspace/deno.json",
+        JSON.stringify({
+          tasks: {
+            test: evalTask(
+              'Deno.writeTextFileSync("../../target/schema", "ready"); Deno.writeTextFileSync("../../target/web-body", "ran");',
+            ),
+            "test:component": evalTask(
+              'Deno.writeTextFileSync("../../target/component-body", "ran");',
+            ),
+          },
+        }),
+      );
+      await Deno.writeTextFile(
+        checkout + "/tools/web-ux/deno.json",
+        JSON.stringify({
+          tasks: {
+            test: evalTask(
+              'Deno.writeTextFileSync("../../target/ux-body", "ran");',
+            ),
+          },
+        }),
+      );
+      for (
+        const p of [
+          "tools/test.test.ts",
+          "tools/check-state-contract-names.test.ts",
+        ]
+      ) {
+        await Deno.writeTextFile(
+          checkout + "/" + p,
+          'Deno.test("fixture",()=>{});',
+        );
+      }
+      const result = await execute({
+        name: "main-fixture",
+        command: Deno.execPath(),
+        args: ["run", "-A", checkout + "/tools/test.ts", "--jobs", "2"],
+        cwd: checkout,
+      }, { output: checkout, label: "main", timeoutMs: 30_000 });
+      const raw = /Logs: ([^;\n]+); suite timeout:/.exec(result.stdout)?.[1];
+      assert(raw, result.stdout + result.stderr);
+      const summary = JSON.parse(
+        await Deno.readTextFile(raw + "/summary.json"),
+      );
+      assert(
+        summary.wallSeconds >=
+          summary.buildSeconds + (summary.discoverySeconds ?? 0),
+      );
+      if (compileFailure) {
+        assert(
+          result.code !== 0 && summary.failed &&
+            summary.phase === "build",
+          result.stdout + result.stderr,
+        );
+        assert(!summary.doctest && !summary.results);
+        for (const p of ["schema", "web-body", "component-body", "ux-body"]) {
+          assert(!await textIfPresent(checkout + "/target/" + p));
+        }
+      } else {
+        assert(
+          await Deno.readTextFile(checkout + "/target/schema") === "ready",
+        );
+        assert(
+          result.code === 0 && !summary.failed,
+          result.stdout + result.stderr,
+        );
+        assert(summary.selectedCases === 1 && summary.results.length === 6);
+        assert(
+          summary.doctest.cargoPreparation.complete &&
+            summary.doctest.executionSeconds > 0,
+        );
+        assert(
+          summary.results.filter((x: { name: string }) =>
+            x.name === "rust/doctests"
+          ).length === 1,
+        );
+        for (const p of ["web-body", "component-body", "ux-body"]) {
+          assert(await Deno.readTextFile(checkout + "/target/" + p) === "ran");
+        }
+      }
+    } finally {
+      await Deno.remove(checkout, { recursive: true });
+    }
+  });
+}
 
 Deno.test("missing Cargo package or executables fails instead of claiming an empty suite passed", () => {
   for (

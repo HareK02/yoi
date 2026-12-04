@@ -224,6 +224,13 @@ export interface ExecutionResult {
   log: string;
   timeoutMs: number;
   inventoryRef?: TestCommand["inventoryRef"];
+  cargoPreparation?: { seconds: number; timeoutMs: number; complete: boolean };
+  executionSeconds?: number;
+}
+
+export interface CargoPreparation {
+  timeoutMs: number;
+  onComplete?: (seconds: number) => void;
 }
 
 /** Linux only: a new process group contains ordinary inherited descendants.
@@ -240,6 +247,7 @@ export async function execute(
     signal?: AbortSignal;
     killGraceMs?: number;
     closeGraceMs?: number;
+    cargoPreparation?: CargoPreparation;
   },
 ): Promise<ExecutionResult> {
   const {
@@ -249,13 +257,21 @@ export async function execute(
     signal: abortSignal,
     killGraceMs = 1_000,
     closeGraceMs = 5_000,
+    cargoPreparation,
   } = options;
   if (Deno.build.os !== "linux") {
     throw new Error(
       "test runner process-group cleanup is supported only on Linux",
     );
   }
-  for (const ms of [timeoutMs, killGraceMs, closeGraceMs]) {
+  for (
+    const ms of [
+      timeoutMs,
+      killGraceMs,
+      closeGraceMs,
+      ...(cargoPreparation ? [cargoPreparation.timeoutMs] : []),
+    ]
+  ) {
     if (!Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) {
       throw new Error(
         "process deadlines must be positive timer-safe milliseconds",
@@ -290,6 +306,63 @@ export async function execute(
   let code = 1;
   let signal: string | null = null;
   let stop: (() => void) | undefined;
+  let preparedAt: number | undefined;
+  const decoder = new TextDecoder();
+  let pending = "", dropping = false;
+  const armDeadline = (milliseconds: number, phase: string) => {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => {
+      timedOut = true;
+      diagnostic(
+        `${phase} timeout after ${milliseconds}ms; terminating process group`,
+      );
+      stop?.();
+    }, milliseconds);
+  };
+  // Cargo's successful build-finished message grants the body budget once.
+  // Bound pending lines independently of the lossless raw output capture.
+  function observeCargo(data: Uint8Array) {
+    if (
+      !cargoPreparation || preparedAt !== undefined || timedOut || cancelled ||
+      errors.length
+    ) return;
+    const lines = (pending + decoder.decode(data, { stream: true })).split(
+      "\n",
+    );
+    pending = lines.pop()!;
+    for (const line of lines) {
+      if (dropping) {
+        dropping = false;
+        continue;
+      }
+      if (line.length > 256) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (message?.reason !== "build-finished") continue;
+      if (message.success !== true) {
+        errors.push("Cargo compile preparation failed");
+        stop?.();
+        break;
+      }
+      preparedAt = performance.now();
+      armDeadline(timeoutMs, "execution");
+      try {
+        cargoPreparation.onComplete?.((preparedAt - start) / 1000);
+      } catch (error) {
+        errors.push(`Cargo preparation boundary: ${error}`);
+        stop?.();
+      }
+      break;
+    }
+    if (pending.length > 256) {
+      pending = "";
+      dropping = true;
+    }
+  }
   function save(stream: "stdout" | "stderr", data: Uint8Array) {
     chunks[stream].push(data);
     try {
@@ -337,7 +410,10 @@ export async function execute(
         errors.push(String(error));
         stop?.();
       });
-      child.stdout!.on("data", (data: Uint8Array) => save("stdout", data));
+      child.stdout!.on("data", (data: Uint8Array) => {
+        save("stdout", data);
+        observeCargo(data);
+      });
       child.stderr!.on("data", (data: Uint8Array) => save("stderr", data));
       for (const pipe of [child.stdout!, child.stderr!]) {
         pipe.on("error", (error) => {
@@ -385,11 +461,10 @@ export async function execute(
           resolveStopped();
         })();
       };
-      deadline = setTimeout(() => {
-        timedOut = true;
-        diagnostic(`timeout after ${timeoutMs}ms; terminating process group`);
-        stop!();
-      }, timeoutMs);
+      armDeadline(
+        cargoPreparation?.timeoutMs ?? timeoutMs,
+        cargoPreparation ? "preparation" : "execution",
+      );
       try {
         await Promise.race([close, stopped]);
         clearTimeout(deadline);
@@ -415,6 +490,14 @@ export async function execute(
     ) +
       decoder.decode();
   }
+  if (
+    cargoPreparation && preparedAt === undefined && code === 0 && !timedOut &&
+    !cancelled
+  ) {
+    errors.push(
+      "Cargo exited successfully without build-finished; no test execution boundary",
+    );
+  }
   const result: ExecutionResult = {
     name: task.name,
     code: cancelled
@@ -435,6 +518,18 @@ export async function execute(
     log: label,
     timeoutMs,
     ...(task.inventoryRef ? { inventoryRef: task.inventoryRef } : {}),
+    ...(cargoPreparation
+      ? {
+        cargoPreparation: {
+          seconds: ((preparedAt ?? performance.now()) - start) / 1000,
+          timeoutMs: cargoPreparation.timeoutMs,
+          complete: preparedAt !== undefined,
+        },
+        ...(preparedAt !== undefined
+          ? { executionSeconds: (performance.now() - preparedAt) / 1000 }
+          : {}),
+      }
+      : {}),
   };
   // A per-command record also survives early metadata/build failures.
   await Deno.writeTextFile(
@@ -620,6 +715,23 @@ export async function prepareTestIsolation(checkout: string, runId: string) {
   };
 }
 
+export function rustDocTestCommand(checkout: string): TestCommand {
+  return {
+    name: "rust/doctests",
+    command: "cargo",
+    args: [
+      "test",
+      "--workspace",
+      "--exclude",
+      "yoi-e2e",
+      "--doc",
+      "--no-fail-fast",
+      "--message-format=json",
+    ],
+    cwd: checkout,
+  };
+}
+
 export function rustBuildCommand(checkout: string): TestCommand {
   return {
     name: "build",
@@ -697,6 +809,7 @@ function jsonLines(text: string): CargoArtifact[] {
 }
 
 async function main() {
+  const start = performance.now();
   const root = fileURLToPath(new URL("../", import.meta.url)).replace(
     /[/\\]$/,
     "",
@@ -715,15 +828,18 @@ async function main() {
     task: TestCommand,
     label: string,
     timeoutMs = SUITE_TIMEOUT_MS,
+    cargoPreparation?: CargoPreparation,
   ) =>
     execute(await isolation.wrapCommand(task, label), {
       output,
       label,
       timeoutMs,
       signal: cancellation.signal,
+      cargoPreparation,
     });
   const summary: Record<string, unknown> = { phase: "metadata", failed: false };
   let executionStart: number | undefined;
+  let doctest: Promise<ExecutionResult> | undefined;
   const writeSummary = () =>
     Deno.writeTextFile(
       `${output}/summary.json`,
@@ -776,8 +892,6 @@ async function main() {
       Deno.exitCode = build.code;
       throw new Error(`build failed: ${build.stderr}\n${build.stdout}`);
     }
-    // Everything after compilation, including --list discovery, is execution time.
-    executionStart = performance.now();
     summary.phase = "discovery";
     const rust = rustTestCommands(
       jsonLines(build.stdout),
@@ -817,21 +931,35 @@ async function main() {
         "Rust discovery failed; see summary.json, inventory.json and list-*.stderr",
       );
     }
+    summary.phase = "doctest_preparation";
+    let ready!: (complete: boolean) => void;
+    const prepared = new Promise<boolean>((resolve) => ready = resolve);
+    doctest = run(
+      rustDocTestCommand(root),
+      "000-rust-doctests",
+      SUITE_TIMEOUT_MS,
+      {
+        timeoutMs: BUILD_TIMEOUT_MS,
+        onComplete: (seconds) => {
+          summary.doctestPreparationSeconds = seconds;
+          executionStart = performance.now();
+          ready(true);
+        },
+      },
+    );
+    if (!await Promise.race([prepared, doctest.then(() => false)])) {
+      throw new Error(
+        "doctest compile preparation failed; no remaining suites launched",
+      );
+    }
+    console.log(
+      `Doctest compile preparation: ${
+        Number(summary.doctestPreparationSeconds).toFixed(2)
+      }s; body budget: ${SUITE_TIMEOUT_MS / 1000}s.`,
+    );
     summary.phase = "execution";
     const tasks: TestCommand[] = [
-      {
-        name: "rust/doctests",
-        command: "cargo",
-        args: [
-          "test",
-          "--workspace",
-          "--exclude",
-          "yoi-e2e",
-          "--doc",
-          "--no-fail-fast",
-        ],
-        cwd: root,
-      },
+      rustDocTestCommand(root),
       {
         name: "web/unit",
         command: "deno",
@@ -876,7 +1004,7 @@ async function main() {
       const label = `${String(index).padStart(3, "0")}-${
         task.name.replaceAll(/[^\w.-]/g, "-")
       }`;
-      const result = await run(task, label);
+      const result = index === 0 ? await doctest! : await run(task, label);
       console.log(
         `${result.code ? "FAIL" : "PASS"} ${task.name} (${
           result.seconds.toFixed(2)
@@ -887,7 +1015,7 @@ async function main() {
       }
       results[index] = resultSummary(result);
     });
-    const seconds = (performance.now() - executionStart) / 1000;
+    const seconds = (performance.now() - executionStart!) / 1000;
     const failed = results.filter((result) => result.code !== 0);
     summary.failed = failed.length > 0;
     console.log(
@@ -904,6 +1032,15 @@ async function main() {
     console.error(error);
     if (!Deno.exitCode) Deno.exitCode = 1;
   } finally {
+    if (doctest) {
+      try {
+        summary.doctest = resultSummary(await doctest);
+      } catch (error) {
+        summary.failed = true;
+        summary.error = String(error);
+        if (!Deno.exitCode) Deno.exitCode = 1;
+      }
+    }
     if (executionStart !== undefined) {
       summary.executionSeconds = (performance.now() - executionStart) / 1000;
     }
@@ -914,6 +1051,7 @@ async function main() {
         summary.failed = true;
         Deno.exitCode = cancellationExitCode(cancellation.signal.reason);
       }
+      summary.wallSeconds = (performance.now() - start) / 1000;
       await writeSummary();
     } finally {
       cancellation.dispose();
