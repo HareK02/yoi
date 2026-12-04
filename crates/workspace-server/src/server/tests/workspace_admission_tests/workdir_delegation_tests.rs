@@ -35,6 +35,8 @@ impl WorkspaceClient for SignedClient {
         &self,
         request: WorkspaceRequest,
     ) -> std::result::Result<WorkspaceResponse, WorkspaceClientError> {
+        let opening =
+            request.path == format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/open");
         let body = request.body.unwrap_or_default().into_bytes();
         let method = match request.method {
             worker::WorkspaceRequestMethod::Get => "GET",
@@ -58,6 +60,8 @@ impl WorkspaceClient for SignedClient {
         let request = Request::builder()
             .method(method)
             .uri(&request.path)
+            .header("x-yoi-runtime-id", WorkdirlessFixtureRuntime::RUNTIME_ID)
+            .header("x-yoi-worker-id", "1")
             .header(
                 worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
                 proof,
@@ -81,10 +85,17 @@ impl WorkspaceClient for SignedClient {
                 let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
                     .await
                     .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                if opening {
+                    assert!(
+                        (200..300).contains(&status),
+                        "isolated fixture provider open failed: HTTP {status} {body}"
+                    );
+                }
                 Ok(WorkspaceResponse {
                     status,
                     content_type,
-                    body: String::from_utf8(body.to_vec()).unwrap(),
+                    body,
                 })
             })
         })
