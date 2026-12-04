@@ -69,7 +69,7 @@ export type PasskeyRegistrationOptionsResponse = { challenge_id: string, public_
 
 export type PasskeyRegistrationCompleteRequest = { challenge_id: string, credential: unknown, };
 
-export type PasskeyLoginOptionsRequest = { handle?: string | null, browser_origin?: string | null, };
+export type PasskeyLoginOptionsRequest = { browser_origin?: string | null, };
 
 export type PasskeyLoginOptionsResponse = { challenge_id: string, public_key: unknown, };
 

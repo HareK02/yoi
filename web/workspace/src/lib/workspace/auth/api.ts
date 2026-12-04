@@ -282,20 +282,6 @@ export async function loginWithPasskey(
   }, signal);
 }
 
-export async function loginWithLegacyPasskey(
-  handle: string,
-  signal?: AbortSignal,
-): Promise<PasskeyUserResponse> {
-  const loginHandle = handle.trim();
-  if (!loginHandle) {
-    throw new Error("User handle is required for legacy passkey login.");
-  }
-  return await authenticateWithPasskey({
-    handle: loginHandle,
-    browser_origin: window.location.origin,
-  }, signal);
-}
-
 async function authenticateWithPasskey(
   optionsRequest: PasskeyLoginOptionsRequest,
   signal?: AbortSignal,

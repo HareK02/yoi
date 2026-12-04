@@ -300,11 +300,7 @@ test("normal login needs no account ID and links separate registration and code 
   page.url = new URL("https://example.test/login?returnTo=%2Faccount");
   render(Login);
   await screen.findByRole("button", { name: "Log in with passkey" });
-  expect(
-    (screen.getByText("Use an older key with account ID").closest(
-      "details",
-    ) as HTMLDetailsElement).open,
-  ).toBe(false);
+  expect(screen.queryByLabelText("Account ID (handle)")).toBeNull();
   expect(screen.queryByLabelText("Display name")).toBeNull();
   expect(screen.queryByRole("button", { name: "Register new account" }))
     .toBeNull();
@@ -685,9 +681,7 @@ test("pending login disables inputs and rejects duplicate form submits until the
   await enterIdentity();
   await submit("Log in with passkey");
   await waitFor(() => expect(get).toHaveBeenCalledOnce());
-  expect(
-    (screen.getByLabelText("Account ID (handle)") as HTMLInputElement).disabled,
-  ).toBe(true);
+  expect(screen.queryByLabelText("Account ID (handle)")).toBeNull();
   expect(
     (screen.getByRole("button", {
       name: "Log in with passkey",
@@ -870,46 +864,38 @@ for (const status of [401, 410]) {
   });
 }
 
-test("explicit older-key login alone sends the trimmed account ID", async () => {
+test("login exposes no account selection or retired form", async () => {
   const { fetcher } = boundary();
   render(Login);
   await screen.findByRole("button", { name: "Log in with passkey" });
-  await fireEvent.click(screen.getByText("Use an older key with account ID"));
-  await fireEvent.input(screen.getByLabelText("Account ID (handle)"), {
-    target: { value: " alice " },
-  });
-  await submit("Log in with older key");
+  expect(screen.queryByLabelText("Account ID (handle)")).toBeNull();
+  await submit("Log in with passkey");
   await waitFor(() => expect(goto).toHaveBeenCalled());
-  expect(posted(fetcher)[0].body).toEqual({
-    handle: "alice",
-    browser_origin: window.location.origin,
-  });
+  expect(posted(fetcher)[0].body).toEqual({ browser_origin: window.location.origin });
 });
 
-test("compatibility login keeps its selected form and ID after cancellation and session refresh", async () => {
-  const { fetcher, get } = boundary();
-  get.mockRejectedValueOnce(new DOMException("cancelled", "NotAllowedError"));
-  render(Login);
-  await screen.findByRole("button", { name: "Log in with passkey" });
-  const disclosure = screen.getByText("Use an older key with account ID")
-    .closest("details") as HTMLDetailsElement;
-  disclosure.open = true;
-  await fireEvent(disclosure, new Event("toggle"));
-  await fireEvent.input(screen.getByLabelText("Account ID (handle)"), {
-    target: { value: "alice" },
+test("Account identity verification rejects a different selected owner without issuing an addition code", async () => {
+  const { fetcher } = boundary({ authenticated: true });
+  const original = fetcher.getMockImplementation()!;
+  let switched = false;
+  const bob = { ...authUser, user_id: "user-bob", account_id: "account-bob", handle: "bob", display_name: "Bob" };
+  fetcher.mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (path === "/api/auth/passkeys/addition-code/status") return Response.json({ user: switched ? bob : authUser, public_urls: [window.location.origin], active: null });
+    if (path === "/api/auth/passkeys/login/complete") {
+      switched = true;
+      return Response.json({ user: bob, authentication_reference: "bob-session" });
+    }
+    if (switched && path === "/api/auth/whoami") return Response.json({ actor: { ...bob, auth_method: "browser_session" }, authentication_reference: "bob-session", session: { kind: "authenticated", expires_at: "2099-01-01T00:00:00Z" } });
+    return await original(input, init);
   });
-  await submit("Log in with older key");
-  await screen.findByText(/cancelled, timed out, or found no usable key/);
-  await screen.findByText("Use an older key with account ID");
-  expect(
-    (screen.getByText("Use an older key with account ID").closest(
-      "details",
-    ) as HTMLDetailsElement).open,
-  ).toBe(true);
-  expect(
-    (screen.getByLabelText("Account ID (handle)") as HTMLInputElement).value,
-  ).toBe("alice");
-  expect(posted(fetcher).map(({ path }) => path)).toEqual([
-    "/api/auth/passkeys/login/options",
-  ]);
+  render(Account);
+  const verify = await screen.findByRole("button", { name: "Verify identity with passkey" });
+  await waitFor(() => expect((verify as HTMLButtonElement).disabled).toBe(false));
+  await fireEvent.click(verify);
+  await waitFor(() => expect(switched).toBe(true));
+  await screen.findByRole("alert");
+  expect(screen.queryByText("Identity verified. You can now generate an addition code.")).toBeNull();
+  expect(posted(fetcher).some(entry => entry.path === "/api/auth/passkeys/addition-code/issue")).toBe(false);
+  expect(posted(fetcher).find(entry => entry.path === "/api/auth/passkeys/login/options")?.body).toEqual({ browser_origin: window.location.origin });
 });
