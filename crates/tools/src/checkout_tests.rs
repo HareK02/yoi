@@ -850,6 +850,18 @@ async fn checkout_rejects_argument_overrides_and_escapes() {
 
 #[tokio::test]
 async fn checkout_search_typed_paths_and_normal_rendering() {
+    fn primary_summary(output: &ToolOutput) -> &str {
+        // Native checkout calls share search rendering, not a registered Tool call's identity.
+        let (summary, reference) = output
+            .summary
+            .rsplit_once(" Workdir Tool correlation: ")
+            .expect("registered Tool must expose its correlation");
+        let reference = reference.strip_suffix('.').unwrap();
+        serde_json::from_value::<workdir::diagnostic::OperationRef>(json!(reference))
+            .expect("correlation must remain a canonical diagnostic reference");
+        summary
+    }
+
     let fixture = Fixture::new();
     std::fs::create_dir_all(fixture.dir.path().join("src/nested")).unwrap();
     std::fs::write(
@@ -878,7 +890,7 @@ async fn checkout_search_typed_paths_and_normal_rendering() {
         )
         .await
         .unwrap();
-    assert_eq!(glob.output.summary, normal.summary);
+    assert_eq!(glob.output.summary, primary_summary(&normal));
     assert_eq!(glob.output.content, normal.content);
     for mode in ["files_with_matches", "content", "count"] {
         let grep = fixture
@@ -895,7 +907,7 @@ async fn checkout_search_typed_paths_and_normal_rendering() {
             vec![WorkdirPath::new("src/nested/a.txt").unwrap()]
         );
         let normal = fixture.normal("Grep", json!({"target_workdir": "main", "path": "src", "pattern": "hit", "output_mode": mode, "-C": 1})).await.unwrap();
-        assert_eq!(grep.output.summary, normal.summary);
+        assert_eq!(grep.output.summary, primary_summary(&normal));
         assert_eq!(grep.output.content, normal.content);
         assert!(grep.listing.is_none());
         assert!(!grep.output.content.unwrap().contains("outside.txt"));
