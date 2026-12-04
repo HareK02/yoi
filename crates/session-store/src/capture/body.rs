@@ -880,11 +880,12 @@ impl SessionCapture {
             .filter(|entry| range.contains(&entry.order))
             .map(|entry| entry.selected(entry.order - range.start))
             .collect();
-        let mut selected = Self::build(
+        let mut selected = Self::build_with_limits(
             self.session_id.clone(),
             self.segment_id.clone(),
             range.end - range.start,
             entries,
+            self.read_limits,
         )?;
         selected.export_limits = self.export_limits;
         Ok(selected)
@@ -893,7 +894,7 @@ impl SessionCapture {
     /// Select by immutable entry ID without materializing transport bodies or
     /// renumbering the fixed view and original source coordinates.
     pub fn retain_entries(&self, mut include: impl FnMut(&str) -> bool) -> Self {
-        let mut selected = Self::build(
+        let mut selected = Self::build_with_limits(
             self.session_id.clone(),
             self.segment_id.clone(),
             self.view_entry_count,
@@ -902,6 +903,7 @@ impl SessionCapture {
                 .filter(|entry| include(&entry.entry_id.0))
                 .map(|entry| entry.selected(entry.order))
                 .collect(),
+            self.read_limits,
         )
         .expect("subset of validated capture");
         selected.export_limits = self.export_limits;
@@ -957,10 +959,10 @@ impl SessionCapture {
         Ok(self
             .entries
             .iter()
-            .map(|entry| entry.dto())
             .filter(|entry| {
-                entry.order >= start && entry.order <= end && entry.policy.allows(purpose)
+                entry.order >= start && entry.order <= end && entry.policy().allows(purpose)
             })
+            .map(|entry| entry.dto())
             .collect())
     }
 

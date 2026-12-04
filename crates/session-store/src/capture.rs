@@ -290,6 +290,7 @@ pub struct SessionCapture {
     capture_id: String,
     // Serde export retains explicit portable admission limits, never a wire field.
     export_limits: CaptureLimits,
+    read_limits: CaptureReadLimits,
     view_entry_count: u64,
     entries: Arc<Vec<CapturedHistoryEntry>>,
     overview: Vec<OverviewItem>,
@@ -819,6 +820,7 @@ impl SessionCapture {
             segment_id,
             capture_id,
             export_limits: CaptureLimits::default(),
+            read_limits: limits,
             view_entry_count,
             entries: Arc::new(entries),
             overview,

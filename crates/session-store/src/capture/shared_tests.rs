@@ -529,3 +529,86 @@ fn serde_export_honors_explicit_portable_admission_limits_without_changing_wire(
     assert_eq!(capture.capture_id(), restored.capture_id());
     assert!(serde_json::to_vec(&restored).is_ok());
 }
+
+#[test]
+fn checked_ranges_materialize_only_selected_eligible_native_bodies() {
+    let mut recording_only = history_entry("recording", "r".repeat(1024 * 1024));
+    recording_only.annotation.input_metadata = Some(
+        crate::HistoryInputMetadata::new(
+            crate::HistoryInputUsePolicy {
+                recording_material: crate::InputEvidenceUse::Include,
+                memory_evidence: crate::InputEvidenceUse::Exclude,
+                observation: crate::InputObservationUse::Hidden,
+                compaction: crate::InputCompactionUse::Retain,
+            },
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let history = Arc::new(History::from_entries(vec![
+        history_entry("old", "λ".repeat(5 * 1024 * 1024)),
+        history_entry("middle", "selected proof".into()),
+        recording_only,
+        history_entry("end", "end proof".into()),
+        history_entry("new", "z".repeat(10 * 1024 * 1024)),
+    ]));
+    let capture = SessionCapture::from_history_view("s", "seg", history).unwrap();
+    let middle = capture
+        .scoped_ref(&SessionEntryRef::parse("Emiddle").unwrap())
+        .unwrap();
+    let selected = capture
+        .checked_range(&middle, &middle, CapturePurpose::Observation)
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].entry_id, "middle");
+    assert!(capture.entries[0].dto.get().is_none());
+    assert!(capture.entries[1].dto.get().is_some());
+    assert!(capture.entries[2].dto.get().is_none());
+    let end = capture
+        .scoped_ref(&SessionEntryRef::parse("Eend").unwrap())
+        .unwrap();
+    let range = capture
+        .checked_range(&middle, &end, CapturePurpose::Observation)
+        .unwrap();
+    assert_eq!(
+        range
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        ["middle", "end"]
+    );
+    for index in [0, 2, 4] {
+        assert!(capture.entries[index].dto.get().is_none());
+    }
+}
+
+#[test]
+fn native_selection_preserves_explicit_nondefault_read_admission_limits() {
+    let count = CaptureReadLimits::default().max_entries + 1;
+    let history = Arc::new(History::from_entries(
+        (0..count)
+            .map(|index| history_entry(&format!("entry{index}"), "proof".into()))
+            .collect(),
+    ));
+    assert!(matches!(
+        SessionCapture::from_history_view("s", "seg", history.clone()),
+        Err(CaptureError::ResourceLimit {
+            dimension: "entries",
+            ..
+        })
+    ));
+    let limits = CaptureReadLimits {
+        max_entries: count,
+        ..Default::default()
+    };
+    let capture =
+        SessionCapture::from_history_view_with_limits("s", "seg", history, limits).unwrap();
+    let retained = capture.retain_entries(|_| true);
+    let selected = capture.select_order_range(0..count as u64).unwrap();
+    for view in [&retained, &selected] {
+        assert_eq!(view.entries.len(), count);
+        assert_eq!(view.capture_id(), capture.capture_id());
+        assert!(view.entries.iter().all(|entry| entry.dto.get().is_none()));
+    }
+}
