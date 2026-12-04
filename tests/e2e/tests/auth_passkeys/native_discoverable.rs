@@ -1,13 +1,7 @@
-//! 実Backend・本番SPA・Chromium native WebAuthn + CTAP2による旧鍵移行。
-//! random user handle × resident=false/true × 同じ/別の認証器を検査する。
-//! 旧鍵fixtureのuser.id/residency指定だけを変更し、実attestationを本番verifier/storeへ送る。
-//! 現行登録を旧挙動と偽らず、SQL直書き・認証API/mock navigator置換はしない。
-//! 起動/DB/HOME/XDG/port/回収はWorkerE2eEnvironment、browser profileはその一時領域が所有する。
-//! DenoとPlaywright Chromium、最新production assets/binariesを呼出側が用意する。
-//! `cargo test -p yoi-e2e --features e2e --test auth_passkeys native_ctap2 -- --ignored`
-//! 暗黙buildを避ける実行時は既存providerの3つのbinary overrideを全て指定する。
-//! DENO_DIR/PLAYWRIGHT_BROWSERS_PATHは事前取得済みtoolの供給元として明示する。
-//! 物理鍵/実スマホ/provider選択は未確認。CI自動配線の代用にはしない。
+//! Isolated production Backend/SPA and Chromium native WebAuthn with virtual CTAP2.
+//! Two resident credentials authenticate without preselected IDs and reach only their owners.
+//! WorkerE2eEnvironment owns DB/port/process lifetimes; physical devices are not covered.
+//! Select explicitly with: cargo test -p yoi-e2e --features e2e --test auth_passkeys native_ctap2 -- --ignored
 use super::browser_process::BrowserProcess;
 use super::*;
 use std::net::TcpListener;
@@ -15,8 +9,7 @@ use std::process::Stdio;
 
 #[test]
 #[ignore = "requires production assets/binaries, cached Deno dependencies and Playwright Chromium"]
-fn native_ctap2_legacy_random_handle_residency_exclusion_and_other_authenticator_migration()
--> Result {
+fn native_ctap2_discoverable_registration_and_selected_owner_sessions() -> Result {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
@@ -68,7 +61,7 @@ fn native_ctap2_legacy_random_handle_residency_exclusion_and_other_authenticator
             "--allow-write",
             "--allow-run",
             "--allow-sys",
-            "tests/e2e/browser/native_passkey_migration.ts",
+            "tests/e2e/browser/native_discoverable.ts",
             base,
             &origin,
             build.to_str().ok_or("non-UTF8 build path")?,
@@ -96,10 +89,10 @@ fn native_ctap2_legacy_random_handle_residency_exclusion_and_other_authenticator
     let report: Value = serde_json::from_slice(&std::fs::read(
         environment
             .artifacts_dir
-            .join("native-migration-result.json"),
+            .join("native-discoverable-result.json"),
     )?)?;
-    if report["status"] != "passed" || report["rows"].as_array().map(Vec::len) != Some(4) {
-        return Err("native browser did not confirm all four matrix rows".into());
+    if report["status"] != "passed" || report["rows"].as_array().map(Vec::len) != Some(2) {
+        return Err("native browser did not confirm both selected owner sessions".into());
     }
     let cleanup = environment.cleanup()?;
     assert!(

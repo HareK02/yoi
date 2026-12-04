@@ -5,7 +5,7 @@ use super::*;
 use crate::store::{
     BackendJobRecordingInput, BackendJobRecordingOutcome, BackendJobRecordingScope,
 };
-use session_store::capture::{CaptureBody, CaptureDto, RecordingPosition};
+use session_store::capture::{CaptureBody, RecordingPosition, SessionCapture};
 use subjektiv::journal::{JournalHostContext, recording::JournalInput};
 
 fn now() -> String {
@@ -14,9 +14,9 @@ fn now() -> String {
 fn position(value: RecordingPosition) -> (u64, u64) {
     (value.canonical_order, value.byte_offset)
 }
-fn end(capture: &CaptureDto) -> Result<RecordingPosition> {
+fn end(capture: &SessionCapture) -> Result<RecordingPosition> {
     let entry = capture
-        .entries
+        .entries()
         .last()
         .ok_or_else(|| Error::RepositoryConflict("Recording capture made no progress".into()))?;
     let CaptureBody::CanonicalPublic {
@@ -54,8 +54,8 @@ fn end(capture: &CaptureDto) -> Result<RecordingPosition> {
 pub(super) fn capture_scope(
     mut start: RecordingPosition,
     fixed_end: Option<RecordingPosition>,
-    mut capture: impl FnMut(u64, u64, usize) -> Result<CaptureDto>,
-) -> Result<(RecordingPosition, Vec<CaptureDto>)> {
+    mut capture: impl FnMut(u64, u64, usize) -> Result<SessionCapture>,
+) -> Result<(RecordingPosition, Vec<SessionCapture>)> {
     let mut chunks = Vec::new();
     let mut bytes = 0usize;
     let mut stop = fixed_end;
@@ -64,13 +64,13 @@ pub(super) fn capture_scope(
         if stop.is_some_and(|stop| position(start) >= position(stop)) {
             break;
         }
-        let mut value = capture(
+        let value = capture(
             start.canonical_order,
             start.byte_offset,
             JournalInput::capture_budget(),
         )?;
         let stop = *stop.get_or_insert(RecordingPosition {
-            canonical_order: value.view_entry_count,
+            canonical_order: value.view_entry_count(),
             byte_offset: 0,
         });
         if position(start) == position(stop) {
@@ -81,18 +81,31 @@ pub(super) fn capture_scope(
                 "Recording snapshots must end at a committed source boundary".into(),
             ));
         }
-        value
-            .entries
-            .retain(|entry| entry.order < stop.canonical_order);
-        value.view_entry_count = stop.canonical_order;
+        let entries = value
+            .entries()
+            .filter(|entry| entry.order < stop.canonical_order)
+            .cloned()
+            .collect();
+        let value = SessionCapture::from_entries(
+            value.session_id().to_owned(),
+            value.segment_id().to_owned(),
+            stop.canonical_order,
+            entries,
+            session_store::capture::CaptureLimits {
+                max_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
+                max_text_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| Error::InvalidInput(e.to_string()))?;
         if let Some(segment) = &segment {
-            if &value.segment_id != segment {
+            if value.segment_id() != segment {
                 return Err(Error::RepositoryConflict(
                     "Source snapshot changed during recording admission".into(),
                 ));
             }
         } else {
-            segment = Some(value.segment_id.clone());
+            segment = Some(value.segment_id().to_owned());
         }
         let next = end(&value)?;
         if position(next) <= position(start) || position(next) > position(stop) {
@@ -124,7 +137,7 @@ pub(super) fn capture_scope(
 pub(super) fn admit(
     api: &WorkspaceApi,
     scope: BackendJobRecordingScope,
-    chunks: &[CaptureDto],
+    chunks: &[SessionCapture],
 ) -> Result<String> {
     let input = scope.request_input(chunks)?;
     let digest = scope.recording_scope_digest(chunks)?;
@@ -281,7 +294,7 @@ fn captured_prefix(
     order: u64,
     offset: u64,
     _budget: usize,
-) -> Result<CaptureDto> {
+) -> Result<SessionCapture> {
     let mut index = 0;
     loop {
         let page = api.config_store.get_backend_job_recording_chunks(
@@ -291,22 +304,26 @@ fn captured_prefix(
             1,
         )?;
         for chunk in page.chunks {
-            let mut capture = chunk.capture;
-            capture.entries.retain(|entry| {
-                if entry.order < order {
-                    return false;
-                }
-                if entry.order > order {
-                    return true;
-                }
-                match &entry.body {
-                    CaptureBody::CanonicalPublic {
-                        byte_offset, text, ..
-                    } => byte_offset.saturating_add(text.len() as u64) > offset,
-                    _ => false,
-                }
-            });
-            if let Some(first) = capture.entries.first_mut() {
+            let capture = chunk.capture;
+            let mut entries: Vec<_> = capture
+                .entries()
+                .filter(|entry| {
+                    if entry.order < order {
+                        return false;
+                    }
+                    if entry.order > order {
+                        return true;
+                    }
+                    match &entry.body {
+                        CaptureBody::CanonicalPublic {
+                            byte_offset, text, ..
+                        } => byte_offset.saturating_add(text.len() as u64) > offset,
+                        _ => false,
+                    }
+                })
+                .cloned()
+                .collect();
+            if let Some(first) = entries.first_mut() {
                 if first.order == order {
                     if let CaptureBody::CanonicalPublic {
                         byte_offset, text, ..
@@ -328,7 +345,18 @@ fn captured_prefix(
                         *byte_offset = offset;
                     }
                 }
-                return Ok(capture);
+                return SessionCapture::from_entries(
+                    capture.session_id().to_owned(),
+                    capture.segment_id().to_owned(),
+                    capture.view_entry_count(),
+                    entries,
+                    session_store::capture::CaptureLimits {
+                        max_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
+                        max_text_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| Error::InvalidInput(e.to_string()));
             }
         }
         let Some(next) = page.next_index else {

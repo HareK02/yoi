@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import type { PasskeyListResponse } from '#lib/generated/auth-api.ts';
-  import { addPasskey, logout, loadPasskeys, loadWhoami, loginWithLegacyPasskey } from '#lib/workspace/auth/api.ts';
+  import { addPasskey, logout, loadPasskeys, loadWhoami, loginWithPasskey } from '#lib/workspace/auth/api.ts';
   import AdditionCodeIssuer from '#lib/workspace/auth/AdditionCodeIssuer.svelte';
   import { BrowserAuth } from '#lib/workspace/auth/browser-session.svelte.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
@@ -55,8 +55,7 @@
   }
   async function verifyIdentity() {
     if (!auth.actor) return;
-    const handle = auth.actor.handle;
-    await auth.run('Waiting for identity verification…', 'Identity verified. You can now generate an addition code.', (signal) => loginWithLegacyPasskey(handle, signal));
+    await auth.run('Waiting for identity verification…', 'Identity verified. You can now generate an addition code.', loginWithPasskey);
     await refreshKeys();
   }
   async function checkAddition() { await auth.checkAddition(); await refreshKeys(); }
@@ -87,7 +86,7 @@
     <section aria-label="Your Passkeys">
       <h2>Passkeys</h2>
       <p class="muted">Add a passkey for login without an account ID. Use a device or key that saves passkeys and verifies you with a PIN or biometrics. Existing keys are preserved.</p>
-      <p>If an older key is in the same authenticator or saved-key provider, duplicate exclusion can block addition there. Choose a different device, security key, or passkey provider. A different provider on the same device may work only if it does not contain an excluded key. Do not delete an older key to bypass this check.</p>
+      <p>If an existing key is in the same authenticator or saved-key provider, duplicate exclusion can block addition there. Choose a different device, security key, or passkey provider. A different provider on the same device may work only if it does not contain an excluded key. Do not delete a working key to bypass this check.</p>
       <button type="button" disabled={auth.busy || !!auth.additionAttempt && !auth.additionSaved} onclick={add}>Add passkey to {auth.actor.handle}</button>
       {#if auth.additionAttempt}
         <button type="button" disabled={auth.busy} onclick={checkAddition}>Check addition result</button>
@@ -112,14 +111,13 @@
       {/if}
       <button type="button" disabled={auth.busy || keysLoading} onclick={refreshKeys}>Refresh registered keys</button>
       <details>
-        <summary>Verify migration before retiring older-key login</summary>
+        <summary>Verify ID-free login with a saved key</summary>
         <ol>
-          <li>Keep this working session and every working older key. If addition is excluded, use a different saved-key provider or authenticator; removing your last key first can lock you out.</li>
-          <li>In a separate browser profile or private window, open <a href="/login" target="_blank" rel="noopener">normal passkey login</a>. Do not open the older-key/ID form. Select the newly saved key and complete verification.</li>
-          <li>Confirm the intended account ID in that window's Account page. Refresh the key list here and check that the chosen key now records verified ID-free login. Repeat for every key and device you intend to rely on; a stored key or resident-key hint alone is not proof.</li>
-          <li>Retain a tested independent way back in before ceasing to rely on an older key. If any required device cannot complete normal login, keep the older-key path available. Do not delete old keys as a prerequisite.</li>
+          <li>Keep this working session and your working keys. If addition is excluded, use a different saved-key provider or authenticator; removing your last key first can lock you out.</li>
+          <li>In a separate browser profile or private window, open <a href="/login" target="_blank" rel="noopener">passkey login</a>. Select the newly saved key and complete verification without entering an account ID.</li>
+          <li>Confirm the intended account ID in that window's Account page. Refresh the key list here and check the selected key's verification time. Repeat on each domain and device you rely on; a stored key or resident-key hint alone is not proof of a working session.</li>
+          <li>Retain a tested independent way back in. This page does not delete keys.</li>
         </ol>
-        <p>Removing the older-key entry for the service is not safe based on one account's success. The operator must first confirm migration and a working alternative for every affected account/device, keep a rollback path to the older-key entry, and verify normal login before retiring that entry. This page does not delete keys or disable compatibility login.</p>
       </details>
     </section>
     {#key `${auth.actor.user_id}:${auth.actor.account_id}:${browserSession.authenticationGeneration}:${browserSession.authenticationStamp}`}

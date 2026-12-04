@@ -390,11 +390,11 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
                 )
                 .unwrap();
             assert!(serde_json::to_vec(&slice).unwrap().len() <= 80 * 1024);
-            for entry in slice.capture.entries {
+            for entry in slice.capture.entries() {
                 if let session_store::capture::CaptureBody::CanonicalPublic { text, .. } =
-                    entry.body
+                    &entry.body
                 {
-                    body.push_str(&text);
+                    body.push_str(text);
                 }
             }
             match slice.next {
@@ -1380,22 +1380,22 @@ fn subject_release_scope_fixes_multiple_sessions_and_detached_branches_until_exa
                 )
                 .unwrap();
             assert!(serde_json::to_vec(&slice).unwrap().len() <= capture.max_serialized_bytes);
-            assert!(slice.capture.entries.len() <= capture.max_entries);
-            assert_eq!(slice.capture.view_entry_count, member.end.canonical_order);
-            for entry in slice.capture.entries {
+            assert!(slice.capture.entries().count() <= capture.max_entries);
+            assert_eq!(slice.capture.view_entry_count(), member.end.canonical_order);
+            for entry in slice.capture.entries() {
                 let session_store::capture::CaptureBody::CanonicalPublic {
                     descriptor,
                     byte_offset,
                     text,
                     ..
-                } = entry.body
+                } = &entry.body
                 else {
                     panic!("release capture must preserve canonical originals");
                 };
                 let order = entry.order as usize;
-                assert_eq!(descriptor, member.descriptors[order]);
-                assert_eq!(byte_offset, bodies[order].len() as u64);
-                bodies[order].push_str(&text);
+                assert_eq!(descriptor, &member.descriptors[order]);
+                assert_eq!(*byte_offset, bodies[order].len() as u64);
+                bodies[order].push_str(text);
             }
             pages += 1;
             assert!(pages < 1000, "bounded capture must make progress");

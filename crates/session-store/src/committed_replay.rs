@@ -820,10 +820,10 @@ impl CommittedPublicReplay {
 
     /// Build a portable immutable value under the caller's publication/erasure fence.
     /// Preflight the aggregate original-body allocation; never truncate an over-limit history.
-    pub(crate) fn into_recording_dto(
+    pub(crate) fn into_recording_capture(
         self,
         limits: crate::capture::CaptureLimits,
-    ) -> Result<crate::capture::CaptureDto, PublicMaterialError> {
+    ) -> Result<crate::capture::SessionCapture, PublicMaterialError> {
         use crate::capture::*;
         let mut total = 0usize;
         if self.materials.len() > limits.max_entries {
@@ -850,16 +850,14 @@ impl CommittedPublicReplay {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let dto = CaptureDto {
-            version: CAPTURE_VERSION,
-            session_id: self.session_id.to_string(),
-            segment_id: self.active_segment_id.to_string(),
-            view_entry_count: self.materials.len() as u64,
+        SessionCapture::from_entries(
+            self.session_id.to_string(),
+            self.active_segment_id.to_string(),
+            self.materials.len() as u64,
             entries,
-        };
-        dto.validate(limits)
-            .map_err(|_| PublicMaterialError::ResourceLimit)?;
-        Ok(dto)
+            limits,
+        )
+        .map_err(|_| PublicMaterialError::ResourceLimit)
     }
 
     fn recording_entry(
@@ -948,14 +946,23 @@ impl CommittedPublicReplay {
                 break;
             }
         }
-        let dto = CaptureDto {
-            version: CAPTURE_VERSION,
-            session_id: self.session_id.to_string(),
-            segment_id: self.active_segment_id.to_string(),
-            view_entry_count: self.materials.len() as u64,
+        // Body reads are bounded above; escaping/metadata may exceed the final wire
+        // budget until recording_slice fits the prefix, so do not cap this trial's JSON.
+        let capture = SessionCapture::from_entries(
+            self.session_id.to_string(),
+            self.active_segment_id.to_string(),
+            self.materials.len() as u64,
             entries,
-        };
-        dto.recording_slice(start, max_entries, max_bytes)
+            CaptureLimits {
+                max_bytes: usize::MAX,
+                max_text_bytes: usize::MAX,
+                max_entries,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| PublicMaterialError::ResourceLimit)?;
+        capture
+            .recording_slice(start, max_entries, max_bytes)
             .map_err(|error| match error {
                 CaptureError::InvalidRange => PublicMaterialError::InvalidOffset,
                 _ => PublicMaterialError::ResourceLimit,

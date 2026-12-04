@@ -455,7 +455,8 @@ mod tests {
                 "session",
                 "segment-1",
                 vec![Item::user_message("durable decision")],
-            ),
+            )
+            .unwrap(),
             crate::subjektiv::test_connection(client),
             SourceRef {
                 segment_id: "segment-1".to_string(),
@@ -488,7 +489,8 @@ mod tests {
                 Item::user_message("preference"),
                 Item::tool_call("call-1", "Read", "{}"),
             ],
-        );
+        )
+        .unwrap();
         let input = render_extract_input(&view);
         assert!(input.contains("E00000000"));
         assert!(input.contains("E00000001"));
@@ -581,7 +583,8 @@ mod tests {
             ..Default::default()
         });
         let state = MemoryStagingOutputState::new_subjektiv(
-            SessionCapture::new("session", "segment-1", vec![Item::user_message("decision")]),
+            SessionCapture::new("session", "segment-1", vec![Item::user_message("decision")])
+                .unwrap(),
             crate::subjektiv::test_connection(client.clone()),
             SourceRef {
                 segment_id: "segment-1".into(),
@@ -609,7 +612,8 @@ mod tests {
                 "session",
                 "segment-1",
                 vec![Item::user_message("durable decision")],
-            ),
+            )
+            .unwrap(),
             {
                 let mut host = crate::subjektiv::test_connection(client.clone());
                 host.context.session_id = "session-committed".into();
@@ -662,7 +666,7 @@ mod tests {
     #[tokio::test]
     async fn staging_roundtripped_mixed_sources_uses_original_evidence_ranges_not_view_order() {
         let client = Arc::new(RecordingSubjektivClient::default());
-        let mut dto = SessionCapture::new(
+        let capture = SessionCapture::new(
             "session",
             "view",
             vec![
@@ -670,13 +674,22 @@ mod tests {
                 Item::assistant_message("second"),
             ],
         )
-        .to_dto();
-        dto.entries[0].source.segment_id = "original-a".into();
-        dto.entries[0].source.entry_index = 80;
-        dto.entries[1].source.segment_id = "original-b".into();
-        dto.entries[1].source.entry_index = 3;
+        .unwrap();
+        let mut entries: Vec<_> = capture.entries().cloned().collect();
+        entries[0].source.segment_id = "original-a".into();
+        entries[0].source.entry_index = 80;
+        entries[1].source.segment_id = "original-b".into();
+        entries[1].source.entry_index = 3;
         let limits = crate::session_capture::CaptureLimits::default();
-        let view = SessionCapture::decode(&dto.encode(limits).unwrap(), limits).unwrap();
+        let capture = SessionCapture::from_entries(
+            "session",
+            "view",
+            capture.view_entry_count(),
+            entries,
+            limits,
+        )
+        .unwrap();
+        let view = SessionCapture::decode(&capture.encode(limits).unwrap(), limits).unwrap();
         let state = MemoryStagingOutputState::new_subjektiv(
             view,
             crate::subjektiv::test_connection(client.clone()),

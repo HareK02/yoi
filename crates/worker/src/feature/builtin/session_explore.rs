@@ -495,16 +495,19 @@ mod tests {
     use super::*;
 
     fn state() -> SessionExploreState {
-        SessionExploreState::new(SessionCapture::new(
-            "session",
-            "segment-1",
-            vec![
-                Item::user_message("first"),
-                Item::reasoning("private"),
-                Item::tool_call("call-1", "ExampleTool", "{}"),
-                Item::assistant_message("second"),
-            ],
-        ))
+        SessionExploreState::new(
+            SessionCapture::new(
+                "session",
+                "segment-1",
+                vec![
+                    Item::user_message("first"),
+                    Item::reasoning("private"),
+                    Item::tool_call("call-1", "ExampleTool", "{}"),
+                    Item::assistant_message("second"),
+                ],
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -588,11 +591,14 @@ mod tests {
     #[tokio::test]
     async fn raw_tool_arguments_reassemble_without_preview_or_utf8_loss() {
         let arguments = "日本語\n\"\\".repeat(100);
-        let state = SessionExploreState::new(SessionCapture::new(
-            "session",
-            "segment",
-            vec![Item::tool_call("call", "Read", arguments.clone())],
-        ));
+        let state = SessionExploreState::new(
+            SessionCapture::new(
+                "session",
+                "segment",
+                vec![Item::tool_call("call", "Read", arguments.clone())],
+            )
+            .unwrap(),
+        );
         let capture_id = state.view().capture_id().to_owned();
         let tool = read_entry_definition(state)().1;
         let mut offset = 0;

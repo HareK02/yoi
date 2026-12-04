@@ -9129,7 +9129,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             self.segment_id().to_string(),
             exploration_entries,
         )
-        .retain_entries(|entry| summarised_ids.contains(entry.entry_id.as_str()));
+        .map_err(|error| {
+            WorkerError::InvalidState(format!("capture compaction exploration: {error}"))
+        })?
+        .retain_entries(|entry_id| summarised_ids.contains(entry_id));
         let items_to_summarise = entries_to_summarise
             .iter()
             .map(|entry| entry.item.clone())
@@ -20775,7 +20778,8 @@ permission = "write"
             );
             let view = crate::session_capture::SessionCapture::from_complete_history(
                 "session", "startup", replay,
-            );
+            )
+            .unwrap();
             let extract =
                 crate::feature::builtin::memory_staging_output::render_extract_input(&view);
             assert!(!extract.contains("PRIOR_JOURNAL_REFERENCE"));

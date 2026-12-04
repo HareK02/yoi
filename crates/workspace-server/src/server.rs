@@ -187,9 +187,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
-use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, Webauthn, WebauthnBuilder,
-};
+use webauthn_rs::prelude::{Passkey, PasskeyRegistration, Webauthn, WebauthnBuilder};
 use workdir::external::{
     ExternalProviderInstanceId, ExternalWorkdirOperation, ExternalWorkdirOperationId,
     ExternalWorkdirOperationOutcome, ExternalWorkdirProviderFrame, ExternalWorkdirProviderMessage,
@@ -34208,14 +34206,10 @@ struct PasskeyRegistrationEnvelope {
     verifier: PasskeyRegistration,
 }
 
-/// An account gets one stable WebAuthn user handle, without storing a new schema
-/// field. Legacy identified-account login accepts original random handles or no
-/// returned handle, always requiring the saved credential's signature. Normal
-/// discoverable login additionally requires the saved owner's stable handle.
-/// Random registration handles were never stored, so they cannot be recovered
-/// or safely mapped by trusting the unsigned assertion. Preserve these keys and
-/// use explicit legacy login to authenticate before adding a stable-handle RK.
-/// Merely having a stable handle does not prove the old key is discoverable.
+/// The saved credential owner determines the stable account handle. Old random
+/// handles cannot be recovered or safely mapped from unsigned assertion routing
+/// data. Key material and ownership are never rewritten to enable discovery.
+/// A stable handle alone does not prove that an authenticator saved a resident key.
 fn passkey_user_handle(account_id: &str) -> Uuid {
     let digest = Sha256::digest(account_id.as_bytes());
     Uuid::from_bytes(
@@ -34601,16 +34595,12 @@ fn complete_passkey_enrollment(
     issue_browser_session(api, user, &auth_for_challenge(&api.config, &challenge)?)
 }
 
-/// Normal login has no preselected identity. Explicit handle requests are the
-/// legacy migration path, not an automatic fallback. Non-resident keys and keys
-/// with old random user handles can authenticate there, then add an RK from the
-/// live account. No saved key or owner is rewritten. Existing stable-handle RKs
-/// can already use normal login; discoverability cannot be inferred from storage.
+/// The tag rejects retired identified-account ceremonies without converting their
+/// saved verifier state. Login never chooses an owner before credential selection.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "mode", content = "verifier", rename_all = "snake_case")]
 enum PasskeyLoginState {
     Discoverable(webauthn_rs::prelude::DiscoverableAuthentication),
-    Legacy(PasskeyAuthentication),
 }
 
 async fn post_passkey_login_options(
@@ -34624,57 +34614,19 @@ async fn post_passkey_login_options(
             let auth =
                 auth_config_for_request(&api.config, &headers, request.browser_origin.as_deref())?;
             let webauthn = webauthn_for_auth(&auth)?;
-            let (public_key, state, user_id) =
-                if let Some(handle) = request.handle.as_deref() {
-                    let user = api
-                        .store
-                        .get_user_by_handle(&normalize_handle(handle)?)?
-                        .ok_or_else(|| {
-                            auth_error("unknown_auth_user", "no matching user account exists")
-                        })?;
-                    if api.store.is_user_pending_activation(&user.user_id)? {
-                        return Err(auth_error(
-                            "passkey_activation_required",
-                            "initial passkey activation is required",
-                        )
-                        .into());
-                    }
-                    let passkeys = passkeys_for_user(&api, &user.user_id)?;
-                    if passkeys.is_empty() {
-                        return Err(auth_error(
-                            "passkey_not_registered",
-                            "user has no registered passkey credentials",
-                        )
-                        .into());
-                    }
-                    let (options, state) = webauthn
-                        .start_passkey_authentication(&passkeys)
-                        .map_err(|error| {
-                            auth_error("webauthn_login_options_failed", &error.to_string())
-                        })?;
-                    (
-                        options,
-                        PasskeyLoginState::Legacy(state),
-                        Some(user.user_id),
-                    )
-                } else {
-                    let (mut options, state) = webauthn
-                        .start_discoverable_authentication()
-                        .map_err(|error| {
-                            auth_error("webauthn_login_options_failed", &error.to_string())
-                        })?;
-                    // The feature exposes a conditional-UI builder. Use its empty allow
-                    // list and required UV verifier with an explicit user gesture, not
-                    // conditional/autofill mediation. No account inventory is returned.
-                    options.mediation = None;
-                    (options, PasskeyLoginState::Discoverable(state), None)
-                };
+            let (mut public_key, state) = webauthn
+                .start_discoverable_authentication()
+                .map_err(|error| auth_error("webauthn_login_options_failed", &error.to_string()))?;
+            // Explicit user gesture, not conditional/autofill mediation. The empty
+            // allow list discloses no inventory and the verifier still requires UV.
+            public_key.mediation = None;
+            let state = PasskeyLoginState::Discoverable(state);
             let challenge_id = new_id("webauthn-login");
             api.store.put_auth_challenge(&AuthChallengeRecord {
                 challenge_id: challenge_id.clone(),
                 ceremony: "passkey_login".into(),
                 challenge: challenge_id.clone(),
-                user_id,
+                user_id: None,
                 rp_id: auth.rp_id,
                 origin: auth.origin,
                 state_json: Some(serde_json::to_string(&state).map_err(|error| {
@@ -34762,40 +34714,22 @@ fn complete_passkey_login(
         .into());
     }
     let webauthn = webauthn_for_challenge(&api.config, &challenge)?;
-    let normal_login = matches!(state, PasskeyLoginState::Discoverable(_));
-    let auth_result = match state {
-        PasskeyLoginState::Discoverable(state) => {
-            // userHandle is unsigned routing data, never identity authority. The
-            // candidate owner comes only from the exact saved credential ID;
-            // its stable handle must agree, and the saved key must verify below.
-            if challenge.user_id.is_some()
-                || request.credential.get_user_unique_id()
-                    != Some(passkey_user_handle(&user.account_id).as_bytes().as_slice())
-            {
-                return Err(auth_error(
-                    "passkey_user_mismatch",
-                    "credential owner/user handle mismatch; use explicit legacy login for old keys",
-                )
-                .into());
-            }
-            webauthn.finish_discoverable_authentication(
-                &request.credential,
-                state,
-                &[passkey.clone().into()],
-            )
-        }
-        PasskeyLoginState::Legacy(state) => {
-            if challenge.user_id.as_deref() != Some(user.user_id.as_str()) {
-                return Err(auth_error(
-                    "passkey_user_mismatch",
-                    "credential does not belong to the challenged user",
-                )
-                .into());
-            }
-            webauthn.finish_passkey_authentication(&request.credential, &state)
-        }
+    let PasskeyLoginState::Discoverable(state) = state;
+    // userHandle is unsigned routing data, never identity authority. The candidate
+    // owner comes from the exact saved credential ID and its saved key must verify.
+    if challenge.user_id.is_some()
+        || request.credential.get_user_unique_id()
+            != Some(passkey_user_handle(&user.account_id).as_bytes().as_slice())
+    {
+        return Err(auth_error(
+            "passkey_user_mismatch",
+            "credential owner/user handle mismatch",
+        )
+        .into());
     }
-    .map_err(|error| auth_error("webauthn_login_verification_failed", &error.to_string()))?;
+    let auth_result = webauthn
+        .finish_discoverable_authentication(&request.credential, state, &[passkey.clone().into()])
+        .map_err(|error| auth_error("webauthn_login_verification_failed", &error.to_string()))?;
     if auth_result.cred_id().as_slice() != request.credential.get_credential_id() {
         return Err(auth_error(
             "passkey_user_mismatch",
@@ -34826,10 +34760,8 @@ fn complete_passkey_login(
             created_at: stored.created_at,
             last_used_at: Some(crate::auth::now_rfc3339()),
         })?;
-    if normal_login {
-        api.store
-            .mark_passkey_normal_login_verified(&credential_id, &crate::auth::now_rfc3339())?;
-    }
+    api.store
+        .mark_passkey_normal_login_verified(&credential_id, &crate::auth::now_rfc3339())?;
     issue_browser_session(api, user, &auth_for_challenge(&api.config, &challenge)?)
 }
 
@@ -58739,73 +58671,22 @@ mod tests {
                 handle: &str,
                 authenticator: &mut Authenticator,
             ) -> (String, AuthenticatedUser) {
-                self.login_session_with_user_handle(handle, authenticator, None)
-                    .await
-            }
-
-            /// SoftPasskey 0.5.5 does not retain/return a registration user handle:
-            /// its actual signed assertion has user_handle=None. Exercise that
-            /// output and the response a real authenticator can return by supplying
-            /// the exact registered bytes. userHandle is not signature-covered;
-            /// all signed fields remain intact and the real verifier still runs.
-            async fn login_session_with_user_handle(
-                &self,
-                handle: &str,
-                authenticator: &mut Authenticator,
-                user_handle: Option<&[u8]>,
-            ) -> (String, AuthenticatedUser) {
-                let (status, _, body) = self
-                    .post(
-                        "/api/auth/passkeys/login/options",
-                        None,
-                        Some(ORIGIN_URL),
-                        serde_json::json!({"handle":handle}),
-                    )
-                    .await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-                let options: PasskeyLoginOptionsResponse = serde_json::from_value(body).unwrap();
-                let mut credential = authenticator
-                    .do_authentication(Url::parse(ORIGIN_URL).unwrap(), options.public_key)
-                    .unwrap();
-                assert!(
-                    credential.response.user_handle.is_none(),
-                    "inspect soft-authenticator output without logging assertion material"
-                );
-                let signed_fields = (
-                    credential.response.authenticator_data.clone(),
-                    credential.response.client_data_json.clone(),
-                    credential.response.signature.clone(),
-                );
-                credential.response.user_handle = user_handle.map(|bytes| bytes.to_vec().into());
-                assert_eq!(
-                    credential
-                        .response
-                        .user_handle
-                        .as_ref()
-                        .map(|bytes| bytes.as_slice()),
-                    user_handle
-                );
-                assert!(
-                    (
-                        &credential.response.authenticator_data,
-                        &credential.response.client_data_json,
-                        &credential.response.signature
-                    ) == (&signed_fields.0, &signed_fields.1, &signed_fields.2),
-                    "userHandle adjustment must not change signed assertion fields",
-                );
+                let request = self.discoverable_request(authenticator).await;
+                let expected = self.api.store.get_user_by_handle(handle).unwrap().unwrap();
                 let (status, headers, body) = self
                     .post(
                         "/api/auth/passkeys/login/complete",
                         None,
                         None,
                         serde_json::to_value(PasskeyLoginCompleteRequest {
-                            challenge_id: options.challenge_id,
-                            credential,
+                            challenge_id: request.challenge_id,
+                            credential: request.credential,
                         })
                         .unwrap(),
                     )
                     .await;
                 assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["user"]["user_id"], expected.user_id);
                 let cookie = headers[axum::http::header::SET_COOKIE]
                     .to_str()
                     .unwrap()
@@ -59451,6 +59332,14 @@ mod tests {
                     .as_ref(),
                 Some(&originals[0])
             );
+            let saved = f
+                .credentials(&user)
+                .into_iter()
+                .find(|key| key.credential_id != originals[0].credential_id)
+                .unwrap();
+            let id: webauthn_rs::prelude::Base64UrlSafeData =
+                serde_json::from_value(Value::String(saved.credential_id)).unwrap();
+            added.select(id.as_slice());
             assert_eq!(f.login("alice", &mut added).await, user);
         }
 
@@ -59902,148 +59791,7 @@ mod tests {
             unchanged();
         }
 
-        #[tokio::test]
-        async fn legacy_random_user_handle_credential_authenticates_before_and_after_stable_handle_addition()
-         {
-            for resident in [false, true] {
-                let f = Fixture::new().await;
-                let api = ServerAuthApi::from(&f.api);
-                let user = allocate_new_user(&api, "legacy", None).unwrap();
-                let random_handle = Uuid::now_v7();
-                assert_ne!(random_handle, passkey_user_handle(&user.account_id));
-                let webauthn =
-                    webauthn_for_auth(&auth_public_config(&api.config).unwrap()).unwrap();
-                let (mut options, state) = webauthn
-                    .start_passkey_registration(
-                        random_handle,
-                        &user.handle,
-                        &user.display_name,
-                        None,
-                    )
-                    .unwrap();
-                if resident {
-                    let selection = options.public_key.authenticator_selection.as_mut().unwrap();
-                    selection.require_resident_key = true;
-                    selection.resident_key =
-                        Some(webauthn_rs_proto::ResidentKeyRequirement::Required);
-                }
-                let legacy_user_handle = options.public_key.user.id.clone();
-                assert_eq!(legacy_user_handle.as_slice(), random_handle.as_bytes());
-                let mut legacy_authenticator = authenticator();
-                let credential = legacy_authenticator
-                    .do_registration(Url::parse(ORIGIN_URL).unwrap(), options)
-                    .unwrap();
-                let passkey = webauthn
-                    .finish_passkey_registration(&credential, &state)
-                    .unwrap();
-                let record = PasskeyCredentialRecord {
-                    credential_id: passkey_credential_id(&passkey).unwrap(),
-                    user_id: user.user_id.clone(),
-                    public_key_cose: serde_json::to_string(&passkey).unwrap(),
-                    transports_json: None,
-                    sign_count: 0,
-                    created_at: crate::auth::now_rfc3339(),
-                    last_used_at: None,
-                };
-                f.api
-                    .store
-                    .register_verified_passkey(
-                        &PasskeyRegistrationTarget::NewAccount { user: user.clone() },
-                        &record,
-                    )
-                    .unwrap();
-                let expected = user_response(user.clone());
-                if resident {
-                    let normal = f.discoverable_request(&mut legacy_authenticator).await;
-                    rejected(
-                        f.post(
-                            "/api/auth/passkeys/login/complete",
-                            None,
-                            Some(ORIGIN_URL),
-                            serde_json::to_value(normal).unwrap(),
-                        )
-                        .await,
-                        StatusCode::BAD_REQUEST,
-                        "passkey_user_mismatch",
-                    );
-                } else {
-                    let normal = f.discoverable_options().await;
-                    assert!(
-                        legacy_authenticator
-                            .do_authentication(Url::parse(ORIGIN_URL).unwrap(), normal.public_key)
-                            .is_err(),
-                        "a non-resident key cannot be discovered without an allow list"
-                    );
-                }
-                for returned_handle in [None, Some(legacy_user_handle.as_slice())] {
-                    let (_, logged_in) = f
-                        .login_session_with_user_handle(
-                            "legacy",
-                            &mut legacy_authenticator,
-                            returned_handle,
-                        )
-                        .await;
-                    assert_eq!(logged_in, expected);
-                }
-                let (cookie, _) = f
-                    .login_session_with_user_handle(
-                        "legacy",
-                        &mut legacy_authenticator,
-                        Some(legacy_user_handle.as_slice()),
-                    )
-                    .await;
-                let before_add = f.credentials(&expected);
-                let mut added = authenticator();
-                let options = f.options("addition", Some(&cookie), "").await;
-                let stable_user_handle = options.public_key.public_key.user.id.clone();
-                assert_eq!(
-                    stable_user_handle.as_slice(),
-                    passkey_user_handle(&user.account_id).as_bytes()
-                );
-                assert_ne!(stable_user_handle, legacy_user_handle);
-                let request = Fixture::credential(options, &mut added);
-                let (status, _, body) = f
-                    .post(
-                        "/api/auth/passkeys/addition/complete",
-                        Some(&cookie),
-                        Some(ORIGIN_URL),
-                        request,
-                    )
-                    .await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-                assert_eq!(
-                    serde_json::from_value::<AuthUserResponse>(body)
-                        .unwrap()
-                        .user,
-                    expected
-                );
-                assert_eq!(
-                    f.api
-                        .store
-                        .get_passkey_credential(&record.credential_id)
-                        .unwrap()
-                        .as_ref(),
-                    Some(&before_add[0])
-                );
-                for returned_handle in [None, Some(legacy_user_handle.as_slice())] {
-                    let (_, logged_in) = f
-                        .login_session_with_user_handle(
-                            "legacy",
-                            &mut legacy_authenticator,
-                            returned_handle,
-                        )
-                        .await;
-                    assert_eq!(logged_in, expected);
-                }
-                for returned_handle in [None, Some(stable_user_handle.as_slice())] {
-                    let (_, logged_in) = f
-                        .login_session_with_user_handle("legacy", &mut added, returned_handle)
-                        .await;
-                    assert_eq!(logged_in, expected);
-                }
-                assert_eq!(f.discoverable_login(&mut added).await, expected);
-            }
-        }
+        include!("server_retired_login_tests.rs");
     }
 
     #[tokio::test]
@@ -60179,7 +59927,6 @@ mod tests {
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&PasskeyLoginOptionsRequest {
-                            handle: Some("generated-passkey-user".to_string()),
                             browser_origin: None,
                         })
                         .unwrap(),

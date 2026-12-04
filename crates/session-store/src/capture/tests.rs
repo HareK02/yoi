@@ -26,7 +26,8 @@ fn snapshot(entries: Vec<SessionSnapshotEntry>) -> SessionSnapshot {
 fn snapshot_run_error_is_readable_with_stable_source_but_not_memory_or_recording() {
     let error = run_error("saved-error", "SSE overload: retry later");
     let capture =
-        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![error.clone()]));
+        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![error.clone()]))
+            .unwrap();
     let hits = capture
         .search_checked(&SearchOptions {
             query: "OVERLOAD".into(),
@@ -81,12 +82,14 @@ fn snapshot_run_error_is_readable_with_stable_source_but_not_memory_or_recording
         CaptureLimits::default(),
     )
     .unwrap();
-    assert_eq!(capture.to_dto(), restored.to_dto());
+    assert_eq!(capture, restored);
+    assert_eq!(capture.capture_id(), restored.capture_id());
     let appended = SessionCapture::from_session_snapshot(
         "session",
         "segment",
         snapshot(vec![error, run_error("next-error", "other")]),
-    );
+    )
+    .unwrap();
     for view in [&capture, &restored, &appended] {
         for detail in [ReadDetail::Compact, ReadDetail::Full] {
             let read = view.read(
@@ -117,7 +120,8 @@ fn run_error_previews_reads_and_search_pages_are_bounded() {
                 .map(|i| run_error(&format!("error-{i}"), &message))
                 .collect(),
         ),
-    );
+    )
+    .unwrap();
     assert_eq!(capture.overview().len(), 60);
     assert!(
         capture
@@ -172,7 +176,8 @@ fn run_completion_is_typed_observation_only_and_honors_read_limits() {
         "session",
         "segment",
         snapshot(vec![completion.clone()]),
-    );
+    )
+    .unwrap();
     let hits = capture.search(&SearchOptions {
         query: "finished".into(),
         kind: Some(ReferenceKind::parse("run_completed").unwrap()),
@@ -210,14 +215,20 @@ fn run_completion_is_typed_observation_only_and_honors_read_limits() {
         assert!(read.entries[0].text.len() <= 24);
     }
     for purpose in [CapturePurpose::MemoryEvidence, CapturePurpose::Recording] {
-        let mut dto = capture.to_dto();
+        let mut entries: Vec<_> = capture.entries().cloned().collect();
         match purpose {
-            CapturePurpose::MemoryEvidence => dto.entries[0].policy.memory_evidence = true,
-            CapturePurpose::Recording => dto.entries[0].policy.recording_material = true,
+            CapturePurpose::MemoryEvidence => entries[0].policy.memory_evidence = true,
+            CapturePurpose::Recording => entries[0].policy.recording_material = true,
             CapturePurpose::Observation => unreachable!(),
         }
         assert!(matches!(
-            SessionCapture::try_from_dto(dto, CaptureLimits::default()),
+            SessionCapture::from_entries(
+                "session",
+                "segment",
+                capture.view_entry_count(),
+                entries,
+                CaptureLimits::default()
+            ),
             Err(CaptureError::Invalid(_))
         ));
     }
@@ -227,7 +238,8 @@ fn run_completion_is_typed_observation_only_and_honors_read_limits() {
         memory_evidence: true,
     });
     let hidden =
-        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![hidden]));
+        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![hidden]))
+            .unwrap();
     assert!(hidden.overview().is_empty());
     assert!(hidden.search(&SearchOptions::default()).is_empty());
     assert!(
@@ -247,7 +259,7 @@ fn run_error_observation_policy_is_respected_and_evidence_policy_cannot_be_eleva
         memory_evidence: true,
     });
     let capture =
-        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![error]));
+        SessionCapture::from_session_snapshot("session", "segment", snapshot(vec![error])).unwrap();
     assert!(capture.overview().is_empty());
     assert!(capture.search(&SearchOptions::default()).is_empty());
     assert!(
@@ -262,16 +274,23 @@ fn run_error_observation_policy_is_respected_and_evidence_policy_cannot_be_eleva
         "session",
         "segment",
         snapshot(vec![run_error("error", "diagnostic")]),
-    );
+    )
+    .unwrap();
     for purpose in [CapturePurpose::MemoryEvidence, CapturePurpose::Recording] {
-        let mut dto = capture.to_dto();
+        let mut entries: Vec<_> = capture.entries().cloned().collect();
         match purpose {
-            CapturePurpose::MemoryEvidence => dto.entries[0].policy.memory_evidence = true,
-            CapturePurpose::Recording => dto.entries[0].policy.recording_material = true,
+            CapturePurpose::MemoryEvidence => entries[0].policy.memory_evidence = true,
+            CapturePurpose::Recording => entries[0].policy.recording_material = true,
             CapturePurpose::Observation => unreachable!(),
         }
         assert!(matches!(
-            SessionCapture::try_from_dto(dto, CaptureLimits::default()),
+            SessionCapture::from_entries(
+                "session",
+                "segment",
+                capture.view_entry_count(),
+                entries,
+                CaptureLimits::default()
+            ),
             Err(CaptureError::Invalid(_))
         ));
     }

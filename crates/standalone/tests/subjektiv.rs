@@ -497,8 +497,7 @@ fn journal_response(request: &Request) -> Vec<LlmEvent> {
     assert!(
         input
             .capture
-            .entries
-            .iter()
+            .entries()
             .all(|entry| input.capture.recording_text(entry.order).is_ok())
     );
     let (name, action) = if state["current_open"].is_null() {

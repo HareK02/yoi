@@ -85,7 +85,7 @@ impl RetainedSourceProgress {
         order: u64,
         offset: u64,
         budget: usize,
-    ) -> Result<session_store::capture::CaptureDto> {
+    ) -> Result<session_store::capture::SessionCapture> {
         let start = session_store::capture::RecordingPosition {
             canonical_order: order,
             byte_offset: offset,

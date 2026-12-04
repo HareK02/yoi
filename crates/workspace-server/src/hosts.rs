@@ -98,26 +98,31 @@ fn session_recording_capture_transport_budget() -> Result<usize, RuntimeDiagnost
     // endpoint's availability enum. Measure that wrapper from the actual wire
     // DTO rather than reserving an arbitrary number of bytes. The generated
     // Axum/reqwest contract serializes this DTO directly, with no other envelope.
-    let slice = session_store::capture::RecordingCaptureSlice {
-        capture: session_store::capture::CaptureDto {
-            version: 1,
-            session_id: String::new(),
-            segment_id: String::new(),
-            view_entry_count: 0,
-            entries: Vec::new(),
-        },
-        next: None,
-    };
-    let encode_error = |_| {
+    let encode_error = || {
         diagnostic(
             "recording_capture_transport_budget_failed",
             HostDiagnosticSeverity::Error,
             "could not measure recording capture response envelope",
         )
     };
-    let slice_bytes = serde_json::to_vec(&slice).map_err(encode_error)?.len();
+    let slice = session_store::capture::RecordingCaptureSlice {
+        capture: session_store::capture::SessionCapture::from_entries(
+            "envelope".to_owned(),
+            "envelope".to_owned(),
+            0,
+            Vec::new(),
+            Default::default(),
+        )
+        .map_err(|_| encode_error())?,
+        next: None,
+    };
+    let slice_bytes = serde_json::to_vec(&slice)
+        .map_err(|_| encode_error())?
+        .len();
     let response = runtime_api::SessionRecordingCaptureAvailability::Captured { slice };
-    let response_bytes = serde_json::to_vec(&response).map_err(encode_error)?.len();
+    let response_bytes = serde_json::to_vec(&response)
+        .map_err(|_| encode_error())?
+        .len();
     Ok(MAX_REMOTE_RUNTIME_RESPONSE_BYTES - (response_bytes - slice_bytes))
 }
 
@@ -13604,13 +13609,17 @@ mod tests {
     fn recording_capture_transport_budget_measures_availability_wrapper_not_job_input() {
         let budget = session_recording_capture_transport_budget().unwrap();
         let slice = session_store::capture::RecordingCaptureSlice {
-            capture: session_store::capture::CaptureDto {
-                version: 1,
-                session_id: "日本語\\\"\n".repeat(10000),
-                segment_id: "segment".into(),
-                view_entry_count: u64::MAX,
-                entries: Vec::new(),
-            },
+            capture: session_store::capture::SessionCapture::from_entries(
+                "日本語\\\"".repeat(10000),
+                "segment".to_owned(),
+                u64::MAX,
+                Vec::new(),
+                session_store::capture::CaptureLimits {
+                    max_identity_bytes: 1024 * 1024,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
             next: Some(session_store::capture::RecordingPosition {
                 canonical_order: u64::MAX,
                 byte_offset: u64::MAX,

@@ -48,6 +48,9 @@ pub enum StoreError {
     #[error("session source retention is unsupported by this store")]
     SessionRetentionUnsupported,
 
+    #[error("bounded Session replay is unsupported by this store")]
+    BoundedReadUnsupported,
+
     #[error("retained observation read limit exceeded")]
     ReadLimitExceeded,
 
@@ -123,6 +126,17 @@ pub trait Store: Send + Sync {
         session_id: SessionId,
         segment_id: SegmentId,
     ) -> Result<Vec<LogEntry>, StoreError>;
+
+    /// Fix one saved segment under an actual read-all allocation budget. Stores
+    /// without bounded I/O fail closed rather than loading first and checking later.
+    fn read_all_bounded(
+        &self,
+        _session_id: SessionId,
+        _segment_id: SegmentId,
+        _max_bytes: u64,
+    ) -> Result<(Vec<LogEntry>, u64), StoreError> {
+        Err(StoreError::BoundedReadUnsupported)
+    }
 
     /// List all session IDs, most recent first.
     fn list_sessions(&self) -> Result<Vec<SessionId>, StoreError>;

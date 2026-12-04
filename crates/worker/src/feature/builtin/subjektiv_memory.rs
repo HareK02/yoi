@@ -575,7 +575,10 @@ impl SubjektivMemoryState {
                 capture.session_id.clone(),
                 capture.segment_id,
                 capture.history,
-            );
+            )
+            .map_err(|error| {
+                ToolError::ExecutionFailed(format!("capture committed Memory receipts: {error}"))
+            })?;
             let committed =
                 committed_pending_tool_calls(&view, &[REMEMBER_TOOL, PROPOSE_CHANGE_TOOL])
                     .into_iter()
@@ -684,7 +687,13 @@ fn replay_pending_committed_memory_with_policy(
         capture.session_id.clone(),
         capture.segment_id.clone(),
         capture.history.clone(),
-    );
+    )
+    .map_err(|error| {
+        HookError::new(
+            HookErrorCategory::Dependency,
+            format!("capture committed Memory staging calls: {error}"),
+        )
+    })?;
     let mut failures = Vec::new();
     for call in committed_pending_tool_calls(&view, &[REMEMBER_TOOL, PROPOSE_CHANGE_TOOL]) {
         let receipt_id = match receipt_id(&capture.session_id, &call.call_id) {
@@ -819,7 +828,10 @@ fn resolve_entry_refs(
         capture.session_id.clone(),
         capture.segment_id.clone(),
         capture.history.clone(),
-    );
+    )
+    .map_err(|error| {
+        ToolError::ExecutionFailed(format!("capture committed Memory evidence: {error}"))
+    })?;
     let mut seen = HashSet::new();
     entry_refs
         .iter()

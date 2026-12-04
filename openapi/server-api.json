@@ -714,6 +714,13 @@
           "conversation_id": {
             "type": "string"
           },
+          "created_at": {
+            "description": "RFC3339 UTC milliseconds projected from the saved UUIDv7 identity's issuance time,\nnot delivery or commit completion. Null when that identity has no representable time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -755,6 +762,7 @@
         },
         "required": [
           "id",
+          "created_at",
           "conversation_id",
           "sequence",
           "sender",
@@ -6598,15 +6606,9 @@
       },
       "PasskeyLoginOptionsRequest": {
         "additionalProperties": false,
-        "description": "Normal discoverable login omits the handle: the authenticator selects a credential.\nAn explicit handle selects legacy identified-account login, for non-resident keys or\nkeys registered with an old random WebAuthn user handle. This never adds a key or\nfalls back to another identity. Authenticate first, then enroll an RK from Account.\nExisting challenge states are short-lived and are not migrated to the new ceremony.",
+        "description": "The authenticator selects a credential without a preselected account.",
         "properties": {
           "browser_origin": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "handle": {
             "type": [
               "string",
               "null"
@@ -26060,7 +26062,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:876997bbe3c20b4488dc7da1fcd2b061e3da1ed87323e41d6a2e23186f880643"
+    "x-yoi-source-digest": "sha256:fb42b8911c5c2b6a6d31093bebd5f974d8d9736ec5966b5e366190063f5435fd"
   },
   "openapi": "3.1.0",
   "paths": {

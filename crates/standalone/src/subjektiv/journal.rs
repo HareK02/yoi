@@ -8,9 +8,7 @@ use super::*;
 #[cfg(test)]
 use crate::jobs::JobInputDisposition;
 use crate::jobs::{JobAttemptState, JobInputRetirementReason, JobSnapshot, JobState};
-#[cfg(test)]
-use session_store::capture::CaptureLimits;
-use session_store::capture::{CaptureDto, RecordingPosition};
+use session_store::capture::{CaptureLimits, RecordingPosition, SessionCapture};
 use subjektiv::api::JobAttemptBinding;
 use subjektiv::journal::recording::JournalInput;
 use subjektiv::journal::transport::*;
@@ -72,7 +70,7 @@ impl LocalJournalGrant {
             let input = JournalInput::decode(&request.input).map_err(|e| e.to_string())?;
             if input.subject_id != grant.binding.subject_id
                 || input.journal_id != grant.journal_id
-                || input.capture.session_id != grant.session_id
+                || input.capture.session_id() != grant.session_id
                 || input.selected_ranges != grant.ranges
             {
                 return Err("saved Journal body identity/ranges differ from grant".into());
@@ -1115,7 +1113,7 @@ impl LocalSubjectHost {
     }
 
     #[cfg(test)]
-    fn recording_capture(&self, session: &str) -> Result<CaptureDto, SubjektivHostError> {
+    fn recording_capture(&self, session: &str) -> Result<SessionCapture, SubjektivHostError> {
         self.with_recording_boundary(session, |sessions, session_id, active, guard| {
             session_store::capture::capture_recording_fs_guarded(
                 sessions,
@@ -1166,7 +1164,7 @@ impl LocalSubjectHost {
         &self,
         context: &JournalHostContext,
         id: &str,
-        saved: Option<&CaptureDto>,
+        saved: Option<&SessionCapture>,
     ) -> Result<JournalInput, SubjektivHostError> {
         let session = self
             .catalog
@@ -1203,7 +1201,7 @@ impl LocalSubjectHost {
                 }
             };
             let end = capture
-                .entries
+                .entries()
                 .last()
                 .map(|entry| {
                     capture
@@ -1225,10 +1223,14 @@ impl LocalSubjectHost {
                 .transpose()
                 .map_err(|e| JournalError::Conflict(e.to_string()))?;
             if end.is_none_or(|end| (order, offset) >= (end.canonical_order, end.byte_offset)) {
-                return Ok(CaptureDto {
-                    entries: vec![],
-                    ..capture
-                });
+                return SessionCapture::from_entries(
+                    capture.session_id().to_owned(),
+                    capture.segment_id().to_owned(),
+                    capture.view_entry_count(),
+                    Vec::new(),
+                    CaptureLimits::default(),
+                )
+                .map_err(|e| JournalError::Conflict(e.to_string()));
             }
             capture
                 .recording_slice(
@@ -1249,10 +1251,10 @@ impl LocalSubjectHost {
         &self,
         context: &JournalHostContext,
         id: &str,
-        mut capture: CaptureDto,
-    ) -> JournalResult<CaptureDto> {
+        capture: SessionCapture,
+    ) -> JournalResult<SessionCapture> {
         let mut selected = Vec::new();
-        for mut entry in capture.entries {
+        for mut entry in capture.entries().cloned() {
             let status = match self
                 .catalog
                 .store
@@ -1271,7 +1273,7 @@ impl LocalSubjectHost {
             else {
                 return Err(JournalError::InvalidInput("non-recording capture".into()));
             };
-            if source_descriptor(&capture.session_id, descriptor) != status.source {
+            if source_descriptor(capture.session_id(), descriptor) != status.source {
                 return Err(JournalError::Conflict(
                     "captured source differs from admitted identity".into(),
                 ));
@@ -1304,8 +1306,19 @@ impl LocalSubjectHost {
                 break;
             }
         }
-        capture.entries = selected;
-        Ok(capture)
+        SessionCapture::from_entries(
+            capture.session_id().to_owned(),
+            capture.segment_id().to_owned(),
+            capture.view_entry_count(),
+            selected,
+            CaptureLimits {
+                max_bytes: job::MAX_JOB_INPUT_BYTES,
+                max_text_bytes: job::MAX_JOB_INPUT_BYTES,
+                max_entries: MAX_JOURNAL_RANGES,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| JournalError::Conflict(e.to_string()))
     }
 
     fn journal_grant_scope(

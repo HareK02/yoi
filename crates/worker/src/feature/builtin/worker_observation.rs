@@ -744,11 +744,14 @@ async fn latest_view(
         .map_err(tool_error)?;
     // Observation providers expose a stable subject scope rather than a raw
     // Session handle. This scope is never used to select recording material.
-    Ok(SessionCapture::from_session_snapshot(
+    SessionCapture::from_session_snapshot(
         format!("observation:{}", capture.segment_id),
         capture.segment_id,
         capture.session,
-    ))
+    )
+    .map_err(|error| {
+        ToolError::ExecutionFailed(format!("capture observed Worker session: {error}"))
+    })
 }
 
 fn parse_input<T: serde::de::DeserializeOwned>(

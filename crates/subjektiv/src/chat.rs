@@ -4,6 +4,7 @@
 //! commit. Membership, exact replay and the user-input fence are checked in the same IMMEDIATE
 //! FeatureStorage transaction as append. A saved message proves publication, not Runtime acceptance.
 use crate::{SubjektivError, SubjektivStore, require_active_subject};
+use chrono::{DateTime, Datelike, SecondsFormat};
 use feature_storage::FeatureStorageError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use subjektiv_api::{
@@ -402,6 +403,7 @@ fn append_in_transaction(
         .filter(|s| *s <= CHAT_MAX_COUNTER)
         .ok_or_else(|| ChatError::InvalidInput("message sequence exhausted".into()))?;
     let message = ChatMessage {
+        created_at: message_created_at(&message_id),
         id: message_id,
         conversation_id: conversation_id.into(),
         sequence,
@@ -499,6 +501,21 @@ fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatConversatio
     })
 }
 
+// The immutable message identity owns this time; neither replay nor history reads consult a clock.
+fn message_created_at(message_id: &str) -> Option<String> {
+    let id = Uuid::parse_str(message_id).ok()?;
+    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let (seconds, nanos) = id.get_timestamp()?.to_unix();
+    let time = DateTime::from_timestamp(i64::try_from(seconds).ok()?, nanos)?;
+    // UUIDv7's 48-bit milliseconds can exceed RFC3339's four-digit year range.
+    if time.year() > 9999 {
+        return None;
+    }
+    Some(time.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
 const MESSAGE_COLUMNS: &str = "id,conversation_id,sequence,sender_kind,sender_id,text,reply_to,work_ref,operation_id,last_user_message_id";
 fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     let kind: String = row.get(3)?;
@@ -508,8 +525,10 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         "subject" => ChatMessageSender::Subject { subject_id: id },
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
+    let message_id: String = row.get(0)?;
     Ok(ChatMessage {
-        id: row.get(0)?,
+        created_at: message_created_at(&message_id),
+        id: message_id,
         conversation_id: row.get(1)?,
         sequence: row.get(2)?,
         sender,

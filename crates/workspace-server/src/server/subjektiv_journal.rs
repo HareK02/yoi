@@ -166,7 +166,7 @@ fn saved_input(request: &BackendJobRequest, grant: &SubjektivJournalGrant) -> Re
     let input = JournalInput::decode(&request.input).map_err(domain)?;
     if input.subject_id != grant.subject_id
         || input.journal_id != grant.journal_id
-        || input.capture.session_id != grant.session_id
+        || input.capture.session_id() != grant.session_id
         || input.selected_ranges != grant.selected_ranges
     {
         return Err(Error::WorkspacePermissionDenied(
@@ -1884,7 +1884,7 @@ pub(super) fn capture_input(
     order: u64,
     offset: u64,
     budget: usize,
-) -> Result<session_store::capture::CaptureDto> {
+) -> Result<session_store::capture::SessionCapture> {
     authorize_source(api, attr, "journal.recording.request")?;
     match api
         .runtime
@@ -1905,7 +1905,7 @@ pub(super) fn capture_input(
         .map_err(RuntimeRegistryError::into_error)?
     {
         runtime_api::SessionRecordingCaptureAvailability::Captured { slice } => {
-            if slice.capture.session_id != attr.session_id
+            if slice.capture.session_id() != attr.session_id
                 || serde_json::to_vec(&slice)
                     .map_err(|e| Error::Store(e.to_string()))?
                     .len()
@@ -1920,13 +1920,14 @@ pub(super) fn capture_input(
         runtime_api::SessionRecordingCaptureAvailability::NotMaterialized { session_id }
             if session_id == attr.session_id && order == 0 && offset == 0 =>
         {
-            Ok(session_store::capture::CaptureDto {
-                version: 1,
+            session_store::capture::SessionCapture::from_entries(
                 session_id,
-                segment_id: "not-materialized".into(),
-                view_entry_count: 0,
-                entries: vec![],
-            })
+                "not-materialized".to_owned(),
+                0,
+                Vec::new(),
+                session_store::capture::CaptureLimits::default(),
+            )
+            .map_err(|e| Error::InvalidInput(e.to_string()))
         }
         runtime_api::SessionRecordingCaptureAvailability::Unavailable { reason, .. } => {
             Err(Error::Store(format!(
@@ -3299,7 +3300,7 @@ mod recovery_input_tests {
     //! belong to the connected Server suite; these tests do not substitute for that evidence.
     use super::*;
     use session_store::capture::{
-        CaptureBody, CaptureDto, CaptureEntryDto, CaptureSource, CaptureUsePolicy,
+        CaptureBody, CaptureEntryDto, CaptureSource, CaptureUsePolicy, SessionCapture,
     };
     use session_store::public_material::{
         PublicMaterialDescriptor, PublicMaterialIdentity, PublicMaterialOrigin,
@@ -3309,12 +3310,11 @@ mod recovery_input_tests {
     fn snapshot_request() -> BackendJobRequest {
         let segment = uuid::Uuid::from_u128(1);
         let text = "saved original input";
-        let capture = CaptureDto {
-            version: 1,
-            session_id: "original-session".into(),
-            segment_id: segment.to_string(),
-            view_entry_count: 1,
-            entries: vec![CaptureEntryDto {
+        let capture = SessionCapture::from_entries(
+            "original-session".to_owned(),
+            segment.to_string(),
+            1,
+            vec![CaptureEntryDto {
                 entry_id: "entry-1".into(),
                 order: 0,
                 source: CaptureSource {
@@ -3352,7 +3352,9 @@ mod recovery_input_tests {
                     boundary: None,
                 },
             }],
-        };
+            Default::default(),
+        )
+        .unwrap();
         let ranges = subjektiv::journal::recording::capture_ranges(&capture).unwrap();
         let input = JournalInput {
             version: 1,
@@ -3443,12 +3445,8 @@ mod recovery_input_tests {
         });
         assert!(saved_input(&descriptor, grant).is_err());
         let mut corrupt = request.clone();
-        let mut input: JournalInput = serde_json::from_value(corrupt.input.clone()).unwrap();
-        let CaptureBody::CanonicalPublic { text, .. } = &mut input.capture.entries[0].body else {
-            unreachable!()
-        };
-        *text = "substituted new input".into();
-        corrupt.input = serde_json::to_value(input).unwrap();
+        corrupt.input["capture"]["entries"][0]["body"]["text"] =
+            serde_json::json!("substituted new input");
         assert!(saved_input(&corrupt, grant).is_err());
     }
 

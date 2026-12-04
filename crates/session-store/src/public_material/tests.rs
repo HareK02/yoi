@@ -1031,7 +1031,7 @@ fn midturn_compaction_uses_exact_source_ids_and_preserves_discarded_originals() 
     let saved_bytes = captured.encode(Default::default()).unwrap();
     let reader = read(temp.path(), session, compact);
     assert_eq!(ids(&reader), ["Eu", "Ekept", "Enew"]);
-    for (entry, descriptor) in captured.entries.iter().zip(reader.descriptors()) {
+    for (entry, descriptor) in captured.entries().zip(reader.descriptors()) {
         assert_eq!(captured.recording_text(entry.order).unwrap().0, descriptor);
     }
     store
@@ -1057,7 +1057,7 @@ fn midturn_compaction_uses_exact_source_ids_and_preserves_discarded_originals() 
             .recording_slice(Default::default(), 100, 8192)
             .unwrap()
             .capture
-            .entries
+            .entries()
             .len(),
         3
     );
@@ -1656,15 +1656,13 @@ fn generic_system_material_uses_explicit_evidence_purpose_not_producer_or_body()
                     )
                 }
                 .unwrap();
-                assert_eq!(capture.entries.len(), 1);
+                assert_eq!(capture.entries().len(), 1);
                 let (saved, _, text) = capture.recording_text(0).unwrap();
                 assert_eq!(saved, descriptor);
                 assert_eq!(text, body);
-                let view =
-                    crate::capture::SessionCapture::try_from_dto(capture, Default::default())
-                        .unwrap();
-                assert!(view.search(&Default::default()).is_empty());
-                assert!(view.overview().is_empty());
+                capture.validate(Default::default()).unwrap();
+                assert!(capture.search(&Default::default()).is_empty());
+                assert!(capture.overview().is_empty());
             }
         }
     }
@@ -1710,7 +1708,7 @@ fn recording_capture_slices_canonical_utf8_with_metadata_and_legacy_descriptors(
     )
     .unwrap();
     drop(guard);
-    assert_eq!(capture.entries.len(), 153);
+    assert_eq!(capture.entries().len(), 153);
     let reader = SessionPublicMaterialReader::open_worker_with_retention(
         &root,
         segment,
@@ -1719,7 +1717,7 @@ fn recording_capture_slices_canonical_utf8_with_metadata_and_legacy_descriptors(
     )
     .unwrap();
     let descriptors: Vec<_> = reader.descriptors().cloned().collect();
-    for (entry, descriptor) in capture.entries.iter().zip(&descriptors) {
+    for (entry, descriptor) in capture.entries().zip(&descriptors) {
         let (saved, offset, text) = capture.recording_text(entry.order).unwrap();
         assert_eq!(saved, descriptor);
         assert_eq!(offset, 0);
@@ -1732,16 +1730,16 @@ fn recording_capture_slices_canonical_utf8_with_metadata_and_legacy_descriptors(
         );
     }
     let bytes = capture.encode(Default::default()).unwrap();
-    let restored = CaptureDto::decode(&bytes, Default::default()).unwrap();
+    let restored = SessionCapture::decode(&bytes, Default::default()).unwrap();
     let mut position = RecordingPosition::default();
     let mut combined = vec![String::new(); descriptors.len()];
     let mut slices = 0;
     loop {
         let slice = restored.recording_slice(position, 29, 4096).unwrap();
         assert!(serde_json::to_vec(&slice).unwrap().len() <= 4096);
-        assert!(!slice.capture.entries.is_empty());
+        assert!(slice.capture.entries().len() != 0);
         slice.capture.validate(Default::default()).unwrap();
-        for entry in &slice.capture.entries {
+        for entry in slice.capture.entries() {
             let (descriptor, offset, text) = slice.capture.recording_text(entry.order).unwrap();
             let body = &mut combined[entry.order as usize];
             assert_eq!(offset, body.len() as u64);
@@ -1760,24 +1758,41 @@ fn recording_capture_slices_canonical_utf8_with_metadata_and_legacy_descriptors(
         assert_eq!(text, capture.recording_text(order as u64).unwrap().2);
     }
     assert!(matches!(
-        capture.entries.last().unwrap().body,
+        capture.entries().last().unwrap().body,
         CaptureBody::CanonicalPublic {
             boundary: Some(PublicRunBoundary::Cancelled),
             ..
         }
     ));
-    let mut corrupt = restored.clone();
-    if let CaptureBody::CanonicalPublic { text, .. } = &mut corrupt.entries[0].body {
+    let mut corrupt: Vec<_> = restored.entries().cloned().collect();
+    if let CaptureBody::CanonicalPublic { text, .. } = &mut corrupt[0].body {
         text.replace_range(0..1, "[");
     }
-    assert!(corrupt.validate(Default::default()).is_err());
+    assert!(
+        SessionCapture::from_entries(
+            restored.session_id(),
+            restored.segment_id(),
+            restored.view_entry_count(),
+            corrupt,
+            Default::default(),
+        )
+        .is_err()
+    );
     let mut unknown: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     unknown["entries"][0]["body"]["descriptor"]["unexpected"] = true.into();
     assert!(
-        CaptureDto::decode(&serde_json::to_vec(&unknown).unwrap(), Default::default()).is_err()
+        SessionCapture::decode(&serde_json::to_vec(&unknown).unwrap(), Default::default()).is_err()
     );
-    let mut missing = restored.clone();
-    missing.entries.remove(1);
+    let mut missing: Vec<_> = restored.entries().cloned().collect();
+    missing.remove(1);
+    let missing = SessionCapture::from_entries(
+        restored.session_id(),
+        restored.segment_id(),
+        restored.view_entry_count(),
+        missing,
+        Default::default(),
+    )
+    .unwrap();
     assert!(matches!(
         missing.recording_slice(Default::default(), 3, 8192),
         Err(CaptureError::InvalidRange)
@@ -1798,7 +1813,7 @@ fn recording_capture_slices_canonical_utf8_with_metadata_and_legacy_descriptors(
     ));
     assert!(matches!(
         capture.recording_slice(Default::default(), 1, 10),
-        Err(CaptureError::BudgetTooSmall)
+        Err(CaptureError::BudgetTooSmall { .. })
     ));
     // The full-value ceiling does not constrain bounded construction of a long Tool result.
     let guard = retention.lock_live(session).unwrap();
@@ -1886,7 +1901,7 @@ fn recording_capture_fence_blocks_publication_and_value_survives_later_append_an
         .unwrap();
     thread.join().unwrap();
     assert_eq!(capture.encode(Default::default()).unwrap(), bytes);
-    assert_eq!(capture.entries.len(), 2);
+    assert_eq!(capture.entries().len(), 2);
     retention
         .delete(
             session,
@@ -1914,7 +1929,7 @@ fn recording_capture_fence_blocks_publication_and_value_survives_later_append_an
             .recording_slice(Default::default(), 2, 8192)
             .unwrap()
             .capture
-            .entries
+            .entries()
             .len(),
         2
     );
@@ -2038,7 +2053,7 @@ fn fixed_replay_ends_do_not_refresh_for_appends_between_replay_and_body_snapshot
         .recording_slice(RecordingPosition::default(), 100, 8192)
         .unwrap();
     assert_eq!(after, before);
-    assert_eq!(after.capture.entries.len(), 2);
+    assert_eq!(after.capture.entries().len(), 2);
 }
 
 #[test]
@@ -2201,8 +2216,7 @@ fn recording_source_coordinates_count_hidden_rows_and_preserve_originals_across_
     assert_eq!(
         catalog,
         capture
-            .entries
-            .iter()
+            .entries()
             .map(|entry| capture.recording_text(entry.order).unwrap().0.clone())
             .collect::<Vec<_>>()
     );
@@ -2217,13 +2231,13 @@ fn recording_source_coordinates_count_hidden_rows_and_preserve_originals_across_
         ("Echild-answer", compact, 4),
         ("Echild-user", compact, 6),
     ];
-    for ((reference, segment, index), entry) in expected.iter().zip(&capture.entries) {
+    for ((reference, segment, index), entry) in expected.iter().zip(capture.entries()) {
         assert_eq!(format!("E{}", entry.entry_id), *reference);
         assert_eq!(entry.source.segment_id, segment.to_string());
         assert_eq!(entry.source.entry_index, *index);
     }
-    assert_eq!(capture.entries.len(), expected.len() + 1); // final cancelled boundary at child gap 7
-    assert_eq!(capture.entries.last().unwrap().source.entry_index, 7);
+    assert_eq!(capture.entries().len(), expected.len() + 1); // final cancelled boundary at child gap 7
+    assert_eq!(capture.entries().last().unwrap().source.entry_index, 7);
     assert!(
         capture
             .recording_text(2)
@@ -2232,15 +2246,16 @@ fn recording_source_coordinates_count_hidden_rows_and_preserve_originals_across_
             .contains("corrected full original")
     );
     let reader = read(temp.path(), session, compact);
-    for (entry, descriptor) in capture.entries.iter().zip(reader.descriptors()) {
+    for (entry, descriptor) in capture.entries().zip(reader.descriptors()) {
         assert_eq!(capture.recording_text(entry.order).unwrap().0, descriptor);
     }
-    let decoded = CaptureDto::decode(
+    let decoded = SessionCapture::decode(
         &capture.encode(Default::default()).unwrap(),
         Default::default(),
     )
     .unwrap();
     assert_eq!(decoded, capture);
+    assert_eq!(decoded.capture_id(), capture.capture_id());
     let slice = decoded
         .recording_slice(
             RecordingPosition {
@@ -2254,29 +2269,46 @@ fn recording_source_coordinates_count_hidden_rows_and_preserve_originals_across_
     assert_eq!(
         slice
             .capture
-            .entries
-            .iter()
+            .entries()
             .map(|e| e.source.entry_index)
             .collect::<Vec<_>>(),
         vec![6, 7, 7, 7, 4]
     );
     slice.capture.validate(Default::default()).unwrap();
-    let mut alias = capture.clone();
-    alias.entries[1].source.entry_index = 1;
+    let mut alias: Vec<_> = capture.entries().cloned().collect();
+    alias[1].source.entry_index = 1;
     assert!(matches!(
-        alias.validate(Default::default()),
+        SessionCapture::from_entries(
+            capture.session_id(),
+            capture.segment_id(),
+            capture.view_entry_count(),
+            alias,
+            Default::default(),
+        ),
         Err(CaptureError::Invalid("duplicate source position"))
     ));
-    let mut reverse = capture.clone();
-    reverse.entries[2].source.entry_index = 2;
+    let mut reverse: Vec<_> = capture.entries().cloned().collect();
+    reverse[2].source.entry_index = 2;
     assert!(matches!(
-        reverse.validate(Default::default()),
+        SessionCapture::from_entries(
+            capture.session_id(),
+            capture.segment_id(),
+            capture.view_entry_count(),
+            reverse,
+            Default::default(),
+        ),
         Err(CaptureError::Invalid("recording source position order"))
     ));
-    let mut reversed_gap = capture;
-    reversed_gap.entries[3].source.entry_index = 5;
+    let mut reversed_gap: Vec<_> = capture.entries().cloned().collect();
+    reversed_gap[3].source.entry_index = 5;
     assert!(matches!(
-        reversed_gap.validate(Default::default()),
+        SessionCapture::from_entries(
+            capture.session_id(),
+            capture.segment_id(),
+            capture.view_entry_count(),
+            reversed_gap,
+            Default::default(),
+        ),
         Err(CaptureError::Invalid("recording source position order"))
     ));
 }
@@ -2735,7 +2767,7 @@ fn removal_union_preserves_active_prefix_and_appends_abandoned_branch_once() {
             )
             .unwrap()
         };
-        assert_eq!(slice.capture.entries.len(), 3);
+        assert_eq!(slice.capture.entries().len(), 3);
         assert!(slice.next.is_none());
         assert!(
             serde_json::to_string(&slice)

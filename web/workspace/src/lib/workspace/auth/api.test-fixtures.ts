@@ -32,15 +32,6 @@ export const loginOptions = {
     },
   },
 };
-export const legacyLoginOptions = {
-  ...loginOptions,
-  public_key: {
-    publicKey: {
-      ...loginOptions.public_key.publicKey,
-      allowCredentials: [{ type: "public-key", id: "BwgJ" }],
-    },
-  },
-};
 export function credentialFixture(authentication = false): Credential {
   const bytes = new Uint8Array([1, 2, 3]).buffer;
   return {

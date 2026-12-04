@@ -3935,7 +3935,8 @@ mod tests {
                 session_id.to_string(),
                 segment_id.to_string(),
                 snapshot,
-            );
+            )
+            .unwrap();
             let capture = SessionCapture::decode(
                 &capture.encode(CaptureLimits::default()).unwrap(),
                 CaptureLimits::default(),

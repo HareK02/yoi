@@ -16094,10 +16094,93 @@ mod tests {
                 worker_id: worker_id.to_string(),
             }
         );
-        provider
+        // The production grant/provider/projection connection reads a persisted
+        // fixture mirror larger than the legacy portable export envelope.
+        let fixture = session_store::FsStore::new(root.path().join("observation-fixture")).unwrap();
+        let fixture_session = session_store::new_session_id();
+        let fixture_segment = session_store::new_segment_id();
+        let mut log = vec![session_store::LogEntry::AnnotatedSegmentStart {
+            ts: 0,
+            session_id: fixture_session,
+            system_prompt: None,
+            config: Default::default(),
+            history: Vec::new(),
+            forked_from: None,
+            compacted_from: None,
+        }];
+        for label in ["OLD_PEER_PROOF", "MIDDLE_PEER_PROOF", "CURRENT_PEER_PROOF"] {
+            log.push(session_store::LogEntry::AnnotatedAssistantItem {
+                ts: 1,
+                entry: session_store::LoggedHistoryEntry {
+                    item: agen::Item::user_message(format!(
+                        "{label} {}",
+                        "x".repeat(6 * 1024 * 1024)
+                    ))
+                    .into(),
+                    metadata: session_store::LoggedSessionHistoryMetadata {
+                        entry_id: session_store::LoggedSessionHistoryEntryId::new(),
+                        origin: session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
+                        input_metadata: None,
+                        derivation: None,
+                    },
+                },
+            });
+        }
+        session_store::Store::create_segment(&fixture, fixture_session, fixture_segment, &log)
+            .unwrap();
+        controller.handle.sink.reset_with_initial_entries(
+            session_store::Store::read_all(&fixture, fixture_session, fixture_segment).unwrap(),
+        );
+        let observed = provider
             .capture_worker_session(&listed[0].subject)
             .await
             .expect("granted live peer should be capturable");
+        let capture = session_store::capture::SessionCapture::from_session_snapshot(
+            "peer-scope",
+            observed.segment_id,
+            observed.session,
+        )
+        .unwrap();
+        assert!(matches!(
+            capture.encode(Default::default()),
+            Err(session_store::capture::CaptureError::ResourceLimit {
+                dimension: "encoded_bytes",
+                ..
+            })
+        ));
+        for query in ["OLD_PEER_PROOF", "CURRENT_PEER_PROOF"] {
+            let hits = capture
+                .search_checked(&session_store::capture::SearchOptions {
+                    query: query.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            let read = capture
+                .read_checked(
+                    session_store::capture::ReadSelector::Id(hits[0].id.as_str()),
+                    session_store::capture::ReadOptions {
+                        max_bytes: 256,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(read.entries[0].text.contains(query));
+            assert!(read.truncated);
+        }
+        assert!(
+            capture
+                .slice(
+                    session_store::capture::CapturePurpose::Observation,
+                    None,
+                    2,
+                    2048
+                )
+                .unwrap()
+                .encoded_len()
+                <= 2048
+        );
+
         let hidden = provider
             .capture_worker_session(&WorkerObservationSubjectRef::RuntimeWorker {
                 runtime_id: "runtime-1".to_string(),

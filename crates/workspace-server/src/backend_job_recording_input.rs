@@ -6,7 +6,7 @@ use super::*;
 use feature_storage::DatabaseIdentity;
 use serde_json::Value;
 use session_store::capture::{
-    CaptureBody, CaptureDto, CaptureEntryDto, CaptureLimits, RecordingPosition,
+    CaptureBody, CaptureEntryDto, CaptureLimits, RecordingPosition, SessionCapture,
 };
 
 pub(super) const MIGRATION_NAME: &str = "Finite recording input and prefix execution owned by Jobs";
@@ -98,7 +98,7 @@ pub struct BackendJobRecordingInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendJobRecordingChunk {
     pub index: usize,
-    pub capture: CaptureDto,
+    pub capture: SessionCapture,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +155,7 @@ struct PreparedInput {
 
 /// Validate a fixed, complete interval. Fragment joins must retain *all* source
 /// metadata. Full descriptors spanning several chunks are hashed incrementally.
-fn prepare(scope: &BackendJobRecordingScope, chunks: &[CaptureDto]) -> Result<PreparedInput> {
+fn prepare(scope: &BackendJobRecordingScope, chunks: &[SessionCapture]) -> Result<PreparedInput> {
     for id in [
         &scope.subject_id,
         &scope.session_id,
@@ -193,16 +193,16 @@ fn prepare(scope: &BackendJobRecordingScope, chunks: &[CaptureDto]) -> Result<Pr
                 ..Default::default()
             })
             .map_err(|e| invalid(&format!("Invalid recording capture: {e}")))?;
-        if chunk.session_id != scope.session_id
-            || chunk.entries.is_empty()
-            || header.is_some_and(|h| h != (chunk.segment_id.as_str(), chunk.view_entry_count))
-            || scope.end.canonical_order > chunk.view_entry_count
-            || (scope.end.canonical_order == chunk.view_entry_count && scope.end.byte_offset != 0)
+        if chunk.session_id() != scope.session_id
+            || chunk.entries().next().is_none()
+            || header.is_some_and(|h| h != (chunk.segment_id(), chunk.view_entry_count()))
+            || scope.end.canonical_order > chunk.view_entry_count()
+            || (scope.end.canonical_order == chunk.view_entry_count() && scope.end.byte_offset != 0)
         {
             return Err(invalid("Recording capture Session or fixed view mismatch"));
         }
-        header = Some((&chunk.segment_id, chunk.view_entry_count));
-        for entry in &chunk.entries {
+        header = Some((chunk.segment_id(), chunk.view_entry_count()));
+        for entry in chunk.entries() {
             let CaptureBody::CanonicalPublic {
                 descriptor,
                 byte_offset,
@@ -306,10 +306,10 @@ fn prepare(scope: &BackendJobRecordingScope, chunks: &[CaptureDto]) -> Result<Pr
 
 impl BackendJobRecordingScope {
     /// Bind the small common request input to the complete immutable body store.
-    pub fn recording_scope_digest(&self, chunks: &[CaptureDto]) -> Result<String> {
+    pub fn recording_scope_digest(&self, chunks: &[SessionCapture]) -> Result<String> {
         Ok(prepare(self, chunks)?.digest)
     }
-    pub fn request_input(&self, chunks: &[CaptureDto]) -> Result<Value> {
+    pub fn request_input(&self, chunks: &[SessionCapture]) -> Result<Value> {
         Ok(serde_json::json!({"recording_scope_digest":self.recording_scope_digest(chunks)?}))
     }
 }
@@ -374,7 +374,7 @@ impl SqliteWorkspaceStore {
         workspace: &str,
         request: &BackendJobRequest,
         scope: &BackendJobRecordingScope,
-        chunks: &[CaptureDto],
+        chunks: &[SessionCapture],
         now: &str,
     ) -> Result<BackendJobRecordingReservation> {
         request.validate()?;

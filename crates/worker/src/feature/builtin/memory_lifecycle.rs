@@ -307,6 +307,7 @@ impl SubjektivLifecycleTask {
             capture.segment_id.clone(),
             capture.history.clone(),
         )
+        .map_err(hook_internal)?
         .select_order_range(history_start as u64..history_end as u64)
         .map_err(hook_internal)?;
         let start_entry = pointer
@@ -1279,6 +1280,7 @@ permission = "write"
             source.segment_id.clone(),
             source.history.clone(),
         )
+        .unwrap()
         .overview()[0]
             .id
             .to_string();
@@ -1412,6 +1414,7 @@ permission = "write"
             source.segment_id.clone(),
             source.history.clone(),
         )
+        .unwrap()
         .overview()[0]
             .id
             .to_string();
@@ -1511,6 +1514,7 @@ permission = "write"
             source.segment_id.clone(),
             source.history.clone(),
         )
+        .unwrap()
         .overview()[0]
             .id
             .to_string();

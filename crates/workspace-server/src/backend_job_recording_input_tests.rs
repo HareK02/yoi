@@ -39,15 +39,14 @@ fn scope() -> BackendJobRecordingScope {
     }
 }
 
-fn capture() -> CaptureDto {
+fn capture() -> SessionCapture {
     let boundary = PublicRunBoundary::Yielded;
     let text = serde_json::json!({"kind":"run_boundary","boundary":boundary}).to_string();
-    CaptureDto {
-        version: 1,
-        session_id: "session".into(),
-        segment_id: SEGMENT.into(),
-        view_entry_count: 1,
-        entries: vec![CaptureEntryDto {
+    SessionCapture::from_entries(
+        "session".to_owned(),
+        SEGMENT.to_owned(),
+        1,
+        vec![CaptureEntryDto {
             entry_id: "1".into(),
             order: 0,
             source: CaptureSource {
@@ -78,29 +77,49 @@ fn capture() -> CaptureDto {
                 boundary: Some(boundary),
             },
         }],
-    }
+        CaptureLimits::default(),
+    )
+    .unwrap()
 }
 
-fn split() -> Vec<CaptureDto> {
+fn edit_entries(
+    capture: &SessionCapture,
+    edit: impl FnOnce(&mut Vec<CaptureEntryDto>),
+) -> SessionCapture {
+    let mut entries = capture.entries().cloned().collect();
+    edit(&mut entries);
+    SessionCapture::from_entries(
+        capture.session_id().to_owned(),
+        capture.segment_id().to_owned(),
+        capture.view_entry_count(),
+        entries,
+        CaptureLimits::default(),
+    )
+    .unwrap()
+}
+
+fn split() -> Vec<SessionCapture> {
     let whole = capture();
-    let CaptureBody::CanonicalPublic { text, .. } = &whole.entries[0].body else {
+    let CaptureBody::CanonicalPublic { text, .. } = &whole.entries().next().unwrap().body else {
         unreachable!()
     };
     let cut = text.len() / 2;
-    let mut first = whole.clone();
-    let mut second = whole.clone();
-    if let CaptureBody::CanonicalPublic { text: fragment, .. } = &mut first.entries[0].body {
-        *fragment = text[..cut].into();
-    }
-    if let CaptureBody::CanonicalPublic {
-        text: fragment,
-        byte_offset,
-        ..
-    } = &mut second.entries[0].body
-    {
-        *fragment = text[cut..].into();
-        *byte_offset = cut as u64;
-    }
+    let first = edit_entries(&whole, |entries| {
+        if let CaptureBody::CanonicalPublic { text: fragment, .. } = &mut entries[0].body {
+            *fragment = text[..cut].into();
+        }
+    });
+    let second = edit_entries(&whole, |entries| {
+        if let CaptureBody::CanonicalPublic {
+            text: fragment,
+            byte_offset,
+            ..
+        } = &mut entries[0].body
+        {
+            *fragment = text[cut..].into();
+            *byte_offset = cut as u64;
+        }
+    });
     vec![first, second]
 }
 
@@ -346,43 +365,68 @@ fn capture_validation_rejects_gaps_overlap_descriptor_changes_wrong_session_and_
     let scope = scope();
     let chunks = split();
     let mut gap = chunks.clone();
-    if let CaptureBody::CanonicalPublic {
-        byte_offset, text, ..
-    } = &mut gap[1].entries[0].body
-    {
-        *byte_offset += 1;
-        text.remove(0);
-    }
+    gap[1] = edit_entries(&gap[1], |entries| {
+        if let CaptureBody::CanonicalPublic {
+            byte_offset, text, ..
+        } = &mut entries[0].body
+        {
+            *byte_offset += 1;
+            text.remove(0);
+        }
+    });
     assert!(prepare(&scope, &gap).is_err());
     let mut overlap = chunks.clone();
-    if let CaptureBody::CanonicalPublic { byte_offset, .. } = &mut overlap[1].entries[0].body {
-        *byte_offset -= 1;
-    }
+    overlap[1] = edit_entries(&overlap[1], |entries| {
+        if let CaptureBody::CanonicalPublic { byte_offset, .. } = &mut entries[0].body {
+            *byte_offset -= 1;
+        }
+    });
     assert!(prepare(&scope, &overlap).is_err());
     let mut changed = chunks.clone();
-    if let CaptureBody::CanonicalPublic { descriptor, .. } = &mut changed[1].entries[0].body {
-        descriptor.sha256 = "0".repeat(64);
-    }
+    changed[1] = edit_entries(&changed[1], |entries| {
+        if let CaptureBody::CanonicalPublic { descriptor, .. } = &mut entries[0].body {
+            descriptor.sha256 = "0".repeat(64);
+        }
+    });
     assert!(prepare(&scope, &changed).is_err());
     let mut wrong = chunks.clone();
-    wrong[1].session_id = "another-session".into();
+    wrong[1] = SessionCapture::from_entries(
+        "another-session".to_owned(),
+        chunks[1].segment_id().to_owned(),
+        chunks[1].view_entry_count(),
+        chunks[1].entries().cloned().collect(),
+        Default::default(),
+    )
+    .unwrap();
     assert!(prepare(&scope, &wrong).is_err());
     assert!(prepare(&scope, &chunks[..1]).is_err());
     let mut wrong_bytes = chunks.clone();
-    if let CaptureBody::CanonicalPublic { text, .. } = &mut wrong_bytes[1].entries[0].body {
-        text.replace_range(..1, "X");
-    }
+    wrong_bytes[1] = edit_entries(&wrong_bytes[1], |entries| {
+        if let CaptureBody::CanonicalPublic { text, .. } = &mut entries[0].body {
+            text.replace_range(..1, "X");
+        }
+    });
     assert!(prepare(&scope, &wrong_bytes).is_err());
     let mut changed_metadata = chunks.clone();
-    changed_metadata[1].entries[0].source.entry_index = 1;
+    changed_metadata[1] = edit_entries(&changed_metadata[1], |entries| {
+        entries[0].source.entry_index = 1;
+    });
     assert!(prepare(&scope, &changed_metadata).is_err());
     let mut wrong_view = chunks.clone();
-    wrong_view[1].segment_id = "other-segment".into();
+    wrong_view[1] = SessionCapture::from_entries(
+        chunks[1].session_id().to_owned(),
+        "other-segment".to_owned(),
+        chunks[1].view_entry_count(),
+        chunks[1].entries().cloned().collect(),
+        Default::default(),
+    )
+    .unwrap();
     assert!(prepare(&scope, &wrong_view).is_err());
-    let mut noncanonical = capture();
-    noncanonical.entries[0].body = CaptureBody::PublicSystem {
-        text: "public but not recording canonical".into(),
-    };
+    let noncanonical = edit_entries(&capture(), |entries| {
+        entries[0].body = CaptureBody::PublicSystem {
+            text: "public but not recording canonical".into(),
+        };
+    });
     assert!(prepare(&scope, &[noncanonical]).is_err());
 }
 
@@ -405,19 +449,10 @@ fn empty_scope_is_explicit_and_scope_digest_binds_database_positions_and_all_cap
 fn oversized_and_excessive_captures_are_rejected_before_any_job_is_reserved() {
     let store = store();
     let scope = scope();
-    let mut huge = capture();
-    if let CaptureBody::CanonicalPublic {
-        text,
-        descriptor,
-        boundary,
-        ..
-    } = &mut huge.entries[0].body
-    {
-        *text = "x".repeat(MAX_RECORDING_CHUNK_BYTES);
-        descriptor.total_bytes = text.len() as u64;
-        descriptor.sha256 = digest(text.as_bytes());
-        *boundary = Some(PublicRunBoundary::Yielded);
-    }
+    let huge = edit_entries(&capture(), |entries| {
+        entries[0].source.derived_from =
+            vec!["x".repeat(4096); MAX_RECORDING_CHUNK_BYTES / 4096 + 1];
+    });
     assert!(prepare(&scope, &[huge]).is_err());
     assert!(prepare(&scope, &vec![capture(); MAX_RECORDING_CHUNKS + 1]).is_err());
     assert!(
