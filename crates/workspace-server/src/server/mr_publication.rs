@@ -118,6 +118,37 @@ fn authorize_dispatch(api: &WorkspaceApi, b: &PublicationBinding) -> ApiResult<(
     Ok(())
 }
 
+// Keep the same Subject -> registry -> Host lock order as service authority.
+// Nested checks must not use the ordinary owners: another thread can hold their
+// mutexes while waiting for our native writer. Independent query-only owners
+// read current authority under these reservations; they cache no verdicts.
+pub(super) fn with_validation_authority<T>(
+    api: &WorkspaceApi,
+    validate: impl FnOnce(&WorkspaceApi) -> ApiResult<T>,
+) -> ApiResult<T> {
+    let feature = api
+        .feature_storage
+        .open(&api.subjektiv_registration)
+        .map_err(Error::from)?;
+    feature.try_transaction::<_, Error>(|_| {
+        let registry = api
+            .permission_registry
+            .read()
+            .map_err(|_| Error::Config("current Feature declarations unavailable".into()))?;
+        let catalog = Arc::new(api.config_store.transaction_query_reader()?);
+        let subjects = crate::subjektiv::SubjektivStore::from_database(feature.query_reader()?)
+            .map_err(subjektiv_store_error)?;
+        let mut authority = api.clone();
+        authority.store = catalog.clone();
+        authority.config_store = catalog;
+        authority.subject_authority_store = Some(subjects);
+        authority.permission_registry = Arc::new(RwLock::new(registry.clone()));
+        let result = validate(&authority);
+        drop(registry);
+        Ok(result)
+    })?
+}
+
 pub(super) fn publish(
     api: &WorkspaceApi,
     mr_id: &str,
@@ -233,9 +264,15 @@ pub(super) fn publish(
     };
     let runtime_request = request(api, &binding)?;
     let _target = TargetUse::acquire(api.workspace_id(), &binding.repository_id, &binding.target)?;
-    let digest = store.validate_publication(&binding, |_| {
-        authorize_dispatch(api, &binding)
-            .map_err(|e| merge_request::MergeRequestError::Unauthorized(e.error.to_string()))
+    let digest = with_validation_authority(api, |authority| {
+        store
+            .validate_publication(&binding, |_| {
+                authorize_dispatch(authority, &binding).map_err(|e| {
+                    merge_request::MergeRequestError::Unauthorized(e.error.to_string())
+                })
+            })
+            .map_err(Error::from)
+            .map_err(Into::into)
     })?;
     let result: RepositoryPublicationResult = api.runtime
         .publish_repository_source(&worker.runtime_id, runtime_request)

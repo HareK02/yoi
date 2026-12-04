@@ -542,3 +542,75 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
         "revocation is checked even on an empty filtered page"
     );
 }
+
+#[tokio::test]
+async fn publication_authority_reads_current_policy_while_catalog_owner_is_occupied() {
+    // Real Host SQLite and current Subject policy; Git/Runtime publication is
+    // covered by the connected MR cases. No cached authorization may survive
+    // policy replacement or reenter a connection waiting for the MR writer.
+    let f = Fixture::new().await;
+    for allowed in [true, false] {
+        f.adopt_policy(
+            if allowed {
+                r#"{ namespaces = [{ namespace = "merge_request"; keys = ["merge_request.publish"]; }]; }"#
+            } else {
+                "{}"
+            },
+            "{}",
+        )
+        .await;
+        let mut connection = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
+        mr_publication::with_validation_authority(&f.api, |authority| {
+            let writer = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            std::thread::scope(|scope| {
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let occupied = f.api.config_store.clone();
+                let holder = scope.spawn(move || {
+                    occupied.with_conn(|_| {
+                        ready_tx.send(()).unwrap();
+                        // A bounded escape for a regressed recursive read, not a
+                        // speed assertion. Correct validation releases this owner.
+                        Ok(release_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .is_ok())
+                    })
+                });
+                ready_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let result = require_mr_operation(
+                    authority,
+                    &f.source,
+                    "publication-reader-boundary",
+                    "merge_request.publish",
+                );
+                let query_only = authority.config_store.with_conn(|conn| {
+                    conn.query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
+                        .map_err(Error::from)
+                });
+                let released = release_tx.send(()).is_ok();
+                let held_until_release = holder.join().unwrap().unwrap();
+                assert!(
+                    released && held_until_release,
+                    "validation reentered the occupied catalog"
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    allowed,
+                    "current policy must be reread: {result:?}"
+                );
+                assert_eq!(
+                    query_only.unwrap(),
+                    1,
+                    "authority reader cannot issue effects"
+                );
+            });
+            drop(writer);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
