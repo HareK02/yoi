@@ -407,7 +407,7 @@ Deno.test('generated subscription schema accepts invocation descriptors, context
 
 Deno.test('messaging pages use generated structural validation and bounded matching Subject identities', () => {
   const conversation = { id: 'c', subject_id: 's', participant_account_id: 'a', last_user_message_id: null };
-  const message = { id: 'm', conversation_id: 'c', sequence: 7, sender: { kind: 'subject', subject_id: 's' }, text: 'public', reply_to: null, work_ref: null, operation_id: 'publish', last_user_message_id: null };
+  const message = { id: 'm', conversation_id: 'c', sequence: 7, created_at: "2026-11-01T05:30:00.000Z", sender: { kind: 'subject', subject_id: 's' }, text: 'public', reply_to: null, work_ref: null, operation_id: 'publish', last_user_message_id: null };
   const frame = { protocol_version: 2, frame: 'messaging_response', message: { request_id: 'r', result: { kind: 'subscribed', subscription_id: 'sub', selector: { subject_id: 's', conversation_id: 'c', after_sequence: 3 }, page: { conversation, messages: [message], has_more: false } } } };
   assertEquals(decodeSubscriptionFrame(JSON.stringify(frame)).ok, true);
   for (const mutate of [

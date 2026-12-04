@@ -37,7 +37,12 @@ export type MessagingTermination = "access_revoked" | "lagged" | "server_shutdow
 
 export type ChatMessageSender = { "kind": "user", account_id: string, } | { "kind": "subject", subject_id: string, };
 
-export type ChatMessage = { id: string, conversation_id: string, sequence: number, sender: ChatMessageSender, text: string, reply_to: string | null,
+export type ChatMessage = { id: string,
+/**
+ * RFC3339 UTC milliseconds projected from the saved UUIDv7 identity's issuance time,
+ * not delivery or commit completion. Null when that identity has no representable time.
+ */
+created_at: string | null, conversation_id: string, sequence: number, sender: ChatMessageSender, text: string, reply_to: string | null,
 /**
  * Opaque related-work reference, not a grant or an attachment path.
  */

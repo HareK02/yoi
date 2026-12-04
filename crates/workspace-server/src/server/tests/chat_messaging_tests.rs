@@ -134,6 +134,7 @@ async fn messaging_http_and_explicit_tool_commits_share_live_pages_without_worke
     assert!(snapshot.messages.is_empty());
     let (b_id, _) = subscribe(&mut b, selector(&f, &c, 0), "b").await;
     let saved = user(&f, &c.id, "http-input", "public input").await;
+    assert!(saved.message.created_at.is_some());
     assert_eq!(
         a.messages(&a_id).await.messages,
         vec![saved.message.clone()]
@@ -158,7 +159,11 @@ async fn messaging_http_and_explicit_tool_commits_share_live_pages_without_worke
         sent["message"]
     );
     assert_eq!(a_page.messages[0].text, "explicit Subject reply");
-    assert_eq!(page(&f, &c.id).await.messages.len(), 2);
+    assert!(a_page.messages[0].created_at.is_some());
+    assert_eq!(
+        page(&f, &c.id).await.messages,
+        vec![saved.message, a_page.messages[0].clone()]
+    );
     a.command(
         "unsubscribe",
         MessagingCommand::Unsubscribe {
@@ -206,6 +211,7 @@ async fn messaging_ack_loss_replay_conflict_and_selector_denial_leave_worker_sub
     };
     a.command("lost", post.clone()).await;
     let first = a.messages(&id).await.messages.remove(0); // Observe commit but lose command ACK.
+    assert!(first.created_at.is_some());
     a.socket.close(None).await.unwrap();
     let mut reconnected = Wire::connect(&url, &f.owner).await;
     reconnected.command("retry", post).await;
