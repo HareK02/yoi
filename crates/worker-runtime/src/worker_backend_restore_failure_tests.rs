@@ -2045,7 +2045,9 @@ async fn failed_restore_raw_cleanup_is_operation_bound_and_does_not_follow_reuse
 #[serial_test::serial(worker_allocation)]
 fn profile_restore_cleanup_timeout_keeps_running_join_and_late_failure_reconciles_without_execution()
  {
-    let fixture = ProfileFailureFixture::new(Duration::from_millis(250));
+    // Startup/materialization is setup, not the cleanup timeout under test.
+    // The short wait below begins only after real cleanup acknowledges entry.
+    let fixture = ProfileFailureFixture::new(Duration::from_secs(5));
     fixture.fail(RuntimeRestoreStage::ActivationEffects);
     let release = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered) = mpsc::channel();
@@ -2070,8 +2072,7 @@ fn profile_restore_cleanup_timeout_keeps_running_join_and_late_failure_reconcile
         .runtime
         .restore_worker_operation(&fixture.worker.worker_ref, request.clone())
         .unwrap();
-    // The shorter deadline must expire in the owned cleanup, not during
-    // reconstruction. Taking this gate precedes its entered notification.
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         fixture
             .backend
@@ -2081,9 +2082,8 @@ fn profile_restore_cleanup_timeout_keeps_running_join_and_late_failure_reconcile
             .lock()
             .unwrap()
             .is_none(),
-        "initial restore timed out before entering the blocked cleanup"
+        "cleanup entry must consume the gate before its acknowledgement"
     );
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         result.state,
         server_api::WorkerRestoreState::ReconciliationRequired
@@ -2105,6 +2105,23 @@ fn profile_restore_cleanup_timeout_keeps_running_join_and_late_failure_reconcile
             .unwrap()
             .to_string()
             .contains("injected restore boundary failure")
+    );
+    // Exercise the original short bound on the actual retained JoinHandle,
+    // after preparation and activation have reached the blocked cleanup. A
+    // setup timeout or an immediate refusal cannot satisfy this assertion.
+    let started = std::time::Instant::now();
+    let short_wait = fixture
+        .backend
+        .wait_pending_restore(&pending, Duration::from_millis(250));
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    let message = short_wait.expect_err("blocked cleanup must exhaust the short waiter");
+    assert!(
+        message.contains("injected restore boundary failure"),
+        "{message}"
+    );
+    assert!(
+        message.contains("restore factory is still pending; cleanup is unproven"),
+        "{message}"
     );
     assert!(pending.task.try_lock().unwrap().is_some());
     for _ in 0..2 {

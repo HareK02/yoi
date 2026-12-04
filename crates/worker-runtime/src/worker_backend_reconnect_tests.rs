@@ -589,6 +589,41 @@ fn unconfirmed_reconnect_retains_original_scope_until_destination_expiry_and_reo
     let (backend, runtime, request) = reconnect_fixture(root.path());
     let worker = WorkerRef::new(request.worker_id);
     let original = backend.workers.lock().unwrap()[&worker].clone();
+    let finish_run = |mut events: tokio::sync::broadcast::Receiver<Event>| {
+        backend
+            .run_on_adapter_runtime(async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if matches!(
+                            events.recv().await.map_err(|e| e.to_string())?,
+                            Event::RunEnd { .. }
+                        ) {
+                            return Ok::<(), String>(());
+                        }
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            })
+            .unwrap();
+    };
+    let markers = |session: &protocol::SessionSnapshot| {
+        session
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let protocol::SessionSnapshotEntryData::UserInput { segments } = &entry.data else {
+                    return None;
+                };
+                Some((entry.entry_id.clone(), segments.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = original.handle.subscribe();
+    runtime
+        .send_input(&worker, WorkerInput::user("before-unconfirmed-reconnect"))
+        .unwrap();
+    finish_run(before);
     let binding = reconnect_binding(&original);
     let old = binding.state.lock().unwrap().context.clone();
     drop(runtime);
@@ -619,11 +654,22 @@ fn unconfirmed_reconnect_retains_original_scope_until_destination_expiry_and_reo
             .same_controller(&backend.workers.lock().unwrap()[&worker].handle)
     );
     let uncertain_context = binding.state.lock().unwrap().context.clone();
-    original.handle.alert(
-        protocol::AlertLevel::Warn,
-        protocol::AlertSource::Worker,
-        "during-reconnect".into(),
-    );
+    // The real original Controller keeps committing durable input while its
+    // Runtime destination is unavailable. No new Controller or synthetic event.
+    let during = original.handle.subscribe();
+    let handle = original.handle.clone();
+    backend
+        .run_on_adapter_runtime(async move {
+            handle
+                .send(Method::submit_text(
+                    "during-unconfirmed-request",
+                    "during-unconfirmed-reconnect",
+                ))
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    finish_run(during);
     release_tx.send(()).unwrap();
     wait_for_expired_destination(&uncertain_context);
     let recovered = EmbeddedRuntime::with_fs_store_and_execution_backend(
@@ -637,6 +683,99 @@ fn unconfirmed_reconnect_retains_original_scope_until_destination_expiry_and_reo
     assert!(Arc::ptr_eq(&current.tasks.tasks, &original.tasks.tasks));
     assert!(current.handle.same_controller(&original.handle));
     assert!(old.publish_protocol_event(Event::Shutdown).is_err());
+    // Read the bridge-published Snapshot from the NEW Runtime, not directly
+    // from the retained Controller: an identity-only assertion misses lost facts.
+    let observations = recovered
+        .read_worker_observation_events(&worker, WorkerObservationCursor::zero())
+        .unwrap();
+    let replayed = observations
+        .iter()
+        .find_map(|event| match &event.payload {
+            Event::Snapshot { session, .. } => Some(markers(session)),
+            _ => None,
+        })
+        .expect("recovered Runtime must observe the synchronized durable history");
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|(_, segments)| segments.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            vec![Segment::text("before-unconfirmed-reconnect")],
+            vec![Segment::text("during-unconfirmed-reconnect")]
+        ]
+    );
+    assert_ne!(replayed[0].0, replayed[1].0);
+    let mut events = recovered.subscribe_worker_observation().unwrap();
+    recovered
+        .send_input(&worker, WorkerInput::user("after-unconfirmed-reconnect"))
+        .unwrap();
+    let observed_worker = worker.clone();
+    backend
+        .run_on_adapter_runtime(async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.map_err(|error| error.to_string())?;
+                    if event.worker_ref == observed_worker
+                        && matches!(event.payload, Event::RunEnd { .. })
+                    {
+                        return Ok::<(), String>(());
+                    }
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        })
+        .unwrap();
+    let observations = recovered
+        .read_worker_observation_events(&worker, WorkerObservationCursor::zero())
+        .unwrap();
+    let post: Vec<_> = observations
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Event::UserMessage { entry_id, segments }
+                if segments == &vec![Segment::text("after-unconfirmed-reconnect")] =>
+            {
+                Some((
+                    event.sequence,
+                    entry_id.clone().expect("durable input identity"),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        post.len(),
+        1,
+        "recovered Runtime must see the actual input exactly once"
+    );
+    let snapshot_sequence = observations
+        .iter()
+        .find(|event| matches!(event.payload, Event::Snapshot { .. }))
+        .unwrap()
+        .sequence;
+    assert!(snapshot_sequence < post[0].0);
+    let Event::Snapshot { session, .. } = recovered.worker_observation_snapshot(&worker).unwrap()
+    else {
+        unreachable!()
+    };
+    let all = markers(&session);
+    assert_eq!(&all[..2], replayed.as_slice());
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all[2],
+        (
+            post[0].1.clone(),
+            vec![Segment::text("after-unconfirmed-reconnect")]
+        )
+    );
+    assert_eq!(
+        all.iter()
+            .map(|(id, _)| id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
     recovered.stop_worker(&worker, None).unwrap();
     assert!(original.tasks.tasks.lock().unwrap().is_empty());
     assert_eq!(
