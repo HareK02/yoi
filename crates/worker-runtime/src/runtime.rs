@@ -5493,16 +5493,21 @@ impl Runtime {
         } else {
             crate::execution::WorkerExecutionContext::new(worker_ref, publisher)
         };
-        context.with_observation_invalidator(invalidator)
+        let lifetime: Arc<dyn Send + Sync> = self.inner.clone();
+        context
+            .with_observation_invalidator(invalidator)
+            .with_runtime_owner(owner, Arc::downgrade(&lifetime))
     }
 
     #[cfg(not(feature = "ws-server"))]
     fn execution_context(
         &self,
         worker_ref: WorkerRef,
-        _owner: WorkerLifecycleOperationId,
+        owner: WorkerLifecycleOperationId,
     ) -> crate::execution::WorkerExecutionContext {
+        let lifetime: Arc<dyn Send + Sync> = self.inner.clone();
         crate::execution::WorkerExecutionContext::new(worker_ref)
+            .with_runtime_owner(owner, Arc::downgrade(&lifetime))
     }
 
     fn restore_progress_notifier(
@@ -5634,12 +5639,79 @@ impl Runtime {
             let _operation_guard = operation_lock
                 .lock()
                 .map_err(|_| RuntimeError::StatePoisoned)?;
+            if self.reconnect_persisted_worker_under_lock(&worker_ref)? {
+                continue;
+            }
             let result =
                 self.restore_admitted_worker_under_lock(&worker_ref, WorkerRestoreMode::Automatic);
             self.ensure_restore_continuation(&worker_ref)?;
             self.record_startup_restore_result(&worker_ref, &result?)?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "fs-store")]
+    fn reconnect_persisted_worker_under_lock(
+        &self,
+        worker_ref: &WorkerRef,
+    ) -> Result<bool, RuntimeError> {
+        let lifetime: Arc<dyn Send + Sync> = self.inner.clone();
+        let (backend, request) = {
+            let state = self.lock()?;
+            let worker = state.worker(worker_ref)?;
+            let Some(request) = worker.request.clone() else {
+                return Ok(false);
+            };
+            let workspace_scope = request.workspace_api.as_ref().and_then(|api| {
+                state
+                    .workspace_owners
+                    .get(&api.workspace_id)
+                    .map(|server| RuntimeWorkspaceScope::new(&api.workspace_id, server))
+            });
+            (
+                state
+                    .execution_backend
+                    .clone()
+                    .expect("startup requires backend"),
+                crate::execution::WorkerExecutionReconnectRequest {
+                    runtime_lifetime: Arc::downgrade(&lifetime),
+                    worker_ref: worker_ref.clone(),
+                    request,
+                    workspace_scope,
+                    workdir_attachments: worker.workdir_attachments.clone(),
+                    logical_workdir_attachments: worker.logical_workdir_attachments.clone(),
+                },
+            )
+        };
+        backend
+            .reconnect_worker(&request, &mut |owner, snapshot| {
+                let mut state = self.lock().map_err(|e| e.to_string())?;
+                state
+                    .ensure_subject_not_reserved(worker_ref, false)
+                    .map_err(|e| e.to_string())?;
+                let worker = state.worker_mut(worker_ref).map_err(|e| e.to_string())?;
+                if !worker.awaiting_restore()
+                    || worker.pending_lifecycle_operation_name().is_some()
+                    || worker.request.as_ref() != Some(&request.request)
+                    || worker.restore_guard.active_request_id.is_some()
+                    || worker.restore_guard.automatic_restore_suppressed
+                {
+                    return Err(
+                        "retained execution reconnect conflicts with Runtime lifecycle".into(),
+                    );
+                }
+                // This owner comes from the actual locked Controller's binding, not
+                // a catalog snapshot or a newly manufactured Restore operation.
+                let mut active = ActiveWorkerExecution::new(snapshot);
+                active.owner = Some(owner);
+                active.observation_valid = false;
+                worker.execution = WorkerExecutionState::Active(active);
+                Ok(self.execution_context(worker_ref.clone(), owner))
+            })
+            .map_err(|message| RuntimeError::WorkerExecutionUnavailable {
+                worker_id: worker_ref.worker_id,
+                message,
+            })
     }
 
     #[cfg(feature = "fs-store")]

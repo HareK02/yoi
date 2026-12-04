@@ -3753,6 +3753,8 @@ struct RuntimeExecutionTaskScope {
     submission_attempts: Arc<Mutex<HashMap<String, [u8; 32]>>>,
     #[cfg(feature = "ws-server")]
     protocol_bridge: Arc<Mutex<Option<RuntimeProtocolBridge>>>,
+    #[cfg(feature = "ws-server")]
+    observation_binding: Arc<Mutex<Option<Arc<RuntimeObservationBinding>>>>,
     tasks: Arc<Mutex<Vec<Arc<RuntimeExecutionTask>>>>,
     shutdown_admission: Arc<tokio::sync::Mutex<Option<RuntimeShutdownAdmission>>>,
     // Actual unconnected Controllers whose cleanup failed, owned by this
@@ -3764,9 +3766,129 @@ struct RuntimeExecutionTaskScope {
 // succeeds. A failed spawn drops a future, not the committed Controller's streams.
 #[cfg(feature = "ws-server")]
 struct RuntimeProtocolBridge {
-    context: crate::execution::WorkerExecutionContext,
+    binding: Arc<RuntimeObservationBinding>,
     streams: Arc<Mutex<Option<worker::ipc::protocol_session::WorkerProtocolSessionStreams>>>,
     snapshot_pending: bool,
+}
+
+// The destination belongs to the original execution scope, not to context clones.
+// Expired destinations suspend the same paired streams and pending event. A fatal
+// bridge failure remains fatal across reconnect; snapshots cannot heal log loss.
+#[cfg(feature = "ws-server")]
+struct RuntimeObservationBinding {
+    state: Mutex<RuntimeObservationBindingState>,
+    changed: tokio::sync::Notify,
+    settled: std::sync::Condvar,
+}
+
+#[cfg(feature = "ws-server")]
+struct RuntimeObservationBindingState {
+    context: crate::execution::WorkerExecutionContext,
+    ready: bool,
+    failure: Option<String>,
+}
+
+#[cfg(feature = "ws-server")]
+impl RuntimeObservationBinding {
+    fn new(context: crate::execution::WorkerExecutionContext) -> Self {
+        Self {
+            state: Mutex::new(RuntimeObservationBindingState {
+                context,
+                ready: true,
+                failure: None,
+            }),
+            changed: tokio::sync::Notify::new(),
+            settled: std::sync::Condvar::new(),
+        }
+    }
+
+    async fn lease(&self) -> Option<Arc<dyn Send + Sync>> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.context.runtime_owner().is_none() {
+                    return None;
+                }
+                if let Some(lease) = state.context.runtime_lease() {
+                    return Some(lease);
+                }
+            }
+            changed.await;
+        }
+    }
+
+    fn publish(&self, event: Event) -> Result<(), String> {
+        self.state
+            .lock()
+            .map_err(|_| "observation binding poisoned")?
+            .context
+            .publish_protocol_event(event)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn invalidate(&self, message: &str) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "observation binding poisoned")?;
+        state.failure = Some(message.into());
+        state.ready = false;
+        self.settled.notify_all();
+        state
+            .context
+            .invalidate_observation(message)
+            .map_err(|e| e.to_string())
+    }
+
+    fn synchronize(
+        &self,
+        streams: &mut WorkerProtocolSessionStreams,
+        current: &Arc<RwLock<protocol::WorkerStateSnapshot>>,
+        resubscribe: &mut impl FnMut() -> WorkerProtocolSessionStreams,
+        held: &mut Option<Event>,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "observation binding poisoned")?;
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        if !state.ready {
+            if streams.events.is_closed() {
+                return Err("Worker protocol event stream closed".into());
+            }
+            let replacement = resubscribe_bridge(resubscribe)?;
+            let pending = pending_bridge_log_events(streams)?;
+            *streams = replacement;
+            let mut publish = |event| {
+                state
+                    .context
+                    .publish_protocol_event(event)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            publish_bridge_snapshot(streams, current, resubscribe, &mut publish)?;
+            if let Some(mut event) = held.take() {
+                if apply_protocol_worker_state(current, &mut event)? {
+                    publish_bridge_event(event, streams, current, resubscribe, &mut publish)?;
+                }
+            }
+            for event in pending {
+                publish_bridge_event(event, streams, current, resubscribe, &mut publish)?;
+            }
+            state.ready = true;
+            self.settled.notify_all();
+        }
+        Ok(())
+    }
 }
 
 // Evidence for one exact command on this actual Controller. Keep the send task
@@ -3856,6 +3978,8 @@ impl RuntimeExecutionTaskScope {
             submission_attempts: Arc::default(),
             #[cfg(feature = "ws-server")]
             protocol_bridge: Arc::default(),
+            #[cfg(feature = "ws-server")]
+            observation_binding: Arc::default(),
             tasks: Arc::new(Mutex::new(Vec::new())),
             shutdown_admission: Arc::new(tokio::sync::Mutex::new(None)),
             cleanup_candidates: Arc::new(Mutex::new(Vec::new())),
@@ -5489,16 +5613,10 @@ where
                 streams.as_mut().expect("unadmitted bridge owns streams"),
                 worker_state,
                 &mut || subscribe_worker_protocol_session(handle),
-                &mut |event| {
-                    bridge
-                        .context
-                        .publish_protocol_event(event)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                },
+                &mut |event| bridge.binding.publish(event),
             )
             .map_err(|message| {
-                if let Err(error) = bridge.context.invalidate_observation(&message) {
+                if let Err(error) = bridge.binding.invalidate(&message) {
                     tracing::error!(%message, %error, "Worker observation invalidation failed");
                 }
                 message
@@ -5514,7 +5632,7 @@ where
             }
         }
         let streams = bridge.streams.clone();
-        let bridge_context = bridge.context.clone();
+        let bridge_binding = bridge.binding.clone();
         let bridge_worker_state = worker_state.clone();
         let bridge_handle = handle.clone();
         let task = self.spawn_on_adapter_runtime(async move {
@@ -5523,22 +5641,14 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
                 .expect("one bridge consumes the paired subscription");
-            run_protocol_bridge(
+            run_protocol_bridge_with_binding(
                 streams,
                 bridge_worker_state,
                 |event| bridge_handle.alerter.freshen_event(event).map_err(|_| ()),
                 || subscribe_worker_protocol_session(&bridge_handle),
-                |event| {
-                    bridge_context
-                        .publish_protocol_event(event)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                },
-                |message| {
-                    bridge_context
-                        .invalidate_observation(message)
-                        .map_err(|error| error.to_string())
-                },
+                |event| bridge_binding.publish(event),
+                |message| bridge_binding.invalidate(message),
+                Some(bridge_binding.clone()),
             )
             .await;
         })?;
@@ -5620,11 +5730,16 @@ where
         }
         #[cfg(feature = "ws-server")]
         let bridge_failure = {
+            let binding = Arc::new(RuntimeObservationBinding::new(bridge_context));
+            *tasks
+                .observation_binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(binding.clone());
             *tasks
                 .protocol_bridge
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RuntimeProtocolBridge {
-                context: bridge_context,
+                binding,
                 streams: Arc::new(Mutex::new(Some(streams))),
                 snapshot_pending: restore_operation_id.is_some(),
             });
@@ -6628,32 +6743,70 @@ fn publish_bridge_alerts(
     Ok(())
 }
 
-#[cfg(feature = "ws-server")]
+#[cfg(all(test, feature = "ws-server"))]
 async fn run_protocol_bridge(
+    streams: WorkerProtocolSessionStreams,
+    current: Arc<RwLock<protocol::WorkerStateSnapshot>>,
+    freshen: impl FnMut(Event) -> Result<Event, ()>,
+    resubscribe: impl FnMut() -> WorkerProtocolSessionStreams,
+    publish: impl FnMut(Event) -> Result<(), String>,
+    invalidate: impl FnMut(&str) -> Result<(), String>,
+) {
+    run_protocol_bridge_with_binding(
+        streams,
+        current,
+        freshen,
+        resubscribe,
+        publish,
+        invalidate,
+        None,
+    )
+    .await;
+}
+
+#[cfg(feature = "ws-server")]
+async fn run_protocol_bridge_with_binding(
     mut streams: WorkerProtocolSessionStreams,
     current: Arc<RwLock<protocol::WorkerStateSnapshot>>,
     mut freshen: impl FnMut(Event) -> Result<Event, ()>,
     mut resubscribe: impl FnMut() -> WorkerProtocolSessionStreams,
     mut publish: impl FnMut(Event) -> Result<(), String>,
     mut invalidate: impl FnMut(&str) -> Result<(), String>,
+    binding: Option<Arc<RuntimeObservationBinding>>,
 ) {
     let result: Result<(), String> = async {
+        {
+            let _lease = match &binding { Some(binding) => binding.lease().await, None => None };
+            if let Some(binding) = &binding { binding.synchronize(&mut streams, &current, &mut resubscribe, &mut None)?; }
         publish_bridge_alerts(&mut streams, &current, &mut resubscribe, &mut publish)?;
+        }
         loop {
             tokio::select! {
+                _ = async {
+                    match &binding {
+                        Some(binding) => binding.changed.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let _lease = match &binding { Some(binding) => binding.lease().await, None => None };
+                    if let Some(binding) = &binding { binding.synchronize(&mut streams, &current, &mut resubscribe, &mut None)?; }
+                }
                 event = streams.events.recv() => {
-                    let event = match event {
+                    let mut event = match event {
                         Ok(event) => freshen(event).ok(),
                         Err(broadcast::error::RecvError::Lagged(_)) => None,
                         Err(broadcast::error::RecvError::Closed) => {
                             return Err("Worker protocol event stream closed".into());
                         }
                     };
+                    let _lease = match &binding { Some(binding) => binding.lease().await, None => None };
+                    let resnapshot = event.is_none();
+                    if let Some(binding) = &binding { binding.synchronize(&mut streams, &current, &mut resubscribe, &mut event)?; }
                     if let Some(mut event) = event {
                         if apply_protocol_worker_state(&current, &mut event)? {
                             publish_bridge_event(event, &mut streams, &current, &mut resubscribe, &mut publish)?;
                         }
-                    } else {
+                    } else if resnapshot {
                         // Recover even if the last state event was lost and no
                         // future state change will arrive. The owner subscribes
                         // before reading the replacement snapshot.
@@ -6667,22 +6820,19 @@ async fn run_protocol_bridge(
                     }
                 }
                 entry = streams.log_entries.recv() => {
-                    match entry {
-                        Ok(entry) => {
-                            // Private reasoning and response boundaries have no public
-                            // projection. This is not a lost log entry or stream failure.
-                            if let Some(event) = live_log_entry_event(entry) {
-                                publish_bridge_event(event, &mut streams, &current, &mut resubscribe, &mut publish)?;
-                            }
-                        }
+                    let mut event = match entry {
+                        Ok(entry) => live_log_entry_event(entry),
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            // The current segment snapshot cannot prove recovery
-                            // of all durable facts across a segment rotation.
                             return Err(format!("Worker session log stream lagged by {skipped} entries"));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             return Err("Worker session log stream closed".into());
                         }
+                    };
+                    let _lease = match &binding { Some(binding) => binding.lease().await, None => None };
+                    if let Some(binding) = &binding { binding.synchronize(&mut streams, &current, &mut resubscribe, &mut event)?; }
+                    if let Some(event) = event {
+                        publish_bridge_event(event, &mut streams, &current, &mut resubscribe, &mut publish)?;
                     }
                 }
             }
@@ -6705,6 +6855,130 @@ where
 {
     fn backend_id(&self) -> &str {
         &self.backend_id
+    }
+
+    #[cfg(feature = "ws-server")]
+    fn reconnect_worker(
+        &self,
+        request: &crate::execution::WorkerExecutionReconnectRequest,
+        install: &mut dyn FnMut(
+            crate::execution::WorkerLifecycleOperationId,
+            protocol::WorkerStateSnapshot,
+        )
+            -> Result<crate::execution::WorkerExecutionContext, String>,
+    ) -> Result<bool, String> {
+        let lock = self.worker_lock(&request.worker_ref)?;
+        let _operation = lock.lock().map_err(|_| "worker operation lock poisoned")?;
+        let execution = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?
+            .get(&request.worker_ref)
+            .cloned();
+        let Some(execution) = execution else {
+            return Ok(false);
+        };
+        let workspace = request
+            .workspace_scope
+            .as_ref()
+            .map(|scope| scope.workspace_id.as_str());
+        {
+            let admissions = self
+                .admissions
+                .lock()
+                .map_err(|_| "worker admission lock poisoned")?;
+            let saved = admissions
+                .get(&request.worker_ref)
+                .ok_or("retained execution has no admission identity")?;
+            if saved.deletion.is_some()
+                || saved.workspace_id.as_deref() != workspace
+                || saved.create_fingerprint != request.request.create_fingerprint
+                || execution.workspace_id.as_deref() != workspace
+                || request
+                    .request
+                    .workspace_api
+                    .as_ref()
+                    .map(|api| api.workspace_id.as_str())
+                    != workspace
+            {
+                return Err("retained execution reconnect admission identity mismatch".into());
+            }
+        }
+        let desired = request
+            .logical_workdir_attachments
+            .iter()
+            .map(|attachment| {
+                (
+                    attachment.alias.clone(),
+                    attachment.working_directory_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+            || execution.tasks.has_cleanup_candidates()?
+            || request.request.workspace_workdir_attachments()
+                != request.logical_workdir_attachments
+            || execution.workdir_attachments != request.workdir_attachments
+            || !execution.handle.workdir_attachments_conform_to(&desired)
+            || self.pending_spawn_exists(&request.worker_ref)?
+            || self.pending_restore(&request.worker_ref)?.is_some()
+        {
+            return Err("retained execution reconnect conflicts with execution resources".into());
+        }
+        let binding = execution
+            .tasks
+            .observation_binding
+            .lock()
+            .map_err(|_| "observation binding owner poisoned")?
+            .clone()
+            .ok_or("retained execution has no observation binding")?;
+        let mut state = binding
+            .state
+            .lock()
+            .map_err(|_| "observation binding poisoned")?;
+        if state.failure.is_some() {
+            return Err("retained execution bridge has failed".into());
+        }
+        let same_destination = state.context.belongs_to_runtime(&request.runtime_lifetime);
+        if !same_destination && state.context.runtime_lease().is_some() {
+            return Err("retained execution destination is still live".into());
+        }
+        if !same_destination {
+            let owner = state
+                .context
+                .runtime_owner()
+                .ok_or("retained execution has no Runtime owner")?;
+            let context = install(owner, execution.handle.shared_state.snapshot())?;
+            if context.worker_ref() != &request.worker_ref
+                || context.runtime_owner() != Some(owner)
+                || context.runtime_lease().is_none()
+                || !context.belongs_to_runtime(&request.runtime_lifetime)
+            {
+                return Err(
+                    "reconnect destination does not attest the original execution owner".into(),
+                );
+            }
+            state.context = context;
+            state.ready = false;
+            binding.changed.notify_waiters();
+            binding.changed.notify_one();
+        }
+        // No Runtime lock is held. Stop uses this same backend operation lock;
+        // the bridge's acknowledgement includes checking its original log lane.
+        let (state, timeout) = binding
+            .settled
+            .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                !state.ready && state.failure.is_none()
+            })
+            .map_err(|_| "observation binding poisoned")?;
+        if timeout.timed_out() || !state.ready || state.failure.is_some() {
+            return Err(
+                "retained execution destination synchronization unconfirmed; resources retained"
+                    .into(),
+            );
+        }
+        Ok(true)
     }
 
     fn preflight_subject_delete_worker(
@@ -14397,6 +14671,8 @@ mod tests {
     include!("worker_backend_restore_failure_tests.rs");
     include!("worker_backend_restore_candidate_tests.rs");
     include!("worker_backend_notify_transport_tests.rs");
+    #[cfg(all(feature = "ws-server", feature = "fs-store"))]
+    include!("worker_backend_reconnect_tests.rs");
 
     struct PendingFailureFactory {
         restore_calls: Arc<AtomicUsize>,
