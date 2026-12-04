@@ -714,6 +714,13 @@
           "conversation_id": {
             "type": "string"
           },
+          "created_at": {
+            "description": "RFC3339 UTC milliseconds projected from the saved UUIDv7 identity's issuance time,\nnot delivery or commit completion. Null when that identity has no representable time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -755,6 +762,7 @@
         },
         "required": [
           "id",
+          "created_at",
           "conversation_id",
           "sequence",
           "sender",
@@ -26037,7 +26045,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:801cf39b98a15b2fcf6b3b8236710664177053976aa7672cb9a78194ae5c43e2"
+    "x-yoi-source-digest": "sha256:326454bcd67a3cf6dfbb024537c7bb3e3edde9433cb5ea2e446dc9473b60ec20"
   },
   "openapi": "3.1.0",
   "paths": {

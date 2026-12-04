@@ -84,7 +84,7 @@ function harness(scope = props) {
       if (mode === "conflict" || mode === "failed") return { kind: "rejected", status: mode === "conflict" ? 409 : 500 };
       let message = messages.find(m => m.operation_id === body.operation_id);
       if (!message) {
-        message = { id: "m" + (messages.length + 1), conversation_id: "c", sequence: messages.length + 1,
+        message = { id: "m" + (messages.length + 1), conversation_id: "c", sequence: messages.length + 1, created_at: "2026-11-01T05:30:00.000Z",
           sender: { kind: "user", account_id: scope.accountId }, ...body, last_user_message_id: "m" + (messages.length + 1) };
         messages.push(message);
       }
@@ -106,7 +106,7 @@ function harness(scope = props) {
     messages.push({
       id: `m${messages.length + 1}`,
       conversation_id: "c",
-      sequence: messages.length + 1,
+      sequence: messages.length + 1, created_at: "2026-11-01T05:30:00.000Z",
       sender: { kind: "subject", subject_id: scope.subjectId },
       text,
       reply_to: null,

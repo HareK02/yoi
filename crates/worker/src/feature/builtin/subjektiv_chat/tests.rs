@@ -32,6 +32,7 @@ impl Default for ChatBackendFixture {
 fn message(request: ChatSendMessageRequest) -> ChatMessage {
     ChatMessage {
         id: "message-committed".into(),
+        created_at: None,
         conversation_id: request.conversation_id,
         sequence: 7,
         sender: ChatMessageSender::Subject {

@@ -317,20 +317,26 @@ mod tests {
 
     #[test]
     fn nullable_saved_message_fields_are_required_and_schema_preserves_null() {
-        let wire = json!({"id":"m","conversation_id":"c","sequence":7,"sender":{"kind":"subject","subject_id":"s"},"text":"public","reply_to":null,"work_ref":null,"operation_id":"op","last_user_message_id":null});
+        let wire = json!({"id":"m","created_at":null,"conversation_id":"c","sequence":7,"sender":{"kind":"subject","subject_id":"s"},"text":"public","reply_to":null,"work_ref":null,"operation_id":"op","last_user_message_id":null});
         let message: ChatMessage = serde_json::from_value(wire.clone()).unwrap();
         assert!(valid_chat_message(&message));
         assert_eq!(serde_json::to_value(message).unwrap(), wire);
-        for key in ["reply_to", "work_ref", "last_user_message_id"] {
+        let schema = serde_json::to_value(schemars::schema_for!(ChatMessage)).unwrap();
+        for key in ["created_at", "reply_to", "work_ref", "last_user_message_id"] {
             let mut missing = wire.clone();
             missing.as_object_mut().unwrap().remove(key);
             assert!(serde_json::from_value::<ChatMessage>(missing).is_err());
+            assert_eq!(schema["properties"][key]["type"], json!(["string", "null"]));
+            assert!(schema["required"].as_array().unwrap().contains(&json!(key)));
         }
-        let schema = serde_json::to_value(schemars::schema_for!(ChatMessage)).unwrap();
-        assert_eq!(
-            schema["properties"]["reply_to"]["type"],
-            json!(["string", "null"])
-        );
+        let mut timestamped = wire.clone();
+        timestamped["created_at"] = json!("2023-07-01T02:18:24.251Z");
+        let message: ChatMessage = serde_json::from_value(timestamped.clone()).unwrap();
+        assert!(valid_chat_message(&message));
+        assert_eq!(serde_json::to_value(message).unwrap(), timestamped);
+        let mut invalid = wire;
+        invalid["created_at"] = json!(1_688_177_904_251_u64);
+        assert!(serde_json::from_value::<ChatMessage>(invalid).is_err());
     }
 }
 

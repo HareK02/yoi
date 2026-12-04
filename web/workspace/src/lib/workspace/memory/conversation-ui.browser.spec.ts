@@ -29,6 +29,7 @@ function message(n: number, text = `reply ${n}`, own = false): ChatMessage {
     id: `m${n}`,
     conversation_id: "c",
     sequence: n,
+    created_at: "2026-11-01T05:30:00.000Z",
     text,
     sender: own ? { kind: "user", account_id: "a" } : { kind: "subject", subject_id: "s" },
     operation_id: `op${n}`,

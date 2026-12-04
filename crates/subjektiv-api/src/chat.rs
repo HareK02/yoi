@@ -38,8 +38,8 @@ pub struct ChatConversation {
     pub subject_id: String,
     pub participant_account_id: String,
     /// Latest user input in this conversation; empty conversations use null.
-    #[serde(deserialize_with = "required_user_message_identity")]
-    #[schemars(required, schema_with = "nullable_identity_schema")]
+    #[serde(deserialize_with = "required_nullable_string")]
+    #[schemars(required, schema_with = "nullable_string_schema")]
     pub last_user_message_id: Option<String>,
 }
 
@@ -56,6 +56,11 @@ pub enum ChatMessageSender {
 #[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub id: String,
+    /// RFC3339 UTC milliseconds projected from the saved UUIDv7 identity's issuance time,
+    /// not delivery or commit completion. Null when that identity has no representable time.
+    #[serde(deserialize_with = "required_nullable_string")]
+    #[schemars(required, schema_with = "nullable_string_schema")]
+    pub created_at: Option<String>,
     pub conversation_id: String,
     #[serde(deserialize_with = "bounded_counter")]
     #[schemars(range(min = 0, max = 9_007_199_254_740_991_u64))]
@@ -63,17 +68,17 @@ pub struct ChatMessage {
     pub sequence: u64,
     pub sender: ChatMessageSender,
     pub text: String,
-    #[serde(deserialize_with = "required_user_message_identity")]
-    #[schemars(required, schema_with = "nullable_identity_schema")]
+    #[serde(deserialize_with = "required_nullable_string")]
+    #[schemars(required, schema_with = "nullable_string_schema")]
     pub reply_to: Option<String>,
     /// Opaque related-work reference, not a grant or an attachment path.
-    #[serde(deserialize_with = "required_user_message_identity")]
-    #[schemars(required, schema_with = "nullable_identity_schema")]
+    #[serde(deserialize_with = "required_nullable_string")]
+    #[schemars(required, schema_with = "nullable_string_schema")]
     pub work_ref: Option<String>,
     pub operation_id: String,
     /// User messages refer to themselves; Subject messages pin the latest observed user input.
-    #[serde(deserialize_with = "required_user_message_identity")]
-    #[schemars(required, schema_with = "nullable_identity_schema")]
+    #[serde(deserialize_with = "required_nullable_string")]
+    #[schemars(required, schema_with = "nullable_string_schema")]
     pub last_user_message_id: Option<String>,
 }
 
@@ -105,17 +110,18 @@ pub struct ChatSendMessageRequest {
     pub reply_to: Option<String>,
     pub work_ref: Option<String>,
     /// Observed user input, independent of the optional reply target. Empty conversations use null.
-    #[serde(deserialize_with = "required_user_message_identity")]
-    #[schemars(required, schema_with = "nullable_identity_schema")]
+    #[serde(deserialize_with = "required_nullable_string")]
+    #[schemars(required, schema_with = "nullable_string_schema")]
     pub expected_last_user_message_id: Option<String>,
 }
 
-// An explicit null is an observation of an empty conversation; omission is not.
-fn nullable_identity_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+// Nullable response fields remain required on the wire; omission is not an explicit null.
+// For observed user identity, null specifically observes an empty conversation.
+fn nullable_string_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     generator.subschema_for::<Option<String>>()
 }
 
-fn required_user_message_identity<'de, D: Deserializer<'de>>(
+fn required_nullable_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     Option::<String>::deserialize(deserializer)
@@ -226,6 +232,21 @@ mod tests {
     }
 
     #[test]
+    fn callers_cannot_claim_saved_message_identity_or_creation_time() {
+        for (field, value) in [
+            ("id", "01890f3e-8a7b-7abc-8def-0123456789ab"),
+            ("created_at", "2023-07-01T02:18:24.251Z"),
+        ] {
+            let mut input = json!({"operation_id":"op", "text":"hello"});
+            input[field] = json!(value);
+            assert!(serde_json::from_value::<ChatUserMessageRequest>(input).is_err());
+            let mut send = json!({"conversation_id":"c", "operation_id":"op", "text":"hello", "expected_last_user_message_id":null});
+            send[field] = json!(value);
+            assert!(serde_json::from_value::<ChatSendMessageRequest>(send).is_err());
+        }
+    }
+
+    #[test]
     fn browser_counters_reject_lossy_json_and_schema_keeps_numeric_bounds() {
         assert!(
             serde_json::from_value::<ChatMessagePageQuery>(
@@ -258,7 +279,7 @@ mod tests {
             );
         }
         assert!(serde_json::from_value::<ChatSendMessageRequest>(json!({"conversation_id":"c", "operation_id":"op", "text":"answer", "expected_last_user_message_id":1})).is_err());
-        let mut message = json!({"id":"m", "conversation_id":"c", "sequence":CHAT_MAX_COUNTER, "sender":{"kind":"subject","subject_id":"s"}, "text":"answer", "reply_to":null,"work_ref":null,"operation_id":"op", "last_user_message_id":null});
+        let mut message = json!({"id":"m", "created_at":null, "conversation_id":"c", "sequence":CHAT_MAX_COUNTER, "sender":{"kind":"subject","subject_id":"s"}, "text":"answer", "reply_to":null,"work_ref":null,"operation_id":"op", "last_user_message_id":null});
         assert!(serde_json::from_value::<ChatMessage>(message.clone()).is_ok());
         message["sequence"] = json!(CHAT_MAX_COUNTER + 1);
         assert!(serde_json::from_value::<ChatMessage>(message).is_err());

@@ -1361,7 +1361,7 @@ mod tests {
             },
         };
         let reply = serde_json::json!({"kind":"sent","message":{
-            "id":"message-b","conversation_id":"conversation-a","sequence":2,
+            "id":"message-b","created_at":"2026-11-01T05:30:00.000Z","conversation_id":"conversation-a","sequence":2,
             "sender":{"kind":"subject","subject_id":"subject-a"},
             "text":"explicit reply\ncontinued","reply_to":"message-a","work_ref":"work-a",
             "operation_id":"send-a","last_user_message_id":"user-message-1"
