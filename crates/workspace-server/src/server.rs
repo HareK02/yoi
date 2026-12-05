@@ -15932,8 +15932,9 @@ impl server_api::ServerApi for ServerApiContractService {
             ),
             ..Default::default()
         };
-        let (result, audit_failures) =
-            external_operation_audit::capture(scoped_execute_current_worker_workdir_operation(
+        // Keep the large operation future out of the audit and HTTP handler frames.
+        let (result, audit_failures) = external_operation_audit::capture(Box::pin(
+            scoped_execute_current_worker_workdir_operation(
                 State(
                     self.workspace_api()
                         .map_err(server_api::WorkdirOperationApiError::api)?
@@ -15952,8 +15953,9 @@ impl server_api::ServerApi for ServerApiContractService {
                     expected_connection_id: request.expected_connection_id,
                     operation: request.operation,
                 }),
-            ))
-            .await;
+            ),
+        ))
+        .await;
         match result {
             Ok(Json(result)) => Ok(server_api::CurrentWorkerWorkdirOperationResponse(
                 workdir::http::WorkdirSessionOperationResponse {
@@ -24384,7 +24386,8 @@ async fn scoped_execute_current_worker_workdir_operation(
         attachment_alias_hash: crate::worker_source::diagnostic_id_hash(&request.target_workdir),
         ..Default::default()
     };
-    let result = workdir::diagnostic::scope(reference, async {
+    // Bound the diagnostic task-local frame without moving execution to another task.
+    let result = workdir::diagnostic::scope(reference, Box::pin(async {
     context.stage = "workspace_scope";
     validate_workspace_scope(&api, &path.workspace_id)?;
     context.stage = "worker_identity";
@@ -24517,7 +24520,7 @@ async fn scoped_execute_current_worker_workdir_operation(
         }
     };
     Ok(Json(result))
-    }).await;
+    })).await;
     result.map_err(|error| InternalWorkdirOperationError::Contextual {
         error: Box::new(error),
         context,

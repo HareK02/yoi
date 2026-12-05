@@ -1,5 +1,6 @@
 mod workdir_open;
 mod workdir_selector;
+mod workdir_stack;
 
 use super::*;
 use std::io::Write;
