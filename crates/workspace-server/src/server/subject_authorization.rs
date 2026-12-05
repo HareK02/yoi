@@ -1585,6 +1585,70 @@ impl std::fmt::Debug for BoundOperationClient {
             .finish_non_exhaustive()
     }
 }
+// The in-process binding has no remote proof-verification stage. Select only
+// closed facts from the typed authority error, never its Display text or HTTP
+// projection. The private cause is correlated but not sent to Workdir consumers.
+fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R, HostAuthorizationVerification as V,
+    };
+    let (classification, reason, private_cause) = match &error.error {
+        Error::WorkspacePermissionDenied(_) => (C::Denied, R::HostDenied, "permission_denied"),
+        Error::DbCapacityExceeded => (C::Unavailable, R::HostUnavailable, "db_capacity_exceeded"),
+        Error::DbExecutorUnavailable => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "db_executor_unavailable",
+        ),
+        Error::DbOperationOutcomeUnknown => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "db_operation_outcome_unknown",
+        ),
+        Error::Sqlite(_) => (C::Unavailable, R::HostUnavailable, "sqlite_unavailable"),
+        Error::SubjektivStorage(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "subject_storage_unavailable",
+        ),
+        Error::Io(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "authority_io_unavailable",
+        ),
+        Error::Config(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "authority_configuration_unavailable",
+        ),
+        Error::Store(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "authority_store_unavailable",
+        ),
+        _ => (C::RequestFailed, R::RequestFailed, "other"),
+    };
+    let diagnostic = F {
+        classification,
+        reason,
+        verification: V::Unverified,
+        request_ref: Some(workdir::diagnostic::OperationRef::fresh()),
+    };
+    tracing::warn!(
+        event = "bound_operation_authorization_failed",
+        operation_ref = ?workdir::diagnostic::current(),
+        correlation = ?workdir::diagnostic::correlation(),
+        request_ref = ?diagnostic.request_ref,
+        reason = diagnostic.reason.as_str(),
+        verification = diagnostic.verification.as_str(),
+        classification = ?diagnostic.classification,
+        private_cause,
+        "Host authorization was not established; provider not dispatched"
+    );
+    worker::WorkspaceClientError::AuthorizationFailed(diagnostic)
+}
+
 impl worker::WorkspaceClient for BoundOperationClient {
     fn workspace_id(&self) -> Option<&str> {
         Some(&self.api.config.workspace_id)
@@ -1616,7 +1680,7 @@ impl worker::WorkspaceClient for BoundOperationClient {
                 resource: resource.clone(),
             },
         )
-        .map_err(|error| worker::WorkspaceClientError::Request(error.error.to_string()))
+        .map_err(bound_authorization_error)
     }
     fn authorize_operation_scope(
         &self,
@@ -1631,7 +1695,7 @@ impl worker::WorkspaceClient for BoundOperationClient {
                 resource: resource.clone(),
             },
         )
-        .map_err(|error| worker::WorkspaceClientError::Request(error.error.to_string()))
+        .map_err(bound_authorization_error)
     }
 }
 
