@@ -221,3 +221,94 @@ fn codec_distinguishes_unsupported_reason_corrupt_details_and_small_boundary_bud
         DecodeFailure::Corrupt(ContractError::InvalidDetails)
     ));
 }
+
+#[test]
+fn host_authorization_facts_survive_provider_codec_storage_and_redisclosure() {
+    use crate::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R, HostAuthorizationVerification as V,
+    };
+    for (classification, reason, verification) in [
+        (
+            C::Unavailable,
+            R::RuntimeTrustAuthorityUnavailable,
+            V::Unverified,
+        ),
+        (
+            C::Unavailable,
+            R::ReplayAuthorityUnavailable,
+            V::RequestVerified,
+        ),
+        (C::Denied, R::Replay, V::RequestVerified),
+        (C::OutcomeUnknown, R::OutcomeUnknown, V::Unverified),
+    ] {
+        let diagnostic = F {
+            classification,
+            reason,
+            verification,
+            request_ref: Some(crate::diagnostic::OperationRef::fresh()),
+        };
+        let operation_ref = crate::diagnostic::OperationRef::fresh();
+        let source = diagnostic
+            .into_workdir_error()
+            .with_operation_ref(operation_ref);
+        let wire = serde_json::to_vec(
+            &crate::external::ExternalWorkdirOperationError::from_transport_error(
+                WorkdirTransportError::from_workdir_error(&source),
+            ),
+        )
+        .unwrap();
+        let decoded: crate::external::ExternalWorkdirOperationError =
+            serde_json::from_slice(&wire).unwrap();
+        let facts = FailureFacts::new(WorkdirFailure::from_transport_error(
+            WorkdirFailureOperation::CommandStart,
+            decoded.into_transport_error(),
+        ))
+        .unwrap();
+        let storage = project_failure::<Storage, _>(&facts, &VISIBLE).unwrap();
+        let storage = encode_projected_failure(&storage, budget()).unwrap();
+        let DecodeFailure::Known(restored) =
+            decode_failure::<WorkdirFailureDetails>(storage.as_bytes(), budget())
+        else {
+            panic!("typed auth facts must remain decodable")
+        };
+        let tool = project_failure::<Tool, _>(restored.facts(), &VISIBLE).unwrap();
+        let bytes = encode_projected_failure(&tool, budget()).unwrap();
+        let json: Value = serde_json::from_slice(bytes.as_bytes()).unwrap();
+        assert_eq!(json["reason"], reason.as_str());
+        assert_eq!(
+            json["details"]["host_authorization"]["request_ref"],
+            diagnostic.request_ref.unwrap().to_string()
+        );
+        assert_eq!(json["details"]["operation_ref"], operation_ref.to_string());
+        assert_eq!(
+            json["context"]["operations"][1]["stage"],
+            verification.as_str()
+        );
+        assert!(tool.explanation().contains(reason.as_str()));
+        if classification == C::Unavailable {
+            assert!(
+                tool.explanation()
+                    .contains("does not establish insufficient permissions")
+            );
+        }
+    }
+}
+
+#[test]
+fn received_host_diagnostics_reject_unknown_values_and_contradictory_classification() {
+    use crate::authorization::HostAuthorizationFailure;
+    for key in ["reason", "verification", "request_ref"] {
+        let mut wire = json!({"classification":"unavailable", "reason":"runtime_trust_authority_unavailable", "verification":"unverified", "request_ref": crate::diagnostic::OperationRef::fresh()});
+        wire[key] = json!("credential-secret /private/path");
+        assert!(serde_json::from_value::<HostAuthorizationFailure>(wire).is_err());
+    }
+    let diagnostic: HostAuthorizationFailure = serde_json::from_value(json!({"classification":"denied", "reason":"replay_authority_unavailable", "verification":"request_verified"})).unwrap();
+    assert!(
+        FailureFacts::new(WorkdirFailure::new(
+            WorkdirFailureOperation::Read,
+            diagnostic.into_workdir_error()
+        ))
+        .is_err()
+    );
+}

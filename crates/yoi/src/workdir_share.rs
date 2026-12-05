@@ -1409,6 +1409,7 @@ where
                                         .unwrap_or_else(|_| ExternalWorkdirOperationOutcome::Failed {
                                             error: ExternalWorkdirOperationError::from_transport_error(
                                                 WorkdirTransportError {
+                                                    host_authorization: None,
                                                     operation_ref: None,
                                                     failure_reason: None,
                                                     denial_reason: None,
@@ -1561,6 +1562,7 @@ async fn execute_operation(
             Ok(result) => ExternalWorkdirOperationOutcome::Completed { result },
             Err(message) => ExternalWorkdirOperationOutcome::Failed {
                 error: ExternalWorkdirOperationError::from_transport_error(WorkdirTransportError {
+                    host_authorization: None,
                     operation_ref: None,
                     failure_reason: None,
                     denial_reason: None,
@@ -2523,6 +2525,7 @@ mod tests {
             cause: ShareCause::Workdir(WorkdirFailure::from_transport_error(
                 operation,
                 WorkdirTransportError {
+                    host_authorization: None,
                     operation_ref: None,
                     code: workdir::http::WorkdirTransportErrorCode::OutcomeUnknown,
                     failure_reason: Some(workdir::WorkdirFailureReason::ProviderResponseLost),

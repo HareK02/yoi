@@ -411,6 +411,7 @@ async fn detach_compensation_preserves_recreated_same_alias_connection_and_origi
             panic!("session-open adapter lost its typed provider cause: {open_error:?}");
         };
         let expected = WorkdirFailureDetails {
+            host_authorization: None,
             operation_ref: transport.operation_ref,
             operation: WorkdirFailureOperation::SessionOpen,
             classification: transport.code,

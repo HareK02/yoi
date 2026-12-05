@@ -729,6 +729,8 @@ impl WorkspaceResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceClientError {
+    #[error("workspace Host authorization failed: {}", .0.reason.as_str())]
+    AuthorizationFailed(workdir::authorization::HostAuthorizationFailure),
     #[error("workspace client is unavailable: {0}")]
     Unavailable(String),
     #[error("workspace request path must start with '/': {0}")]
@@ -743,6 +745,50 @@ pub enum WorkspaceClientError {
 impl WorkspaceClientError {
     pub fn is_authorization_denial(&self) -> bool {
         matches!(self, Self::AuthorizationRejected { status: 401 | 403 })
+            || matches!(self, Self::AuthorizationFailed(diagnostic) if diagnostic.classification == workdir::authorization::HostAuthorizationClassification::Denied)
+    }
+}
+
+fn invalid_authorization_response() -> WorkspaceClientError {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+    WorkspaceClientError::AuthorizationFailed(F::local(C::InvalidResponse, R::ResponseInvalid))
+}
+
+fn authorization_response_error(response: &WorkspaceResponse) -> WorkspaceClientError {
+    use workdir::authorization::HostAuthorizationClassification as C;
+    let json = response.content_type.as_deref().is_some_and(|media| {
+        media
+            .split(';')
+            .next()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if json {
+        if let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body) {
+            if let Some(diagnostic) = error.authorization {
+                let compatible = diagnostic.is_consistent()
+                    && match diagnostic.classification {
+                        C::Denied => matches!(response.status, 401 | 403),
+                        C::Unavailable => response.status == 503,
+                        _ => false,
+                    };
+                return if compatible {
+                    WorkspaceClientError::AuthorizationFailed(diagnostic)
+                } else {
+                    invalid_authorization_response()
+                };
+            }
+        } else if serde_json::from_str::<serde_json::Value>(&response.body)
+            .ok()
+            .is_some_and(|value| value.get("authorization").is_some())
+        {
+            return invalid_authorization_response();
+        }
+    }
+    WorkspaceClientError::AuthorizationRejected {
+        status: response.status,
     }
 }
 
@@ -1262,27 +1308,22 @@ pub trait WorkspaceClient: std::fmt::Debug + Send + Sync {
             execute()?
         };
         if response.body.len() > 16 * 1024 {
-            return Err(WorkspaceClientError::Request(
-                "authorization response exceeded 16 KiB".into(),
-            ));
+            return Err(invalid_authorization_response());
         }
         if !response.is_success() {
-            return Err(WorkspaceClientError::AuthorizationRejected {
-                status: response.status,
-            });
+            return Err(authorization_response_error(&response));
         }
         let authorization = serde_json::from_str::<OperationAuthorizationResponse>(&response.body)
             .map_err(|error| {
-                WorkspaceClientError::Request(format!("invalid authorization response: {error}"))
+                let _ = error;
+                invalid_authorization_response()
             })?;
         if authorization
             .scope
             .as_ref()
             .is_some_and(|scope| !scope.covers(resource))
         {
-            return Err(WorkspaceClientError::Request(
-                "Host authorization scope does not cover requested resource".into(),
-            ));
+            return Err(invalid_authorization_response());
         }
         Ok(authorization.scope)
     }
@@ -1351,20 +1392,15 @@ pub trait WorkspaceClient: std::fmt::Debug + Send + Sync {
             execute()?
         };
         if response.body.len() > 16 * 1024 {
-            return Err(WorkspaceClientError::Request(
-                "bound authorization response exceeded 16 KiB".into(),
-            ));
+            return Err(invalid_authorization_response());
         }
         if !response.is_success() {
-            return Err(WorkspaceClientError::AuthorizationRejected {
-                status: response.status,
-            });
+            return Err(authorization_response_error(&response));
         }
         let parsed = serde_json::from_str::<OperationAuthorizationResponse>(&response.body)
             .map_err(|error| {
-                WorkspaceClientError::Request(format!(
-                    "invalid bound authorization response: {error}"
-                ))
+                let _ = error;
+                invalid_authorization_response()
             })?;
         if let Some(scope) = &parsed.scope {
             scope.validate().map_err(WorkspaceClientError::Request)?;

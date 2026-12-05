@@ -27,6 +27,26 @@ use crate::runtime::RuntimeWorkspaceScope;
 use crate::worker_backend::WorkspacePromptProjectionCache;
 
 #[cfg(feature = "http-server")]
+fn host_authorization_transport_error(error: RuntimeWorkspaceRequestError) -> WorkspaceClientError {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+    let (classification, reason) = match error {
+        RuntimeWorkspaceRequestError::InvalidRequest(_)
+        | RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => {
+            (C::InvalidResponse, R::ResponseInvalid)
+        }
+        RuntimeWorkspaceRequestError::Sign(_) => (C::Unavailable, R::HostUnavailable),
+        RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => {
+            (C::OutcomeUnknown, R::OutcomeUnknown)
+        }
+        RuntimeWorkspaceRequestError::Transport { .. } => (C::Transport, R::Transport),
+    };
+    WorkspaceClientError::AuthorizationFailed(F::local(classification, reason))
+}
+
+#[cfg(feature = "http-server")]
 fn ticket_assignment_role_segment(role: server_api::TicketAssignmentRole) -> &'static str {
     match role {
         server_api::TicketAssignmentRole::Orchestrator => "orchestrator",
@@ -490,6 +510,9 @@ impl RuntimeOwnedWorkspaceClient {
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
         }
+        let authorization_request = request.path.split('?').next().is_some_and(|path| {
+            path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
+        });
         let request_label = format!("{method} {}", request.path);
         let started = std::time::Instant::now();
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
@@ -521,12 +544,27 @@ impl RuntimeOwnedWorkspaceClient {
                     elapsed_ms = started.elapsed().as_millis(),
                     "Runtime Workspace request failed"
                 );
+                if authorization_request {
+                    return host_authorization_transport_error(error);
+                }
                 WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
             })?;
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
         let content_type = response_content_type(&response.headers);
-        let body = String::from_utf8(response.body)
-            .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
+        let body = String::from_utf8(response.body).map_err(|error| {
+            if authorization_request {
+                use workdir::authorization::{
+                    HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                    HostAuthorizationReason as R,
+                };
+                WorkspaceClientError::AuthorizationFailed(F::local(
+                    C::InvalidResponse,
+                    R::ResponseInvalid,
+                ))
+            } else {
+                WorkspaceClientError::Request(error.to_string())
+            }
+        })?;
         Ok(WorkspaceResponse {
             content_type,
             status: response.status.as_u16(),
@@ -2294,5 +2332,55 @@ mod tests {
         assert_eq!(claims.target_worker_id, "worker-target");
         assert_eq!(claims.permission, WORKER_REMOVE_PERMISSION);
         assert!(!claims.jti.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "http-server"))]
+mod authorization_transport_tests {
+    use super::*;
+    use workdir::authorization::HostAuthorizationClassification as C;
+
+    #[test]
+    fn authorization_transport_preserves_typed_uncertainty_without_source_text() {
+        for (source, expected) in [
+            (
+                RuntimeWorkspaceRequestError::InvalidRequest("/private/path token-secret".into()),
+                C::InvalidResponse,
+            ),
+            (
+                RuntimeWorkspaceRequestError::Sign(RuntimeAuthError::InvalidTokenFormat),
+                C::Unavailable,
+            ),
+            (
+                RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    max_response_bytes: 123,
+                },
+                C::InvalidResponse,
+            ),
+            (
+                RuntimeWorkspaceRequestError::Transport {
+                    message: "proof-secret /private/path".into(),
+                    timeout: false,
+                },
+                C::Transport,
+            ),
+            (
+                RuntimeWorkspaceRequestError::Transport {
+                    message: "proof-secret /private/path".into(),
+                    timeout: true,
+                },
+                C::OutcomeUnknown,
+            ),
+        ] {
+            let error = host_authorization_transport_error(source);
+            assert!(!error.is_authorization_denial());
+            let WorkspaceClientError::AuthorizationFailed(diagnostic) = error else {
+                panic!("typed classification lost")
+            };
+            assert_eq!(diagnostic.classification, expected);
+            let wire = serde_json::to_string(&diagnostic).unwrap();
+            assert!(!wire.contains("secret"));
+            assert!(!wire.contains("/private/path"));
+        }
     }
 }

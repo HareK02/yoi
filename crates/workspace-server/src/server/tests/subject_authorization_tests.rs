@@ -44,6 +44,8 @@ mod subject_permission_management;
 mod ticket_parent_connected;
 #[path = "ticket_worker_messaging_connected_tests.rs"]
 mod ticket_worker_messaging_connected;
+#[path = "workdir_host_failure_connected_tests.rs"]
+mod workdir_host_failure_connected;
 #[path = "worker_messaging_connected_tests.rs"]
 mod worker_messaging_connected;
 #[path = "worker_operation_authorization_tests.rs"]

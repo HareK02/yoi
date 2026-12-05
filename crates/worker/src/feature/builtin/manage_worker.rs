@@ -1439,7 +1439,14 @@ fn control_tool_error(error: WorkspaceClientError) -> ToolError {
         // neither a cause classifier nor safe material to copy into model history.
         WorkspaceClientError::Request(_) => C::ResultUnavailable,
         WorkspaceClientError::AuthorizationRejected { status: 401 | 403 } => C::AuthorizationFailed,
-        WorkspaceClientError::AuthorizationRejected { .. } => C::ResultUnavailable,
+        WorkspaceClientError::AuthorizationFailed(diagnostic)
+            if diagnostic.classification
+                == workdir::authorization::HostAuthorizationClassification::Denied =>
+        {
+            C::AuthorizationFailed
+        }
+        WorkspaceClientError::AuthorizationRejected { .. }
+        | WorkspaceClientError::AuthorizationFailed(_) => C::ResultUnavailable,
     };
     worker_tool_failure(cause, tools::failure::ToolFailureBoundary::Observation, &())
 }

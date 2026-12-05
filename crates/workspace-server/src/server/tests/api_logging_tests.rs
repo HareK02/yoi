@@ -644,6 +644,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             ));
             response
                 .send(Err(WorkdirTransportError {
+                    host_authorization: None,
                     operation_ref: None,
                     failure_reason: None,
                     denial_reason: reason,
@@ -751,6 +752,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             ));
             response
                 .send(Err(WorkdirTransportError {
+                    host_authorization: None,
                     operation_ref: None,
                     code: Code::Unavailable,
                     message: "body-secret /private/provider/path".into(),

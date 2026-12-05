@@ -2543,6 +2543,7 @@ impl RuntimeHttpWorkdirError {
         Self {
             status,
             payload: WorkdirTransportError {
+                host_authorization: None,
                 operation_ref: workdir::diagnostic::current(),
                 failure_reason: None,
                 denial_reason: None,

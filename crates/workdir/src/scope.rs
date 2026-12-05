@@ -703,6 +703,20 @@ fn definitive_start_rejection(error: &WorkdirError) -> Option<WorkdirError> {
         // A replayed rejection is a new observation, not the prior request's
         // diagnostic identity. The current caller supplies its own reference.
         WorkdirError::OperationContext { source, .. } => definitive_start_rejection(source)?,
+        WorkdirError::HostAuthorizationContext { diagnostic, source }
+            if diagnostic.is_consistent()
+                && matches!(source.classification_source(), WorkdirError::Unavailable(_)) =>
+        {
+            // This adapter failure precedes provider dispatch. Do not leave a
+            // pending start that close/recovery would resubmit to authorization.
+            diagnostic.into_workdir_error()
+        }
+        WorkdirError::HostAuthorizationContext { diagnostic, source } => {
+            WorkdirError::HostAuthorizationContext {
+                diagnostic: *diagnostic,
+                source: Box::new(definitive_start_rejection(source)?),
+            }
+        }
         WorkdirError::FailureContext { reason, source } => {
             definitive_start_rejection(source)?.with_failure_reason(*reason)
         }

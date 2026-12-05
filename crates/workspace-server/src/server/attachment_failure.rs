@@ -43,6 +43,7 @@ fn source_cause(error: &Error, operation: Op) -> Option<Cause> {
         }
         Error::WorkdirSessionOpenFailed { transport, .. } => {
             return Some(Cause::Session(workdir::failure::WorkdirFailureDetails {
+                host_authorization: None,
                 operation: workdir::failure::WorkdirFailureOperation::SessionOpen,
                 classification: transport.code,
                 denial_reason: transport.denial_reason,

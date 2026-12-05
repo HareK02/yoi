@@ -57,6 +57,7 @@ impl ProviderState {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 AxumJson(WorkdirTransportError {
+                    host_authorization: None,
                     operation_ref: None,
                     failure_reason: None,
                     denial_reason: None,

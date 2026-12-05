@@ -3931,7 +3931,8 @@ fn repository_api_rejection(path: &str, status: StatusCode, message: &str) -> Re
 /// Claim-derived identities are emitted as claimed hashes. Method, path without query,
 /// and Workspace are request metadata with control-character and length limits. The generated
 /// request ID identifies this rejection, not a caller ID or cross-service trace. HTTP responses
-/// remain generic without proof details: rejection is 401, operational unavailability is 503.
+/// retain closed proof diagnostics only on authorization routes: rejection is 401,
+/// operational unavailability is 503; raw claims and store causes remain private.
 /// Classification describes this verification result,
 /// not the cause or resolution of earlier intermittent 401s.
 fn runtime_request_proof_rejection(
@@ -3951,7 +3952,8 @@ fn runtime_request_proof_rejection(
     let log_path = bounded_auth_log_value(path, 512);
     let method = bounded_auth_log_value(method, 32);
     let workspace_id = bounded_auth_log_value(workspace_id, 128);
-    let request_id = uuid::Uuid::now_v7().to_string();
+    let request_ref = workdir::diagnostic::OperationRef::fresh();
+    let request_id = request_ref.to_string();
     tracing::warn!(
         target: "yoi::auth",
         event = "runtime_request_proof_rejected",
@@ -3959,6 +3961,7 @@ fn runtime_request_proof_rejection(
         status = status.as_u16(),
         reason = error.reason,
         proof_verification = error.verification,
+        store_cause = error.store_cause.map(|cause| cause.as_str()),
         claimed_runtime_id_hash = error.runtime_id_hash.as_deref(),
         claimed_worker_id_hash = error.worker_id_hash.as_deref(),
         claimed_token_id_hash = error.token_id_hash.as_deref(),
@@ -3969,6 +3972,33 @@ fn runtime_request_proof_rejection(
         time_tolerance_seconds = error.time_delta_seconds.map(|_| 0_u64),
         "Runtime request proof rejected",
     );
+    if path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check") {
+        use workdir::authorization::{
+            HostAuthorizationClassification as C, HostAuthorizationFailure,
+            HostAuthorizationReason as R, HostAuthorizationVerification as V,
+        };
+        let mut response = server_api::RepositoryApiError::new(
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("error"),
+            "Host authorization was not established",
+            Vec::new(),
+        );
+        response.authorization = Some(HostAuthorizationFailure {
+            classification: if error.is_availability_error() {
+                C::Unavailable
+            } else {
+                C::Denied
+            },
+            reason: serde_json::from_value(serde_json::json!(error.reason)).unwrap_or(R::Invalid),
+            verification: match error.verification {
+                "signature_verified" => V::SignatureVerified,
+                "request_verified" => V::RequestVerified,
+                _ => V::Unverified,
+            },
+            request_ref: Some(request_ref),
+        });
+        return (status, Json(response)).into_response();
+    }
     repository_api_rejection(
         path,
         status,
@@ -24248,6 +24278,7 @@ impl InternalWorkdirOperationError {
                 let failure_details = match &error.error {
                     Error::WorkdirSessionOpenFailed { transport, .. } => {
                         Some(workdir::failure::WorkdirFailureDetails {
+                            host_authorization: transport.host_authorization,
                             operation: workdir::failure::WorkdirFailureOperation::SessionOpen,
                             classification: transport.code,
                             denial_reason: transport.denial_reason,
@@ -24259,6 +24290,8 @@ impl InternalWorkdirOperationError {
                 };
                 let mut error =
                     server_api::WorkdirOperationApiError::api(error.into_repository_api_error());
+                error.host_authorization =
+                    failure_details.and_then(|details| details.host_authorization);
                 error.denial_reason = failure_details.and_then(|details| details.denial_reason);
                 error.failure_reason = failure_details.and_then(|details| details.failure_reason);
                 error.operation_ref = failure_details.and_then(|details| details.operation_ref);
@@ -24309,6 +24342,7 @@ fn project_workdir_http_error(
                 return error.into();
             };
             WorkdirFailureDetails {
+                host_authorization: error.host_authorization,
                 operation,
                 classification,
                 denial_reason: error.denial_reason,
@@ -31091,6 +31125,7 @@ async fn serve_external_workdir_provider(
                     if revoking || (connection.access_fenced.load(Ordering::Acquire)
                         && !matches!(&operation, WorkdirSessionOperation::CommandCancel(_))) {
                         let _ = response.send(Err(WorkdirTransportError {
+                            host_authorization: None,
                             operation_ref: None,
                             failure_reason: None,
                             denial_reason: None,
@@ -31106,6 +31141,7 @@ async fn serve_external_workdir_provider(
                     };
                     if pending.len() >= pending_limit {
                         let _ = response.send(Err(WorkdirTransportError {
+                            host_authorization: None,
                             operation_ref: None,
                             failure_reason: None,
                             denial_reason: None,
@@ -31119,6 +31155,7 @@ async fn serve_external_workdir_provider(
                         Ok(operation) => operation,
                         Err(message) => {
                             let _ = response.send(Err(WorkdirTransportError {
+                                host_authorization: None,
                                 operation_ref: None,
                                 failure_reason: None,
                                 denial_reason: None,
@@ -31196,6 +31233,7 @@ async fn serve_external_workdir_provider(
                                             Err(error.into_transport_error())
                                         }
                                         ExternalWorkdirOperationOutcome::Cancelled => Err(WorkdirTransportError {
+                                            host_authorization: None,
                                             operation_ref: None,
                                             failure_reason: None,
                                             denial_reason: None,
@@ -42932,6 +42970,7 @@ mod tests {
         assert!(matches!(operation, WorkdirSessionOperation::Read(_)));
         response
             .send(Err(WorkdirTransportError {
+                host_authorization: None,
                 operation_ref: None,
                 failure_reason: None,
                 denial_reason: None,
@@ -47716,6 +47755,7 @@ mod tests {
             ),
         ] {
             let response = InternalWorkdirOperationError::Provider(WorkdirTransportError {
+                host_authorization: None,
                 operation_ref: None,
                 failure_reason: None,
                 denial_reason: None,
@@ -47742,6 +47782,7 @@ mod tests {
             workdir_operation_transport_error(workdir::WorkdirError::InvalidGlob("[".to_string()));
         let remote = workdir_operation_transport_error(
             WorkdirTransportError {
+                host_authorization: None,
                 operation_ref: None,
                 failure_reason: None,
                 denial_reason: None,

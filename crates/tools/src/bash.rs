@@ -128,6 +128,7 @@ async fn command_page(
         match result {
             Err(error)
                 if attempt < 2
+                    && error.host_authorization().is_none()
                     && matches!(
                         error.classification_source(),
                         workdir::WorkdirError::Transport(_)
@@ -164,6 +165,7 @@ async fn command_start(
         match result {
             Err(error)
                 if attempt < 2
+                    && error.host_authorization().is_none()
                     && matches!(
                         error.classification_source(),
                         workdir::WorkdirError::Transport(_)

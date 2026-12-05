@@ -136,6 +136,8 @@ impl From<&WorkdirSessionOperation> for WorkdirFailureOperation {
 #[serde(deny_unknown_fields)]
 pub struct WorkdirFailureDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_authorization: Option<crate::authorization::HostAuthorizationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub operation: WorkdirFailureOperation,
     pub classification: WorkdirTransportErrorCode,
@@ -145,17 +147,32 @@ pub struct WorkdirFailureDetails {
 
 impl WorkdirFailureDetails {
     fn reason(&self) -> &'static str {
-        self.failure_reason
-            .map(WorkdirFailureReason::as_str)
+        self.host_authorization
+            .map(|diagnostic| diagnostic.reason.as_str())
+            .or_else(|| self.failure_reason.map(WorkdirFailureReason::as_str))
             .or_else(|| self.denial_reason.map(WorkdirDenialReason::as_str))
             .unwrap_or_else(|| self.classification.as_str())
     }
 
     fn disclosure(&self) -> Result<Disclosure<Self>, ContractError> {
-        let cause = match (self.failure_reason, self.denial_reason) {
+        let cause = match (
+            self.host_authorization
+                .map(|diagnostic| diagnostic.failure_reason())
+                .or(self.failure_reason),
+            self.denial_reason,
+        ) {
             (Some(reason), _) => failure_explanation(reason),
             (None, Some(reason)) => denial_explanation(reason),
             (None, None) => classification_explanation(self.classification),
+        };
+        let cause = if let Some(diagnostic) = self.host_authorization {
+            format!(
+                "{cause} (reason: {}; proof verification: {})",
+                diagnostic.reason.as_str(),
+                diagnostic.verification.as_str()
+            )
+        } else {
+            cause.to_owned()
         };
         let impact = match self.classification {
             WorkdirTransportErrorCode::OutcomeUnknown | WorkdirTransportErrorCode::Transport => {
@@ -175,7 +192,7 @@ impl WorkdirFailureDetails {
                 self.operation.description()
             ),
         };
-        let mut disclosure = Disclosure::new(*self, compose_explanation(cause, &impact)?);
+        let mut disclosure = Disclosure::new(*self, compose_explanation(&cause, &impact)?);
         let stage = self
             .failure_reason
             .map(|reason| reason.stage().as_str())
@@ -183,6 +200,14 @@ impl WorkdirFailureDetails {
         let mut context = OperationContext::new(self.operation.as_str(), stage)?;
         context.operation_ref = self.operation_ref.map(|reference| reference.to_string());
         disclosure.context.operations.push(context);
+        if let Some(diagnostic) = self.host_authorization {
+            let mut authorization =
+                OperationContext::new("host_authorization", diagnostic.verification.as_str())?;
+            authorization.operation_ref = diagnostic
+                .request_ref
+                .map(|reference| reference.to_string());
+            disclosure.context.operations.push(authorization);
+        }
         disclosure.context.correlation = crate::diagnostic::correlation()
             .map(|reference| error_contract::CorrelationRef::new(reference.to_string()))
             .transpose()?;
@@ -219,8 +244,17 @@ impl FailureCause for WorkdirFailureDetails {
     }
 
     fn validate(&self) -> Result<(), ContractError> {
-        // Fields are closed enums. Diagnostic wrappers deliberately do not
-        // constrain the original classification or assert a dispatch outcome.
+        if let Some(diagnostic) = self.host_authorization {
+            use crate::authorization::HostAuthorizationClassification as C;
+            let expected = match diagnostic.classification {
+                C::Denied => WorkdirTransportErrorCode::Denied,
+                C::Unavailable => WorkdirTransportErrorCode::Unavailable,
+                _ => WorkdirTransportErrorCode::NotDispatched,
+            };
+            if !diagnostic.is_consistent() || self.classification != expected {
+                return Err(ContractError::InvalidDetails);
+            }
+        }
         Ok(())
     }
 }
@@ -235,6 +269,10 @@ impl WireDetails for WorkdirFailureDetails {
         let reason = serde_json::Value::String(reason.to_owned());
         serde_json::from_value::<WorkdirFailureReason>(reason.clone()).is_ok()
             || serde_json::from_value::<WorkdirDenialReason>(reason.clone()).is_ok()
+            || serde_json::from_value::<crate::authorization::HostAuthorizationReason>(
+                reason.clone(),
+            )
+            .is_ok()
             || serde_json::from_value::<WorkdirTransportErrorCode>(reason).is_ok()
     }
 }
@@ -254,6 +292,7 @@ impl WorkdirFailure {
         Self {
             details: WorkdirFailureDetails {
                 operation,
+                host_authorization: transport.host_authorization,
                 operation_ref: transport.operation_ref,
                 classification: transport.code,
                 denial_reason: transport.denial_reason,
@@ -272,6 +311,7 @@ impl WorkdirFailure {
         Self {
             details: WorkdirFailureDetails {
                 operation,
+                host_authorization: transport.host_authorization,
                 operation_ref: transport.operation_ref,
                 classification: transport.code,
                 denial_reason: transport.denial_reason,
@@ -341,6 +381,27 @@ project_for!(Browser, Tool, InternalTransfer, Storage, Telemetry);
 fn failure_explanation(reason: WorkdirFailureReason) -> &'static str {
     use WorkdirFailureReason as Reason;
     match reason {
+        Reason::HostAuthorizationDenied => {
+            "the Host refused authorization; the provider was not dispatched"
+        }
+        Reason::HostAuthorizationUnavailable => {
+            "the Host authorization authority is unavailable; this does not establish insufficient permissions; the provider was not dispatched"
+        }
+        Reason::HostAuthorizationTransport => {
+            "the Host authorization transport failed; authorization was not established and the provider was not dispatched"
+        }
+        Reason::HostAuthorizationResponseInvalid => {
+            "the Host authorization response is invalid; the provider was not dispatched"
+        }
+        Reason::HostAuthorizationOutcomeUnknown => {
+            "the Host authorization result is unknown; the provider was not dispatched; do not automatically retry"
+        }
+        Reason::HostAuthorizationRejected => {
+            "the Host rejected the authorization request without a recognized cause; the provider was not dispatched"
+        }
+        Reason::HostAuthorizationRequestFailed => {
+            "the Host authorization request failed without a recognized cause; the provider was not dispatched"
+        }
         Reason::SessionClosed => "the Workdir session is closed",
         Reason::AttachmentRevoked => "the Workdir attachment has been revoked",
         Reason::AttachmentAdmissionClosed => {

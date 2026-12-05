@@ -677,6 +677,7 @@ async fn attachment_http_clients_reproject_runtime_and_session_with_independent_
         WorkdirAttachmentFailureStage as Stage, WorkdirAttachmentRelatedFailure,
     };
     let session = WorkdirManagementCause::Session(WorkdirFailureDetails {
+        host_authorization: None,
         operation_ref: None,
         operation: WorkdirFailureOperation::SessionOpen,
         classification: Code::Denied,
@@ -894,6 +895,7 @@ async fn unavailable_compensation_attachments_preserve_primary_and_stage_without
     use workdir::management_failure::{WorkdirManagementFailure, WorkdirManagementReason};
     let primary = WorkdirManagementCause::Runtime(Runtime::TransportFailed);
     let secondary = WorkdirManagementCause::Session(WorkdirFailureDetails {
+        host_authorization: None,
         operation_ref: None,
         operation: WorkdirFailureOperation::SessionClose,
         classification: Code::OutcomeUnknown,
@@ -1059,6 +1061,7 @@ async fn optional_http_metadata_loss_survives_generated_client_tool_and_saved_re
     };
     let primary = WorkdirManagementCause::Runtime(Runtime::TransportFailed);
     let secondary = WorkdirManagementCause::Session(WorkdirFailureDetails {
+        host_authorization: None,
         operation_ref: None,
         operation: WorkdirFailureOperation::SessionClose,
         classification: Code::OutcomeUnknown,

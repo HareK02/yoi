@@ -40,7 +40,37 @@ pub struct VerifiedRuntimeRequestSource {
     pub token_id_hash: Option<String>,
 }
 
-/// Safe diagnostics only: never stores proof, raw claims, keys or store errors.
+/// Operational cause selected only from the original typed store error. Never
+/// serialized into public proof diagnostics or populated from status/error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeRequestStoreCause {
+    DbCapacityExceeded,
+    DbExecutorUnavailable,
+    DbOperationOutcomeUnknown,
+    Other,
+}
+
+impl RuntimeRequestStoreCause {
+    fn from_error(error: &crate::Error) -> Self {
+        match error {
+            crate::Error::DbCapacityExceeded => Self::DbCapacityExceeded,
+            crate::Error::DbExecutorUnavailable => Self::DbExecutorUnavailable,
+            crate::Error::DbOperationOutcomeUnknown => Self::DbOperationOutcomeUnknown,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::DbCapacityExceeded => "db_capacity_exceeded",
+            Self::DbExecutorUnavailable => "db_executor_unavailable",
+            Self::DbOperationOutcomeUnknown => "db_operation_outcome_unknown",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Safe diagnostics only: never stores proof, raw claims, keys or store error text.
 /// Verification is progress through proof checks, NOT an authenticated principal.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("invalid runtime request proof")]
@@ -56,6 +86,7 @@ pub struct RuntimeRequestProofError {
     pub(crate) time_delta_seconds: Option<u64>,
     /// Operational unavailability is not a proof or principal rejection.
     pub(crate) availability: bool,
+    pub(crate) store_cause: Option<RuntimeRequestStoreCause>,
 }
 
 impl RuntimeRequestProofError {
@@ -67,6 +98,11 @@ impl RuntimeRequestProofError {
         self.reason = reason;
         self.availability = true;
         self
+    }
+
+    fn store_unavailable(mut self, reason: &'static str, error: &crate::Error) -> Self {
+        self.store_cause = Some(RuntimeRequestStoreCause::from_error(error));
+        self.unavailable(reason)
     }
 
     fn undecoded() -> Self {
@@ -81,6 +117,7 @@ impl RuntimeRequestProofError {
             now: None,
             time_delta_seconds: None,
             availability: false,
+            store_cause: None,
         }
     }
 
@@ -148,7 +185,7 @@ impl From<crate::Error> for RuntimeRequestProofError {
             crate::Error::DbOperationOutcomeUnknown => "db_operation_outcome_unknown",
             _ => "database_authority_unavailable",
         };
-        Self::undecoded().unavailable(reason)
+        Self::undecoded().store_unavailable(reason, &error)
     }
 }
 
@@ -236,10 +273,10 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     let trusted = store
         .get_workspace_runtime_binding(workspace_id, &unverified.iss)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
             diagnostic
                 .clone()
-                .unavailable("runtime_trust_authority_unavailable")
+                .store_unavailable("runtime_trust_authority_unavailable", &error)
         })?
         .filter(|record| record.revoked_at.is_none())
         .ok_or_else(|| {
@@ -289,10 +326,10 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
             &consumed_at,
         )
         .await
-        .map_err(|_| {
+        .map_err(|error| {
             diagnostic
                 .clone()
-                .unavailable("replay_authority_unavailable")
+                .store_unavailable("replay_authority_unavailable", &error)
         })?
     {
         return Err(diagnostic.reason("replay"));
@@ -317,17 +354,17 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
                 }
                 let member = store
                     .get_worker_registry(&workspace_id, &worker)
-                    .map_err(|_| {
+                    .map_err(|error| {
                         stage_diagnostic
                             .clone()
-                            .unavailable("worker_catalog_authority_unavailable")
+                            .store_unavailable("worker_catalog_authority_unavailable", &error)
                     })?;
                 let reserved = store
                     .has_active_worker_create_reservation(&workspace_id, &worker)
-                    .map_err(|_| {
+                    .map_err(|error| {
                         stage_diagnostic
                             .clone()
-                            .unavailable("worker_reservation_authority_unavailable")
+                            .store_unavailable("worker_reservation_authority_unavailable", &error)
                     })?;
                 if member.is_none() && !reserved {
                     return Err(stage_diagnostic.reason("worker_catalog_membership"));
@@ -344,7 +381,7 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
                         ) {
                             stage_diagnostic
                                 .clone()
-                                .unavailable("worker_singleton_authority_unavailable")
+                                .store_unavailable("worker_singleton_authority_unavailable", &error)
                         } else {
                             stage_diagnostic
                                 .clone()
@@ -356,7 +393,7 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
             .await
             .map_err(|error: RuntimeRequestProofError| {
                 if error.verification == "unverified" && error.is_availability_error() {
-                    diagnostic.clone().unavailable(error.reason)
+                    RuntimeRequestProofError { store_cause: error.store_cause, ..diagnostic.clone().unavailable(error.reason) }
                 } else {
                     error
                 }
@@ -662,6 +699,83 @@ mod tests {
             .expect("capacity rejection must not wait for queued SQL")
             .unwrap_err();
         assert_eq!(error.reason, "runtime_trust_authority_unavailable");
+        assert_eq!(error.verification, "unverified");
+        assert_eq!(
+            error.store_cause,
+            Some(RuntimeRequestStoreCause::DbCapacityExceeded)
+        );
         assert!(error.is_availability_error());
+    }
+    #[tokio::test]
+    async fn jti_store_failure_is_unavailable_after_verification_not_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, config, proof, _) = fixture(root.path()).await;
+        store
+            .with_conn(|conn| {
+                conn.busy_timeout(Duration::ZERO)?;
+                Ok(())
+            })
+            .unwrap();
+        let mut writer = rusqlite::Connection::open(&config.database_path).unwrap();
+        let lock = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let error = verify_runtime_request_source_proof_with_clock(
+            store.clone(),
+            &config,
+            &proof,
+            WORKSPACE,
+            BACKEND_RESOURCE_FETCH_PERMISSION,
+            "POST",
+            PATH,
+            &request_body_digest(b"{}"),
+            &|| NOW,
+        )
+        .await
+        .unwrap_err();
+        lock.rollback().unwrap();
+        assert_eq!(error.reason, "replay_authority_unavailable");
+        assert_eq!(error.verification, "request_verified");
+        assert_eq!(error.store_cause, Some(RuntimeRequestStoreCause::Other));
+        assert!(error.is_availability_error());
+        assert_eq!(
+            error.token_id_hash.as_deref(),
+            Some(
+                diagnostic_id_hash(&decode_runtime_request_source_claims(&proof).unwrap().jti)
+                    .as_str()
+            )
+        );
+        // The failed transaction did not consume this proof. A true replay is
+        // separately observed only after a successful transactional consumption.
+        verify_runtime_request_source_proof_with_clock(
+            store.clone(),
+            &config,
+            &proof,
+            WORKSPACE,
+            BACKEND_RESOURCE_FETCH_PERMISSION,
+            "POST",
+            PATH,
+            &request_body_digest(b"{}"),
+            &|| NOW,
+        )
+        .await
+        .unwrap();
+        let replay = verify_runtime_request_source_proof_with_clock(
+            store,
+            &config,
+            &proof,
+            WORKSPACE,
+            BACKEND_RESOURCE_FETCH_PERMISSION,
+            "POST",
+            PATH,
+            &request_body_digest(b"{}"),
+            &|| NOW,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay.reason, "replay");
+        assert_eq!(replay.verification, "request_verified");
+        assert_eq!(replay.store_cause, None);
+        assert!(!replay.is_availability_error());
     }
 }

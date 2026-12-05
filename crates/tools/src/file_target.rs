@@ -160,7 +160,8 @@ pub(crate) fn checked_error_for(
 ) -> WorkdirToolError {
     use workdir::WorkdirError;
     let code = match error.classification_source() {
-        WorkdirError::DenialContext { .. }
+        WorkdirError::HostAuthorizationContext { .. }
+        | WorkdirError::DenialContext { .. }
         | WorkdirError::FailureContext { .. }
         | WorkdirError::OperationContext { .. } => {
             unreachable!("diagnostic context unwrapped")

@@ -16,6 +16,7 @@ fn problem_with_reference(
     operation_ref: Option<workdir::diagnostic::OperationRef>,
 ) -> WorkspaceResponse {
     let details = WorkdirFailureDetails {
+        host_authorization: None,
         operation_ref,
         operation,
         classification: code,
@@ -38,6 +39,7 @@ fn problem_with_reference(
         ))
     } else {
         server_api::WorkdirOperationApiError::provider(WorkdirTransportError {
+            host_authorization: None,
             operation_ref,
             code,
             message: "provider-secret /private/path".into(),
@@ -84,6 +86,7 @@ async fn operation_reference_is_sent_checked_and_recovered_without_trusting_fore
                     status: Code::OutcomeUnknown.http_status(),
                     content_type: Some("application/json".into()),
                     body: serde_json::to_string(&WorkdirTransportError {
+                        host_authorization: None,
                         operation_ref: received,
                         code: Code::OutcomeUnknown,
                         message: "provider-secret /private/path".into(),

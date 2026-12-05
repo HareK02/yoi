@@ -397,6 +397,8 @@ impl WorkdirTransportErrorCode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkdirTransportError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_authorization: Option<crate::authorization::HostAuthorizationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub code: WorkdirTransportErrorCode,
     pub message: String,
@@ -412,6 +414,11 @@ impl WorkdirTransportError {
     pub fn from_workdir_error(error: &WorkdirError) -> Self {
         use WorkdirTransportErrorCode as Code;
         let (code, message) = match error {
+            WorkdirError::HostAuthorizationContext { diagnostic, source } => {
+                let mut transport = Self::from_workdir_error(source);
+                transport.host_authorization = Some(*diagnostic);
+                return transport;
+            }
             WorkdirError::OperationContext {
                 operation_ref,
                 source,
@@ -444,6 +451,7 @@ impl WorkdirTransportError {
             ),
             WorkdirError::Unsupported(capability) => {
                 return Self {
+                    host_authorization: error.host_authorization(),
                     operation_ref: crate::diagnostic::current(),
                     code: Code::Unsupported,
                     message: format!("Workdir capability {capability:?} is not available"),
@@ -504,6 +512,7 @@ impl WorkdirTransportError {
             }
         };
         Self {
+            host_authorization: error.host_authorization(),
             operation_ref: crate::diagnostic::current(),
             code,
             message: message.to_string(),
@@ -560,6 +569,14 @@ impl WorkdirTransportError {
             },
             Code::Transport => WorkdirError::Transport("Workdir transport failed".into()),
             Code::Internal => WorkdirError::OperationFailed,
+        };
+        let error = if let Some(diagnostic) = self.host_authorization {
+            WorkdirError::HostAuthorizationContext {
+                diagnostic,
+                source: Box::new(error),
+            }
+        } else {
+            error
         };
         let error = if let Some(reason) = self.failure_reason {
             error.with_failure_reason(reason)
@@ -1556,6 +1573,7 @@ mod tests {
             (WorkdirTransportErrorCode::Internal, 500, "operation failed"),
         ] {
             let transport = WorkdirTransportError {
+                host_authorization: None,
                 operation_ref: None,
                 failure_reason: None,
                 code,

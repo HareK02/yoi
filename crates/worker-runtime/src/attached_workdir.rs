@@ -438,6 +438,7 @@ impl WorkspaceAttachedWorkdirSession {
             notify_workdir_audit_failures(&legacy.audit_failures);
             if let Some(details) = error.details() {
                 return Err(workdir::http::WorkdirTransportError {
+                    host_authorization: details.host_authorization,
                     code: details.classification,
                     message: "Workspace Workdir operation failed".into(),
                     denial_reason: details.denial_reason,
@@ -448,6 +449,7 @@ impl WorkspaceAttachedWorkdirSession {
             }
             return Err(match legacy.code {
                 Some(code) => workdir::http::WorkdirTransportError {
+                    host_authorization: legacy.host_authorization,
                     code,
                     message: "Workspace Workdir operation failed".into(),
                     denial_reason: legacy.denial_reason,

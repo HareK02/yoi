@@ -113,6 +113,9 @@ pub type ServerApiClientError = client_support::ClientError<ServerApiError>;
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryApiError {
+    /// Closed Host proof diagnostics; no proof, raw claims or store causes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
     #[serde(skip)]
     repository: Option<repository_failure::RepositoryFailureDetails>,
     #[serde(skip)]
@@ -214,6 +217,7 @@ impl RepositoryApiError {
             error: error.into(),
             message: message.into(),
             diagnostics,
+            authorization: None,
             repository: None,
             repository_problem: None,
             failure: None,
@@ -333,6 +337,8 @@ impl api_macros::HttpRequestError for RepositoryApiError {
 #[serde(deny_unknown_fields)]
 pub struct WorkdirOperationApiError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_authorization: Option<workdir::authorization::HostAuthorizationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<workdir::http::WorkdirTransportErrorCode>,
@@ -375,6 +381,7 @@ pub struct WorkdirOperationLogContext {
 impl WorkdirOperationApiError {
     pub fn api(error: RepositoryApiError) -> Self {
         Self {
+            host_authorization: error.authorization,
             error: Some(error.error),
             code: None,
             message: error.message,
@@ -392,6 +399,7 @@ impl WorkdirOperationApiError {
     pub fn provider(error: workdir::http::WorkdirTransportError) -> Self {
         let status = error.code.http_status();
         Self {
+            host_authorization: error.host_authorization,
             error: None,
             code: Some(error.code),
             message: error.message,
@@ -16524,6 +16532,7 @@ mod workdir_error_diagnostic_tests {
     #[test]
     fn workdir_internal_diagnostics_never_enter_public_error_body_or_schema() {
         let mut error = WorkdirOperationApiError::provider(workdir::http::WorkdirTransportError {
+            host_authorization: None,
             operation_ref: None,
             failure_reason: None,
             code: workdir::http::WorkdirTransportErrorCode::Denied,

@@ -24,6 +24,7 @@ mod tests {
         use workdir::http::WorkdirTransportErrorCode as Code;
         for classification in [Code::Unavailable, Code::Denied, Code::OutcomeUnknown] {
             let details = WorkdirFailureDetails {
+                host_authorization: None,
                 operation_ref: Some(workdir::diagnostic::OperationRef::fresh()),
                 operation: WorkdirFailureOperation::SessionOpen,
                 classification,
@@ -70,6 +71,7 @@ mod tests {
     fn legacy_transport_keeps_only_a_typed_operation_reference() {
         let reference = workdir::diagnostic::OperationRef::fresh();
         let transport = workdir::http::WorkdirTransportError {
+            host_authorization: None,
             operation_ref: Some(reference),
             code: workdir::http::WorkdirTransportErrorCode::Unavailable,
             message: "Workdir session is unavailable".into(),
@@ -224,6 +226,7 @@ impl WorkdirHttpApiError {
                                 "Workdir session opening failed",
                                 Vec::new(),
                             ));
+                        legacy.host_authorization = details.host_authorization;
                         legacy.denial_reason = details.denial_reason;
                         legacy.failure_reason = details.failure_reason;
                         legacy.operation_ref = details.operation_ref;
@@ -231,6 +234,7 @@ impl WorkdirHttpApiError {
                         legacy
                     } else {
                         WorkdirOperationApiError::provider(workdir::http::WorkdirTransportError {
+                            host_authorization: details.host_authorization,
                             code: details.classification,
                             message: "Workdir operation failed".into(),
                             denial_reason: details.denial_reason,
@@ -353,5 +357,70 @@ impl api_macros::reqwest::HttpClientError for WorkdirHttpApiError {
             response.content_type()?,
             response.body(),
         )
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R, HostAuthorizationVerification as V,
+    };
+    use workdir::failure::{WorkdirFailure, WorkdirFailureOperation, WorkdirFailureVisibility};
+
+    #[test]
+    fn host_authorization_http_projection_preserves_original_reason_stage_and_request_reference() {
+        let diagnostic = F {
+            classification: C::Unavailable,
+            reason: R::ReplayAuthorityUnavailable,
+            verification: V::RequestVerified,
+            request_ref: Some(workdir::diagnostic::OperationRef::fresh()),
+        };
+        let source = diagnostic
+            .into_workdir_error()
+            .with_operation_ref(workdir::diagnostic::OperationRef::fresh());
+        let transport = workdir::http::WorkdirTransportError::from_workdir_error(&source);
+        let facts = error_contract::FailureFacts::new(WorkdirFailure::new(
+            WorkdirFailureOperation::CommandStart,
+            source,
+        ))
+        .unwrap();
+        let projected = error_contract::project_failure::<Browser, _>(
+            &facts,
+            &WorkdirFailureVisibility {
+                can_view_cause: true,
+            },
+        )
+        .unwrap();
+        let error = WorkdirHttpApiError::projected(
+            WorkdirOperationApiError::provider(transport),
+            projected,
+        );
+        let response = error.custom_response().unwrap();
+        assert_eq!(response.status, 503);
+        let decoded =
+            WorkdirHttpApiError::decode_received(503, response.content_type, &response.body)
+                .unwrap();
+        assert_eq!(
+            decoded.details().unwrap().host_authorization,
+            Some(diagnostic)
+        );
+        assert_eq!(decoded.legacy().host_authorization, Some(diagnostic));
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            body["yoi_failure"]["reason"],
+            "replay_authority_unavailable"
+        );
+        assert_eq!(
+            body["yoi_failure"]["context"]["operations"][1]["stage"],
+            "request_verified"
+        );
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("does not establish insufficient permissions")
+        );
     }
 }
