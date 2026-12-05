@@ -1,18 +1,21 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type { ChatMessage } from '#lib/generated/chat-api.ts';
   import { followTranscriptTail, isNearTranscriptBottom, observeTranscriptSize } from '#lib/workspace/transcript/scroll.ts';
   import JumpToLatest from '#lib/workspace/transcript/JumpToLatest.svelte';
   import ConversationBubble from './ConversationBubble.svelte';
   import { conversationHistoryView, type ConversationOutgoing } from './conversation-view.ts';
 
-  let { messages, accountId, subjectName, outgoing = [], onretry, retryDisabled = false }: {
+  let { messages, accountId, subjectName, outgoing = [], onretry, retryDisabled = false, hasOlder = false, loadingOlder = false, onloadolder }: {
     messages: ChatMessage[];
     accountId: string;
     subjectName: string;
     outgoing?: ConversationOutgoing[];
     onretry?: (operationId: string) => void;
     retryDisabled?: boolean;
+    hasOlder?: boolean;
+    loadingOlder?: boolean;
+    onloadolder?: () => Promise<void>;
   } = $props();
   let scroller = $state<HTMLElement | null>(null);
   let content = $state<HTMLElement | null>(null);
@@ -23,6 +26,26 @@
     void followTranscriptTail(element, () => following && scroller === element);
   }
   function jump() { following = true; follow(); }
+  let firstSequence: number | undefined;
+  $effect.pre(() => {
+    const first = messages[0]?.sequence;
+    const prepended = first !== undefined && firstSequence !== undefined && first < firstSequence;
+    firstSequence = first;
+    if (!prepended) return;
+    untrack(() => {
+      const element = scroller;
+      if (!element) return;
+      const viewportTop = element.getBoundingClientRect().top;
+      const anchor = [...element.querySelectorAll<HTMLElement>('[data-message-id]')]
+        .find(row => row.getBoundingClientRect().bottom > viewportTop);
+      if (!anchor) return;
+      const top = anchor.getBoundingClientRect().top;
+      following = false;
+      void tick().then(() => {
+        if (scroller === element && anchor.isConnected) element.scrollTop += anchor.getBoundingClientRect().top - top;
+      });
+    });
+  });
   $effect(() => { rows; untrack(follow); });
   $effect(() => {
     const element = content;
@@ -33,6 +56,7 @@
 <div class="history-region">
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (履歴の独立スクロール領域をキーボードで操作するため) -->
   <div class="chat-scroll" bind:this={scroller} onscroll={() => { if (scroller) following = isNearTranscriptBottom(scroller); }} role="region" tabindex="0" aria-label="Conversation history">
+    {#if hasOlder}<button class="workspace-secondary-button" type="button" onclick={() => onloadolder?.()} disabled={loadingOlder}>{loadingOlder ? 'Loading older messages…' : 'Load older messages'}</button>{/if}
     <ol bind:this={content} aria-label="Conversation messages">
       {#each rows as message (`${message.local ? 'local' : 'saved'}:${message.id}`)}<ConversationBubble {message} {onretry} {retryDisabled} />{/each}
     </ol>

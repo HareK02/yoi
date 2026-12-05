@@ -327,6 +327,7 @@ async fn messaging_paginated_snapshot_race_reconnect_and_current_revocation_use_
                 &c.id,
                 &server_api::ChatMessagePageQuery {
                     after_sequence: None,
+                    before_sequence: None,
                     limit: Some(100)
                 }
             )
@@ -340,6 +341,7 @@ async fn messaging_paginated_snapshot_race_reconnect_and_current_revocation_use_
                         &c.id,
                         &server_api::ChatMessagePageQuery {
                             after_sequence: Some(messages[99].sequence),
+                            before_sequence: None,
                             limit: Some(100)
                         }
                     )
@@ -733,6 +735,7 @@ async fn messaging_server_process_restart_recovers_committed_ack_loss_without_du
                 selector: selector.clone(),
                 query: server_api::ChatMessagePageQuery {
                     after_sequence: Some(0),
+                    before_sequence: None,
                     limit: Some(100),
                 },
             },
@@ -822,4 +825,108 @@ async fn messaging_subject_deletion_closes_only_its_subscription_and_wrong_works
         panic!("wrong Workspace must not upgrade")
     };
     assert_eq!(rejected.status().as_u16(), 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messaging_latest_history_then_older_pages_and_live_catchup_share_saved_boundaries() {
+    let f = Fixture::new().await;
+    let c = conversation(&f, &f.subject, "latest-history").await;
+    let store = open_subjektiv_store(&f.api).unwrap();
+    let mut saved = Vec::new();
+    for i in 0..203 {
+        saved.push(
+            store
+                .chat_append_user_message(
+                    &c.participant_account_id,
+                    &c.id,
+                    &server_api::ChatUserMessageRequest {
+                        operation_id: format!("latest-{i}"),
+                        text: format!("message-{i}"),
+                        reply_to: None,
+                        work_ref: None,
+                    },
+                )
+                .unwrap(),
+        );
+    }
+    let (url, _server) = socket_server(&f).await;
+    let mut wire = Wire::connect(&url, &f.owner).await;
+    wire.command(
+        "latest",
+        MessagingCommand::History {
+            selector: selector(&f, &c, 0),
+            query: server_api::ChatMessagePageQuery {
+                after_sequence: None,
+                before_sequence: Some(server_api::CHAT_MAX_COUNTER),
+                limit: Some(100),
+            },
+        },
+    )
+    .await;
+    let MessagingResult::History { page: latest } = wire.result("latest").await else {
+        panic!("latest page")
+    };
+    assert!(latest.has_more);
+    assert_eq!(latest.messages, saved[103..]);
+    let concurrent = user(
+        &f,
+        &c.id,
+        "latest-boundary",
+        "between snapshot and subscribe",
+    )
+    .await;
+    let (subscription, catchup) = subscribe(
+        &mut wire,
+        selector(&f, &c, latest.messages.last().unwrap().sequence),
+        "latest-subscribe",
+    )
+    .await;
+    assert_eq!(catchup.messages, vec![concurrent.message.clone()]);
+    assert!(!catchup.has_more);
+    let mut restored = latest.messages;
+    while restored.first().unwrap().id != saved[0].id {
+        wire.command(
+            "older",
+            MessagingCommand::History {
+                selector: selector(&f, &c, concurrent.message.sequence),
+                query: server_api::ChatMessagePageQuery {
+                    after_sequence: None,
+                    before_sequence: Some(restored[0].sequence),
+                    limit: Some(100),
+                },
+            },
+        )
+        .await;
+        let MessagingResult::History { page: older } = wire.result("older").await else {
+            panic!("older page")
+        };
+        assert!(!older.messages.is_empty());
+        assert!(older.messages.last().unwrap().sequence < restored[0].sequence);
+        restored.splice(0..0, older.messages);
+        assert_eq!(older.has_more, restored[0].id != saved[0].id);
+    }
+    assert_eq!(restored, saved);
+    let live = user(&f, &c.id, "latest-live", "after older paging").await;
+    assert_eq!(
+        wire.messages(&subscription).await.messages,
+        vec![live.message]
+    );
+    let mut foreign = selector(&f, &c, 0);
+    foreign.subject_id = "foreign-subject".into();
+    wire.command(
+        "foreign-history",
+        MessagingCommand::History {
+            selector: foreign,
+            query: server_api::ChatMessagePageQuery {
+                after_sequence: None,
+                before_sequence: Some(server_api::CHAT_MAX_COUNTER),
+                limit: Some(100),
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        wire.result("foreign-history").await,
+        MessagingResult::Rejected { status: 403 }
+    ));
 }

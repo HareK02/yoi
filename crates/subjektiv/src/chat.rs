@@ -287,7 +287,14 @@ fn messages_in_transaction(
     query: &ChatMessagePageQuery,
     expected_permission_change_id: Option<&str>,
 ) -> Result<ChatMessagePage> {
-    if query.after_sequence.is_some_and(|s| s > CHAT_MAX_COUNTER) {
+    if query.after_sequence.is_some() && query.before_sequence.is_some() {
+        return Err(ChatError::InvalidInput(
+            "after_sequence and before_sequence are mutually exclusive".into(),
+        ));
+    }
+    if query.after_sequence.is_some_and(|s| s > CHAT_MAX_COUNTER)
+        || query.before_sequence.is_some_and(|s| s > CHAT_MAX_COUNTER)
+    {
         return Err(ChatError::InvalidInput(
             "message cursor exceeds JSON safe-integer range".into(),
         ));
@@ -302,12 +309,27 @@ fn messages_in_transaction(
     check_authorization(tx, principal, expected_permission_change_id)?;
     let conversation = conversation(tx, principal, conversation_id)?;
     let conversation_id = &conversation.id;
-    let after = query.after_sequence.unwrap_or(0) as i64;
-    let mut messages = tx.prepare(&format!("SELECT {MESSAGE_COLUMNS} FROM chat_messages WHERE conversation_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3"))?
-                .query_map(params![conversation_id, after, limit+1], message_row)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+    let (cursor, comparison, direction) = match query.before_sequence {
+        Some(before) => (before, "<", "DESC"),
+        None => (query.after_sequence.unwrap_or(0), ">", "ASC"),
+    };
+    let mut messages = tx
+        .prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM chat_messages
+             WHERE conversation_id=?1 AND sequence{comparison}?2
+             ORDER BY sequence {direction} LIMIT ?3"
+        ))?
+        .query_map(
+            params![conversation_id, cursor as i64, limit + 1],
+            message_row,
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let has_more = messages.len() > limit as usize;
     messages.truncate(limit as usize);
+    if query.before_sequence.is_some() {
+        // Reverse only the bounded page, not the full conversation or the lookahead row.
+        messages.reverse();
+    }
     Ok(ChatMessagePage {
         conversation,
         messages,
