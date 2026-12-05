@@ -521,6 +521,7 @@ impl WorkspaceApi {
             selector,
             ChatMessagePageQuery {
                 after_sequence: Some(selector.after_sequence),
+                before_sequence: None,
                 limit: Some(CHAT_MAX_PAGE_LIMIT),
             },
         )
@@ -578,6 +579,7 @@ impl WorkspaceApi {
                         &selector,
                         ChatMessagePageQuery {
                             after_sequence: Some(selector.after_sequence),
+                            before_sequence: None,
                             limit: Some(1),
                         },
                     )

@@ -4,7 +4,7 @@ import { ConversationApiError, parseConversation, parseConversationPage, parseCo
 import { conversationOperationId, type ConversationAttempt, type ConversationScope } from './conversation-attempt.ts';
 
 export type ConversationMessagingObserver = {
-  onPage(page: ChatMessagePage, messages: ChatMessage[]): void;
+  onPage(page: ChatMessagePage, messages: ChatMessage[], hasOlder: boolean): void;
   onStatus(status: 'connecting' | 'open' | 'closed'): void;
   onError(error: ConversationApiError): void;
 };
@@ -18,7 +18,11 @@ export class ConversationMessagingClient {
   #connection: WorkspaceMessagingConnection;
   #conversation: ChatConversation | null = null;
   #messages: ChatMessage[] = [];
+  #initialized = false;
+  #hasOlder = false;
+  #loadingOlder = false;
   #subscriptionId: string | null = null;
+  #subscribingEpoch: number | null = null;
   #epoch = 0;
   #closed = false;
   constructor(readonly scope: ConversationScope, readonly signal: AbortSignal, readonly observer: ConversationMessagingObserver, connect: Connect) {
@@ -57,12 +61,21 @@ export class ConversationMessagingClient {
     } catch (error) { throw error instanceof ConversationApiError ? error : new ConversationApiError(null); }
   }
   async #subscribe(epoch: number): Promise<void> {
+    this.#subscribingEpoch = epoch;
     try {
       if (!this.#conversation) {
         const result = await this.#request({ kind: 'open', request: { subject_id: this.scope.subjectId, operation_id: conversationOperationId(this.scope.subjectId) } });
         if (!this.#current(epoch)) return;
         if (result.kind !== 'opened') throw new ConversationApiError(null);
         this.#conversation = parseConversation(result.conversation, this.scope);
+      }
+      // 最新のbounded snapshotを先に表示し、その末尾から購読する。間の新着は購読のcatch-upが回収する。
+      if (!this.#initialized) {
+        const result = await this.#request({ kind: 'history', selector: this.#selector(), query: { after_sequence: null, before_sequence: Number.MAX_SAFE_INTEGER, limit: 100 } });
+        if (!this.#current(epoch)) return;
+        if (result.kind !== 'history') throw new ConversationApiError(null);
+        this.#accept(result.page, { before: Number.MAX_SAFE_INTEGER });
+        this.#initialized = true;
       }
       const result = await this.#request({ kind: 'subscribe', selector: this.#selector() });
       if (!this.#current(epoch)) return;
@@ -75,23 +88,32 @@ export class ConversationMessagingClient {
         this.observer.onStatus('closed');
         this.#fail(error instanceof ConversationApiError ? error : new ConversationApiError(null));
       }
+    } finally {
+      if (this.#subscribingEpoch === epoch) this.#subscribingEpoch = null;
     }
   }
-  #accept(value: unknown): void {
+  #accept(value: unknown, older?: { before: number }): void {
     if (!this.#conversation || this.signal.aborted || this.#closed) return;
     const page = parseConversationPage(value, this.scope, this.#conversation.id, 0);
     const cursor = this.#messages.at(-1)?.sequence ?? 0;
     const saved = new Map(this.#messages.map(m => [m.id, m]));
+    const sequences = new Set(this.#messages.map(m => m.sequence));
     const incoming: ChatMessage[] = [];
     for (const m of page.messages) {
-      if (m.sequence <= cursor) {
-        const previous = saved.get(m.id);
-        if (!previous || JSON.stringify(previous) !== JSON.stringify(m)) throw new ConversationApiError(null);
-      } else incoming.push(m);
+      if (older && m.sequence >= older.before) throw new ConversationApiError(null);
+      const previous = saved.get(m.id);
+      if (previous) {
+        if (JSON.stringify(previous) !== JSON.stringify(m)) throw new ConversationApiError(null);
+      } else {
+        if (sequences.has(m.sequence) || (!older && m.sequence <= cursor)) throw new ConversationApiError(null);
+        incoming.push(m);
+      }
     }
-    this.#messages = [...this.#messages, ...incoming];
-    this.#conversation = page.conversation;
-    this.observer.onPage(page, [...this.#messages]);
+    this.#messages = older ? [...incoming, ...this.#messages] : [...this.#messages, ...incoming];
+    if (older) this.#hasOlder = page.has_more;
+    // 過去pageの取得中に受けた新着のconversation metadataを巻き戻さない。
+    if (!older || !this.#initialized) this.#conversation = page.conversation;
+    this.observer.onPage({ ...page, conversation: this.#conversation }, [...this.#messages], this.#hasOlder);
   }
   #fail(error: ConversationApiError): void {
     this.observer.onError(error);
@@ -102,16 +124,29 @@ export class ConversationMessagingClient {
     if (this.#closed || this.signal.aborted) return;
     // 明示再同期はOpen/Subscribeのunknown後にもlive購読を復元する。自動再送loopにはしない。
     if (!this.#subscriptionId) {
+      if (this.#subscribingEpoch === this.#epoch) return;
       this.observer.onStatus('connecting');
       await this.#subscribe(++this.#epoch);
       return;
     }
     const epoch = this.#epoch;
     const selector = this.#selector();
-    const result = await this.#request({ kind: 'history', selector, query: { after_sequence: selector.after_sequence, limit: 100 } });
+    const result = await this.#request({ kind: 'history', selector, query: { after_sequence: selector.after_sequence, before_sequence: null, limit: 100 } });
     if (!this.#current(epoch)) return;
     if (result.kind !== 'history') throw new ConversationApiError(null);
     this.#accept(result.page);
+  }
+  async loadOlder(): Promise<void> {
+    const before = this.#messages[0]?.sequence;
+    if (!before || !this.#hasOlder || this.#loadingOlder || this.#closed || this.signal.aborted) return;
+    this.#loadingOlder = true;
+    const epoch = this.#epoch;
+    try {
+      const result = await this.#request({ kind: 'history', selector: this.#selector(), query: { after_sequence: null, before_sequence: before, limit: 100 } });
+      if (!this.#current(epoch)) return;
+      if (result.kind !== 'history') throw new ConversationApiError(null);
+      this.#accept(result.page, { before });
+    } finally { this.#loadingOlder = false; }
   }
   async post(attempt: ConversationAttempt): Promise<ChatReceiveResponse> {
     if (this.#closed || this.signal.aborted || !this.#conversation || attempt.conversationId !== this.#conversation.id) throw new ConversationApiError(null);

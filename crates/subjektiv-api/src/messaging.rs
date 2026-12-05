@@ -156,7 +156,9 @@ fn valid_reference(value: &Option<String>) -> bool {
     value.as_deref().is_none_or(valid_chat_identifier)
 }
 pub fn valid_chat_query(query: &ChatMessagePageQuery) -> bool {
-    query.after_sequence.is_none_or(|n| n <= CHAT_MAX_COUNTER)
+    !(query.after_sequence.is_some() && query.before_sequence.is_some())
+        && query.after_sequence.is_none_or(|n| n <= CHAT_MAX_COUNTER)
+        && query.before_sequence.is_none_or(|n| n <= CHAT_MAX_COUNTER)
         && query
             .limit
             .is_none_or(|n| (1..=CHAT_MAX_PAGE_LIMIT).contains(&n))
@@ -276,6 +278,17 @@ mod tests {
         let mut invalid = wire;
         invalid["command"]["kind"] = json!("worker_method");
         assert!(serde_json::from_value::<MessagingRequest>(invalid).is_err());
+    }
+
+    #[test]
+    fn history_accepts_an_exclusive_older_cursor_but_rejects_both_directions() {
+        let wire = json!({"request_id":"history","command":{"kind":"history","selector":{"subject_id":"subject","conversation_id":"conversation","after_sequence":0},"query":{"before_sequence":CHAT_MAX_COUNTER,"limit":100}}});
+        let request: MessagingRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(request.validate());
+        let mut invalid = wire;
+        invalid["command"]["query"]["after_sequence"] = json!(0);
+        let request: MessagingRequest = serde_json::from_value(invalid).unwrap();
+        assert!(!request.validate());
     }
 
     #[test]

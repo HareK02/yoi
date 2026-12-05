@@ -160,6 +160,7 @@ fn ack_loss_reopens_and_replays_original_results_after_new_input() {
     // Both history readers retain the append result, including time, across a cursor boundary.
     let query = ChatMessagePageQuery {
         after_sequence: Some(first.sequence),
+        before_sequence: None,
         limit: Some(1),
     };
     for paged in [
@@ -388,6 +389,7 @@ fn page_and_utf8_text_bounds_are_enforced_without_silent_clamping() {
     }
     let query = |after, limit| ChatMessagePageQuery {
         after_sequence: after,
+        before_sequence: None,
         limit,
     };
     for limit in [0, 101, u32::MAX] {
@@ -417,6 +419,176 @@ fn page_and_utf8_text_bounds_are_enforced_without_silent_clamping() {
         store.chat_messages_for_account("alice", &c.id, &query(Some(u64::MAX), None)),
         Err(ChatError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn older_history_handles_empty_small_and_exact_limit_pages_in_display_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let c = create(&store, "alice", &subject, "create");
+    let query = |before, limit| ChatMessagePageQuery {
+        after_sequence: None,
+        before_sequence: Some(before),
+        limit: Some(limit),
+    };
+    let empty = store
+        .chat_messages_for_account("alice", &c.id, &query(CHAT_MAX_COUNTER, 100))
+        .unwrap();
+    assert!(empty.messages.is_empty());
+    assert!(!empty.has_more);
+
+    let mut saved = Vec::new();
+    for n in 1..=3 {
+        saved.push(
+            store
+                .chat_append_user_message("alice", &c.id, &user(&format!("input-{n}"), "input"))
+                .unwrap(),
+        );
+        for paged in [
+            store.chat_messages_for_account("alice", &c.id, &query(CHAT_MAX_COUNTER, 3)),
+            store.chat_messages_for_subject(&subject, &c.id, &query(CHAT_MAX_COUNTER, 3)),
+        ] {
+            let paged = paged.unwrap();
+            assert_eq!(paged.messages, saved);
+            assert!(!paged.has_more);
+        }
+    }
+    // The lookahead belongs before the returned page, never in place of its newest row.
+    let tail = store
+        .chat_messages_for_account("alice", &c.id, &query(CHAT_MAX_COUNTER, 2))
+        .unwrap();
+    assert_eq!(tail.messages, saved[1..]);
+    assert!(tail.has_more);
+    let head = store
+        .chat_messages_for_account("alice", &c.id, &query(tail.messages[0].sequence, 2))
+        .unwrap();
+    assert_eq!(head.messages, saved[..1]);
+    assert!(!head.has_more);
+    for before in [0, 1] {
+        let page = store
+            .chat_messages_for_account("alice", &c.id, &query(before, 100))
+            .unwrap();
+        assert!(page.messages.is_empty());
+        assert!(!page.has_more);
+    }
+    assert!(matches!(
+        store.chat_messages_for_account("bob", &c.id, &query(CHAT_MAX_COUNTER, 100)),
+        Err(ChatError::ConversationNotFound)
+    ));
+    let other_subject = store.create_subject(role()).unwrap().id;
+    assert!(matches!(
+        store.chat_messages_for_subject(&other_subject, &c.id, &query(CHAT_MAX_COUNTER, 100)),
+        Err(ChatError::ConversationNotFound)
+    ));
+}
+
+#[test]
+fn older_history_pages_and_forward_catchup_keep_saved_identity_across_new_append() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let c = create(&store, "alice", &subject, "create");
+    let other = create(&store, "alice", &subject, "other-conversation");
+    let mut saved = Vec::new();
+    for n in 1..=205 {
+        saved.push(
+            store
+                .chat_append_user_message("alice", &c.id, &user(&format!("input-{n}"), "input"))
+                .unwrap(),
+        );
+    }
+    store
+        .chat_append_user_message("alice", &other.id, &user("other", "not this conversation"))
+        .unwrap();
+    let older = |before| ChatMessagePageQuery {
+        after_sequence: None,
+        before_sequence: Some(before),
+        limit: Some(100),
+    };
+    let latest = store
+        .chat_messages_for_account("alice", &c.id, &older(CHAT_MAX_COUNTER))
+        .unwrap();
+    assert_eq!(latest.messages, saved[105..]);
+    assert!(latest.has_more);
+    let newest = latest.messages.last().unwrap().sequence;
+
+    // A second real-store connection commits after initial History, before forward Subscribe
+    // catchup and older History. The older boundary must stay pinned to the observed oldest row.
+    let (_second_manager, _second_scope, second) = open_store(temp.path(), "workspace-a");
+    let appended = second
+        .chat_append_user_message("alice", &c.id, &user("new-append", "new input"))
+        .unwrap();
+    let catchup = store
+        .chat_messages_for_account(
+            "alice",
+            &c.id,
+            &ChatMessagePageQuery {
+                after_sequence: Some(newest),
+                before_sequence: None,
+                limit: Some(100),
+            },
+        )
+        .unwrap();
+    assert_eq!(catchup.messages, vec![appended.clone()]);
+    assert!(!catchup.has_more);
+    let middle = store
+        .chat_messages_for_account("alice", &c.id, &older(latest.messages[0].sequence))
+        .unwrap();
+    assert_eq!(middle.messages, saved[5..105]);
+    assert!(middle.has_more);
+    let first = store
+        .chat_messages_for_account("alice", &c.id, &older(middle.messages[0].sequence))
+        .unwrap();
+    assert_eq!(first.messages, saved[..5]);
+    assert!(!first.has_more);
+    let mut displayed = first.messages;
+    displayed.extend(middle.messages);
+    displayed.extend(latest.messages);
+    displayed.extend(catchup.messages);
+    saved.push(appended);
+    // Full equality checks IDs, saved timestamps, conversation, input identity and order.
+    assert_eq!(displayed, saved);
+    let refreshed = second
+        .chat_messages_for_account("alice", &c.id, &older(CHAT_MAX_COUNTER))
+        .unwrap();
+    assert_eq!(refreshed.messages, saved[106..]);
+    // Existing callers with neither cursor still start at the beginning.
+    assert_eq!(
+        page(&store, &c).messages,
+        saved[..CHAT_DEFAULT_PAGE_LIMIT as usize]
+    );
+}
+
+#[test]
+fn history_rejects_ambiguous_and_out_of_safe_range_older_cursors() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let c = create(&store, "alice", &subject, "create");
+    for (after, before, limit) in [
+        (Some(0), CHAT_MAX_COUNTER, 100),
+        (Some(2), 1, 100),
+        (None, CHAT_MAX_COUNTER + 1, 100),
+        (None, u64::MAX, 100),
+        (None, CHAT_MAX_COUNTER, 0),
+        (None, CHAT_MAX_COUNTER, 101),
+    ] {
+        let query = ChatMessagePageQuery {
+            after_sequence: after,
+            before_sequence: Some(before),
+            limit: Some(limit),
+        };
+        assert!(matches!(
+            store.chat_messages_for_account("alice", &c.id, &query),
+            Err(ChatError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.chat_messages_for_subject(&subject, &c.id, &query),
+            Err(ChatError::InvalidInput(_))
+        ));
+    }
+    assert!(page(&store, &c).messages.is_empty());
 }
 
 #[test]

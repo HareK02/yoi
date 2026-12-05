@@ -781,6 +781,7 @@
             "$ref": "#/components/schemas/ChatConversation"
           },
           "has_more": {
+            "description": "More messages exist in the requested cursor direction.",
             "type": "boolean"
           },
           "messages": {
@@ -802,6 +803,18 @@
         "properties": {
           "after_sequence": {
             "default": null,
+            "description": "Exclusive newer cursor. With neither cursor, reads forward from the beginning.",
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "before_sequence": {
+            "default": null,
+            "description": "Exclusive older cursor, mutually exclusive with `after_sequence`.\nReads the nearest older messages, still returned in ascending sequence order.",
             "format": "uint64",
             "maximum": 9007199254740991,
             "minimum": 0,
@@ -26183,7 +26196,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:db0c4d6625b15e7ca08994cb65148e0ef9c9e3933dd5a17f182f850bb078b96e"
+    "x-yoi-source-digest": "sha256:85631e7fc1f8bf2848bf0a0c11bdd72bf32194ef531d799815d20a8b37a3f531"
   },
   "openapi": "3.1.0",
   "paths": {

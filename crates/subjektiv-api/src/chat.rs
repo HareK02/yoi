@@ -131,10 +131,17 @@ fn required_nullable_string<'de, D: Deserializer<'de>>(
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct ChatMessagePageQuery {
+    /// Exclusive newer cursor. With neither cursor, reads forward from the beginning.
     #[serde(default, deserialize_with = "optional_bounded_counter")]
     #[schemars(range(min = 0, max = 9_007_199_254_740_991_u64))]
     #[cfg_attr(feature = "typescript", ts(type = "number | null"))]
     pub after_sequence: Option<u64>,
+    /// Exclusive older cursor, mutually exclusive with `after_sequence`.
+    /// Reads the nearest older messages, still returned in ascending sequence order.
+    #[serde(default, deserialize_with = "optional_bounded_counter")]
+    #[schemars(range(min = 0, max = 9_007_199_254_740_991_u64))]
+    #[cfg_attr(feature = "typescript", ts(type = "number | null"))]
+    pub before_sequence: Option<u64>,
     pub limit: Option<u32>,
 }
 
@@ -144,6 +151,7 @@ pub struct ChatMessagePageQuery {
 pub struct ChatMessagePage {
     pub conversation: ChatConversation,
     pub messages: Vec<ChatMessage>,
+    /// More messages exist in the requested cursor direction.
     pub has_more: bool,
 }
 
@@ -248,11 +256,21 @@ mod tests {
 
     #[test]
     fn browser_counters_reject_lossy_json_and_schema_keeps_numeric_bounds() {
-        assert!(
-            serde_json::from_value::<ChatMessagePageQuery>(
-                json!({"after_sequence":CHAT_MAX_COUNTER+1})
-            )
-            .is_err()
+        for field in ["after_sequence", "before_sequence"] {
+            for invalid in [json!(-1), json!(1.5), json!(CHAT_MAX_COUNTER + 1)] {
+                assert!(
+                    serde_json::from_value::<ChatMessagePageQuery>(json!({field:invalid})).is_err()
+                );
+            }
+            let query: ChatMessagePageQuery =
+                serde_json::from_value(json!({field:CHAT_MAX_COUNTER})).unwrap();
+            assert!(crate::valid_chat_query(&query));
+        }
+        let query_schema =
+            serde_json::to_value(schemars::schema_for!(ChatMessagePageQuery)).unwrap();
+        assert_eq!(
+            query_schema["properties"]["before_sequence"]["maximum"],
+            json!(CHAT_MAX_COUNTER)
         );
         let schema = serde_json::to_value(schemars::schema_for!(ChatMessage)).unwrap();
         assert_eq!(
