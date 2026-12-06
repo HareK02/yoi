@@ -176,14 +176,14 @@ async fn query_tickets(
     assert!(installed);
     let server = host.engine().tool_server_handle();
     server.flush_pending();
-    server
-        .get_tool("QueryTicket")
-        .unwrap()
-        .1
-        .execute(r#"{"limit":1}"#, ToolExecutionContext::direct())
-        .await
-        .map(value)
-        .map_err(|error| error.to_string())
+    let tool = server.get_tool("QueryTicket").unwrap().1;
+    tokio::task::spawn_blocking(move || {
+        futures::executor::block_on(tool.execute(r#"{"limit":1}"#, ToolExecutionContext::direct()))
+    })
+    .await
+    .unwrap()
+    .map(value)
+    .map_err(|error| error.to_string())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -277,7 +277,18 @@ async fn policy_mutation_before_reserve_after_bind_and_before_dispatch_excludes_
             assert_ne!(restored.authorization_key, policy.authorization_key);
             let records = creation_record_counts(&f);
             let (status, body) = f.spawn(&f.source, request).await;
-            assert_policy_invalidated(status, &body);
+            if checkpoint == WorkerLaunchCheckpoint::BeforeDispatchAuthorization {
+                // This boundary conclusively compensated the undispatched
+                // allocation; exact recovery must retain that terminal receipt.
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert!(
+                    body.to_string()
+                        .contains("original Worker create allocation was terminally removed"),
+                    "{body}"
+                );
+            } else {
+                assert_policy_invalidated(status, &body);
+            }
             assert_eq!(bound_policy_launch(&f), saved_launch);
             assert_eq!(creation_record_counts(&f), records);
             assert_eq!(f.runtime.spawn_requests().len(), calls);
