@@ -151,6 +151,7 @@ allow = []
     )
     .await
     .unwrap();
+    worker.install_compaction_feature().unwrap();
     worker.ensure_segment_head().await.unwrap();
     *worker.flow_runtime_state.lock().unwrap() = Some(flow_state());
     let report = worker.install_runtime_flow_transition_feature().unwrap();

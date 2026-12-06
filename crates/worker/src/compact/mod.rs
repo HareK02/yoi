@@ -1,4 +1,6 @@
 pub(crate) mod diagnostic;
+pub(crate) mod feature;
+pub(crate) mod input;
 pub(crate) mod metrics_tracker;
 pub(crate) mod prune;
 pub(crate) mod state;
