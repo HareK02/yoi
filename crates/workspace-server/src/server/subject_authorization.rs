@@ -1585,13 +1585,15 @@ impl std::fmt::Debug for BoundOperationClient {
             .finish_non_exhaustive()
     }
 }
-// The in-process binding has no remote proof-verification stage. Select only
-// closed facts from the typed authority error, never its Display text or HTTP
-// projection. The private cause is correlated but not sent to Workdir consumers.
-fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
+// Both bindings select closed facts from typed authority errors, never Display
+// text or HTTP status. Private causes share a reference with public diagnostics.
+fn authorization_failure(
+    error: &ApiError,
+    verification: workdir::authorization::HostAuthorizationVerification,
+) -> workdir::authorization::HostAuthorizationFailure {
     use workdir::authorization::{
         HostAuthorizationClassification as C, HostAuthorizationFailure as F,
-        HostAuthorizationReason as R, HostAuthorizationVerification as V,
+        HostAuthorizationReason as R,
     };
     let (classification, reason, private_cause) = match &error.error {
         Error::WorkspacePermissionDenied(_) => (C::Denied, R::HostDenied, "permission_denied"),
@@ -1632,11 +1634,11 @@ fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
     let diagnostic = F {
         classification,
         reason,
-        verification: V::Unverified,
+        verification,
         request_ref: Some(workdir::diagnostic::OperationRef::fresh()),
     };
     tracing::warn!(
-        event = "bound_operation_authorization_failed",
+        event = "host_operation_authorization_failed",
         operation_ref = ?workdir::diagnostic::current(),
         correlation = ?workdir::diagnostic::correlation(),
         request_ref = ?diagnostic.request_ref,
@@ -1646,7 +1648,35 @@ fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
         private_cause,
         "Host authorization was not established; provider not dispatched"
     );
-    worker::WorkspaceClientError::AuthorizationFailed(diagnostic)
+    diagnostic
+}
+
+fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
+    worker::WorkspaceClientError::AuthorizationFailed(authorization_failure(
+        &error,
+        workdir::authorization::HostAuthorizationVerification::Unverified,
+    ))
+}
+
+pub(super) fn http_authorization_error(
+    error: ApiError,
+    verification: workdir::authorization::HostAuthorizationVerification,
+) -> server_api::RepositoryApiError {
+    use workdir::authorization::HostAuthorizationClassification as C;
+    let diagnostic = authorization_failure(&error, verification);
+    let status = match diagnostic.classification {
+        C::Denied => 403,
+        C::Unavailable => 503,
+        _ => 500,
+    };
+    let mut response = server_api::RepositoryApiError::new(
+        status,
+        "Host authorization failed",
+        "Host authorization was not established; this response does not grant execution authority",
+        Vec::new(),
+    );
+    response.authorization = Some(diagnostic);
+    response
 }
 
 impl worker::WorkspaceClient for BoundOperationClient {

@@ -10869,6 +10869,11 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
+        let verification = if context.runtime_source.is_some() {
+            workdir::authorization::HostAuthorizationVerification::RequestVerified
+        } else {
+            workdir::authorization::HostAuthorizationVerification::Unverified
+        };
         // Runtime startup/restore can hold Host while asking this callback. The
         // authority query uses only current stores, never Runtime or Host reentry.
         api.store
@@ -10880,7 +10885,7 @@ impl server_api::ServerApi for ServerApiContractService {
                 Ok(server_api::authorization::OperationAuthorizationResponse { scope })
             })
             .await
-            .map_err(ApiError::into_repository_api_error)
+            .map_err(|error| subject_authorization::http_authorization_error(error, verification))
     }
 
     async fn bound_operation_authorize(
@@ -10893,6 +10898,11 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
+        let verification = if context.runtime_source.is_some() {
+            workdir::authorization::HostAuthorizationVerification::RequestVerified
+        } else {
+            workdir::authorization::HostAuthorizationVerification::Unverified
+        };
         let started = std::time::Instant::now();
         let worker_hash = context
             .runtime_source
@@ -10994,7 +11004,13 @@ impl server_api::ServerApi for ServerApiContractService {
                                 resource: resource.clone(),
                             },
                         )
-                        .map_err(|_| unavailable())?;
+                        .map_err(|error| {
+                            if matches!(&error.error, Error::WorkspacePermissionDenied(_)) {
+                                ApiError::from(unavailable())
+                            } else {
+                                error
+                            }
+                        })?;
                         // Return the actual target even on the ordinary non-Subject
                         // path; a broader matching grant is not ownership metadata.
                         Some(resource)
@@ -11004,7 +11020,7 @@ impl server_api::ServerApi for ServerApiContractService {
             })
             .await;
         tracing::debug!(target: "yoi::bound_authorization", stage = "domain_finished", elapsed_ms = started.elapsed().as_millis(), ?worker_hash, success = result.is_ok());
-        result.map_err(ApiError::into_repository_api_error)
+        result.map_err(|error| subject_authorization::http_authorization_error(error, verification))
     }
 
     async fn subjektiv_subject_policy_get(

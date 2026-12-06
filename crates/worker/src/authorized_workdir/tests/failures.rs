@@ -273,6 +273,12 @@ async fn unrecognized_transport_and_invalid_responses_fail_closed_without_invent
         "unknown-reason",
         "wrong-media",
         "generic-503",
+        "malformed-401",
+        "malformed-403",
+        "wrong-media-401",
+        "wrong-media-403",
+        "generic-401",
+        "generic-403",
     ] {
         let mut r = response(
             503,
@@ -305,12 +311,31 @@ async fn unrecognized_transport_and_invalid_responses_fail_closed_without_invent
                 );
                 Reason::ResponseInvalid
             }
-            "wrong-media" => {
+            "wrong-media" | "wrong-media-401" | "wrong-media-403" => {
+                r.status = if case.ends_with("401") {
+                    401
+                } else if case.ends_with("403") {
+                    403
+                } else {
+                    503
+                };
                 r.content_type = Some("text/plain".into());
-                Reason::Rejected
+                Reason::ResponseInvalid
+            }
+            "malformed-401" | "malformed-403" => {
+                r.status = if case.ends_with("401") { 401 } else { 403 };
+                r.body = "invalid-json /host/private token-secret".into();
+                Reason::ResponseInvalid
             }
             _ => {
-                r = response(503, None);
+                let status = if case.ends_with("401") {
+                    401
+                } else if case.ends_with("403") {
+                    403
+                } else {
+                    503
+                };
+                r = response(status, None);
                 Reason::Rejected
             }
         };

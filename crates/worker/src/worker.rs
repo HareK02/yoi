@@ -738,14 +738,13 @@ pub enum WorkspaceClientError {
     #[error("workspace request failed: {0}")]
     Request(String),
     /// Actual status from the Host authorization response, never parsed from body text.
-    #[error("workspace authorization {}: HTTP status {status}", if matches!(*status, 401 | 403) { "denied" } else { "rejected" })]
+    #[error("workspace authorization response rejected: HTTP status {status}")]
     AuthorizationRejected { status: u16 },
 }
 
 impl WorkspaceClientError {
     pub fn is_authorization_denial(&self) -> bool {
-        matches!(self, Self::AuthorizationRejected { status: 401 | 403 })
-            || matches!(self, Self::AuthorizationFailed(diagnostic) if diagnostic.classification == workdir::authorization::HostAuthorizationClassification::Denied)
+        matches!(self, Self::AuthorizationFailed(diagnostic) if diagnostic.classification == workdir::authorization::HostAuthorizationClassification::Denied)
     }
 }
 
@@ -765,25 +764,29 @@ fn authorization_response_error(response: &WorkspaceResponse) -> WorkspaceClient
             .next()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
     });
-    if json {
-        if let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body) {
-            if let Some(diagnostic) = error.authorization {
-                let compatible = diagnostic.is_consistent()
-                    && match diagnostic.classification {
-                        C::Denied => matches!(response.status, 401 | 403),
-                        C::Unavailable => response.status == 503,
-                        _ => false,
-                    };
-                return if compatible {
-                    WorkspaceClientError::AuthorizationFailed(diagnostic)
-                } else {
-                    invalid_authorization_response()
+    if !json {
+        return invalid_authorization_response();
+    }
+    if let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body) {
+        if let Some(diagnostic) = error.authorization {
+            let compatible = diagnostic.is_consistent()
+                && match diagnostic.classification {
+                    C::Denied => matches!(response.status, 401 | 403),
+                    C::Unavailable => response.status == 503,
+                    C::RequestFailed => response.status == 500,
+                    _ => false,
                 };
-            }
-        } else if serde_json::from_str::<serde_json::Value>(&response.body)
-            .ok()
-            .is_some_and(|value| value.get("authorization").is_some())
-        {
+            return if compatible {
+                WorkspaceClientError::AuthorizationFailed(diagnostic)
+            } else {
+                invalid_authorization_response()
+            };
+        }
+    } else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&response.body) else {
+            return invalid_authorization_response();
+        };
+        if value.get("authorization").is_some() {
             return invalid_authorization_response();
         }
     }
@@ -1897,7 +1900,7 @@ mod operation_authorization_tests {
             .authorize_operation("ticket.create", &resource)
             .unwrap_err()
             .to_string();
-        assert!(reason.contains("HTTP status 403"));
+        assert!(reason.contains("host_authorization_response_invalid"));
         assert!(!reason.contains("permission revoked"));
         assert!(!reason.contains("private"));
         let requests = client.requests.lock().unwrap();
@@ -1914,7 +1917,7 @@ mod operation_authorization_tests {
     }
 
     #[test]
-    fn authorization_status_is_selected_from_transport_not_body_or_error_prose() {
+    fn untyped_authorization_status_or_prose_does_not_attest_denial() {
         let resource = PermissionResource::Workspace {
             workspace_id: "workspace/test".into(),
         };
@@ -1935,10 +1938,12 @@ mod operation_authorization_tests {
                 let error = client
                     .authorize_operation("ticket.create", &resource)
                     .unwrap_err();
-                assert_eq!(error.is_authorization_denial(), matches!(status, 401 | 403));
-                assert!(
-                    matches!(error, WorkspaceClientError::AuthorizationRejected { status: observed } if observed == status)
-                );
+                assert!(!error.is_authorization_denial());
+                assert!(matches!(
+                    error,
+                    WorkspaceClientError::AuthorizationFailed(diagnostic)
+                        if diagnostic.classification == workdir::authorization::HostAuthorizationClassification::InvalidResponse
+                ));
                 assert_eq!(client.requests.lock().unwrap().len(), 1);
             }
         }

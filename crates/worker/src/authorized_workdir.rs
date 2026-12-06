@@ -250,7 +250,6 @@ fn authorization_error(error: crate::WorkspaceClientError) -> WorkdirError {
     };
     let diagnostic = match error {
         E::AuthorizationFailed(diagnostic) => diagnostic,
-        E::AuthorizationRejected { status: 401 | 403 } => F::local(C::Denied, R::HostDenied),
         E::AuthorizationRejected { .. } => F::local(C::Rejected, R::Rejected),
         E::Unavailable(_) => F::local(C::Unavailable, R::HostUnavailable),
         E::InvalidPath(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
@@ -607,7 +606,12 @@ mod tests {
                     }));
                 }
             }
-            Err(WorkspaceClientError::AuthorizationRejected { status: 403 })
+            Err(WorkspaceClientError::AuthorizationFailed(
+                workdir::authorization::HostAuthorizationFailure::local(
+                    workdir::authorization::HostAuthorizationClassification::Denied,
+                    workdir::authorization::HostAuthorizationReason::HostDenied,
+                ),
+            ))
         }
     }
 

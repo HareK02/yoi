@@ -22,6 +22,135 @@ impl std::io::Write for BoundLog {
 }
 
 #[tokio::test]
+async fn signed_registered_bash_retains_authority_failure_after_successful_proof_verification() {
+    use tracing::instrument::WithSubscriber;
+
+    let f = Fixture::new().await;
+    owner_subject_policy(
+        &f.api,
+        &f.owner,
+        &f.subject,
+        key_assignment(&["bash.execute"]),
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let provider = Arc::new(CountedLocal {
+        local: LocalWorkdirSession::new(
+            manifest::Scope::writable(root.path()).unwrap(),
+            root.path().into(),
+        ),
+        starts: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+    });
+    let client = f.client(&f.source);
+    let session = worker::authorized_workdir::authorized_workdir_session(
+        provider.clone(),
+        client.clone(),
+        "signed-local-attachment".into(),
+    );
+    let (_, tool) = tools::bash_tool(session.clone(), tools::bash_output::BashOutputView::new())();
+    // Proof trust/JTI/catalog/singleton checks remain intact. Only the policy
+    // table queried later by the domain handler is unavailable in this isolated DB.
+    f.api
+        .config_store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE workspace_configuration_policies RENAME TO private_authority_secret",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let error = tool
+        .execute(
+            r#"{"command":"printf private-command-secret > forbidden", "cwd":".", "timeout":5}"#,
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    let agen::tool::ToolError::ExecutionFailure(output) = error else {
+        panic!("expected typed post-proof failure: {error:?}")
+    };
+    let wire: Value = serde_json::from_str(output.content.as_ref().unwrap()).unwrap();
+    assert_eq!(wire["failure"]["reason"], "host_authorization_unavailable");
+    assert_eq!(wire["failure"]["details"]["classification"], "unavailable");
+    assert_eq!(
+        wire["failure"]["details"]["host_authorization"]["verification"],
+        "request_verified"
+    );
+    assert!(wire["failure"]["details"]["host_authorization"]["request_ref"].is_string());
+    assert_eq!(provider.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        client.authorization_requests.lock().unwrap().len(),
+        1,
+        "no hidden authorization retry"
+    );
+    assert!(!root.path().join("forbidden").exists());
+    let public = serde_json::to_string(&output).unwrap();
+    for secret in [
+        "private-command-secret",
+        "private_authority_secret",
+        "sqlite_unavailable",
+        root.path().to_str().unwrap(),
+    ] {
+        assert!(!public.contains(secret));
+    }
+    // Both HTTP authorization methods preserve the same closed diagnostic and
+    // independently correlated private log after their executor returns.
+    for (suffix, body) in [
+        (
+            "check",
+            json!({"operation":"bash.execute","resource":{"kind":"workdir","working_directory_id":"signed-local-attachment","path":".","recursive":true}}),
+        ),
+        (
+            "bound-check",
+            json!({"operation":"bash.execute","target":{"kind":"subject"}}),
+        ),
+    ] {
+        let path = format!("/api/w/{TEST_WORKSPACE_ID}/authorization/{suffix}");
+        let request = runtime_source_request(
+            &f.identity,
+            Some(&f.source.worker_id),
+            "POST",
+            &path,
+            serde_json::to_vec(&body).unwrap(),
+        );
+        let log = BoundLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .json()
+            .flatten_event(true)
+            .with_writer(move || writer.clone())
+            .finish();
+        let (status, body) = response(&f.api, request).with_subscriber(subscriber).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{suffix}: {body}");
+        let diagnostic = &body["authorization"];
+        assert_eq!(diagnostic["classification"], "unavailable");
+        assert_eq!(diagnostic["verification"], "request_verified");
+        let reference = diagnostic["request_ref"].as_str().unwrap();
+        let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let event = logs
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["event"] == "host_operation_authorization_failed")
+            .unwrap();
+        assert!(event["request_ref"].as_str().unwrap().contains(reference));
+        assert_eq!(event["private_cause"], "sqlite_unavailable");
+        let public = body.to_string();
+        for secret in [
+            "private_authority_secret",
+            "sqlite_unavailable",
+            root.path().to_str().unwrap(),
+        ] {
+            assert!(!public.contains(secret));
+        }
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn bound_registered_tools_preserve_denial_and_authority_failure_before_provider_dispatch() {
     // This current-thread runtime also polls Bash's spawned startup owner.
     // Keep its thread-local subscriber active across those task boundaries.
@@ -122,7 +251,7 @@ async fn bound_registered_tools_preserve_denial_and_authority_failure_before_pro
         let events: Vec<Value> = logs
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["event"] == "bound_operation_authorization_failed")
+            .filter(|event| event["event"] == "host_operation_authorization_failed")
             .collect();
         assert_eq!(
             events.len(),
@@ -317,6 +446,11 @@ async fn signed_registered_bash_distinguishes_policy_denial_and_store_unavailabi
     };
     let denied: Value = serde_json::from_str(denied.content.as_ref().unwrap()).unwrap();
     assert_eq!(denied["failure"]["details"]["classification"], "denied");
+    assert_eq!(
+        denied["failure"]["details"]["host_authorization"]["verification"],
+        "request_verified"
+    );
+    assert!(denied["failure"]["details"]["host_authorization"]["request_ref"].is_string());
     assert_eq!(provider.starts.load(Ordering::SeqCst), 1);
     assert!(!root.path().join("denied").exists());
     owner_subject_policy(
