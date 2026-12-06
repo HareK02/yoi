@@ -74,8 +74,9 @@ fn waiting(ticket: &str, row: &Value, key: &str) -> Value {
 }
 
 // Creation is deliberately idle and Ticket-free. Observe the exact live
-// connections through the public Tool, confirm the claim, then submit typed input.
-fn assign_and_submit(
+// attachments, record involvement without assigning Ticket responsibility or
+// granting resources, then submit typed input. OpenMergeRequest binds its own Worker.
+fn record_and_submit(
     request: &agen::llm_client::Request,
     prefix: &str,
     ticket: &str,
@@ -136,35 +137,43 @@ fn assign_and_submit(
     let connections = details["workdir_connections"].as_array().unwrap();
     let attachments = spawn["workdir_attachments"].as_array().unwrap();
     assert_eq!(connections.len(), attachments.len());
-    let bindings: Vec<_> = connections.iter().map(|connection| {
-        assert!(attachments.iter().any(|attachment| {
-            attachment["alias"] == connection["alias"]
-                && attachment["working_directory_id"] == connection["working_directory_id"]
-        }), "only the selected Workdir attachments may be claimed: {connection}");
+    for connection in connections {
+        assert!(
+            attachments.iter().any(|attachment| {
+                attachment["alias"] == connection["alias"]
+                    && attachment["working_directory_id"] == connection["working_directory_id"]
+            }),
+            "only the selected Workdir attachments may be connected: {connection}"
+        );
         assert!(!connection["connection_id"].as_str().unwrap().is_empty());
-        json!({"alias":connection["alias"],"working_directory_id":connection["working_directory_id"],
-            "connection_id":connection["connection_id"]})
-    }).collect();
-    let claim_id = format!("{prefix}-claim");
-    let Some(claimed) = success(request, &claim_id) else {
+    }
+    let relate_id = format!("{prefix}-relate");
+    let Some(related) = success(request, &relate_id) else {
         return Some(call(
             request,
-            &claim_id,
-            "TicketWorkerAssign",
+            &relate_id,
+            "TicketRelatedWorkerAdd",
             json!({
             "ticket":ticket,"runtime_id":spawned["runtime_id"],"worker_id":spawned["worker_id"],
-            "orchestrator_assignment_id":row["assignment_id"],
-            "operation_id":format!("{prefix}-claim-{ticket}"),"workdir_bindings":bindings}),
+            "operation_key":format!("{prefix}-relate-{ticket}")}),
         ));
     };
-    assert_eq!(claimed["ticket_id"], ticket);
-    assert_eq!(claimed["assignment"]["role"], "worker");
-    assert!(claimed["assignment"]["assignment_id"].is_string());
-    assert_eq!(
-        claimed["assignment"]["principal"],
-        json!({"kind":"worker",
-        "runtime_id":spawned["runtime_id"],"worker_id":spawned["worker_id"]})
-    );
+    assert_eq!(related["ticket_id"], ticket);
+    assert_eq!(related["runtime_id"], spawned["runtime_id"]);
+    assert_eq!(related["worker_id"], spawned["worker_id"]);
+    assert!(related["record_id"].is_string());
+    assert_eq!(related["provenance"]["kind"], "added");
+    let tracking_id = format!("{prefix}-retained-assignment");
+    let Some(tracking) = success(request, &tracking_id) else {
+        return Some(call(
+            request,
+            &tracking_id,
+            "TicketAssignmentTrackingQuery",
+            json!({"ticket":ticket}),
+        ));
+    };
+    assert_eq!(tracking.as_array().unwrap(), &[row.clone()]);
+    assert_eq!(row["principal"]["kind"], "subject");
     let submit_id = format!("{prefix}-submit");
     let Some(accepted) = success(request, &submit_id) else {
         return Some(call(
@@ -326,7 +335,7 @@ impl MrModel {
                 input["spawn"].clone(),
             );
         };
-        if let Some(events) = assign_and_submit(
+        if let Some(events) = record_and_submit(
             request,
             "mr-body",
             ticket,
@@ -1509,7 +1518,7 @@ impl FullModel {
                 input["spawn"].clone(),
             );
         };
-        if let Some(events) = assign_and_submit(
+        if let Some(events) = record_and_submit(
             request,
             "full-body",
             ticket,
