@@ -1768,6 +1768,11 @@ where
     let sub_worker_enabled = feature_config.sub_worker.enabled;
     let mut feature_registry =
         crate::feature::builtin::subjektiv_composition::compose_jobs(worker)?;
+    if !worker.has_compaction_feature() {
+        feature_registry.add_module(crate::compact::feature::CompactionFeature::new(
+            worker.manifest(),
+        ));
+    }
     match worker.plugin_tools() {
         Some(tools) => {
             feature_registry.add_module(tools);
@@ -5222,7 +5227,7 @@ mod tests {
         let Event::Error { message, .. } = events.try_recv().expect("one error event") else {
             panic!("expected Error event");
         };
-        assert!(message.contains("compact worker did not produce a summary"));
+        assert!(message.contains("compaction service did not produce a summary"));
         assert!(message.contains("terminal append failed"));
         assert!(events.try_recv().is_err(), "must report once");
     }

@@ -148,6 +148,7 @@ async fn fixture(
     )
     .await
     .unwrap();
+    worker.install_compaction_feature().unwrap();
     worker.set_system_prompt_template(
         crate::SystemPromptTemplate::parse("default", PromptCatalogSource::builtins_only())
             .unwrap(),
@@ -334,6 +335,7 @@ async fn accepted_precommit_failures_survive_disconnect_exact_retry_and_real_res
             )
             .await
             .unwrap();
+        restored.install_compaction_feature().unwrap();
         assert_eq!(restored.pending_submissions().outcomes.len(), 2);
         assert!(restored.pending_submissions().submissions.is_empty());
         assert_eq!(

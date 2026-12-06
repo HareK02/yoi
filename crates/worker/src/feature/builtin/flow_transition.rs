@@ -548,7 +548,6 @@ where
             )),
             // Evidence exploration is not bounded by an arbitrary model-turn count.
             max_turns: None,
-            compaction_budget: None,
             engine_configurator: None,
             features,
             required_tools: &[

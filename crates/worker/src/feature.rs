@@ -33,8 +33,8 @@ use thiserror::Error;
 
 use crate::hook::{
     BeforeSessionRewrite, Hook, HookExecutionPolicy, HookRegistryBuilder, OnPromptSubmit,
-    OnTurnEnd, PostToolCall, PreLlmRequest, PreToolCall, RunCommitted, RunExit, WorkerRestored,
-    WorkerStopping,
+    OnTurnEnd, PostToolCall, PreLlmRequest, PreToolCall, RequestReady, RunCommitted, RunExit,
+    WorkerRestored, WorkerStopping,
 };
 use background::{
     BackgroundTaskSpec, FeatureBackgroundTask, FeatureBackgroundTaskRegistry,
@@ -273,6 +273,7 @@ pub enum FeatureRuntimeKind {
 pub enum FeatureHookPoint {
     PromptSubmit,
     PreLlmRequest,
+    RequestReady,
     PreToolCall,
     PostToolCall,
     AssistantTurnEnd,
@@ -1117,6 +1118,25 @@ impl HookContributionRegistrar<'_> {
         self.require_declared(&declaration)?;
         self.hook_builder
             .add_named_pre_llm_request(
+                format!("{}:{}", self.feature_id, declaration.name),
+                policy,
+                hook,
+            )
+            .map_err(|error| FeatureInstallError::InvalidDescriptor(error.to_string()))?;
+        self.record(declaration);
+        Ok(())
+    }
+
+    pub fn add_request_ready(
+        &mut self,
+        name: impl Into<String>,
+        policy: HookExecutionPolicy,
+        hook: impl Hook<RequestReady> + 'static,
+    ) -> Result<(), FeatureInstallError> {
+        let declaration = HookDeclaration::new(name, FeatureHookPoint::RequestReady);
+        self.require_declared(&declaration)?;
+        self.hook_builder
+            .add_named_request_ready(
                 format!("{}:{}", self.feature_id, declaration.name),
                 policy,
                 hook,
