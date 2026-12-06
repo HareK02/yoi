@@ -3,6 +3,7 @@
 //! run unchanged; the existing Workdirless Runtime is only the execution boundary.
 //! These tests prove dispatch exclusion, not real model input or OS crash recovery.
 use super::*;
+use rusqlite::OptionalExtension;
 use server_api::launch_policy::{
     WorkerLaunchPolicy, WorkerLaunchPolicyAction, WorkerLaunchPolicyMutation,
     WorkerLaunchPolicyReceipt,
@@ -112,6 +113,61 @@ fn replace(policy: &WorkerLaunchPolicy) -> WorkerLaunchPolicyAction {
     }
 }
 
+fn bound_policy_launch(
+    f: &Fixture,
+) -> Option<(
+    server_api::authorization::CoreWorkerExecutionGrant,
+    worker_runtime::config_bundle::ConfigBundle,
+)> {
+    // Reopen SQLite independently: the checkpoint must follow a committed grant
+    // AND immutable bundle binding, not merely an in-memory reservation count.
+    let store = SqliteWorkspaceStore::open_for_test(&f.api.config.database_path).unwrap();
+    let worker: Option<String> = store.with_conn(|connection| {
+        Ok(connection.query_row(
+            "SELECT worker_id FROM core_worker_execution_grants WHERE workspace_id=?1 AND policy_id='failure-window'",
+            [TEST_WORKSPACE_ID], |row| row.get(0),
+        ).optional()?)
+    }).unwrap();
+    worker.map(|worker| {
+        let launch = store
+            .bound_core_worker_profile(
+                TEST_WORKSPACE_ID,
+                &RuntimeWorkerRef::new(&f.source.runtime_id, &worker),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch.0.worker_id, worker);
+        assert_eq!(launch.0.workspace_id, TEST_WORKSPACE_ID);
+        assert_eq!(launch.0.profile_digest, launch.1.computed_digest());
+        launch
+    })
+}
+
+fn assert_policy_invalidated(status: StatusCode, body: &Value) {
+    assert!(!status.is_success(), "{body}");
+    // Assert the owning policy diagnosis without prescribing T831's separately
+    // owned HTTP classification for observed denial.
+    assert!(
+        body.to_string()
+            .contains("Launch policy is revoked, deleted or has a different authorization key"),
+        "unrelated failure: {status}: {body}"
+    );
+}
+
+async fn query_tickets(f: &Fixture, worker: &RuntimeWorkerRef) -> (StatusCode, Value) {
+    response(
+        &f.api,
+        runtime_source_request(
+            &f.identity,
+            Some(&worker.worker_id),
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query"),
+            serde_json::to_vec(&json!({"limit":1})).unwrap(),
+        ),
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn policy_mutation_before_reserve_after_bind_and_before_dispatch_excludes_initial_input() {
     for checkpoint in [
@@ -157,10 +213,20 @@ async fn policy_mutation_before_reserve_after_bind_and_before_dispatch_excludes_
                 .unwrap();
             assert_eq!(f.runtime.spawn_requests().len(), calls);
             let bound = creation_record_counts(&f);
+            let saved_launch = bound_policy_launch(&f);
             if checkpoint == WorkerLaunchCheckpoint::BeforeReservation {
                 assert_eq!(bound, before, "no child reserved yet");
+                assert!(saved_launch.is_none());
             } else {
-                assert_ne!(bound, before, "grant and child already durably bound");
+                assert_ne!(bound, before, "child already reserved");
+                let (grant, _) = saved_launch
+                    .as_ref()
+                    .expect("committed core grant and bundle");
+                assert_eq!(grant.assignment, policy.child_permissions);
+                assert!(
+                    matches!(&grant.source, server_api::authorization::CoreWorkerGrantSource::LaunchPolicy { policy_id, policy_authorization_key, .. }
+                    if policy_id == &policy.policy_id && policy_authorization_key == &policy.authorization_key)
+                );
             }
             let current = mutate_policy(
                 &f,
@@ -178,10 +244,8 @@ async fn policy_mutation_before_reserve_after_bind_and_before_dispatch_excludes_
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
-                !status.is_success(),
-                "{checkpoint:?}, revoke={revoke}: {body}"
-            );
+            assert_policy_invalidated(status, &body);
+            assert_eq!(bound_policy_launch(&f), saved_launch);
             assert_eq!(
                 f.runtime.spawn_requests().len(),
                 calls,
@@ -195,7 +259,8 @@ async fn policy_mutation_before_reserve_after_bind_and_before_dispatch_excludes_
             assert_ne!(restored.authorization_key, policy.authorization_key);
             let records = creation_record_counts(&f);
             let (status, body) = f.spawn(&f.source, request).await;
-            assert!(!status.is_success(), "old operation revived: {body}");
+            assert_policy_invalidated(status, &body);
+            assert_eq!(bound_policy_launch(&f), saved_launch);
             assert_eq!(creation_record_counts(&f), records);
             assert_eq!(f.runtime.spawn_requests().len(), calls);
         }
@@ -208,11 +273,12 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
     let policy = create_policy(&f).await;
     let child = f.policy_child("accepted-before-update", &policy).await;
     let saved = f.core_grant(&child);
-    assert_eq!(f.check(&child, &query_permission()).await.0, StatusCode::OK);
+    assert_eq!(query_tickets(&f, &child).await.0, StatusCode::OK);
     let calls = f.runtime.spawn_requests().len();
     let updated = mutate_policy(&f, "replace-accepted", Some(&policy), replace(&policy)).await;
     assert_ne!(updated.authorization_key, policy.authorization_key);
-    assert!(!f.check(&child, &query_permission()).await.0.is_success());
+    let (status, body) = query_tickets(&f, &child).await;
+    assert_policy_invalidated(status, &body);
     assert_eq!(f.core_grant(&child), saved);
     let records = creation_record_counts(&f);
     let (status, body) = f
@@ -221,17 +287,11 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
             policy_create_request(&f.source.runtime_id, "accepted-before-update", &policy),
         )
         .await;
-    assert!(
-        !status.is_success(),
-        "historical acceptance is not current permission: {body}"
-    );
+    assert_policy_invalidated(status, &body);
     assert_eq!(creation_record_counts(&f), records);
     assert_eq!(f.runtime.spawn_requests().len(), calls);
     let current = f.policy_child("accepted-current-key", &updated).await;
-    assert_eq!(
-        f.check(&current, &query_permission()).await.0,
-        StatusCode::OK
-    );
+    assert_eq!(query_tickets(&f, &current).await.0, StatusCode::OK);
     mutate_policy(
         &f,
         "delete-accepted",
@@ -239,7 +299,9 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
         WorkerLaunchPolicyAction::Delete,
     )
     .await;
-    assert!(!f.check(&current, &query_permission()).await.0.is_success());
-    assert!(!f.check(&child, &query_permission()).await.0.is_success());
+    let (status, body) = query_tickets(&f, &current).await;
+    assert_policy_invalidated(status, &body);
+    let (status, body) = query_tickets(&f, &child).await;
+    assert_policy_invalidated(status, &body);
     assert_eq!(f.core_grant(&child), saved);
 }

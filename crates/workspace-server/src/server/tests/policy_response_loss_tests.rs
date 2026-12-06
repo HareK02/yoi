@@ -229,11 +229,22 @@ async fn explicit_policy_lost_runtime_reply_reopen_reuses_child_grant_bundle_and
         .header("authorization", format!("Bearer {}", f.owner_token))
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(json!({"expected_observation_token":token,"request_id":"restore-revoked-policy"}).to_string())).unwrap()).await.unwrap();
+    let restore_status = response.status();
+    let restore_body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let restore_body = String::from_utf8(restore_body.to_vec()).unwrap();
+    assert!(!restore_status.is_success(), "{restore_body}");
     assert!(
-        !response.status().is_success(),
-        "revoked launch cannot restore"
+        restore_body
+            .contains("Launch policy is revoked, deleted or has a different authorization key"),
+        "unrelated restore refusal: {restore_status}: {restore_body}"
     );
-    assert!(!signed_create(&f, source_id, &request).await.0.is_success());
+    let (status, body) = signed_create(&f, source_id, &request).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        body.to_string()
+            .contains("Launch policy is revoked, deleted or has a different authorization key"),
+        "unrelated replay refusal: {status}: {body}"
+    );
     assert_eq!(
         f.api
             .config_store
