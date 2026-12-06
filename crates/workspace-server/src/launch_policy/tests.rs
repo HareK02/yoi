@@ -15,7 +15,13 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, owner_account_id TEXT NOT NULL, state TEXT NOT NULL); INSERT INTO workspaces VALUES('w','owner','active'),('other','owner','active');").unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, owner_account_id TEXT NOT NULL, state TEXT NOT NULL); INSERT INTO workspaces VALUES('w','owner','active'),('other','owner','active');
+            CREATE TABLE accounts (account_id TEXT PRIMARY KEY, kind TEXT NOT NULL);
+            INSERT INTO accounts VALUES('owner','user');
+            CREATE TABLE workspace_members (workspace_id TEXT, account_id TEXT);
+            CREATE TABLE users (user_id TEXT PRIMARY KEY, account_id TEXT);
+            CREATE TABLE user_activations (user_id TEXT);
+        ").unwrap();
         conn.execute_batch(CURRENT_SCHEMA).unwrap();
         Self {
             _dir: dir,
