@@ -249,6 +249,61 @@ impl WorkingDirectoryBinding {
     }
 }
 
+impl WorkingDirectoryBinding {
+    pub(crate) fn operation_resources(&self) -> Arc<dyn workdir::WorkdirOperationResources> {
+        Arc::new(WorkingDirectoryOperationResources {
+            occupancy: self.occupancy.clone(),
+            id: self.occupancy_id.clone(),
+            generation: self.generation.clone(),
+            root: self.root.clone(),
+        })
+    }
+
+    // Credential authority remains session-scoped and is revoked by provider close.
+    // The passive operation factory must not retain a second credential owner.
+    pub(crate) fn retained_session_resources(&self) -> Vec<Arc<dyn WorkdirSessionResource>> {
+        self.session_resources.clone()
+    }
+}
+
+#[derive(Debug)]
+struct WorkingDirectoryOperationResources {
+    occupancy: occupancy::Occupancy,
+    id: String,
+    generation: occupancy::Generation,
+    root: PathBuf,
+}
+
+impl workdir::WorkdirOperationResources for WorkingDirectoryOperationResources {
+    fn acquire(&self) -> Result<Vec<Arc<dyn WorkdirSessionResource>>, workdir::WorkdirError> {
+        let lease = self
+            .occupancy
+            .acquire_session_use(&self.id, &self.generation)
+            .map_err(|error| match error.reason {
+                Some(WorkdirManagementReason::NotFound) => stale_operation_binding(),
+                Some(WorkdirManagementReason::CleanupResourceBusy) => {
+                    workdir::WorkdirError::Conflict("Workdir removal is in progress".into())
+                }
+                _ => workdir::WorkdirError::Unavailable(
+                    "Workdir operation resources could not be acquired".into(),
+                ),
+            })?;
+        if !workdir_root_is_available(&self.root) {
+            return Err(stale_operation_binding());
+        }
+        Ok(vec![Arc::new(lease)])
+    }
+
+    fn checkout_lock(&self) -> Arc<std::sync::Mutex<()>> {
+        self.generation.checkout_lock()
+    }
+}
+
+fn stale_operation_binding() -> workdir::WorkdirError {
+    workdir::WorkdirError::NotFound(PathBuf::from("."))
+        .with_failure_reason(workdir::WorkdirFailureReason::WorkingDirectoryNotFound)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkingDirectoryDiagnostic {
     pub reason: Option<WorkdirManagementReason>,
@@ -363,7 +418,11 @@ pub trait WorkingDirectoryMaterializer: Send + Sync + 'static {
 }
 
 fn binding_paths_are_available(binding: &WorkingDirectoryBinding) -> bool {
-    let Ok(root) = binding.root.canonicalize() else {
+    workdir_root_is_available(binding.root())
+}
+
+fn workdir_root_is_available(path: &Path) -> bool {
+    let Ok(root) = path.canonicalize() else {
         return false;
     };
     if !root.is_dir() {
@@ -3911,8 +3970,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bound_ssh_workdir_uses_attachment_scoped_agent_and_cleans_it_up() {
+    #[tokio::test]
+    async fn bound_ssh_workdir_uses_attachment_scoped_agent_and_cleans_it_up() {
         crate::restore_test_environment::require_restore_test_environment();
         let repo = create_clean_repo();
         // ssh-agent and the broker receive relative socket paths in this owned
@@ -4163,7 +4222,26 @@ mod tests {
             1,
             "live Workdir session must retain its Runtime-internal agent"
         );
+        let session_root = binding.root().canonicalize().unwrap();
+        let session = workdir::LocalWorkdirSession::materialized_bound_with_environment(
+            workdir::Workdir::new(&id),
+            session_root.clone(),
+            binding.cwd().canonicalize().unwrap(),
+            manifest::SharedScope::new(manifest::Scope::writable(&session_root).unwrap()),
+            workdir::WorkdirSessionCapabilities::ALL,
+            binding.command_environment(),
+            binding.retained_session_resources(),
+        )
+        .with_operation_resources(binding.operation_resources())
+        .unwrap();
         drop(binding);
+        assert!(
+            ssh_command.exists(),
+            "the open session owns credential authority"
+        );
+        workdir::WorkdirSession::close(&session).await.unwrap();
+        // The closed handle and passive factory remain alive, but neither may
+        // retain the revoked broker/agent resource.
         assert!(!ssh_command.exists());
         assert_eq!(
             fs::read_dir(runtime_path.join(".repository-agents"))
