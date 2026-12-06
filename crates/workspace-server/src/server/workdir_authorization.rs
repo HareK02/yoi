@@ -122,6 +122,10 @@ fn authorize_accesses(
 ) -> ApiResult<()> {
     match operation {
         WorkdirSessionOperation::Stat(request) => check(READ, &request.path, false),
+        WorkdirSessionOperation::FilesystemCapacity(request) => check(READ, &request.path, false),
+        WorkdirSessionOperation::CheckedFilesystemCapacity(request) => {
+            check(READ, &request.request.path, false)
+        }
         WorkdirSessionOperation::Read(request) => check(READ, &request.path, false),
         WorkdirSessionOperation::ReadBytes(request) => check(READ, &request.path, false),
         WorkdirSessionOperation::Write(request) => check(WRITE, &request.path, false),

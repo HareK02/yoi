@@ -1491,6 +1491,40 @@ impl WorkdirSession for ScopedWorkdirSession {
         Ok(result)
     }
 
+    async fn filesystem_capacity(
+        &self,
+        request: crate::FilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.checked_filesystem_capacity(crate::CheckedFilesystemCapacityRequest::new(request))
+            .await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        mut request: crate::CheckedFilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        let _scope_guard = self.scope_lock.lock().await;
+        request.validate()?;
+        let caller_path = request.request.path.clone();
+        request.request.path = self
+            .resolve_operation_path(&caller_path, WorkdirToolScopePermission::Read)
+            .await?;
+        self.ensure_read(&request.request.path, WorkdirSessionCapability::Read)?;
+        for layer in &mut request.scope_layers {
+            for rule in layer {
+                rule.target = self.resolve_path(&rule.target)?;
+            }
+        }
+        if let Some(rules) = &self.scope {
+            request.scope_layers.push(rules.clone());
+        }
+        request.validate()?;
+        let mut result = self.source.checked_filesystem_capacity(request).await?;
+        self.ensure_active()?;
+        result.path = caller_path;
+        Ok(result)
+    }
+
     async fn stat(&self, mut request: StatRequest) -> Result<StatResult, WorkdirError> {
         let path = self
             .resolve_operation_path(&request.path, WorkdirToolScopePermission::Read)
@@ -1809,6 +1843,20 @@ impl WorkdirSession for ReadOnlyWorkdirSession {
             .intersection(WorkdirSessionCapabilities::READ_ONLY);
         Ok(result)
     }
+    async fn filesystem_capacity(
+        &self,
+        request: crate::FilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.inner.filesystem_capacity(request).await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        request: crate::CheckedFilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.inner.checked_filesystem_capacity(request).await
+    }
+
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
         self.inner.stat(request).await
     }

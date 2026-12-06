@@ -10,12 +10,13 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::broadcast;
 use workdir::{
-    CheckoutObservation, CheckoutRequest, CheckoutResult, CheckoutSearchRequest,
-    CheckoutSearchResult, CommandEvent, CommandHandle, CommandOutput, CommandOutputRequest,
-    CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult, GlobRequest,
-    GlobResult, GrepRequest, GrepResult, ListRequest, ListResult, ReadBytesRequest,
-    ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult, Workdir, WorkdirError,
-    WorkdirPath, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
+    CheckedFilesystemCapacityRequest, CheckoutObservation, CheckoutRequest, CheckoutResult,
+    CheckoutSearchRequest, CheckoutSearchResult, CommandEvent, CommandHandle, CommandOutput,
+    CommandOutputRequest, CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult,
+    FilesystemCapacityRequest, FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest,
+    GrepResult, ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest,
+    ReadResult, StatRequest, StatResult, Workdir, WorkdirError, WorkdirPath,
+    WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
     WorkdirSessionCapabilities, WorkdirSessionHandle, WriteRequest, WriteResult,
 };
 
@@ -100,6 +101,8 @@ scoped_operations! {
     checkout_search(request: CheckoutSearchRequest) -> CheckoutSearchResult;
     checkout_observe(path: WorkdirPath) -> CheckoutObservation;
     checkout_execute(request: CheckoutRequest) -> CheckoutResult;
+    filesystem_capacity(request: FilesystemCapacityRequest) -> FilesystemCapacityResult;
+    checked_filesystem_capacity(request: CheckedFilesystemCapacityRequest) -> FilesystemCapacityResult;
     stat(request: StatRequest) -> StatResult;
     read(request: ReadRequest) -> ReadResult;
     read_bytes(request: ReadBytesRequest) -> ReadBytesResult;

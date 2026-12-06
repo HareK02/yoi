@@ -12,7 +12,10 @@ use server_api::launch_policy::{WorkerLaunchPolicyState, launch_policy_usage_key
 mod policy_continuity;
 
 impl WorkerAuthorityView {
-    fn core_grant(&self, worker: &RuntimeWorkerRef) -> ApiResult<Option<CoreWorkerExecutionGrant>> {
+    pub(super) fn core_grant(
+        &self,
+        worker: &RuntimeWorkerRef,
+    ) -> ApiResult<Option<CoreWorkerExecutionGrant>> {
         self.config_store
             .core_worker_execution_grant(&self.workspace_id, &worker.runtime_id, &worker.worker_id)
             .map_err(Into::into)

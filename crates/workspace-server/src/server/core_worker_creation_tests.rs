@@ -40,7 +40,7 @@ mod core_worker_creation_tests {
         .0
     }
 
-    fn configure_worker_default(api: &WorkspaceApi, operation: &str, permissions: &str) {
+    pub(super) fn configure_worker_default(api: &WorkspaceApi, operation: &str, permissions: &str) {
         use crate::config_adoption::{ConfigurationAdoptionRequest, catalog_digest};
         use crate::config_source::ConfigCommitRequest;
         use config_source::{ConfigTreeChange, VirtualPath};

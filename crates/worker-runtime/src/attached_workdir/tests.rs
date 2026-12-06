@@ -11,6 +11,8 @@ use worker::WorkspaceResponse;
 mod audit_tool_tests;
 #[path = "checked_host_tests.rs"]
 mod checked_host_tests;
+#[path = "filesystem_capacity_tests.rs"]
+mod filesystem_capacity_tests;
 #[path = "http_failure_tests.rs"]
 mod http_failure_tests;
 #[path = "managed_source_tests.rs"]

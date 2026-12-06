@@ -347,7 +347,23 @@ impl JsonSchema for WorkdirHttpApiError {
         WorkdirHttpErrorWire::json_schema(generator)
     }
 }
-impl api_macros::openapi::OpenApiSchema for WorkdirHttpApiError {}
+impl api_macros::openapi::OpenApiSchema for WorkdirHttpProblem {}
+impl api_macros::openapi::OpenApiSchema for WorkdirHttpApiError {
+    fn response_schema(
+        builder: &mut api_macros::openapi::OpenApiBuilder,
+        content_type: &str,
+    ) -> Result<serde_json::Value, api_macros::openapi::OpenApiError> {
+        match content_type {
+            "application/json" => builder.schema_ref::<WorkdirOperationApiError>(),
+            error_contract::problem::PROBLEM_CONTENT_TYPE => {
+                builder.schema_ref::<WorkdirHttpProblem>()
+            }
+            _ => Err(api_macros::openapi::OpenApiError::InvalidContract(
+                "unsupported Workdir error representation".into(),
+            )),
+        }
+    }
+}
 impl api_macros::reqwest::HttpClientError for WorkdirHttpApiError {
     fn decode_error(
         response: &api_macros::reqwest::ReceivedResponse,

@@ -259,7 +259,7 @@ impl WorkspaceClient for AvailableWorkspaceClient {
                 server_api::authorization::BoundAuthorizationTarget::Subject {}
             );
             return Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: if self.consolidation_input_granted {
                     200
                 } else {
@@ -1205,7 +1205,7 @@ impl WorkspaceClient for JournalWorkspaceClient {
                 server_api::authorization::BoundAuthorizationTarget::Subject {}
             );
             return Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: if self.journal_input_granted { 200 } else { 403 },
                 body: serde_json::json!({"scope": {
                     "kind": "subject",

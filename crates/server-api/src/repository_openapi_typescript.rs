@@ -882,6 +882,14 @@ fn validate_workdir_operations(
 ) -> Result<BTreeSet<String>, GenerationError> {
     let operations = [
         OperationContract {
+            error: "WorkdirOperationApiError",
+            path: "/api/w/{workspace_id}/working-directories/{working_directory_id}/filesystem-capacity",
+            method: "get",
+            operation_id: "workspace_workdir_filesystem_capacity",
+            request: None,
+            successes: &[("200", "WorkingDirectoryFilesystemCapacityResponse")],
+        },
+        OperationContract {
             error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/runtimes/{runtime_id}/working-directories",
             method: "get",

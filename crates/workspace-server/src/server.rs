@@ -60,6 +60,7 @@ mod subjektiv_journal;
 mod subjektiv_journal_browser;
 mod subjektiv_memory_journal;
 mod workdir_authorization;
+mod workdir_capacity;
 mod worker_launch_policies;
 mod worker_operations;
 mod worker_protocol;
@@ -1699,6 +1700,8 @@ fn external_workdir_operation_kind(operation: &WorkdirSessionOperation) -> &'sta
         WorkdirSessionOperation::CheckoutExecute(_) => "checkout_execute",
         WorkdirSessionOperation::CheckoutSearch(_) => "checkout_search",
         WorkdirSessionOperation::Stat(_) => "stat",
+        WorkdirSessionOperation::FilesystemCapacity(_) => "filesystem_capacity",
+        WorkdirSessionOperation::CheckedFilesystemCapacity(_) => "checked_filesystem_capacity",
         WorkdirSessionOperation::Read(_) => "read",
         WorkdirSessionOperation::ReadBytes(_) => "read_bytes",
         WorkdirSessionOperation::Write(_) => "write",
@@ -1895,6 +1898,48 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
                         Ok(value)
                     }
                     _ => Err(Self::mismatch("checkout_search")),
+                }
+            },
+        )
+        .await
+    }
+    async fn checked_filesystem_capacity(
+        &self,
+        request: workdir::CheckedFilesystemCapacityRequest,
+    ) -> std::result::Result<workdir::FilesystemCapacityResult, workdir::WorkdirError> {
+        self.ensure_capability(workdir::WorkdirSessionCapability::Read)?;
+        let expected = request.request.path.clone();
+        self.operate(
+            WorkdirSessionOperation::CheckedFilesystemCapacity(request),
+            |result| async move {
+                match result? {
+                    WorkdirSessionOperationResult::CheckedFilesystemCapacity(value)
+                        if value.path == expected =>
+                    {
+                        Ok(value)
+                    }
+                    _ => Err(Self::mismatch("checked_filesystem_capacity")),
+                }
+            },
+        )
+        .await
+    }
+    async fn filesystem_capacity(
+        &self,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> std::result::Result<workdir::FilesystemCapacityResult, workdir::WorkdirError> {
+        self.ensure_capability(workdir::WorkdirSessionCapability::Read)?;
+        let expected = request.path.clone();
+        self.operate(
+            WorkdirSessionOperation::FilesystemCapacity(request),
+            |result| async move {
+                match result? {
+                    WorkdirSessionOperationResult::FilesystemCapacity(value)
+                        if value.path == expected =>
+                    {
+                        Ok(value)
+                    }
+                    _ => Err(Self::mismatch("filesystem_capacity")),
                 }
             },
         )
@@ -8702,6 +8747,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::workspace_workdir_detail(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::workspace_workdir_filesystem_capacity(service.clone()))
         .merge(server_api::server_api_axum::workspace_workdir_cleanup(
             service.clone(),
         ))
@@ -16198,6 +16244,21 @@ impl server_api::ServerApi for ServerApiContractService {
             )
         })?;
         Ok(response)
+    }
+
+    async fn workspace_workdir_filesystem_capacity(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        working_directory_id: String,
+    ) -> std::result::Result<
+        server_api::WorkingDirectoryFilesystemCapacityResponse,
+        server_api::WorkdirHttpApiError,
+    > {
+        let api = self.workspace_api().map_err(|e| {
+            server_api::WorkdirHttpApiError::from(server_api::WorkdirOperationApiError::api(e))
+        })?;
+        workdir_capacity::observe(api, &actor, workspace_id, working_directory_id).await
     }
 
     async fn workspace_workdir_cleanup(
@@ -24427,6 +24488,8 @@ fn workdir_operation_label(operation: &WorkdirSessionOperation) -> &'static str 
         WorkdirSessionOperation::CheckoutObserve(_) => "checkout_observe",
         WorkdirSessionOperation::CheckoutExecute(_) => "checkout_execute",
         WorkdirSessionOperation::Stat(_) => "stat",
+        WorkdirSessionOperation::FilesystemCapacity(_) => "filesystem_capacity",
+        WorkdirSessionOperation::CheckedFilesystemCapacity(_) => "checked_filesystem_capacity",
         WorkdirSessionOperation::Read(_) => "read",
         WorkdirSessionOperation::ReadBytes(_) => "read_bytes",
         WorkdirSessionOperation::Write(_) => "write",
@@ -24569,6 +24632,8 @@ async fn scoped_execute_current_worker_workdir_operation(
         | WorkdirSessionOperation::CheckoutExecute(_)
         | WorkdirSessionOperation::CheckoutSearch(_)
         | WorkdirSessionOperation::Stat(_)
+        | WorkdirSessionOperation::FilesystemCapacity(_)
+        | WorkdirSessionOperation::CheckedFilesystemCapacity(_)
         | WorkdirSessionOperation::Read(_)
         | WorkdirSessionOperation::ReadBytes(_)
         | WorkdirSessionOperation::Write(_)
@@ -24672,6 +24737,14 @@ async fn execute_workdir_session_operation(
             .checkout_search(request)
             .await
             .map(WorkdirSessionOperationResult::CheckoutSearch),
+        WorkdirSessionOperation::CheckedFilesystemCapacity(request) => session
+            .checked_filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::CheckedFilesystemCapacity),
+        WorkdirSessionOperation::FilesystemCapacity(request) => session
+            .filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::FilesystemCapacity),
         WorkdirSessionOperation::Stat(request) => session
             .stat(request)
             .await
@@ -42261,6 +42334,8 @@ mod tests {
     mod logical_provider_factory_tests;
     #[path = "../managed_workdirs_connected_tests.rs"]
     mod managed_workdirs_connected_tests;
+    #[path = "../workdir_capacity_tests.rs"]
+    mod workdir_capacity_tests;
 
     mod ticket_related_workers_tests {
         include!("server/ticket_related_workers_tests.rs");

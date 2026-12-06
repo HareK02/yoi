@@ -137,7 +137,46 @@ async fn mixed_external_and_repository_spawn_preserves_provider_capabilities() {
 async fn assert_external_spawn(mixed: bool) {
     use worker_runtime::working_directory::WorkingDirectoryMaterializer;
     let (completed, mut completion) = tokio::sync::mpsc::channel(4);
-    let harness = ConnectedWorkerHarness::start(ConnectedAuthorizationModel { completed }).await;
+    let boundaries = Arc::new(Mutex::new(Vec::new()));
+    let captured = boundaries.clone();
+    let harness = ConnectedWorkerHarness::start_with_layer(
+        ConnectedAuthorizationModel { completed },
+        move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let captured = captured.clone();
+                    async move {
+                        let boundary = if request.uri().path().ends_with("/workdir-attachments") {
+                            Some("attachment_inventory")
+                        } else if request.uri().path().ends_with("/workdir-session/open") {
+                            Some("provider_open")
+                        } else {
+                            None
+                        };
+                        let response = next.run(request).await;
+                        if let Some(boundary) = boundary {
+                            let (parts, body) = response.into_parts();
+                            let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                            let count = (boundary == "attachment_inventory")
+                                .then(|| {
+                                    serde_json::from_slice::<Value>(&bytes).unwrap()["items"]
+                                        .as_array()
+                                        .map(Vec::len)
+                                })
+                                .flatten();
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push((boundary, parts.status.as_u16(), count));
+                            return Response::from_parts(parts, Body::from(bytes));
+                        }
+                        response
+                    }
+                },
+            ))
+        },
+    )
+    .await;
     let share = ExternalShare::new(&harness.api, "shared-code");
     let reference = mixed.then(|| ExternalShare::new(&harness.api, "shared-reference"));
     assert!(
@@ -195,8 +234,35 @@ async fn assert_external_spawn(mixed: bool) {
     assert_eq!(
         status,
         StatusCode::OK,
-        "{created}; {:?}",
-        harness.runtime_errors.lock().unwrap()
+        "{created}; runtime={:?}; boundaries={:?}; authorization_statuses={:?}",
+        harness.runtime_errors.lock().unwrap(),
+        boundaries.lock().unwrap(),
+        harness
+            .authorizations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(input, status)| (input["operation"].clone(), *status))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        boundaries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(
+                |(boundary, status, count)| *boundary == "attachment_inventory"
+                    && *status == 200
+                    && count == &Some(attachments.len())
+            ),
+        "startup must resolve all reserved aliases before the create response"
+    );
+    assert!(
+        boundaries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(boundary, status, _)| *boundary == "provider_open" && *status == 200)
     );
     let worker = RuntimeWorkerRef::new(CONNECTED_RUNTIME, created["worker_id"].as_str().unwrap());
     let links = harness
