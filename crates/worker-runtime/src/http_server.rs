@@ -15,6 +15,8 @@ mod controller_fixture;
 mod runtime_management_api;
 #[cfg(test)]
 mod workdir_close_tests;
+#[cfg(test)]
+mod workdir_operation_lifetime_tests;
 
 use crate::auth::{RuntimeAuthContext, unix_now_seconds};
 use crate::catalog::{
