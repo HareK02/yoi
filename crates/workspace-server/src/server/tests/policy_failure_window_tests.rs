@@ -164,13 +164,13 @@ fn assert_policy_invalidated(status: StatusCode, body: &Value) {
 
 async fn query_tickets(
     f: &Fixture,
-    worker: &RuntimeWorkerRef,
+    client: Arc<RouterClient>,
 ) -> std::result::Result<Value, String> {
     // Exercise the Worker Feature's public Tool -> live authorization -> actual
     // Ticket query path, not the separate browser/member query transport.
     let (host, installed) = ticket_worker_host(
         &f._dir.path().join(format!("query-{}", Uuid::now_v7())),
-        f.client(worker),
+        client,
     )
     .await;
     assert!(installed);
@@ -184,6 +184,43 @@ async fn query_tickets(
     .unwrap()
     .map(value)
     .map_err(|error| error.to_string())
+}
+
+async fn assert_ticket_query_denied(f: &Fixture, worker: &RuntimeWorkerRef) {
+    use workdir::authorization::{
+        HostAuthorizationClassification, HostAuthorizationReason, HostAuthorizationVerification,
+    };
+
+    let client = f.client(worker);
+    let tool_error = query_tickets(f, client.clone()).await.unwrap_err();
+    assert_eq!(
+        *client.requests.lock().unwrap(),
+        vec![("POST".into(), authorization_path())],
+        "denied Tool must stop at Host authorization, before Ticket query"
+    );
+    // The Tool renders a sanitized error, not the Host's private policy cause.
+    // Inspect the same live signed authorization boundary's closed diagnostic;
+    // provider/transport/unavailable failures must not count as policy denial.
+    let (status, body) = f.check(worker, &query_permission()).await;
+    let response: server_api::RepositoryApiError = serde_json::from_value(body).unwrap();
+    let diagnostic = response
+        .authorization
+        .expect("typed Host authorization failure");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{diagnostic:?}");
+    assert_eq!(
+        diagnostic.classification,
+        HostAuthorizationClassification::Denied
+    );
+    assert_eq!(diagnostic.reason, HostAuthorizationReason::HostDenied);
+    assert_eq!(
+        diagnostic.verification,
+        HostAuthorizationVerification::RequestVerified
+    );
+    assert!(diagnostic.request_ref.is_some());
+    assert!(
+        tool_error.contains(diagnostic.reason.as_str()),
+        "{tool_error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -302,11 +339,11 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
     let policy = create_policy(&f).await;
     let child = f.policy_child("accepted-before-update", &policy).await;
     let saved = f.core_grant(&child);
-    assert!(query_tickets(&f, &child).await.is_ok());
+    assert!(query_tickets(&f, f.client(&child)).await.is_ok());
     let calls = f.runtime.spawn_requests().len();
     let updated = mutate_policy(&f, "replace-accepted", Some(&policy), replace(&policy)).await;
     assert_ne!(updated.authorization_key, policy.authorization_key);
-    assert_policy_diagnosis(&query_tickets(&f, &child).await.unwrap_err());
+    assert_ticket_query_denied(&f, &child).await;
     assert_eq!(f.core_grant(&child), saved);
     let records = creation_record_counts(&f);
     let (status, body) = f
@@ -319,7 +356,7 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
     assert_eq!(creation_record_counts(&f), records);
     assert_eq!(f.runtime.spawn_requests().len(), calls);
     let current = f.policy_child("accepted-current-key", &updated).await;
-    assert!(query_tickets(&f, &current).await.is_ok());
+    assert!(query_tickets(&f, f.client(&current)).await.is_ok());
     mutate_policy(
         &f,
         "delete-accepted",
@@ -327,7 +364,7 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
         WorkerLaunchPolicyAction::Delete,
     )
     .await;
-    assert_policy_diagnosis(&query_tickets(&f, &current).await.unwrap_err());
-    assert_policy_diagnosis(&query_tickets(&f, &child).await.unwrap_err());
+    assert_ticket_query_denied(&f, &current).await;
+    assert_ticket_query_denied(&f, &child).await;
     assert_eq!(f.core_grant(&child), saved);
 }
