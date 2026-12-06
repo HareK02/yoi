@@ -37,6 +37,8 @@ pub use subject_policy::*;
 
 mod drive;
 mod workdir_error;
+mod workdir_capacity;
+pub use workdir_capacity::WorkingDirectoryFilesystemCapacityResponse;
 pub mod workdir_management_error;
 pub mod worker_workdirs;
 pub use workdir_error::{WorkdirHttpApiError, WorkdirHttpBoundary};
@@ -3912,6 +3914,23 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] working_directory_id: String,
     ) -> Result<WorkingDirectoryDetailResponse, WorkdirManagementApiError>;
+
+    #[get(
+        "/api/w/{workspace_id}/working-directories/{working_directory_id}/filesystem-capacity",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503],
+        additional_error_content_types = ["application/problem+json"],
+        client_error_hook = true,
+        bearer_auth = true,
+        browser_auth = true
+    )]
+    async fn workspace_workdir_filesystem_capacity(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+        #[path] working_directory_id: String,
+    ) -> Result<WorkingDirectoryFilesystemCapacityResponse, WorkdirHttpApiError>;
 
     #[delete(
         "/api/w/{workspace_id}/working-directories/{working_directory_id}",
