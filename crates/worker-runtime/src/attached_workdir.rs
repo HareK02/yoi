@@ -622,6 +622,18 @@ impl WorkdirSession for WorkspaceAttachedWorkdirSession {
             )),
             Ok(_) => Err(Self::mismatch("checkout_execute")),
             Err(error)
+                if matches!(error.classification_source(), WorkdirError::Unavailable(_))
+                    && error.host_authorization().is_some_and(|diagnostic| {
+                        diagnostic.is_consistent()
+                            && diagnostic.classification
+                                == workdir::authorization::HostAuthorizationClassification::Unavailable
+                            && error.failure_reason() == Some(diagnostic.failure_reason())
+                    }) =>
+            {
+                // A validated Host failure precedes provider dispatch, unlike a lost mutation result.
+                Err(error)
+            }
+            Err(error)
                 if mutation
                     && matches!(
                         error.classification_source(),
