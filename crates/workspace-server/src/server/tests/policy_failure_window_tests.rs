@@ -143,29 +143,47 @@ fn bound_policy_launch(
     })
 }
 
-fn assert_policy_invalidated(status: StatusCode, body: &Value) {
-    assert!(!status.is_success(), "{body}");
-    // Assert the owning policy diagnosis without prescribing T831's separately
-    // owned HTTP classification for observed denial.
+fn assert_policy_diagnosis(diagnosis: &str) {
     assert!(
-        body.to_string()
-            .contains("Launch policy is revoked, deleted or has a different authorization key"),
-        "unrelated failure: {status}: {body}"
+        [
+            "Launch policy is revoked, deleted or has a different authorization key",
+            "stale or inactive launch policy authorization key"
+        ]
+        .iter()
+        .any(|cause| diagnosis.contains(cause)),
+        "unrelated failure: {diagnosis}"
     );
 }
 
-async fn query_tickets(f: &Fixture, worker: &RuntimeWorkerRef) -> (StatusCode, Value) {
-    response(
-        &f.api,
-        runtime_source_request(
-            &f.identity,
-            Some(&worker.worker_id),
-            "POST",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query"),
-            serde_json::to_vec(&json!({"limit":1})).unwrap(),
-        ),
+fn assert_policy_invalidated(status: StatusCode, body: &Value) {
+    assert!(!status.is_success(), "{body}");
+    // Resolution and retained-lineage validation diagnose the same owning
+    // invalidation at different boundaries; do not prescribe T831 classification.
+    assert_policy_diagnosis(&body.to_string());
+}
+
+async fn query_tickets(
+    f: &Fixture,
+    worker: &RuntimeWorkerRef,
+) -> std::result::Result<Value, String> {
+    // Exercise the Worker Feature's public Tool -> live authorization -> actual
+    // Ticket query path, not the separate browser/member query transport.
+    let (host, installed) = ticket_worker_host(
+        &f._dir.path().join(format!("query-{}", Uuid::now_v7())),
+        f.client(worker),
     )
-    .await
+    .await;
+    assert!(installed);
+    let server = host.engine().tool_server_handle();
+    server.flush_pending();
+    server
+        .get_tool("QueryTicket")
+        .unwrap()
+        .1
+        .execute(r#"{"limit":1}"#, ToolExecutionContext::direct())
+        .await
+        .map(value)
+        .map_err(|error| error.to_string())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -273,12 +291,11 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
     let policy = create_policy(&f).await;
     let child = f.policy_child("accepted-before-update", &policy).await;
     let saved = f.core_grant(&child);
-    assert_eq!(query_tickets(&f, &child).await.0, StatusCode::OK);
+    assert!(query_tickets(&f, &child).await.is_ok());
     let calls = f.runtime.spawn_requests().len();
     let updated = mutate_policy(&f, "replace-accepted", Some(&policy), replace(&policy)).await;
     assert_ne!(updated.authorization_key, policy.authorization_key);
-    let (status, body) = query_tickets(&f, &child).await;
-    assert_policy_invalidated(status, &body);
+    assert_policy_diagnosis(&query_tickets(&f, &child).await.unwrap_err());
     assert_eq!(f.core_grant(&child), saved);
     let records = creation_record_counts(&f);
     let (status, body) = f
@@ -291,7 +308,7 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
     assert_eq!(creation_record_counts(&f), records);
     assert_eq!(f.runtime.spawn_requests().len(), calls);
     let current = f.policy_child("accepted-current-key", &updated).await;
-    assert_eq!(query_tickets(&f, &current).await.0, StatusCode::OK);
+    assert!(query_tickets(&f, &current).await.is_ok());
     mutate_policy(
         &f,
         "delete-accepted",
@@ -299,9 +316,7 @@ async fn accepted_policy_child_retains_identity_but_update_and_delete_deny_new_e
         WorkerLaunchPolicyAction::Delete,
     )
     .await;
-    let (status, body) = query_tickets(&f, &current).await;
-    assert_policy_invalidated(status, &body);
-    let (status, body) = query_tickets(&f, &child).await;
-    assert_policy_invalidated(status, &body);
+    assert_policy_diagnosis(&query_tickets(&f, &current).await.unwrap_err());
+    assert_policy_diagnosis(&query_tickets(&f, &child).await.unwrap_err());
     assert_eq!(f.core_grant(&child), saved);
 }
