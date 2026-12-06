@@ -9,12 +9,13 @@ use async_trait::async_trait;
 use server_api::authorization::PermissionResource;
 use tokio::sync::{OnceCell, broadcast};
 use workdir::{
-    CheckoutObservation, CheckoutOperation, CheckoutRequest, CheckoutResult,
-    CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult, CommandEvent,
-    CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest, CommandSnapshot,
-    CommandStatus, EditRequest, EditResult, GlobRequest, GlobResult, GrepRequest, GrepResult,
-    ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult,
-    StatRequest, StatResult, Workdir, WorkdirError, WorkdirPath, WorkdirScopeAuthorizationRequest,
+    CheckedFilesystemCapacityRequest, CheckoutObservation, CheckoutOperation, CheckoutRequest,
+    CheckoutResult, CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult,
+    CommandEvent, CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest,
+    CommandSnapshot, CommandStatus, EditRequest, EditResult, FilesystemCapacityRequest,
+    FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest,
+    ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest,
+    StatResult, Workdir, WorkdirError, WorkdirPath, WorkdirScopeAuthorizationRequest,
     WorkdirScopeOverlapRequest, WorkdirSession, WorkdirSessionCapabilities, WorkdirSessionHandle,
     WorkdirToolBroker, WorkdirToolScope, WorkdirToolScopePermission, WorkdirToolScopeRule,
     WriteRequest, WriteResult,
@@ -354,6 +355,27 @@ impl WorkdirSession for AuthorizedWorkdirSession {
         self.session.checkout_execute(request).await
     }
 
+    async fn filesystem_capacity(
+        &self,
+        request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        self.checked_filesystem_capacity(CheckedFilesystemCapacityRequest::new(request))
+            .await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        mut request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        if let Some(rule) = self.authorized_scope(READ, &request.request.path, false)? {
+            // The provider checks the live Host ceiling against the same pinned
+            // directory it measures. A separate scope precheck cannot authorize
+            // an unscoped measurement after a symlink replacement.
+            request.scope_layers.push(vec![rule]);
+        }
+        self.session.checked_filesystem_capacity(request).await
+    }
+
     async fn stat(&self, mut request: StatRequest) -> Result<StatResult, WorkdirError> {
         let path = request.path.clone();
         self.with_authorized(READ, &path, false, |session, root, _| async move {
@@ -525,6 +547,7 @@ mod tests {
 
     mod environment;
     mod failures;
+    mod filesystem_capacity;
     mod subworker;
 
     use super::*;

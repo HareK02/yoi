@@ -164,6 +164,15 @@ impl WorkingDirectory {
     }
 }
 
+/// A read-only existing materialization observation. Only cleanup admission is
+/// retained; Repository credentials, command environments and ordinary session
+/// resources are never activated.
+#[derive(Debug)]
+pub struct WorkingDirectoryObservation {
+    pub(crate) root: PathBuf,
+    pub(crate) lease: Arc<dyn WorkdirSessionResource>,
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkingDirectoryBinding {
     pub working_directory: WorkingDirectory,
@@ -280,6 +289,38 @@ impl WorkingDirectoryDiagnostic {
     }
 }
 
+pub(crate) fn workdir_observation_error(
+    error: WorkingDirectoryDiagnostic,
+) -> workdir::WorkdirError {
+    use workdir::{WorkdirError as E, WorkdirFailureReason as R};
+    match error.reason {
+        Some(WorkdirManagementReason::NotFound) => {
+            E::NotFound(PathBuf::new()).with_failure_reason(R::WorkingDirectoryNotFound)
+        }
+        Some(WorkdirManagementReason::NotActive) => {
+            E::Unavailable("Workdir materialization is not active".into())
+                .with_failure_reason(R::WorkingDirectoryNotActive)
+        }
+        Some(WorkdirManagementReason::RecordInvalid) => {
+            E::Unavailable("Workdir materialization record is invalid".into())
+                .with_failure_reason(R::WorkingDirectoryRecordInvalid)
+        }
+        Some(WorkdirManagementReason::RepositoryAccessUnavailable) => {
+            E::Unavailable("Workdir access is unavailable".into())
+                .with_failure_reason(R::WorkingDirectoryAccessUnavailable)
+        }
+        Some(WorkdirManagementReason::CleanupResourceBusy) => {
+            E::Conflict("Workdir removal or creation is active".into())
+        }
+        Some(WorkdirManagementReason::IdInvalid) => {
+            E::InvalidArgument("Workdir identity is invalid".into())
+                .with_failure_reason(R::RuntimeInvalidRequest)
+        }
+        _ => E::Unavailable("Workdir observation could not be opened".into())
+            .with_failure_reason(R::SessionOpenFailed),
+    }
+}
+
 impl std::fmt::Display for WorkingDirectoryDiagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
@@ -326,6 +367,15 @@ pub trait WorkingDirectoryMaterializer: Send + Sync + 'static {
         working_directory_id: &str,
         relative_cwd: Option<&str>,
     ) -> Result<WorkingDirectoryBinding, WorkingDirectoryDiagnostic>;
+
+    fn bind_working_directory_for_observation(
+        &self,
+        _working_directory_id: &str,
+    ) -> Result<WorkingDirectoryObservation, workdir::WorkdirError> {
+        Err(workdir::WorkdirError::UnsupportedOperation(
+            "read-only Workdir observation".into(),
+        ))
+    }
 
     /// Read-only bind validation: do not consume Repository credentials or open
     /// session resources during restore preflight. Providers must opt in with
@@ -803,6 +853,14 @@ impl RuntimeGitMaterializer {
         &self,
         working_directory_id: &str,
     ) -> Result<WorkingDirectoryBinding, WorkingDirectoryDiagnostic> {
+        self.read_binding_record_inner(working_directory_id, true)
+    }
+
+    fn read_binding_record_inner(
+        &self,
+        working_directory_id: &str,
+        normalize: bool,
+    ) -> Result<WorkingDirectoryBinding, WorkingDirectoryDiagnostic> {
         let working_directory_root = self.working_directory_root(working_directory_id);
         let path = working_directory_root.join(MATERIALIZATION_RECORD);
         let raw = fs::read(&path).map_err(|_| {
@@ -838,7 +896,7 @@ impl RuntimeGitMaterializer {
                 "materialization evidence is invalid",
             )
         })?;
-        if canonical != raw {
+        if normalize && canonical != raw {
             let temporary = path.with_extension(format!("migration-{}.tmp", uuid::Uuid::now_v7()));
             let result = (|| -> std::io::Result<()> {
                 let mut file = fs::OpenOptions::new()
@@ -1385,6 +1443,40 @@ impl WorkingDirectoryMaterializer for RuntimeGitMaterializer {
         let _use_lease = self.occupancy.acquire_use(working_directory_id)?;
         let binding = self.checked_binding(working_directory_id, relative_cwd)?;
         self.bind_repository_access(working_directory_id, binding)
+    }
+
+    fn bind_working_directory_for_observation(
+        &self,
+        id: &str,
+    ) -> Result<WorkingDirectoryObservation, workdir::WorkdirError> {
+        let observe = || -> Result<WorkingDirectoryObservation, WorkingDirectoryDiagnostic> {
+            validate_working_directory_id(id)?;
+            let lease = self.occupancy.acquire_use(id)?;
+            // No canonical-record rewrite, Git invocation, SSH access rebinding,
+            // saved session resources or attachment activation for an observation.
+            let binding = self.read_binding_record_inner(id, false)?;
+            cleanup::validate_binding(self, id, &binding)?;
+            if !matches!(
+                binding.working_directory.status,
+                WorkingDirectoryStatusKind::Active | WorkingDirectoryStatusKind::CleanupPending
+            ) {
+                return Err(WorkingDirectoryDiagnostic::new(
+                    WorkdirManagementReason::NotActive,
+                    "Workdir materialization is not available for observation",
+                ));
+            }
+            if !binding_paths_are_available(&binding) {
+                return Err(WorkingDirectoryDiagnostic::new(
+                    WorkdirManagementReason::NotFound,
+                    "Workdir materialization is unavailable",
+                ));
+            }
+            Ok(WorkingDirectoryObservation {
+                root: binding.root,
+                lease: Arc::new(lease),
+            })
+        };
+        observe().map_err(workdir_observation_error)
     }
 
     fn preflight_bind_working_directory(

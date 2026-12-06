@@ -112,6 +112,17 @@ impl<'a> CheckedTarget<'a> {
         result.confirm()?;
         Ok(result)
     }
+    /// Measure only the already-authorized pinned directory, never a reopened path.
+    /// Name revalidation rejects replacements; fstatvfs itself always uses this descriptor.
+    pub fn filesystem_capacity(
+        &self,
+        path: crate::FsPath,
+    ) -> std::io::Result<crate::FilesystemCapacityResult> {
+        self.confirm()?;
+        let result = crate::capacity::observe(&self.file, path)?;
+        self.confirm()?;
+        Ok(result)
+    }
     pub fn validator(&self) -> &[u8] {
         &self.validator
     }
@@ -348,6 +359,54 @@ mod tests {
             Ok(())
         }
     }
+    struct DirectorySubstitution {
+        path: PathBuf,
+        outside: PathBuf,
+        counter: AtomicUsize,
+        trigger: usize,
+    }
+    impl FsAccessPolicy for DirectorySubstitution {
+        fn is_readable(&self, _: &Path) -> bool {
+            true
+        }
+        fn is_writable(&self, _: &Path) -> bool {
+            false
+        }
+        fn check_cancelled(&self) -> std::io::Result<()> {
+            if self.counter.fetch_add(1, Ordering::SeqCst) + 1 == self.trigger {
+                std::fs::rename(&self.path, self.path.with_extension("original"))?;
+                std::os::unix::fs::symlink(&self.outside, &self.path)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn capacity_rejects_directory_substitution_before_and_after_descriptor_measurement() {
+        // pin checks twice; capacity confirms immediately before and after fstatvfs.
+        // Substitute at either capacity boundary, without a timing-dependent race.
+        for trigger in [3, 4] {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let path = root.path().join("selected");
+            std::fs::create_dir(&path).unwrap();
+            let policy = DirectorySubstitution {
+                path: path.clone(),
+                outside: outside.path().to_owned(),
+                counter: AtomicUsize::new(0),
+                trigger,
+            };
+            let handle = crate::open_root_no_symlinks(root.path()).unwrap();
+            let checked =
+                CheckedTarget::pin(&handle, Path::new("selected"), &path, &policy, false).unwrap();
+            let error = checked
+                .filesystem_capacity(FsPath::new("selected").unwrap())
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!checked.effects_possible());
+        }
+    }
+
     #[test]
     fn checked_save_boundary_rejects_name_substitution_without_mutating_replacement() {
         let root = tempfile::tempdir().unwrap();

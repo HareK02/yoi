@@ -538,15 +538,15 @@ impl fs_operation::FsAccessPolicy for ScopeAccess {
     }
 }
 
-/// A read-only, conjunctively narrowed descriptor policy for native searches.
+/// A read-only, conjunctively narrowed descriptor policy for native provider queries.
 #[derive(Debug, Clone)]
-struct SearchAccess {
+struct ScopedReadAccess {
     inner: ScopeAccess,
     layers: Vec<Vec<crate::WorkdirToolScopeRule>>,
     output_root: PathBuf,
     source_allows: Arc<Vec<manifest::ScopeRule>>,
 }
-impl SearchAccess {
+impl ScopedReadAccess {
     fn logical_path(&self, path: &Path) -> Option<WorkdirPath> {
         WorkdirPath::new(path.strip_prefix(&self.inner.root).ok()?.to_str()?).ok()
     }
@@ -594,7 +594,7 @@ impl SearchAccess {
         }
     }
 }
-impl fs_operation::FsAccessPolicy for SearchAccess {
+impl fs_operation::FsAccessPolicy for ScopedReadAccess {
     fn is_readable(&self, path: &Path) -> bool {
         self.read_allowed(path, path)
     }
@@ -1730,7 +1730,7 @@ impl WorkdirSession for LocalWorkdirSession {
             WorkdirError::InvalidPath("checkout search path is not UTF8".into())
         })?)?;
         let source_allows = Arc::new(inner.scope.allow_rules());
-        let access = SearchAccess {
+        let access = ScopedReadAccess {
             inner,
             layers: request.scope_layers,
             output_root: output_root.clone(),
@@ -1966,6 +1966,65 @@ impl WorkdirSession for LocalWorkdirSession {
             observation,
             output,
         })
+    }
+
+    async fn filesystem_capacity(
+        &self,
+        request: crate::FilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.checked_filesystem_capacity(crate::CheckedFilesystemCapacityRequest::new(request))
+            .await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        request: crate::CheckedFilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.ensure_capability(WorkdirSessionCapability::Read)?;
+        request.validate()?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(WorkdirError::UnsupportedOperation(
+                "filesystem capacity on this platform".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _serial = self
+                .inner
+                .checkout_lock
+                .try_lock()
+                .map_err(provider_lock_error)?;
+            let logical = request.request.path;
+            let root = self
+                .checkout_root()
+                .map_err(|error| sanitize_error(error, &logical))?;
+            let mut inner = self.checkout_access();
+            inner.pinned_root = Some(root.clone());
+            inner.reject_symlinks = true;
+            let source_allows = Arc::new(inner.scope.allow_rules());
+            let access = ScopedReadAccess {
+                inner,
+                layers: request.scope_layers,
+                output_root: self.inner.root.clone(),
+                source_allows,
+            };
+            // Both wrapper layers and live provider scope are applied by pin;
+            // fstatvfs uses that same descriptor, with no path re-resolution.
+            let pinned = fs_operation::CheckedTarget::pin(
+                &root,
+                Path::new(logical.as_str()),
+                &self.resolve(&logical),
+                &access,
+                false,
+            )
+            .map_err(|error| filesystem_capacity_error(&logical, error))?;
+            let result = pinned
+                .filesystem_capacity(logical.clone())
+                .map_err(|error| filesystem_capacity_error(&logical, error))?;
+            self.ensure_open()?;
+            Ok(result)
+        }
     }
 
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
@@ -2285,6 +2344,25 @@ fn checkout_io(path: &WorkdirPath, error: std::io::Error) -> WorkdirError {
         WorkdirError::Conflict("checkout observation changed; observe and read again".into())
     } else {
         sanitize_error(WorkdirError::io(Path::new(path.as_str()), error), path)
+    }
+}
+
+fn filesystem_capacity_error(path: &WorkdirPath, error: std::io::Error) -> WorkdirError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => WorkdirError::NotFound(PathBuf::from(path.as_str())),
+        std::io::ErrorKind::NotADirectory => WorkdirError::InvalidArgument(
+            "filesystem capacity requires an existing directory".into(),
+        ),
+        std::io::ErrorKind::InvalidData => WorkdirError::InvalidArgument(
+            "filesystem capacity observation exceeds the supported integer range".into(),
+        ),
+        std::io::ErrorKind::Unsupported => {
+            WorkdirError::UnsupportedOperation("filesystem capacity descriptor primitives".into())
+        }
+        std::io::ErrorKind::WouldBlock => {
+            WorkdirError::Conflict("filesystem capacity target changed during observation".into())
+        }
+        _ => sanitize_error(WorkdirError::io(Path::new(path.as_str()), error), path),
     }
 }
 

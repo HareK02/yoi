@@ -927,3 +927,62 @@ async fn real_http_rejects_invalid_or_legacy_budget_requests_before_process_star
     .await
     .expect("bounded HTTP budget admission");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn signed_remote_capacity_measures_provider_and_keeps_atomic_scope_layers() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("visible")).unwrap();
+        std::fs::create_dir(root.path().join("private")).unwrap();
+        let harness = Harness::with_environment(root, BTreeMap::new()).await;
+        let request = workdir::FilesystemCapacityRequest {
+            path: WorkdirPath::new("visible").unwrap(),
+        };
+        let local = harness
+            .session
+            .filesystem_capacity(request.clone())
+            .await
+            .unwrap();
+        let remote = harness
+            .remote
+            .filesystem_capacity(request.clone())
+            .await
+            .unwrap();
+        assert_eq!(remote.path, local.path);
+        assert_eq!(remote.total_bytes, local.total_bytes);
+        assert_eq!(
+            remote.inodes.as_ref().map(|value| &value.total),
+            local.inodes.as_ref().map(|value| &value.total)
+        );
+        let rule = workdir::WorkdirToolScopeRule {
+            target: WorkdirPath::new("visible").unwrap(),
+            recursive: true,
+            permission: workdir::WorkdirToolScopePermission::Read,
+            symlink_policy: manifest::SymlinkPolicy::Resolved,
+        };
+        let mut checked = workdir::CheckedFilesystemCapacityRequest::new(request);
+        checked.scope_layers.push(vec![rule]);
+        harness
+            .remote
+            .checked_filesystem_capacity(checked.clone())
+            .await
+            .unwrap();
+        checked.request.path = WorkdirPath::new("private").unwrap();
+        let error = harness
+            .remote
+            .checked_filesystem_capacity(checked)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.classification_source(),
+                workdir::WorkdirError::Denied(_)
+            ),
+            "{error:?}"
+        );
+        harness.remote.close().await.unwrap();
+    })
+    .await
+    .expect("bounded signed HTTP capacity roundtrip");
+}

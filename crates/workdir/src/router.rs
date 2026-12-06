@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::{
-    CommandEvent, CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest,
-    CommandSnapshot, CommandStatus, EditRequest, EditResult, GlobRequest, GlobResult, GrepRequest,
+    CheckedFilesystemCapacityRequest, CommandEvent, CommandHandle, CommandOutput,
+    CommandOutputRequest, CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult,
+    FilesystemCapacityRequest, FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest,
     GrepResult, ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest,
     ReadResult, StatRequest, StatResult, Workdir, WorkdirError, WorkdirScopeAuthorizationRequest,
     WorkdirScopeOverlapRequest, WorkdirSession, WorkdirSessionCapabilities, WorkdirSessionHandle,
@@ -366,6 +367,36 @@ impl WorkdirSession for RoutedWorkdirSession {
             async {
                 let _active = self.state.enter()?;
                 self.inner().checkout_execute(request).await
+            },
+        )
+        .await
+    }
+
+    async fn filesystem_capacity(
+        &self,
+        request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::FilesystemCapacity,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().filesystem_capacity(request).await
+            },
+        )
+        .await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        crate::diagnostic::operation(
+            crate::failure::WorkdirFailureOperation::CheckedFilesystemCapacity,
+            self.state.generation,
+            async {
+                let _active = self.state.enter()?;
+                self.inner().checked_filesystem_capacity(request).await
             },
         )
         .await

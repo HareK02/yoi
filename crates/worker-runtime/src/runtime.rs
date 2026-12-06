@@ -83,6 +83,7 @@ pub(crate) mod cancel;
 mod publication;
 pub(crate) use cancel::CancelRequestResult;
 mod workdir_attachments;
+mod workdir_capacity;
 mod workdir_session;
 pub(crate) use workdir_attachments::WorkdirAttachmentsGuard;
 

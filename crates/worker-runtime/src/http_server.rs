@@ -314,6 +314,13 @@ fn runtime_http_router_with_auth_and_ssh_keyscan_program(
             post(publish_repository_source),
         )
         .route(
+            remaining_route(
+                runtime_api::RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY,
+                &["POST"],
+            ),
+            post(working_directory_filesystem_capacity),
+        )
+        .route(
             remaining_route(runtime_api::RUNTIME_ROUTE_WORKDIR_SESSIONS, &["POST"]),
             post(open_workdir_session),
         )
@@ -1078,6 +1085,22 @@ async fn open_workdir_session(
         },
     );
     Ok(Json(response))
+}
+
+async fn working_directory_filesystem_capacity(
+    State(state): State<RuntimeHttpState>,
+    Path(working_directory_id): Path<String>,
+    auth: Option<Extension<RuntimeAuthContext>>,
+    body: Result<Json<workdir::FilesystemCapacityRequest>, JsonRejection>,
+) -> Result<Json<workdir::FilesystemCapacityResult>, RuntimeHttpWorkdirError> {
+    let Json(request) = body.map_err(|_| RuntimeHttpWorkdirError::invalid_request())?;
+    let owner = required_workdir_owner(auth)?;
+    state
+        .runtime
+        .working_directory_filesystem_capacity_scoped(&owner, &working_directory_id, request)
+        .await
+        .map(Json)
+        .map_err(RuntimeHttpWorkdirError::from)
 }
 
 async fn run_workdir_session_operation(
@@ -2456,7 +2479,8 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
         return Some(SSH_HOST_KEY_PROBE_OPERATION);
     }
     if path.starts_with("/v1/workdir-sessions")
-        || (path.starts_with("/v1/working-directories/") && path.ends_with("/sessions"))
+        || (path.starts_with("/v1/working-directories/")
+            && (path.ends_with("/sessions") || path.ends_with("/filesystem-capacity")))
     {
         return Some("workdirs:operate");
     }
@@ -3014,6 +3038,7 @@ mod tests {
     mod cancel_operation_tests;
     mod command_admission_result_tests;
     mod command_transport_tests;
+    mod filesystem_capacity_tests;
     mod runtime_workdir_failure_tests;
     #[cfg(feature = "fs-store")]
     mod session_material_tests;
@@ -3156,6 +3181,7 @@ mod tests {
             runtime_api::RUNTIME_ROUTE_SSH_PROBE,
             runtime_api::RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE,
             runtime_api::RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH,
+            runtime_api::RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY,
             runtime_api::RUNTIME_ROUTE_WORKDIR_SESSIONS,
             runtime_api::RUNTIME_ROUTE_WORKDIR_SESSION_OPERATIONS,
             runtime_api::RUNTIME_ROUTE_WORKDIR_SESSION,

@@ -40,6 +40,8 @@ pub enum WorkdirFailureOperation {
     CheckoutSearch,
     CheckoutObserve,
     CheckoutExecute,
+    FilesystemCapacity,
+    CheckedFilesystemCapacity,
     Stat,
     Read,
     ReadBytes,
@@ -65,6 +67,8 @@ impl WorkdirFailureOperation {
             Self::CheckoutSearch => "checkout search",
             Self::CheckoutObserve => "checkout observation",
             Self::CheckoutExecute => "checkout update",
+            Self::FilesystemCapacity => "filesystem capacity inspection",
+            Self::CheckedFilesystemCapacity => "scope-checked filesystem capacity inspection",
             Self::Stat => "entry inspection",
             Self::Read => "file read",
             Self::ReadBytes => "binary read",
@@ -90,6 +94,8 @@ impl WorkdirFailureOperation {
             Self::CheckoutSearch => "checkout_search",
             Self::CheckoutObserve => "checkout_observe",
             Self::CheckoutExecute => "checkout_execute",
+            Self::FilesystemCapacity => "filesystem_capacity",
+            Self::CheckedFilesystemCapacity => "checked_filesystem_capacity",
             Self::Stat => "stat",
             Self::Read => "read",
             Self::ReadBytes => "read_bytes",
@@ -114,6 +120,10 @@ impl From<&WorkdirSessionOperation> for WorkdirFailureOperation {
             WorkdirSessionOperation::CheckoutSearch(_) => Self::CheckoutSearch,
             WorkdirSessionOperation::CheckoutObserve(_) => Self::CheckoutObserve,
             WorkdirSessionOperation::CheckoutExecute(_) => Self::CheckoutExecute,
+            WorkdirSessionOperation::FilesystemCapacity(_) => Self::FilesystemCapacity,
+            WorkdirSessionOperation::CheckedFilesystemCapacity(_) => {
+                Self::CheckedFilesystemCapacity
+            }
             WorkdirSessionOperation::Stat(_) => Self::Stat,
             WorkdirSessionOperation::Read(_) => Self::Read,
             WorkdirSessionOperation::ReadBytes(_) => Self::ReadBytes,

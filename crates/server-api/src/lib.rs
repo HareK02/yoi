@@ -36,8 +36,8 @@ pub mod subject_policy;
 pub use subject_policy::*;
 
 mod drive;
-mod workdir_error;
 mod workdir_capacity;
+mod workdir_error;
 pub use workdir_capacity::WorkingDirectoryFilesystemCapacityResponse;
 pub mod workdir_management_error;
 pub mod worker_workdirs;
@@ -544,6 +544,7 @@ impl_openapi_schema!(
     WorkingDirectoryCreateRequest,
     WorkingDirectoryListResponse,
     WorkingDirectoryDetailResponse,
+    WorkingDirectoryFilesystemCapacityResponse,
     WorkingDirectoryCreateResponse,
     CurrentWorkerWorkdirCatalogQuery,
     CurrentWorkerWorkdirCatalogResponse,

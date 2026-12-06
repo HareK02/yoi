@@ -7471,6 +7471,37 @@ where
         ))
     }
 
+    fn open_workdir_observation_session(
+        &self,
+        id: &str,
+    ) -> Result<WorkdirSessionHandle, workdir::WorkdirError> {
+        use workdir::{WorkdirError, WorkdirFailureReason};
+        let materializer = self
+            .working_directory_materializer
+            .as_ref()
+            .ok_or_else(|| {
+                WorkdirError::UnsupportedOperation("read-only Workdir observation".into())
+            })?;
+        let observation = materializer.bind_working_directory_for_observation(id)?;
+        let scope =
+            runtime_attachment_scope(&observation.root, WorkdirSessionCapabilities::READ_ONLY)
+                .map_err(|_| {
+                    WorkdirError::Unavailable("Workdir observation scope is unavailable".into())
+                        .with_failure_reason(WorkdirFailureReason::SessionOpenFailed)
+                })?;
+        Ok(Arc::new(
+            LocalWorkdirSession::materialized_bound_with_environment(
+                Workdir::new(id),
+                observation.root.clone(),
+                observation.root,
+                scope,
+                WorkdirSessionCapabilities::READ_ONLY,
+                BTreeMap::new(),
+                vec![observation.lease],
+            ),
+        ))
+    }
+
     fn open_workdir_session(
         &self,
         working_directory_id: &str,

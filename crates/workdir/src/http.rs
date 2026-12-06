@@ -12,11 +12,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest, CommandStatus, EditRequest,
-    EditResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest, ListResult,
-    ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult,
-    WorkdirError, WorkdirId, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest,
-    WorkdirSession, WorkdirSessionCapabilities, WriteRequest, WriteResult,
+    CheckedFilesystemCapacityRequest, CommandHandle, CommandOutput, CommandOutputRequest,
+    CommandRequest, CommandStatus, EditRequest, EditResult, FilesystemCapacityRequest,
+    FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest,
+    ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest,
+    StatResult, WorkdirError, WorkdirId, WorkdirScopeAuthorizationRequest,
+    WorkdirScopeOverlapRequest, WorkdirSession, WorkdirSessionCapabilities, WriteRequest,
+    WriteResult,
 };
 
 /// Opaque Runtime-owned identifier for one ephemeral Workdir session.
@@ -147,6 +149,8 @@ pub enum WorkdirSessionOperation {
     CheckoutSearch(crate::CheckoutSearchRequest),
     CheckoutObserve(crate::WorkdirPath),
     CheckoutExecute(crate::CheckoutRequest),
+    FilesystemCapacity(FilesystemCapacityRequest),
+    CheckedFilesystemCapacity(CheckedFilesystemCapacityRequest),
     Stat(StatRequest),
     Read(ReadRequest),
     ReadBytes(ReadBytesRequest),
@@ -184,6 +188,8 @@ pub enum WorkdirSessionOperationResult {
     CheckoutSearch(crate::CheckoutSearchResult),
     CheckoutObserve(crate::CheckoutObservation),
     CheckoutExecute(crate::CheckoutResult),
+    FilesystemCapacity(FilesystemCapacityResult),
+    CheckedFilesystemCapacity(FilesystemCapacityResult),
     Stat(StatResult),
     Read(ReadResult),
     ReadBytes(ReadBytesResult),
@@ -274,6 +280,14 @@ pub async fn dispatch_workdir_session_operation(
             .checkout_execute(request)
             .await
             .map(WorkdirSessionOperationResult::CheckoutExecute),
+        WorkdirSessionOperation::FilesystemCapacity(request) => session
+            .filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::FilesystemCapacity),
+        WorkdirSessionOperation::CheckedFilesystemCapacity(request) => session
+            .checked_filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::CheckedFilesystemCapacity),
         WorkdirSessionOperation::Stat(request) => session
             .stat(request)
             .await
@@ -1023,6 +1037,44 @@ mod client {
                 Err(error) => Err(error),
             }
         }
+        async fn filesystem_capacity(
+            &self,
+            request: FilesystemCapacityRequest,
+        ) -> Result<FilesystemCapacityResult, WorkdirError> {
+            crate::checkout::validate_path(&request.path)?;
+            let expected_path = request.path.clone();
+            match self
+                .operate(WorkdirSessionOperation::FilesystemCapacity(request))
+                .await?
+            {
+                WorkdirSessionOperationResult::FilesystemCapacity(result)
+                    if result.path == expected_path =>
+                {
+                    Ok(result)
+                }
+                _ => Err(Self::mismatch("filesystem_capacity")),
+            }
+        }
+
+        async fn checked_filesystem_capacity(
+            &self,
+            request: CheckedFilesystemCapacityRequest,
+        ) -> Result<FilesystemCapacityResult, WorkdirError> {
+            request.validate()?;
+            let expected_path = request.request.path.clone();
+            match self
+                .operate(WorkdirSessionOperation::CheckedFilesystemCapacity(request))
+                .await?
+            {
+                WorkdirSessionOperationResult::CheckedFilesystemCapacity(result)
+                    if result.path == expected_path =>
+                {
+                    Ok(result)
+                }
+                _ => Err(Self::mismatch("checked_filesystem_capacity")),
+            }
+        }
+
         async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
             match self.operate(WorkdirSessionOperation::Stat(request)).await? {
                 WorkdirSessionOperationResult::Stat(result) => Ok(result),

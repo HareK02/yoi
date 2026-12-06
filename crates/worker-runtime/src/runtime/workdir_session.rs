@@ -11,12 +11,13 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use workdir::{
-    CheckoutObservation, CheckoutRequest, CheckoutResult, CheckoutSearchRequest,
-    CheckoutSearchResult, CommandEvent, CommandHandle, CommandOutput, CommandOutputRequest,
-    CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult, GlobRequest,
-    GlobResult, GrepRequest, GrepResult, ListRequest, ListResult, ReadBytesRequest,
-    ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult, Workdir, WorkdirError,
-    WorkdirPath, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
+    CheckedFilesystemCapacityRequest, CheckoutObservation, CheckoutRequest, CheckoutResult,
+    CheckoutSearchRequest, CheckoutSearchResult, CommandEvent, CommandHandle, CommandOutput,
+    CommandOutputRequest, CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult,
+    FilesystemCapacityRequest, FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest,
+    GrepResult, ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest,
+    ReadResult, StatRequest, StatResult, Workdir, WorkdirError, WorkdirPath,
+    WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
     WorkdirSessionCapabilities, WorkdirSessionHandle, WriteRequest, WriteResult,
 };
 
@@ -92,6 +93,20 @@ impl WorkdirSession for RetainedWorkdirSession {
         request: CheckoutRequest,
     ) -> Result<CheckoutResult, WorkdirError> {
         self.inner.checkout_execute(request).await
+    }
+
+    async fn filesystem_capacity(
+        &self,
+        request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        self.inner.filesystem_capacity(request).await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        self.inner.checked_filesystem_capacity(request).await
     }
 
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
