@@ -11799,7 +11799,10 @@ pub struct CreateWorkspaceWorkerRequest {
     /// Explicit product Feature connections. Backend validation turns these into
     /// trusted host attachments; Runtime and Profile inputs cannot self-attest them.
     pub feature_connections: WorkspaceWorkerFeatureConnectionsRequest,
-    /// Backend idempotency key used only for authenticated Worker-owned spawn/control.
+    /// Caller-chosen idempotency key for ordinary Worker creation.
+    /// Account-origin creation requires it; Worker-origin creation binds it through
+    /// the authenticated worker-control reservation. Exact retries retain the same
+    /// key and full input.
     #[serde(default)]
     pub control_operation_id: Option<String>,
     /// Omission selects the shared Worker default; Host authenticates the issuer separately.
