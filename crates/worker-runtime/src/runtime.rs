@@ -123,6 +123,39 @@ impl Drop for WorkdirOperationGuard {
     }
 }
 
+impl WorkdirOperationGuard {
+    fn reserve<'a>(
+        state: &Arc<Mutex<RuntimeState>>,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, RuntimeError> {
+        let mut ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
+        ids.sort();
+        ids.dedup();
+        let mut current = state.lock().map_err(|_| RuntimeError::StatePoisoned)?;
+        current.ensure_running()?;
+        for id in &ids {
+            current.ensure_workdir_not_removing(id)?;
+        }
+        for id in &ids {
+            match current
+                .workdir_operations
+                .entry(id.clone())
+                .or_insert(WorkdirOperation::Use(0))
+            {
+                WorkdirOperation::Use(count) => *count += 1,
+                WorkdirOperation::Cleanup => {
+                    unreachable!("cleanup admission checked under state lock")
+                }
+            }
+        }
+        Ok(Self {
+            state: Arc::downgrade(state),
+            ids,
+            cleanup: false,
+        })
+    }
+}
+
 fn workdir_operation_busy(id: &str, action: &str, blocking: &WorkdirOperation) -> RuntimeError {
     let (busy_reason, active_use_count) = match blocking {
         WorkdirOperation::Use(count) => ("active_use", *count),
@@ -565,31 +598,7 @@ impl Runtime {
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<WorkdirOperationGuard, RuntimeError> {
-        let mut ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
-        ids.sort();
-        ids.dedup();
-        let mut state = self.lock()?;
-        state.ensure_running()?;
-        for id in &ids {
-            state.ensure_workdir_not_removing(id)?;
-        }
-        for id in &ids {
-            match state
-                .workdir_operations
-                .entry(id.clone())
-                .or_insert(WorkdirOperation::Use(0))
-            {
-                WorkdirOperation::Use(count) => *count += 1,
-                WorkdirOperation::Cleanup => {
-                    unreachable!("cleanup admission checked under state lock")
-                }
-            }
-        }
-        Ok(WorkdirOperationGuard {
-            state: Arc::downgrade(&self.inner),
-            ids,
-            cleanup: false,
-        })
+        WorkdirOperationGuard::reserve(&self.inner, ids)
     }
 
     /// Create a memory-backed Runtime with generated identity.
@@ -1121,7 +1130,7 @@ impl Runtime {
         let session = backend
             .open_workdir_session(working_directory_id)
             .map_err(RuntimeError::WorkingDirectory)?;
-        Ok(workdir_session::retain_operation(session, operation))
+        Ok(workdir_session::scope_operations(session, operation))
     }
 
     /// Open a source with a Backend-authenticated current Profile ceiling.
@@ -1146,7 +1155,7 @@ impl Runtime {
         let source = backend
             .open_profile_workdir_session(id, policy)
             .map_err(RuntimeError::WorkingDirectory)?;
-        Ok(workdir_session::retain_operation(source, operation))
+        Ok(workdir_session::scope_operations(source, operation))
     }
 
     /// Open under a pending binding authenticated by the Workspace Backend.
@@ -1217,7 +1226,7 @@ impl Runtime {
         // from requested capabilities or model-facing environment metadata.
         let session = workdir::WorkdirToolBroker::with_capabilities(source, binding.capabilities)
             .tool_session();
-        Ok(workdir_session::retain_operation(session, operation))
+        Ok(workdir_session::scope_operations(session, operation))
     }
 
     /// Cleanup a Runtime-owned working directory.
@@ -13220,42 +13229,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_workdir_session_clones_exclude_cleanup_until_close_or_final_drop() {
-        for close in [false, true] {
-            let (runtime, backend) = runtime_and_backend();
-            let root = tempfile::tempdir().unwrap();
-            let id = "workdir-live-session";
-            let provider: workdir::WorkdirSessionHandle = Arc::new(
-                workdir::LocalWorkdirSession::materialized_bound_with_environment(
-                    workdir::Workdir::new(id),
-                    root.path().to_path_buf(),
-                    root.path().to_path_buf(),
-                    manifest::SharedScope::new(manifest::Scope::writable(root.path()).unwrap()),
-                    workdir::WorkdirSessionCapabilities::ALL,
-                    BTreeMap::new(),
-                    Vec::new(),
-                ),
-            );
-            let session = workdir_session::retain_operation(
-                provider,
-                runtime.reserve_workdir_use([id]).unwrap(),
-            );
-            let clone = session.clone();
-            drop(session);
-            assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
-            assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 0);
-            if close {
-                clone.close().await.unwrap();
-                clone.close().await.unwrap();
-                // A closed wrapper may remain alive without reserving storage.
-                assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
-                assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 1);
-            } else {
-                drop(clone);
-                assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
-                assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 1);
-            }
-        }
+    async fn idle_workdir_session_handles_do_not_reserve_runtime_cleanup() {
+        let (runtime, backend) = runtime_and_backend();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("proof.txt"), "request lifetime").unwrap();
+        let id = "workdir-idle-session";
+        let provider: workdir::WorkdirSessionHandle =
+            Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                workdir::Workdir::new(id),
+                root.path().to_path_buf(),
+                root.path().to_path_buf(),
+                manifest::SharedScope::new(manifest::Scope::writable(root.path()).unwrap()),
+                workdir::WorkdirSessionCapabilities::ALL,
+            ));
+        let session =
+            workdir_session::scope_operations(provider, runtime.reserve_workdir_use([id]).unwrap());
+        let clone = session.clone();
+        drop(session);
+        assert!(runtime.lock().unwrap().workdir_operations.is_empty());
+        clone
+            .stat(workdir::StatRequest {
+                path: workdir::WorkdirPath::new("proof.txt").unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(runtime.lock().unwrap().workdir_operations.is_empty());
+        // The fixture backend rejects cleanup itself. Reaching it proves an idle
+        // Runtime handle does not retain the old session-lifetime reservation.
+        assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
+        assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 1);
+        clone.close().await.unwrap();
+        assert!(runtime.lock().unwrap().workdir_operations.is_empty());
+        assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
+        assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
