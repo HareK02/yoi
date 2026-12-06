@@ -1,6 +1,13 @@
 //! Captured process bytes use a bounded queue, never the lossy Console channel.
 //! Pipe backpressure bounds unread process output without temporary-file growth.
 //! A replay page survives a lost HTTP response until its next cursor is sent.
+//!
+//! Unconfirmed cleanup or interrupted supervision deliberately retains execution resources and
+//! memory reservations for the provider process lifetime, even after transport/session closure.
+//! This is a fail-closed fence, not a cleanup owner that can retry or reclaim those resources.
+//! There is no in-process recovery: operators must stop/verify potentially live execution units
+//! before restarting the provider to reclaim reservations. Provider process death discards these
+//! in-memory fences and does not itself prove that execution units stopped.
 
 use super::*;
 use crate::{CommandFailure, CommandFailureStage, CommandIoErrorKind, CommandOutputCollection};
@@ -162,6 +169,38 @@ impl Transport {
     }
 }
 
+/// Retain resources until supervision completes without an unconfirmed-cleanup outcome.
+/// Construct before spawning so even an unpolled task abort cannot drop active leases.
+struct ExecutionResources {
+    resources: Vec<Arc<dyn WorkdirSessionResource>>,
+    cleanup_confirmed: bool,
+}
+
+impl Drop for ExecutionResources {
+    fn drop(&mut self) {
+        if !self.cleanup_confirmed {
+            for resource in self.resources.drain(..) {
+                std::mem::forget(resource);
+            }
+        }
+    }
+}
+
+fn cleanup_unconfirmed(terminal: &crate::CommandTerminal) -> bool {
+    matches!(
+        terminal.resource_outcome,
+        Some(
+            crate::CommandResourceOutcome::Systemd {
+                cleanup_confirmed: false,
+                ..
+            } | crate::CommandResourceOutcome::SetupUnconfirmed {
+                cleanup_confirmed: false,
+                ..
+            }
+        )
+    )
+}
+
 struct MemoryReservation(Option<tokio::sync::OwnedSemaphorePermit>);
 
 impl Drop for MemoryReservation {
@@ -184,12 +223,12 @@ pub(super) fn start(
 ) -> LocalCommand {
     let execution_id = command_id.clone();
     let execution_telemetry = telemetry.clone();
+    let mut reservation = MemoryReservation(Some(permit));
     start_with(
         command_id,
         telemetry,
         resources,
         move |cancel, sender| async move {
-            let mut reservation = MemoryReservation(Some(permit));
             let terminal = execute(
                 cwd,
                 request,
@@ -203,19 +242,7 @@ pub(super) fn start(
             .await;
             // Unknown cleanup must not release memory reservations for a unit
             // that may still execute. Fail closed until the operator intervenes.
-            let uncertain = matches!(
-                terminal.resource_outcome,
-                Some(
-                    crate::CommandResourceOutcome::Systemd {
-                        cleanup_confirmed: false,
-                        ..
-                    } | crate::CommandResourceOutcome::SetupUnconfirmed {
-                        cleanup_confirmed: false,
-                        ..
-                    }
-                )
-            );
-            if !uncertain {
+            if !cleanup_unconfirmed(&terminal) {
                 drop(reservation.0.take());
             }
             terminal
@@ -240,9 +267,14 @@ fn start_with<F: std::future::Future<Output = crate::CommandTerminal> + Send + '
         terminal: None,
         terminal_status: status.clone(),
     }));
+    let resources = ExecutionResources {
+        resources,
+        cleanup_confirmed: false,
+    };
     let task = tokio::spawn(async move {
-        let _resources = resources;
+        let mut resources = resources;
         let terminal = execution(cancel_rx, sender.clone()).await;
+        resources.cleanup_confirmed = !cleanup_unconfirmed(&terminal);
         telemetry.terminal(&command_id, terminal.status, terminal.exit_code);
         // Closing the byte queue fences this already-published terminal, without
         // requiring spare queue capacity or a receiver to release task resources.

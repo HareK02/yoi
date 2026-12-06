@@ -2153,6 +2153,30 @@ fn runtime_local_workdir_session(
     )
 }
 
+// HTTP bindings retain policy and coordinates, not an active materialization lease.
+// Local operations acquire that lease; command supervisors own it through cleanup.
+fn runtime_operation_workdir_session(
+    binding: &WorkingDirectoryBinding,
+    scope: manifest::SharedScope,
+    capabilities: WorkdirSessionCapabilities,
+) -> WorkdirSessionHandle {
+    Arc::new(
+        LocalWorkdirSession::materialized_bound_with_environment(
+            Workdir::new(&binding.working_directory.id),
+            binding.root().to_path_buf(),
+            binding.cwd().to_path_buf(),
+            scope,
+            capabilities,
+            binding.command_environment(),
+            binding.retained_session_resources(),
+        )
+        .with_command_host(binding.command_host())
+        .expect("new provider session is not shared")
+        .with_operation_resources(binding.operation_resources())
+        .expect("new provider session is not shared"),
+    )
+}
+
 fn runtime_local_workdir_router(
     attachments: &BTreeMap<WorkdirAttachmentAlias, WorkingDirectoryBinding>,
     capabilities: &BTreeMap<WorkdirAttachmentAlias, WorkdirSessionCapabilities>,
@@ -7459,15 +7483,10 @@ where
         // This factory owns the real policy and materializer leases. Worker-facing
         // local filesystem authority remains absent for logical attachments.
         let scope = manifest::SharedScope::new(scope);
-        Ok(runtime_local_workdir_session(
-            id,
-            binding.root(),
-            binding.cwd(),
+        Ok(runtime_operation_workdir_session(
+            &binding,
             scope,
             policy.capabilities,
-            binding.command_host(),
-            binding.command_environment(),
-            binding.session_resources()?,
         ))
     }
 
@@ -7520,15 +7539,10 @@ where
             )
         })?;
         let scope = manifest::SharedScope::new(scope);
-        Ok(runtime_local_workdir_session(
-            working_directory_id,
-            binding.root(),
-            binding.cwd(),
+        Ok(runtime_operation_workdir_session(
+            &binding,
             scope,
             WorkdirSessionCapabilities::ALL,
-            binding.command_host(),
-            binding.command_environment(),
-            binding.session_resources()?,
         ))
     }
 
@@ -17873,7 +17887,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn local_sessions_exclude_cleanup_until_close_releases_resources() {
+    async fn idle_source_session_does_not_replace_attachment_router_cleanup_ownership() {
         let runtime_base = tempfile::tempdir().unwrap();
         let repo = create_clean_repo();
         let materializer = RuntimeGitMaterializer::new(runtime_base.path());
@@ -17887,10 +17901,12 @@ mod tests {
         let session = backend.open_workdir_session(id).unwrap();
         let session_clone = session.clone();
         drop(session);
-        assert_eq!(
-            materializer.cleanup_working_directory(id).unwrap_err().code,
-            "working_directory_cleanup_resource_busy"
-        );
+        session_clone
+            .stat(workdir::StatRequest {
+                path: workdir::WorkdirPath::new("README.md").unwrap(),
+            })
+            .await
+            .unwrap();
 
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
         let attachments = BTreeMap::from([(alias, binding.clone())]);
