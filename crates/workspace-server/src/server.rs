@@ -2301,6 +2301,14 @@ fn orchestrator_attention_state(
         .clone()
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLaunchCheckpoint {
+    BeforeReservation,
+    Bound,
+    BeforeDispatchAuthorization,
+}
+
 #[derive(Clone)]
 pub struct WorkspaceApi {
     host_executors: HostExecutors,
@@ -2352,6 +2360,8 @@ pub struct WorkspaceApi {
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     subject_effect_admission_observer: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    #[cfg(test)]
+    worker_launch_checkpoint: Option<Arc<dyn Fn(WorkerLaunchCheckpoint) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -5528,6 +5538,8 @@ impl WorkspaceApi {
             memory_before_effect: None,
             #[cfg(test)]
             subject_effect_admission_observer: None,
+            #[cfg(test)]
+            worker_launch_checkpoint: None,
         };
         // Restore the domain fence before this API can issue any Drive handle,
         // including blocked/failed deletions not scheduled for automatic recovery.
@@ -6883,6 +6895,10 @@ impl WorkspaceApi {
         if let Some(subject) = subject {
             subjektiv_deletion::require_available(self, subject)?;
         }
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.worker_launch_checkpoint {
+            checkpoint(WorkerLaunchCheckpoint::BeforeReservation);
+        }
         let reservation_result = initialization_registry.reserve(
             self,
             &request.resolved_feature_initialization,
@@ -6959,6 +6975,10 @@ impl WorkspaceApi {
             }
         };
         let worker_id = reservation.worker_id;
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.worker_launch_checkpoint {
+            checkpoint(WorkerLaunchCheckpoint::Bound);
+        }
         if let Some(grant) = request.resolved_core_execution_grant.as_mut() {
             grant.worker_id = worker_id.to_string();
             subject_authorization::revalidate_core_grant(self, grant)?;
@@ -7092,6 +7112,10 @@ impl WorkspaceApi {
                 );
                 return Err(ApiError::with_diagnostics(error.error, diagnostics));
             }
+        }
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.worker_launch_checkpoint {
+            checkpoint(WorkerLaunchCheckpoint::BeforeDispatchAuthorization);
         }
         if let Some(grant) = request.resolved_core_execution_grant.as_ref() {
             if let Err(error) = subject_authorization::revalidate_core_grant(self, grant) {
