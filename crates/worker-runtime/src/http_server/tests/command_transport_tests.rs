@@ -977,9 +977,13 @@ async fn signed_remote_capacity_measures_provider_and_keeps_atomic_scope_layers(
         assert!(
             matches!(
                 error.classification_source(),
-                workdir::WorkdirError::Denied(_)
+                workdir::WorkdirError::OutOfScope(_)
             ),
             "{error:?}"
+        );
+        assert_eq!(
+            error.denial_reason(),
+            Some(workdir::WorkdirDenialReason::CheckoutTargetDenied)
         );
         harness.remote.close().await.unwrap();
     })

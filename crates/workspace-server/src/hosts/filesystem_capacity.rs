@@ -47,6 +47,15 @@ pub(super) async fn remote(
             if let Ok(error) = serde_json::from_slice::<WorkdirTransportError>(&bytes) {
                 return Err(error.into_workdir_error());
             }
+            // Runtime authentication is outside the Workdir dispatcher and uses
+            // its own envelope. Status alone is sufficient; never expose its text.
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(WorkdirError::Denied(
+                    "Runtime rejected capacity authorization".into(),
+                ));
+            }
             // Older providers have no such route. Never obtain host metrics or open a Worker.
             if status == reqwest::StatusCode::NOT_FOUND
                 || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -86,4 +95,55 @@ fn transport(error: reqwest::Error) -> WorkdirError {
         WorkdirFailureReason::HttpTransfer
     };
     WorkdirError::Transport("capacity transport unavailable".into()).with_failure_reason(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::{RemoteRuntimeConfig, WorkspaceWorkerRuntime};
+    use axum::{Json, Router, routing::post};
+    use std::time::Duration;
+
+    // Only the provider response is substituted; the inventory HTTP client,
+    // request authorization and typed failure projection are production code.
+    #[tokio::test]
+    async fn inventory_capacity_keeps_runtime_auth_refusal_distinct_from_protocol_faults() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = RemoteWorkerRuntime::new(
+            RemoteRuntimeConfig::new(
+                "runtime-test",
+                "Runtime",
+                format!("http://{}", listener.local_addr().unwrap()),
+                Some("rejected-capability".into()),
+            )
+            .with_timeout(Duration::from_secs(1)),
+            "workspace-test".into(),
+            "http://127.0.0.1:1".into(),
+        )
+        .unwrap();
+        let app = Router::new().route("/v1/working-directories/workdir-test/filesystem-capacity", post(|| async {
+            (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": {"code": "unauthorized", "message": "sensitive provider rejection"}})))
+        }));
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = runtime
+            .filesystem_capacity(
+                "workdir-test",
+                FilesystemCapacityRequest {
+                    path: workdir::WorkdirPath::root(),
+                },
+            )
+            .await
+            .unwrap_err();
+        server.shutdown().await;
+        assert!(
+            matches!(error.classification_source(), WorkdirError::Denied(_)),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("sensitive"));
+        assert_ne!(
+            error.failure_reason(),
+            Some(WorkdirFailureReason::HttpResponseInvalid)
+        );
+    }
 }

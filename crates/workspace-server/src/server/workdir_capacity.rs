@@ -62,6 +62,11 @@ pub(super) async fn observe(
             .await
             .map_err(api_error)?;
         let record = registry(api, &id).await?;
+        // Revocation also marks materialization unavailable; retain its authority
+        // rejection rather than obscuring it behind that derived status.
+        if let WorkdirRegistrySource::ExternalGrant { grant_id } = &record.source {
+            current_grant(api, grant_id, &id).await?;
+        }
         if record.materialization_status != "present" {
             return Err(provider_error(unavailable(
                 WorkdirFailureReason::WorkingDirectoryNotActive,

@@ -1908,11 +1908,16 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
         request: workdir::CheckedFilesystemCapacityRequest,
     ) -> std::result::Result<workdir::FilesystemCapacityResult, workdir::WorkdirError> {
         self.ensure_capability(workdir::WorkdirSessionCapability::Read)?;
+        let expected = request.request.path.clone();
         self.operate(
             WorkdirSessionOperation::CheckedFilesystemCapacity(request),
             |result| async move {
                 match result? {
-                    WorkdirSessionOperationResult::CheckedFilesystemCapacity(value) => Ok(value),
+                    WorkdirSessionOperationResult::CheckedFilesystemCapacity(value)
+                        if value.path == expected =>
+                    {
+                        Ok(value)
+                    }
                     _ => Err(Self::mismatch("checked_filesystem_capacity")),
                 }
             },
@@ -1924,11 +1929,16 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
         request: workdir::FilesystemCapacityRequest,
     ) -> std::result::Result<workdir::FilesystemCapacityResult, workdir::WorkdirError> {
         self.ensure_capability(workdir::WorkdirSessionCapability::Read)?;
+        let expected = request.path.clone();
         self.operate(
             WorkdirSessionOperation::FilesystemCapacity(request),
             |result| async move {
                 match result? {
-                    WorkdirSessionOperationResult::FilesystemCapacity(value) => Ok(value),
+                    WorkdirSessionOperationResult::FilesystemCapacity(value)
+                        if value.path == expected =>
+                    {
+                        Ok(value)
+                    }
                     _ => Err(Self::mismatch("filesystem_capacity")),
                 }
             },

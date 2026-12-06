@@ -298,6 +298,10 @@ async fn external_capacity_uses_current_generation_and_revocation_does_not_clean
             )
             .unwrap()
     );
+    let after_revoke = api
+        .store
+        .get_workdir_registry(TEST_WORKSPACE_ID, id)
+        .unwrap();
     let refusal =
         request_json_authenticated(app, "GET", &url(id), None, &token, StatusCode::FORBIDDEN).await;
     assert_eq!(
@@ -312,6 +316,88 @@ async fn external_capacity_uses_current_generation_and_revocation_does_not_clean
         api.store
             .get_workdir_registry(TEST_WORKSPACE_ID, id)
             .unwrap(),
-        Some(record)
+        after_revoke
     );
+}
+
+#[tokio::test]
+async fn external_capacity_rejects_wrong_target_before_scoped_path_rewrite() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (sender, mut commands) = tokio::sync::mpsc::channel(4);
+        let connection = Arc::new(ExternalProviderConnection {
+            grant_id: "grant".into(),
+            workdir_id: "workdir".into(),
+            provider_instance_id: "instance".into(),
+            generation: 1,
+            expires_at: None,
+            capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+            access_fenced: std::sync::atomic::AtomicBool::new(false),
+            admission: Arc::new(tokio::sync::Semaphore::new(4)),
+            shutdown_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sender,
+        });
+        let serving = tokio::spawn(async move {
+            for _ in 0..3 {
+                let ExternalProviderCommand::Operation {
+                    operation,
+                    response,
+                    ..
+                } = commands.recv().await.unwrap()
+                else {
+                    panic!("capacity only")
+                };
+                let value = workdir::FilesystemCapacityResult {
+                    path: workdir::WorkdirPath::new("other").unwrap(),
+                    observed_at_epoch_millis: 1,
+                    total_bytes: 10.into(),
+                    free_bytes: 5.into(),
+                    available_bytes: 4.into(),
+                    inodes: None,
+                };
+                let result = match operation {
+                    WorkdirSessionOperation::FilesystemCapacity(_) => {
+                        WorkdirSessionOperationResult::FilesystemCapacity(value)
+                    }
+                    WorkdirSessionOperation::CheckedFilesystemCapacity(_) => {
+                        WorkdirSessionOperationResult::CheckedFilesystemCapacity(value)
+                    }
+                    _ => panic!("capacity only"),
+                };
+                response.send(Ok(result)).unwrap();
+            }
+        });
+        let session = Arc::new(ExternalProviderWorkdirSession::new(connection, None));
+        let request = FilesystemCapacityRequest {
+            path: workdir::WorkdirPath::root(),
+        };
+        let normal = session
+            .filesystem_capacity(request.clone())
+            .await
+            .unwrap_err();
+        let checked = session
+            .checked_filesystem_capacity(workdir::CheckedFilesystemCapacityRequest::new(
+                request.clone(),
+            ))
+            .await
+            .unwrap_err();
+        let broker = workdir::WorkdirToolBroker::at_cwd(
+            session,
+            workdir::WorkdirPath::new("allowed").unwrap(),
+        )
+        .unwrap();
+        let scoped = broker
+            .tool_session()
+            .filesystem_capacity(request)
+            .await
+            .unwrap_err();
+        for error in [normal, checked, scoped] {
+            assert_eq!(
+                error.failure_reason(),
+                Some(workdir::WorkdirFailureReason::OperationResultMismatch)
+            );
+        }
+        serving.await.unwrap();
+    })
+    .await
+    .expect("bounded External target fault");
 }
