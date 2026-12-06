@@ -45,6 +45,102 @@ async fn virtual_command(timeout_secs: u64) -> (LocalCommand, Gate, tokio::io::D
     (command, ready, writer)
 }
 
+#[derive(Debug)]
+struct ResourceDropProbe(Arc<AtomicBool>);
+
+impl Drop for ResourceDropProbe {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unconfirmed_cleanup_retains_resources_after_terminal_transport_and_session_drop() {
+    for outcome in [
+        crate::CommandResourceOutcome::Systemd {
+            oom: crate::CommandOomObservation::Unknown,
+            cleanup_confirmed: false,
+        },
+        crate::CommandResourceOutcome::SetupUnconfirmed {
+            oom: crate::CommandOomObservation::Unknown,
+            cleanup_confirmed: false,
+        },
+    ] {
+        let harness = Harness::new();
+        let released = Arc::new(AtomicBool::new(false));
+        let mut terminal = ByteAccounting::default().terminal(
+            CommandStatus::Failed,
+            Some(1),
+            None,
+            CommandOutputCollection::Complete,
+        );
+        terminal.resource_outcome = Some(outcome);
+        let expected = terminal.clone();
+        let command = start_with(
+            "long-lived".into(),
+            CommandTelemetry::new(),
+            vec![Arc::new(ResourceDropProbe(released.clone()))],
+            move |_, _| async move { terminal },
+        );
+        let transport = command.transport.clone();
+        let handle = CommandHandle("long-lived".into());
+        harness
+            .session
+            .inner
+            .commands
+            .lock()
+            .await
+            .insert(handle.0.clone(), command);
+        let page = harness.page(&handle, 0, 64).await;
+        assert_eq!(page.terminal, Some(expected));
+        assert!(!released.load(Ordering::SeqCst));
+        // Close joins the completed task and drops the retained session command owner.
+        harness.session.close().await.unwrap();
+        drop(harness);
+        drop(transport);
+        assert!(!released.load(Ordering::SeqCst), "{outcome:?}");
+        // Intentionally retain only this tiny probe, never a real process or unit.
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_supervisor_retains_resources_even_when_aborted_before_first_poll() {
+    for interruption in ["abort_before_poll", "abort_after_start", "panic"] {
+        let released = Arc::new(AtomicBool::new(false));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let mut command = start_with(
+            "long-lived".into(),
+            CommandTelemetry::new(),
+            vec![Arc::new(ResourceDropProbe(released.clone()))],
+            move |_, _| async move {
+                let _ = started.send(());
+                if interruption == "panic" {
+                    panic!("injected supervisor panic");
+                }
+                std::future::pending::<crate::CommandTerminal>().await
+            },
+        );
+        if interruption != "abort_before_poll" {
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if interruption != "panic" {
+            command.task.abort();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), &mut command.task)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.is_panic(), interruption == "panic");
+        assert_eq!(error.is_cancelled(), interruption != "panic");
+        assert!(command.status.borrow().is_none());
+        drop(command);
+        assert!(!released.load(Ordering::SeqCst), "{interruption}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn healthy_empty_observations_do_not_timeout_a_command_running_beyond_600_seconds() {
     let (command, ready, mut writer) = virtual_command(900).await;

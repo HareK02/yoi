@@ -8,12 +8,18 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, Default)]
 pub(super) struct Occupancy {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
-    generations: Arc<Mutex<HashMap<String, Arc<()>>>>,
+    generations: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 /// Passive bindings identify a materialization generation, not merely its ID.
 #[derive(Clone, Debug)]
-pub(super) struct Generation(Arc<()>);
+pub(super) struct Generation(Arc<Mutex<()>>);
+
+impl Generation {
+    pub(super) fn checkout_lock(&self) -> Arc<Mutex<()>> {
+        self.0.clone()
+    }
+}
 
 #[derive(Debug)]
 enum Entry {
@@ -76,7 +82,7 @@ impl Occupancy {
         Generation(
             generations
                 .entry(id.to_string())
-                .or_insert_with(|| Arc::new(()))
+                .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone(),
         )
     }
