@@ -8,7 +8,7 @@
 //!
 //! Hooks intentionally cannot mutate the Engine's context, history, tool
 //! call, or tool result. Internal mechanisms that need such access (e.g.
-//! compaction, notification injection, output truncation) implement
+//! notification injection and output truncation) implement
 //! `agen::Interceptor` directly inside Worker, never via this trait.
 //!
 //! This separation lets Hooks be exposed safely to user-facing
@@ -383,6 +383,224 @@ impl Deref for PreRequestContext {
     }
 }
 
+/// Read-only request shape; the shared tool view includes Feature-installed definitions
+/// without exposing registration or execution authority to hooks.
+#[derive(Clone)]
+pub struct RequestShape {
+    system_prompt: String,
+    tools: agen::tool_server::ToolServerHandle,
+}
+
+impl RequestShape {
+    pub(crate) fn new(system_prompt: String, tools: agen::tool_server::ToolServerHandle) -> Self {
+        Self {
+            system_prompt,
+            tools,
+        }
+    }
+
+    fn estimated_tokens(&self) -> Result<u64, HookError> {
+        let tools = serde_json::to_vec(&self.tools.tool_definitions_sorted()).map_err(|_| {
+            HookError::new(
+                HookErrorCategory::Dependency,
+                "could not account for request tool definitions",
+            )
+        })?;
+        Ok((self.system_prompt.len().saturating_add(tools.len()) as u64).div_ceil(4))
+    }
+}
+
+/// Final request boundary after ordinary pre-request contributions. The Host renders
+/// notifications for accounting, queues them in the ordinary NotifyBuffer, and commits
+/// them before the same provider request. Limits also cover later hooks' notifications.
+/// No history payload, Engine, writer, or raw notification buffer is exposed.
+pub struct RequestReadyContext {
+    input_tokens: u64,
+    measured: bool,
+    shape: Option<RequestShape>,
+    prompts: Arc<crate::prompt::catalog::PromptCatalog>,
+    can_notify: bool,
+    state: Mutex<RequestReadyState>,
+}
+
+#[derive(Default)]
+struct RequestReadyState {
+    notifications: Vec<crate::ipc::notify_buffer::PendingNotify>,
+    notification_tokens: u64,
+    limits: Vec<(u64, u64, Arc<std::sync::atomic::AtomicU64>)>,
+}
+
+/// A request's observed input budget. Host finalization updates occupancy after all
+/// notifications, so subsequent pre-tool safety checks see the complete request.
+#[derive(Clone)]
+pub struct RequestInputBudget {
+    maximum: u64,
+    occupancy: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl RequestInputBudget {
+    pub fn input_tokens(&self) -> u64 {
+        self.occupancy.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn remaining_tokens(&self) -> u64 {
+        self.maximum.saturating_sub(self.input_tokens())
+    }
+}
+
+impl RequestReadyContext {
+    pub(crate) fn new(
+        input_tokens: u64,
+        measured: bool,
+        shape: Option<RequestShape>,
+        prompts: Arc<crate::prompt::catalog::PromptCatalog>,
+        can_notify: bool,
+    ) -> Self {
+        Self {
+            input_tokens,
+            measured,
+            shape,
+            prompts,
+            can_notify,
+            state: Mutex::new(RequestReadyState::default()),
+        }
+    }
+
+    /// Register a hard limit for the complete request and return current occupancy.
+    /// Provider measurements already include system/tools, so do not double charge.
+    pub fn enforce_input_limit(&self, maximum: u64) -> Result<RequestInputBudget, HookError> {
+        let shape_tokens = if self.measured {
+            0
+        } else {
+            self.shape
+                .as_ref()
+                .ok_or_else(|| {
+                    HookError::new(
+                        HookErrorCategory::Dependency,
+                        "request shape is unavailable for input accounting",
+                    )
+                })?
+                .estimated_tokens()?
+        };
+        let mut state = self.state.lock().expect("request-ready state poisoned");
+        let occupancy = Arc::new(std::sync::atomic::AtomicU64::new(
+            self.input_tokens
+                .saturating_add(shape_tokens)
+                .saturating_add(state.notification_tokens),
+        ));
+        state
+            .limits
+            .push((maximum, shape_tokens, occupancy.clone()));
+        Ok(RequestInputBudget { maximum, occupancy })
+    }
+
+    /// Queue an internal notification, charging its actual notify wrapper against
+    /// registered limits. Acceptance is not delivery: Host commit must still succeed.
+    pub fn notify(&self, message: String) -> Result<u64, HookError> {
+        if !self.can_notify {
+            return Err(HookError::new(
+                HookErrorCategory::Dependency,
+                "durable notification append authority is unavailable",
+            ));
+        }
+        let entry = crate::ipc::notify_buffer::PendingNotify::Notify {
+            message,
+            notification_commit: None,
+            history_provenance: Some(
+                session_store::LoggedSessionHistoryOrigin::BackendInstruction {
+                    operation_id: None,
+                },
+            ),
+        };
+        let item = crate::ipc::notify_buffer::build_system_item_with_provenance(
+            &entry,
+            &self.prompts,
+            None,
+        )
+        .map_err(|_| {
+            HookError::new(
+                HookErrorCategory::Dependency,
+                "could not render notify_wrapper",
+            )
+        })?;
+        let tokens = agen::token_counter::item_bytes(&item.to_history_item()).div_ceil(4);
+        let mut state = self.state.lock().expect("request-ready state poisoned");
+        let added = state.notification_tokens.saturating_add(tokens);
+        if state.limits.iter().any(|(maximum, shape, _)| {
+            self.input_tokens
+                .saturating_add(*shape)
+                .saturating_add(added)
+                > *maximum
+        }) {
+            return Err(HookError::new(
+                HookErrorCategory::InvalidInput,
+                "notification does not fit alongside mandatory full input",
+            ));
+        }
+        for (_, shape, occupancy) in &state.limits {
+            occupancy.store(
+                self.input_tokens
+                    .saturating_add(*shape)
+                    .saturating_add(added),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        state.notification_tokens = added;
+        state.notifications.push(entry);
+        Ok(tokens)
+    }
+
+    pub(crate) fn take_notifications(&self) -> Vec<crate::ipc::notify_buffer::PendingNotify> {
+        std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .expect("request-ready state poisoned")
+                .notifications,
+        )
+    }
+
+    pub(crate) fn validate_notifications(
+        &self,
+        items: &[session_store::SystemItem],
+    ) -> Result<(), HookError> {
+        // Validate the final render, including notifications queued concurrently.
+        let added = items.iter().fold(0u64, |total, item| {
+            total.saturating_add(
+                agen::token_counter::item_bytes(&item.to_history_item()).div_ceil(4),
+            )
+        });
+        let state = self.state.lock().expect("request-ready state poisoned");
+        if state.limits.iter().any(|(maximum, shape, _)| {
+            self.input_tokens
+                .saturating_add(*shape)
+                .saturating_add(added)
+                > *maximum
+        }) {
+            return Err(HookError::new(
+                HookErrorCategory::InvalidInput,
+                "final notifications exceed request input limit; mandatory input was not truncated",
+            ));
+        }
+        for (_, shape, occupancy) in &state.limits {
+            occupancy.store(
+                self.input_tokens
+                    .saturating_add(*shape)
+                    .saturating_add(added),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Final request hooks can gate a request, but cannot append history directly or yield.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookRequestReadyAction {
+    Continue,
+    Cancel(String),
+}
+
 /// Information passed to `PreToolCall` hooks.
 pub struct ToolCallSummary {
     /// Provider-assigned tool call id.
@@ -446,6 +664,8 @@ pub struct PreLlmRequest;
 /// Before each tool is executed; may continue, deny with a synthetic result,
 /// abort, or pause.
 pub struct PreToolCall;
+/// After ordinary pre-request contributions, before final notification append.
+pub struct RequestReady;
 /// After each tool completes; observational except it may abort the run.
 pub struct PostToolCall;
 /// After every terminal assistant response is committed; observational except it may pause.
@@ -459,6 +679,11 @@ impl HookEventKind for OnPromptSubmit {
 impl HookEventKind for PreLlmRequest {
     type Input = PreRequestContext;
     type Output = HookPreRequestAction;
+}
+
+impl HookEventKind for RequestReady {
+    type Input = RequestReadyContext;
+    type Output = HookRequestReadyAction;
 }
 
 impl HookEventKind for PreToolCall {
@@ -675,6 +900,7 @@ pub struct HookExecutionError {
 pub struct HookRegistryBuilder {
     on_prompt_submit: Vec<RegisteredHook<OnPromptSubmit>>,
     pre_llm_request: Vec<RegisteredHook<PreLlmRequest>>,
+    pub(crate) request_ready: Vec<RegisteredHook<RequestReady>>,
     pre_tool_call: Vec<RegisteredHook<PreToolCall>>,
     post_tool_call: Vec<RegisteredHook<PostToolCall>>,
     on_turn_end: Vec<RegisteredHook<OnTurnEnd>>,
@@ -744,6 +970,12 @@ impl HookRegistryBuilder {
         on_turn_end,
         OnTurnEnd
     );
+    add_hook_methods!(
+        add_request_ready,
+        add_named_request_ready,
+        request_ready,
+        RequestReady
+    );
     add_hook_methods!(add_run_exit, add_named_run_exit, run_exit, RunExit);
     add_hook_methods!(
         add_run_committed,
@@ -770,7 +1002,7 @@ impl HookRegistryBuilder {
         WorkerStopping
     );
 
-    pub(crate) fn checkpoint(&self) -> [usize; 10] {
+    pub(crate) fn checkpoint(&self) -> [usize; 11] {
         [
             self.on_prompt_submit.len(),
             self.pre_llm_request.len(),
@@ -782,10 +1014,11 @@ impl HookRegistryBuilder {
             self.before_session_rewrite.len(),
             self.worker_restored.len(),
             self.worker_stopping.len(),
+            self.request_ready.len(),
         ]
     }
 
-    pub(crate) fn rollback_to(&mut self, checkpoint: [usize; 10]) {
+    pub(crate) fn rollback_to(&mut self, checkpoint: [usize; 11]) {
         self.on_prompt_submit.truncate(checkpoint[0]);
         self.pre_llm_request.truncate(checkpoint[1]);
         self.pre_tool_call.truncate(checkpoint[2]);
@@ -796,12 +1029,14 @@ impl HookRegistryBuilder {
         self.before_session_rewrite.truncate(checkpoint[7]);
         self.worker_restored.truncate(checkpoint[8]);
         self.worker_stopping.truncate(checkpoint[9]);
+        self.request_ready.truncate(checkpoint[10]);
     }
 
     pub fn build(self) -> HookRegistry {
         HookRegistry {
             on_prompt_submit: self.on_prompt_submit,
             pre_llm_request: self.pre_llm_request,
+            request_ready: self.request_ready,
             pre_tool_call: self.pre_tool_call,
             post_tool_call: self.post_tool_call,
             on_turn_end: self.on_turn_end,
@@ -819,6 +1054,7 @@ impl HookRegistryBuilder {
 pub struct HookRegistry {
     pub(crate) on_prompt_submit: Vec<RegisteredHook<OnPromptSubmit>>,
     pub(crate) pre_llm_request: Vec<RegisteredHook<PreLlmRequest>>,
+    pub(crate) request_ready: Vec<RegisteredHook<RequestReady>>,
     pub(crate) pre_tool_call: Vec<RegisteredHook<PreToolCall>>,
     pub(crate) post_tool_call: Vec<RegisteredHook<PostToolCall>>,
     pub(crate) on_turn_end: Vec<RegisteredHook<OnTurnEnd>>,
@@ -983,6 +1219,67 @@ impl HookRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_budget_counts_initial_shape_and_wrapped_notifications_without_double_charging_measurements()
+     {
+        let prompts = crate::prompt::catalog::PromptCatalog::builtins_only().unwrap();
+        let shape = RequestShape::new("system".repeat(100), Default::default());
+        let first = RequestReadyContext::new(10, false, Some(shape.clone()), prompts.clone(), true);
+        assert!(first.enforce_input_limit(1000).unwrap().input_tokens() >= 160);
+        let measured = RequestReadyContext::new(50, true, Some(shape), prompts, true);
+        let budget = measured.enforce_input_limit(1000).unwrap();
+        assert_eq!(budget.input_tokens(), 50);
+        let charged = measured.notify("hello".into()).unwrap();
+        assert!(charged > ("hello".len() as u64).div_ceil(4));
+        assert_eq!(budget.input_tokens(), 50 + charged);
+        let entries = measured.take_notifications();
+        let item = crate::ipc::notify_buffer::build_system_item_with_provenance(
+            &entries[0],
+            &measured.prompts,
+            None,
+        )
+        .unwrap();
+        measured
+            .validate_notifications(&[item.clone(), item])
+            .unwrap();
+        assert_eq!(
+            budget.input_tokens(),
+            50 + charged * 2,
+            "pre-tool consumers must see final occupancy, including concurrent notifications"
+        );
+    }
+
+    #[test]
+    fn request_budget_rejects_actual_oversized_wrapper_and_missing_notify_authority() {
+        let builtins = crate::prompt::catalog::PromptCatalog::builtins_only().unwrap();
+        let source = builtins.projection();
+        let mut templates = source.templates.clone();
+        templates.insert(
+            "internal.notify_wrapper".into(),
+            format!("{} {{{{ message }}}}", "wrapper".repeat(100)),
+        );
+        let projection = crate::prompt::catalog::EffectivePromptCatalog::new(
+            templates,
+            source.schema_fingerprint.clone(),
+            source.toolchain_fingerprint.clone(),
+        )
+        .unwrap();
+        let prompts =
+            Arc::new(crate::prompt::catalog::PromptCatalog::from_projection(projection).unwrap());
+        let ready = RequestReadyContext::new(10, true, None, prompts.clone(), true);
+        ready.enforce_input_limit(100).unwrap();
+        assert_eq!(
+            ready.notify("tiny".into()).unwrap_err().category,
+            HookErrorCategory::InvalidInput
+        );
+        assert!(ready.take_notifications().is_empty());
+        let unavailable = RequestReadyContext::new(10, true, None, prompts, false);
+        assert_eq!(
+            unavailable.notify("tiny".into()).unwrap_err().category,
+            HookErrorCategory::Dependency
+        );
+    }
 
     #[test]
     fn system_item_append_handle_queues_only_approved_task_reminder_items() {

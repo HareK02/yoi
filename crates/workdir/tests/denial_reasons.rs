@@ -333,3 +333,41 @@ async fn providers_without_scope_resolution_fail_closed_with_specific_reasons() 
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn old_provider_capacity_defaults_to_unsupported_without_local_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = UnresolvedProvider(LocalWorkdirSession::new(
+        Scope::writable(root.path()).unwrap(),
+        root.path().to_owned(),
+    ));
+    let request = workdir::FilesystemCapacityRequest { path: path("") };
+    for error in [
+        provider
+            .filesystem_capacity(request.clone())
+            .await
+            .unwrap_err(),
+        provider
+            .checked_filesystem_capacity(workdir::CheckedFilesystemCapacityRequest::new(
+                request.clone(),
+            ))
+            .await
+            .unwrap_err(),
+        provider
+            .checked_filesystem_capacity(workdir::CheckedFilesystemCapacityRequest {
+                request,
+                scope_layers: vec![vec![rule("", ToolPermission::Read)]],
+            })
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            workdir::WorkdirError::UnsupportedOperation(_)
+        ));
+        assert_eq!(
+            WorkdirTransportError::from_workdir_error(&error).code,
+            Code::Unsupported
+        );
+    }
+}

@@ -12,6 +12,8 @@
 //! verification follows Runtime's current Workspace trust. Past connection tests are not reused
 //! as authentication state.
 
+mod filesystem_capacity;
+
 use crate::Error;
 use crate::resource_broker::BackendResourceBroker;
 #[cfg(test)]
@@ -1608,6 +1610,24 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         }
     }
 
+    fn filesystem_capacity<'a>(
+        &'a self,
+        _working_directory_id: &'a str,
+        _request: workdir::FilesystemCapacityRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<workdir::FilesystemCapacityResult, WorkdirError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            Err(WorkdirError::UnsupportedOperation(
+                "filesystem capacity".into(),
+            ))
+        })
+    }
+
     fn open_workdir_session<'a>(
         &'a self,
         _working_directory_id: &'a str,
@@ -2786,6 +2806,25 @@ impl RuntimeRegistry {
         validate_backend_identifier("working_directory_id", working_directory_id)?;
         let runtime = self.runtime(runtime_id)?;
         Ok(runtime.working_directory(working_directory_id))
+    }
+
+    pub async fn filesystem_capacity(
+        &self,
+        runtime_id: &str,
+        working_directory_id: &str,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> Result<workdir::FilesystemCapacityResult, WorkdirError> {
+        validate_backend_identifier("runtime_id", runtime_id)
+            .map_err(|_| WorkdirError::InvalidArgument("invalid Runtime identity".into()))?;
+        validate_backend_identifier("working_directory_id", working_directory_id)
+            .map_err(|_| WorkdirError::InvalidArgument("invalid Workdir identity".into()))?;
+        let runtime = self.runtime(runtime_id).map_err(|_| {
+            WorkdirError::Unavailable("Runtime unavailable".into())
+                .with_failure_reason(workdir::WorkdirFailureReason::ProviderUnavailable)
+        })?;
+        runtime
+            .filesystem_capacity(working_directory_id, request)
+            .await
     }
 
     pub async fn open_workdir_session(
@@ -4316,6 +4355,28 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                 cause: Some(error.control_cause()),
             },
         }
+    }
+
+    fn filesystem_capacity<'a>(
+        &'a self,
+        id: &'a str,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<workdir::FilesystemCapacityResult, WorkdirError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.runtime
+                .working_directory_filesystem_capacity_scoped(
+                    &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+                    id,
+                    request,
+                )
+                .await
+        })
     }
 
     fn create_working_directory(
@@ -5986,7 +6047,8 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
         return SSH_HOST_KEY_PROBE_OPERATION;
     }
     if path.starts_with("/v1/workdir-sessions")
-        || (path.starts_with("/v1/working-directories/") && path.ends_with("/sessions"))
+        || (path.starts_with("/v1/working-directories/")
+            && (path.ends_with("/sessions") || path.ends_with("/filesystem-capacity")))
     {
         return "workdirs:operate";
     }
@@ -7632,6 +7694,20 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
                 )],
             },
         }
+    }
+
+    fn filesystem_capacity<'a>(
+        &'a self,
+        id: &'a str,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<workdir::FilesystemCapacityResult, WorkdirError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(filesystem_capacity::remote(self, id, request))
     }
 
     fn open_workdir_session<'a>(

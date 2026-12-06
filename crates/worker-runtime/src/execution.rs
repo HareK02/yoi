@@ -1395,6 +1395,15 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         ))
     }
 
+    fn open_workdir_observation_session(
+        &self,
+        _working_directory_id: &str,
+    ) -> Result<WorkdirSessionHandle, workdir::WorkdirError> {
+        Err(workdir::WorkdirError::UnsupportedOperation(
+            "read-only Workdir observation".into(),
+        ))
+    }
+
     fn open_workdir_session(
         &self,
         working_directory_id: &str,
@@ -1873,6 +1882,13 @@ impl WorkerExecutionBackendRef {
         policy: &workdir::http::ProviderWorkdirSourcePolicy,
     ) -> Result<WorkdirSessionHandle, WorkingDirectoryDiagnostic> {
         self.backend.open_profile_workdir_session(id, policy)
+    }
+
+    pub(crate) fn open_workdir_observation_session(
+        &self,
+        id: &str,
+    ) -> Result<WorkdirSessionHandle, workdir::WorkdirError> {
+        self.backend.open_workdir_observation_session(id)
     }
 
     pub(crate) fn open_workdir_session(

@@ -158,6 +158,15 @@ async fn filesystem_and_policy_operations_release_resources_on_success_and_failu
     let resources = Arc::new(Resources::default());
     let session = session(root.path(), &resources);
     let file = path("file.txt");
+    #[cfg(target_os = "linux")]
+    released_after(
+        &resources,
+        session.filesystem_capacity(crate::FilesystemCapacityRequest {
+            path: WorkdirPath::root(),
+        }),
+    )
+    .await
+    .unwrap();
     released_after(
         &resources,
         WorkdirSession::write(

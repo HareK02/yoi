@@ -153,6 +153,7 @@ async fn boot(
     .await
     .unwrap();
     worker.bind_backend_job(binding(consolidation)).unwrap();
+    worker.install_compaction_feature().unwrap();
     worker
         .engine_mut()
         .set_system_prompt("Host-bound frozen Job input");

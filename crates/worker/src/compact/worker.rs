@@ -8,7 +8,7 @@
 //!
 //! The full inherited summary still counts against the hard compactor input cap. Before provider
 //! measurements exist, occupancy includes input, system prompt, and installed tools. The normal
-//! Worker interceptor enforces this cap, including persisted budget warnings; overflow fails
+//! Feature installs typed request/tool hooks to enforce this cap, including persisted budget warnings; overflow fails
 //! without activating a replacement rather than clipping mandatory material. Provider failures
 //! likewise leave the source active. Estimates are not exact model-token guarantees.
 //!
@@ -24,27 +24,26 @@
 //! authority; incorporating it into the compacted result still follows actual read conditions.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agen::Item;
-use agen::interceptor::{
-    Interceptor, InterceptorResult, PreLlmRequestContext, PreRequestAction, PreToolAction,
-    ToolCallInfo,
-};
-use agen::tool::{Tool, ToolDefinition, ToolError, ToolMeta, ToolOutput, ToolResult};
+use agen::tool::{Tool, ToolDefinition, ToolError, ToolMeta, ToolOutput};
 use async_trait::async_trait;
 use serde::Deserialize;
 #[cfg(test)]
 use workdir::LocalWorkdirSession;
 use workdir::{ReadRequest, WorkdirPath, WorkdirSessionHandle};
 
-use crate::compact::usage_tracker::UsageTracker;
 use crate::feature::{
-    FeatureDescriptor, FeatureInstallContext, FeatureInstallError, FeatureModule, ToolContribution,
-    ToolDeclaration,
+    FeatureDescriptor, FeatureHookPoint, FeatureInstallContext, FeatureInstallError, FeatureModule,
+    HookDeclaration, ToolContribution, ToolDeclaration,
 };
 use crate::fs_view::ReadRequirement;
+use crate::hook::{
+    Hook, HookError, HookErrorCategory, HookExecutionPolicy, HookPreToolAction,
+    HookRequestReadyAction, PreToolCall, RequestInputBudget, RequestReady, RequestReadyContext,
+    ToolCallSummary,
+};
 
 /// Aggregated output of a compact worker run.
 #[derive(Debug, Default, Clone)]
@@ -317,6 +316,7 @@ pub(crate) struct CompactionOutputFeature {
     session: Option<WorkdirSessionHandle>,
     tracker: tools::Tracker,
     context: Arc<Mutex<CompactWorkerContext>>,
+    budget: Option<Arc<CompactionBudget>>,
 }
 
 impl CompactionOutputFeature {
@@ -329,7 +329,13 @@ impl CompactionOutputFeature {
             session,
             tracker,
             context,
+            budget: None,
         }
+    }
+
+    pub(crate) fn with_budget(mut self, budget: CompactionBudget) -> Self {
+        self.budget = Some(Arc::new(budget));
+        self
     }
 }
 
@@ -339,6 +345,19 @@ impl FeatureModule for CompactionOutputFeature {
             .with_description("Read-only Workdir access and bounded compaction output decisions.")
             .with_tool(ToolDeclaration::new("add_reference", REFERENCE_DESCRIPTION))
             .with_tool(ToolDeclaration::new("write_summary", SUMMARY_DESCRIPTION));
+        let descriptor = if self.budget.is_some() {
+            descriptor
+                .with_hook(HookDeclaration::new(
+                    "input-budget",
+                    FeatureHookPoint::RequestReady,
+                ))
+                .with_hook(HookDeclaration::new(
+                    "final-reserve",
+                    FeatureHookPoint::PreToolCall,
+                ))
+        } else {
+            descriptor
+        };
         if self.session.is_some() {
             descriptor
                 .with_tool(ToolDeclaration::new("Read", "Read a Workdir file."))
@@ -349,6 +368,16 @@ impl FeatureModule for CompactionOutputFeature {
     }
 
     fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
+        if let Some(budget) = &self.budget {
+            context.hooks().add_request_ready(
+                "input-budget",
+                HookExecutionPolicy::fail_closed(),
+                CompactionBudgetHook(budget.clone()),
+            )?;
+            context
+                .hooks()
+                .add_pre_tool_call("final-reserve", CompactionBudgetHook(budget.clone()))?;
+        }
         if let Some(session) = &self.session {
             context.tools().register(ToolContribution::new(
                 "Read",
@@ -371,41 +400,29 @@ impl FeatureModule for CompactionOutputFeature {
     }
 }
 
-/// Interceptor that monitors compact-worker context occupancy.
-///
-/// `max_input_tokens` remains the hard circuit breaker. Before that point,
-/// the interceptor can persist a system warning into worker history telling
-/// the model to stop broad exploration and call `write_summary`, and can block
-/// additional exploratory tool calls once the final reserve is reached.
-pub(crate) struct CompactWorkerInterceptor {
-    pub usage_tracker: Arc<UsageTracker>,
-    pub max_input_tokens: u64,
-    pub finish_warning_remaining_tokens: u64,
-    pub final_reserve_tokens: u64,
-    pub on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
+/// Feature-owned policy. Host request accounting and durable notifications remain
+/// generic; warning text and the exploration reserve belong only to this Feature.
+pub(crate) struct CompactionBudget {
+    max_input_tokens: u64,
+    finish_warning_remaining_tokens: u64,
+    final_reserve_tokens: u64,
     warning_sent: AtomicBool,
-    last_remaining_tokens: AtomicU64,
-    request_shape: Option<(String, agen::tool_server::ToolServerHandle)>,
+    last_request: Mutex<Option<RequestInputBudget>>,
     failure_capture: super::diagnostic::CompactFailureCapture,
 }
 
-impl CompactWorkerInterceptor {
+impl CompactionBudget {
     pub(crate) fn new(
-        usage_tracker: Arc<UsageTracker>,
         max_input_tokens: u64,
         finish_warning_remaining_tokens: u64,
         final_reserve_tokens: u64,
-        on_warning: Option<Arc<dyn Fn(String) + Send + Sync>>,
     ) -> Self {
         Self {
-            usage_tracker,
             max_input_tokens,
             finish_warning_remaining_tokens,
             final_reserve_tokens,
-            on_warning,
             warning_sent: AtomicBool::new(false),
-            last_remaining_tokens: AtomicU64::new(max_input_tokens),
-            request_shape: None,
+            last_request: Mutex::new(None),
             failure_capture: Default::default(),
         }
     }
@@ -417,29 +434,45 @@ impl CompactWorkerInterceptor {
         self.failure_capture = capture;
         self
     }
+}
 
-    pub(crate) fn with_request_shape(
-        mut self,
-        system_prompt: String,
-        tools: agen::tool_server::ToolServerHandle,
-    ) -> Self {
-        // Features install after engine configuration. This shared handle sees
-        // the final installed tool definitions at the actual request boundary.
-        self.request_shape = Some((system_prompt, tools));
-        self
-    }
+struct CompactionBudgetHook(Arc<CompactionBudget>);
 
-    fn maybe_emit_warning(&self, remaining: u64) -> Option<Item> {
-        let warning_threshold = self.finish_warning_remaining_tokens;
-        let reserve_threshold = self.final_reserve_tokens;
-        let should_warn = (warning_threshold > 0 && remaining <= warning_threshold)
-            || (reserve_threshold > 0 && remaining <= reserve_threshold);
-        if !should_warn || self.warning_sent.swap(true, Ordering::AcqRel) {
-            return None;
+#[async_trait]
+impl Hook<RequestReady> for CompactionBudgetHook {
+    async fn call(
+        &self,
+        context: &RequestReadyContext,
+    ) -> Result<HookRequestReadyAction, HookError> {
+        let policy = &self.0;
+        let budget = context.enforce_input_limit(policy.max_input_tokens)?;
+        *policy
+            .last_request
+            .lock()
+            .expect("compaction budget poisoned") = Some(budget.clone());
+        let input_tokens = budget.input_tokens();
+        if input_tokens > policy.max_input_tokens {
+            policy
+                .failure_capture
+                .record(super::diagnostic::CompactDiagnostic::budget(
+                    "input_budget_exceeded",
+                    input_tokens,
+                    policy.max_input_tokens,
+                ));
+            return Ok(HookRequestReadyAction::Cancel(format!(
+                "compact worker input occupancy (including mandatory full initial summary) exceeded {} tokens; no summary was truncated",
+                policy.max_input_tokens,
+            )));
         }
-
+        let remaining = budget.remaining_tokens();
+        let should_warn = (policy.finish_warning_remaining_tokens > 0
+            && remaining <= policy.finish_warning_remaining_tokens)
+            || (policy.final_reserve_tokens > 0 && remaining <= policy.final_reserve_tokens);
+        if !should_warn || policy.warning_sent.load(Ordering::Acquire) {
+            return Ok(HookRequestReadyAction::Continue);
+        }
         let message = format!(
-            "compact worker context budget is low ({remaining}/{} tokens remaining). \
+            "[Compact worker budget warning]\n\ncompact worker context budget is low ({remaining}/{} tokens remaining). \
              Stop broad exploration now, read only if absolutely necessary, then call \
              `write_summary` with the final structured summary. Preserve ongoing goals and \
              user directives from the full initial summary and segment. Compress duplicate \
@@ -447,93 +480,51 @@ impl CompactWorkerInterceptor {
              conditions or exception-reporting duties. Apply explicit later changes/retractions \
              and retain uncertainty; recovery procedures and recent progress do not replace \
              the original request.",
-            self.max_input_tokens
+            policy.max_input_tokens,
         );
-        if let Some(cb) = self.on_warning.as_ref() {
-            cb(message.clone());
+        if let Err(error) = context.notify(message) {
+            if error.category != HookErrorCategory::InvalidInput {
+                return Err(error);
+            }
+            policy
+                .failure_capture
+                .record(super::diagnostic::CompactDiagnostic::new(
+                    "budget_warning_does_not_fit",
+                ));
+            return Ok(HookRequestReadyAction::Cancel(
+                "compact worker input occupancy cannot fit budget warning alongside mandatory full input; no summary was truncated".into(),
+            ));
         }
-        Some(Item::system_message(format!(
-            "[Compact worker budget warning]\n\n{message}"
-        )))
+        // Accepted means queued, not delivered or obeyed. Host retains queued
+        // notifications on render/commit failure through the normal NotifyBuffer.
+        policy.warning_sent.store(true, Ordering::Release);
+        Ok(HookRequestReadyAction::Continue)
     }
 }
 
 #[async_trait]
-impl<A: Send + Sync> Interceptor<A> for CompactWorkerInterceptor {
-    async fn pre_llm_request(
-        &self,
-        context: PreLlmRequestContext<'_, A>,
-    ) -> InterceptorResult<PreRequestAction> {
-        let context = context.items;
-        let records = self.usage_tracker.records();
-        let estimate = agen::token_counter::total_tokens(context, &records);
-        // Before the first provider measurement, include the system and tool
-        // shape as well as *all* mandatory summary/input bytes. Later exact
-        // input measurements already include that shape; do not double charge.
-        let shape_tokens = if records.is_empty() {
-            self.request_shape.as_ref().map_or(0, |(system, tools)| {
-                let tool_bytes = serde_json::to_vec(&tools.tool_definitions_sorted())
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(0);
-                estimate_tokens(system.len().saturating_add(tool_bytes))
-            })
-        } else {
-            0
+impl Hook<PreToolCall> for CompactionBudgetHook {
+    async fn call(&self, call: &ToolCallSummary) -> Result<HookPreToolAction, HookError> {
+        if self.0.final_reserve_tokens == 0 || call.tool_name == "write_summary" {
+            return Ok(HookPreToolAction::Continue);
+        }
+        let guard = self
+            .0
+            .last_request
+            .lock()
+            .expect("compaction budget poisoned");
+        let Some(budget) = guard.as_ref() else {
+            return Err(HookError::new(
+                HookErrorCategory::Dependency,
+                "request budget was not prepared before tool execution",
+            ));
         };
-        let input_tokens = estimate.tokens.saturating_add(shape_tokens);
-        if input_tokens > self.max_input_tokens {
-            self.failure_capture
-                .record(super::diagnostic::CompactDiagnostic::budget(
-                    "input_budget_exceeded",
-                    input_tokens,
-                    self.max_input_tokens,
-                ));
-            return Ok(PreRequestAction::Cancel(format!(
-                "compact worker input occupancy (including mandatory full initial summary) exceeded {} tokens; no summary was truncated",
-                self.max_input_tokens
-            )));
+        if budget.remaining_tokens() > self.0.final_reserve_tokens {
+            return Ok(HookPreToolAction::Continue);
         }
-
-        let remaining = self.max_input_tokens.saturating_sub(input_tokens);
-        self.last_remaining_tokens
-            .store(remaining, Ordering::Release);
-        if let Some(item) = self.maybe_emit_warning(remaining) {
-            let warning_tokens =
-                agen::token_counter::total_tokens(std::slice::from_ref(&item), &[]).tokens;
-            if input_tokens.saturating_add(warning_tokens) > self.max_input_tokens {
-                self.failure_capture
-                    .record(super::diagnostic::CompactDiagnostic::budget(
-                        "budget_warning_does_not_fit",
-                        input_tokens.saturating_add(warning_tokens),
-                        self.max_input_tokens,
-                    ));
-                return Ok(PreRequestAction::Cancel(
-                    "compact worker input occupancy cannot fit budget warning alongside mandatory full input; no summary was truncated".into(),
-                ));
-            }
-            self.usage_tracker.note_request(context.len() + 1);
-            return Ok(PreRequestAction::ContinueWith(vec![item]));
-        }
-
-        self.usage_tracker.note_request(context.len());
-        Ok(PreRequestAction::Continue)
-    }
-
-    async fn pre_tool_call(
-        &self,
-        info: &mut ToolCallInfo<'_, A>,
-    ) -> InterceptorResult<PreToolAction> {
-        if self.final_reserve_tokens == 0 || info.call.name == "write_summary" {
-            return Ok(PreToolAction::Continue);
-        }
-        let remaining = self.last_remaining_tokens.load(Ordering::Acquire);
-        if remaining > self.final_reserve_tokens {
-            return Ok(PreToolAction::Continue);
-        }
-        Ok(PreToolAction::SyntheticResult(ToolResult::error(
-            info.call.id.clone(),
-            "compact worker final reserve reached; do not perform more exploratory tool reads. Call `write_summary` now.",
-        )))
+        Ok(HookPreToolAction::Deny(
+            "compact worker final reserve reached; do not perform more exploratory tool reads. Call `write_summary` now.".into(),
+        ))
     }
 }
 
@@ -552,202 +543,74 @@ mod tests {
         Arc::new(LocalWorkdirSession::new(scope, tmp.to_path_buf()))
     }
 
-    fn make_usage(input: u64) -> agen::timeline::event::UsageEvent {
-        agen::timeline::event::UsageEvent {
-            input_tokens: Some(input),
-            output_tokens: Some(0),
-            total_tokens: Some(input),
-            cache_read_input_tokens: None,
-            cache_creation_input_tokens: None,
-        }
+    fn ready(input_tokens: u64) -> RequestReadyContext {
+        RequestReadyContext::new(
+            input_tokens,
+            true,
+            None,
+            crate::prompt::catalog::PromptCatalog::builtins_only().unwrap(),
+            true,
+        )
     }
 
     #[tokio::test]
-    async fn compact_worker_interceptor_uses_occupancy_not_cumulative_usage() {
-        let tracker = Arc::new(UsageTracker::new());
-        let interceptor = CompactWorkerInterceptor::new(tracker.clone(), 150, 0, 0, None);
-        let mut context = vec![Item::user_message("hello")];
-
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Continue
-        ));
-        tracker.record_usage(&make_usage(100));
-
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Continue
-        ));
-        tracker.record_usage(&make_usage(100));
-
-        // Two 100-token requests would exceed a cumulative 150-token cap, but
-        // current occupancy is still the latest 100-token measurement.
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn compact_worker_warning_continues_when_it_fits_and_cancels_otherwise() {
-        let interceptor =
-            CompactWorkerInterceptor::new(Arc::new(UsageTracker::new()), 100, 100, 0, None);
-        let mut context = vec![Item::user_message("full input")];
-        let result = interceptor
-            .pre_llm_request(PreLlmRequestContext::<()> {
-                invocation: Default::default(),
-                items: &mut context,
-                history: &[],
-            })
-            .await
-            .unwrap();
+    async fn compaction_budget_warns_once_and_preserves_final_tool_reserve() {
+        let policy = Arc::new(CompactionBudget::new(1000, 1000, 850));
+        let hook = CompactionBudgetHook(policy.clone());
+        let context = ready(100);
+        assert_eq!(
+            Hook::<RequestReady>::call(&hook, &context).await.unwrap(),
+            HookRequestReadyAction::Continue
+        );
+        assert_eq!(context.take_notifications().len(), 1);
         assert!(
-            matches!(result, PreRequestAction::Cancel(message) if message.contains("no summary was truncated"))
+            policy
+                .last_request
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .remaining_tokens()
+                < 900,
+            "the wrapped warning itself must consume reserve"
         );
-        let interceptor =
-            CompactWorkerInterceptor::new(Arc::new(UsageTracker::new()), 1000, 1000, 0, None);
-        let result = interceptor
-            .pre_llm_request(PreLlmRequestContext::<()> {
-                invocation: Default::default(),
-                items: &mut context,
-                history: &[],
-            })
-            .await
-            .unwrap();
-        assert!(matches!(result, PreRequestAction::ContinueWith(_)));
+        let call = |name: &str| ToolCallSummary {
+            call_id: "call".into(),
+            tool_name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        assert!(matches!(
+            Hook::<PreToolCall>::call(&hook, &call("Read"))
+                .await
+                .unwrap(),
+            HookPreToolAction::Deny(_)
+        ));
+        assert_eq!(
+            Hook::<PreToolCall>::call(&hook, &call("write_summary"))
+                .await
+                .unwrap(),
+            HookPreToolAction::Continue
+        );
+        let next = ready(500);
+        assert_eq!(
+            Hook::<RequestReady>::call(&hook, &next).await.unwrap(),
+            HookRequestReadyAction::Continue
+        );
+        assert!(next.take_notifications().is_empty());
     }
 
     #[tokio::test]
-    async fn compact_worker_initial_request_counts_system_shape_but_measurements_do_not_double_count()
-     {
-        let tracker = Arc::new(UsageTracker::new());
-        let interceptor = CompactWorkerInterceptor::new(tracker.clone(), 100, 0, 0, None)
-            .with_request_shape(
-                "system".repeat(100),
-                agen::tool_server::ToolServerHandle::default(),
+    async fn compaction_budget_cancels_overflow_without_truncating_input_or_marking_warning_sent() {
+        for (input, maximum) in [(101, 100), (10, 100)] {
+            let policy = Arc::new(CompactionBudget::new(maximum, maximum, 0));
+            let context = ready(input);
+            assert!(
+                matches!(Hook::<RequestReady>::call(&CompactionBudgetHook(policy.clone()), &context).await.unwrap(),
+                HookRequestReadyAction::Cancel(reason) if reason.contains("no summary was truncated"))
             );
-        let mut context = vec![Item::user_message("full input")];
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Cancel(_)
-        ));
-        tracker.note_request(context.len());
-        tracker.record_usage(&make_usage(50));
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn compact_worker_interceptor_warns_before_hard_cap() {
-        let tracker = Arc::new(UsageTracker::new());
-        let warnings = Arc::new(Mutex::new(Vec::new()));
-        let captured = warnings.clone();
-        let interceptor = CompactWorkerInterceptor::new(
-            tracker.clone(),
-            500,
-            410,
-            20,
-            Some(Arc::new(move |message| {
-                captured.lock().unwrap().push(message);
-            })),
-        );
-        let mut context = vec![Item::user_message("hello")];
-
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Continue
-        ));
-        tracker.record_usage(&make_usage(100));
-
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::ContinueWith(items)
-                if items.len() == 1 && items[0].as_text().unwrap_or_default().contains("write_summary")
-        ));
-        assert_eq!(warnings.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn compact_worker_interceptor_cancels_when_occupancy_exceeds_cap() {
-        let tracker = Arc::new(UsageTracker::new());
-        let interceptor = CompactWorkerInterceptor::new(tracker.clone(), 99, 0, 0, None);
-        let mut context = vec![Item::user_message("hello")];
-
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Continue
-        ));
-        tracker.record_usage(&make_usage(100));
-
-        assert!(matches!(
-            interceptor
-                .pre_llm_request(PreLlmRequestContext::<()> {
-                    invocation: Default::default(),
-                    items: &mut context,
-                    history: &[],
-                })
-                .await
-                .unwrap(),
-            PreRequestAction::Cancel(message) if message.contains("occupancy")
-        ));
+            assert!(!policy.warning_sent.load(Ordering::Acquire));
+            assert!(context.take_notifications().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -1,7 +1,6 @@
 //! Worker-owned `Interceptor` implementation.
 //!
-//! Bridges Worker's internal mechanisms (compaction trigger today;
-//! notification injection / output truncation in the future) and the
+//! Bridges Host-owned request preparation and durable notification append with the
 //! public `HookRegistry`. Internal mechanisms run first and have full
 //! mutable access via the `Interceptor` trait. Hooks then receive
 //! event-specific read-only contexts and only return control-flow
@@ -74,7 +73,7 @@ async fn call_hook_before_deadline<E: HookEventKind>(
 }
 
 pub(crate) struct WorkerInterceptor {
-    compaction_budget: Option<Arc<crate::compact::worker::CompactWorkerInterceptor>>,
+    request_shape: Option<crate::hook::RequestShape>,
     registry: Arc<HookRegistry>,
     compact_state: Option<Arc<CompactState>>,
     /// Shared view of the cumulative UsageRecord timeline. Used with the
@@ -159,7 +158,7 @@ impl WorkerInterceptor {
         pending_committed_history: Arc<Mutex<VecDeque<HistoryEntry<SessionHistoryMetadata>>>>,
     ) -> Self {
         Self {
-            compaction_budget: None,
+            request_shape: None,
             registry,
             compact_state,
             usage_history,
@@ -179,11 +178,8 @@ impl WorkerInterceptor {
         }
     }
 
-    pub(crate) fn with_compaction_budget(
-        mut self,
-        budget: Option<Arc<crate::compact::worker::CompactWorkerInterceptor>>,
-    ) -> Self {
-        self.compaction_budget = budget;
+    pub(crate) fn with_request_shape(mut self, shape: crate::hook::RequestShape) -> Self {
+        self.request_shape = Some(shape);
         self
     }
 
@@ -299,6 +295,93 @@ impl WorkerInterceptor {
         Ok(())
     }
 
+    // Both request phases use this same render/provenance/commit/requeue path.
+    fn append_pending_notifications(
+        &self,
+        ready: Option<&crate::hook::RequestReadyContext>,
+    ) -> InterceptorResult<Vec<Item>> {
+        let drained = self.pending_notifies.drain();
+        if drained.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let prompts = self.prompts.load_full();
+        let projection = prompts.projection();
+        let provenance = session_store::PromptRenderProvenance {
+            workspace_id: self.prompt_workspace_id.clone(),
+
+            source_digest: projection.source_digest.clone(),
+            projection_digest: projection.catalog_digest.clone(),
+            logical_name: "internal.notify_wrapper".to_string(),
+        };
+        let mut system_items = Vec::with_capacity(drained.len());
+        for entry in &drained {
+            match build_system_item_with_provenance(entry, &prompts, Some(provenance.clone())) {
+                Ok(item) => system_items.push(item),
+                Err(error) => {
+                    self.pending_notifies.requeue_front(drained);
+                    return Err(InterceptorError::new(
+                        InterceptorErrorCategory::Dependency,
+                        format!("failed to render notify_wrapper: {error}"),
+                    ));
+                }
+            }
+        }
+        if let Some(ready) = ready {
+            if let Err(error) = ready.validate_notifications(&system_items) {
+                self.pending_notifies.requeue_front(drained);
+                return Err(InterceptorError::new(
+                    InterceptorErrorCategory::Policy,
+                    error.to_string(),
+                ));
+            }
+        }
+        let mut items = Vec::with_capacity(drained.len());
+        let mut remaining = drained.into_iter();
+        for item in system_items {
+            let entry = remaining.next().expect("rendered notification must exist");
+            let committed = if let Some(identity) = entry.notification_commit() {
+                match self.notification_committer.as_ref() {
+                    Some(committer) => {
+                        committer.commit_notification(identity, item, entry.history_provenance())
+                    }
+                    None => Err(session_store::StoreError::Io(std::io::Error::other(
+                        "durable notification commit authority is missing",
+                    ))),
+                }
+            } else {
+                self.commit_system_items_with_extensions(&[(
+                    item.clone(),
+                    Vec::new(),
+                    entry.history_provenance(),
+                )])
+                .map(|()| {
+                    items.push(item.to_history_item());
+                    None
+                })
+            };
+            match committed {
+                Ok(Some(history)) => {
+                    items.push(history.item.clone());
+                    self.pending_committed_history
+                        .lock()
+                        .expect("pending committed history poisoned")
+                        .push_back(history);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.pending_notifies
+                        .requeue_front(std::iter::once(entry).chain(remaining).collect());
+                    return Err(InterceptorError::new(
+                        InterceptorErrorCategory::Dependency,
+                        format!("session persistence failed: {error}"),
+                    ));
+                }
+            }
+        }
+        Ok(items)
+    }
+
     fn current_turn_index(&self) -> usize {
         self.next_turn_index
             .load(Ordering::Relaxed)
@@ -309,12 +392,20 @@ impl WorkerInterceptor {
     /// through the shared UsageRecord timeline. Returns `None` when
     /// `usage_history` is not attached (compaction fully disabled).
     fn estimated_tokens(&self, context: &[Item]) -> Option<u64> {
-        let handle = self.usage_history.as_ref()?;
-        let mut records = handle.lock().expect("usage_history poisoned").clone();
-        if let Some(tracker) = self.usage_tracker.as_ref() {
+        self.usage_history.as_ref()?;
+        Some(total_tokens(context, &self.request_usage_records()).tokens)
+    }
+
+    fn request_usage_records(&self) -> Vec<UsageRecord> {
+        let mut records = self
+            .usage_history
+            .as_ref()
+            .map(|history| history.lock().expect("usage_history poisoned").clone())
+            .unwrap_or_default();
+        if let Some(tracker) = &self.usage_tracker {
             records.extend(tracker.records());
         }
-        Some(total_tokens(context, &records).tokens)
+        records
     }
 
     fn request_compact_decision(
@@ -516,77 +607,7 @@ impl Interceptor<SessionHistoryMetadata> for WorkerInterceptor {
         &self,
         _context: PendingHistoryAppendsContext<'_, SessionHistoryMetadata>,
     ) -> InterceptorResult<Vec<Item>> {
-        let drained = self.pending_notifies.drain();
-        if drained.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let prompts = self.prompts.load_full();
-        let projection = prompts.projection();
-        let provenance = session_store::PromptRenderProvenance {
-            workspace_id: self.prompt_workspace_id.clone(),
-
-            source_digest: projection.source_digest.clone(),
-            projection_digest: projection.catalog_digest.clone(),
-            logical_name: "internal.notify_wrapper".to_string(),
-        };
-        let mut system_items = Vec::with_capacity(drained.len());
-        for entry in &drained {
-            match build_system_item_with_provenance(entry, &prompts, Some(provenance.clone())) {
-                Ok(item) => system_items.push(item),
-                Err(error) => {
-                    self.pending_notifies.requeue_front(drained);
-                    return Err(InterceptorError::new(
-                        InterceptorErrorCategory::Dependency,
-                        format!("failed to render notify_wrapper: {error}"),
-                    ));
-                }
-            }
-        }
-        let mut items = Vec::with_capacity(drained.len());
-        let mut remaining = drained.into_iter();
-        for item in system_items {
-            let entry = remaining.next().expect("rendered notification must exist");
-            let committed = if let Some(identity) = entry.notification_commit() {
-                match self.notification_committer.as_ref() {
-                    Some(committer) => {
-                        committer.commit_notification(identity, item, entry.history_provenance())
-                    }
-                    None => Err(session_store::StoreError::Io(std::io::Error::other(
-                        "durable notification commit authority is missing",
-                    ))),
-                }
-            } else {
-                self.commit_system_items_with_extensions(&[(
-                    item.clone(),
-                    Vec::new(),
-                    entry.history_provenance(),
-                )])
-                .map(|()| {
-                    items.push(item.to_history_item());
-                    None
-                })
-            };
-            match committed {
-                Ok(Some(history)) => {
-                    items.push(history.item.clone());
-                    self.pending_committed_history
-                        .lock()
-                        .expect("pending committed history poisoned")
-                        .push_back(history);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.pending_notifies
-                        .requeue_front(std::iter::once(entry).chain(remaining).collect());
-                    return Err(InterceptorError::new(
-                        InterceptorErrorCategory::Dependency,
-                        format!("session persistence failed: {error}"),
-                    ));
-                }
-            }
-        }
-        Ok(items)
+        self.append_pending_notifications(None)
     }
 
     async fn pre_llm_request(
@@ -602,8 +623,6 @@ impl Interceptor<SessionHistoryMetadata> for WorkerInterceptor {
                     format!("protected input supply rejected: {reason}"),
                 )
             })?;
-        let context_invocation = context.invocation;
-        let context_history = context.history;
         let context = context.items;
         let initial_tokens = self.estimated_tokens(context);
         if let Some(action) =
@@ -718,23 +737,52 @@ impl Interceptor<SessionHistoryMetadata> for WorkerInterceptor {
             });
         }
 
-        // Internal compaction safety must survive the normal Worker interceptor
-        // installation. Run it on the complete request after durable hook additions;
-        // Engine persists any returned warning through its normal append path.
-        if let Some(budget) = self.compaction_budget.as_ref() {
-            let mut budget_context = effective_context.into_owned();
-            match budget
-                .pre_llm_request(PreLlmRequestContext {
-                    invocation: context_invocation,
-                    items: &mut budget_context,
-                    history: context_history,
-                })
-                .await?
-            {
-                PreRequestAction::Continue => {}
-                PreRequestAction::ContinueWith(warnings) => appended_items.extend(warnings),
-                action => return Ok(action),
+        if !self.registry.request_ready.is_empty() {
+            let records = self.request_usage_records();
+            let ready = crate::hook::RequestReadyContext::new(
+                total_tokens(effective_context.as_ref(), &records).tokens,
+                !records.is_empty(),
+                self.request_shape.clone(),
+                self.prompts.load_full(),
+                self.log_writer.is_some(),
+            );
+            let deadline = tokio::time::Instant::now() + INLINE_HOOK_CHAIN_TIMEOUT;
+            let mut cancellations = Vec::new();
+            for hook in &self.registry.request_ready {
+                let result = call_hook_before_deadline(hook, &ready, deadline).await;
+                // Retain accepted notifications even on a later gate failure. The
+                // normal queue preserves them if rendering or persistence fails.
+                let accepted = ready.take_notifications();
+                if !accepted.is_empty() {
+                    // Preserve already-queued notifications and hook registration order.
+                    let mut queued = self.pending_notifies.drain();
+                    queued.extend(accepted);
+                    self.pending_notifies.requeue_front(queued);
+                }
+                if let Some(crate::hook::HookRequestReadyAction::Cancel(reason)) = result? {
+                    cancellations.push(reason);
+                }
             }
+            cancellations.sort();
+            if let Some(reason) = cancellations.into_iter().next() {
+                return Ok(PreRequestAction::Cancel(reason));
+            }
+            // Persist ordinary hook contributions first, matching their model order.
+            self.commit_system_entries(&system_items).map_err(|error| {
+                InterceptorError::new(
+                    InterceptorErrorCategory::Dependency,
+                    format!("session persistence failed: {error}"),
+                )
+            })?;
+            appended_items.extend(self.append_pending_notifications(Some(&ready))?);
+            if let Some(usage_tracker) = self.usage_tracker.as_ref() {
+                usage_tracker.note_request(context.len() + appended_items.len());
+            }
+            return Ok(if appended_items.is_empty() {
+                PreRequestAction::Continue
+            } else {
+                PreRequestAction::ContinueWith(appended_items)
+            });
         }
         if let Some(usage_tracker) = self.usage_tracker.as_ref() {
             usage_tracker.note_request(context.len() + appended_items.len());
@@ -783,12 +831,6 @@ impl Interceptor<SessionHistoryMetadata> for WorkerInterceptor {
         denials.sort();
         if let Some(reason) = denials.into_iter().next() {
             return Ok(HookPreToolAction::Deny(reason).into_worker_action(summary.call_id.clone()));
-        }
-        if let Some(budget) = self.compaction_budget.as_ref() {
-            match budget.pre_tool_call(info).await? {
-                PreToolAction::Continue => {}
-                action => return Ok(action),
-            }
         }
         self.tool_calls_this_turn.fetch_add(1, Ordering::Relaxed);
         Ok(PreToolAction::Continue)
@@ -991,6 +1033,279 @@ mod tests {
                     .push(item);
             }
             Ok(())
+        }
+    }
+
+    // The notification preparation/commit path is production code; only its sink
+    // is adapted to an isolated real FsStore, with one deterministic append fault.
+    struct StoredSystemItems {
+        store: session_store::FsStore,
+        session: session_store::SessionId,
+        segment: session_store::SegmentId,
+        fail_once: AtomicBool,
+    }
+
+    impl SystemItemCommitter for StoredSystemItems {
+        fn commit_log_entry(
+            &self,
+            entry: session_store::LogEntry,
+        ) -> Result<(), session_store::StoreError> {
+            use session_store::Store;
+            if self.fail_once.swap(false, Ordering::AcqRel) {
+                return Err(session_store::StoreError::Io(std::io::Error::other(
+                    "injected append failure",
+                )));
+            }
+            self.store.append(self.session, self.segment, &entry)
+        }
+    }
+
+    struct ReadyNotifyHook {
+        once: AtomicBool,
+        concurrent: NotifyBuffer,
+    }
+
+    #[async_trait]
+    impl Hook<crate::hook::RequestReady> for ReadyNotifyHook {
+        async fn call(
+            &self,
+            input: &crate::hook::RequestReadyContext,
+        ) -> Result<crate::hook::HookRequestReadyAction, crate::hook::HookError> {
+            input.enforce_input_limit(100_000)?;
+            if !self.once.swap(true, Ordering::AcqRel) {
+                self.concurrent
+                    .push_notify("queued during preparation".into());
+                input.notify("ready notification".into())?;
+            }
+            Ok(crate::hook::HookRequestReadyAction::Continue)
+        }
+    }
+
+    struct ReadyFailureHook(&'static str);
+
+    #[async_trait]
+    impl Hook<crate::hook::RequestReady> for ReadyFailureHook {
+        async fn call(
+            &self,
+            input: &crate::hook::RequestReadyContext,
+        ) -> Result<crate::hook::HookRequestReadyAction, crate::hook::HookError> {
+            input.enforce_input_limit(1000)?;
+            input.notify("accepted before failure".into())?;
+            match self.0 {
+                "error" => Err(crate::hook::HookError::new(
+                    crate::hook::HookErrorCategory::Dependency,
+                    "injected hook failure",
+                )),
+                "timeout" => std::future::pending().await,
+                _ => Ok(crate::hook::HookRequestReadyAction::Continue),
+            }
+        }
+    }
+
+    struct LateNotificationHook(NotifyBuffer);
+
+    #[async_trait]
+    impl Hook<crate::hook::RequestReady> for LateNotificationHook {
+        async fn call(
+            &self,
+            _: &crate::hook::RequestReadyContext,
+        ) -> Result<crate::hook::HookRequestReadyAction, crate::hook::HookError> {
+            self.0.push_notify("later notification ".repeat(1000));
+            Ok(crate::hook::HookRequestReadyAction::Continue)
+        }
+    }
+
+    #[tokio::test]
+    async fn request_ready_fails_closed_and_retains_accepted_notifications_on_hook_failure_timeout_and_late_overflow()
+     {
+        for mode in ["missing-writer", "error", "timeout", "late-overflow"] {
+            let buffer = NotifyBuffer::new();
+            let committed = Arc::new(Mutex::new(Vec::new()));
+            let mut builder = HookRegistryBuilder::new();
+            builder
+                .add_named_request_ready(
+                    "test",
+                    crate::hook::HookExecutionPolicy::new(
+                        crate::hook::HookFailurePolicy::FailClosed,
+                        10,
+                    ),
+                    ReadyFailureHook(mode),
+                )
+                .unwrap();
+            if mode == "late-overflow" {
+                builder.add_request_ready(LateNotificationHook(buffer.clone()));
+            }
+            let writer = (mode != "missing-writer").then(|| {
+                Arc::new(RecordingSystemItemCommitter {
+                    committed: committed.clone(),
+                }) as Arc<dyn SystemItemCommitter>
+            });
+            let interceptor = WorkerInterceptor::new(
+                Arc::new(builder.build()),
+                None,
+                None,
+                buffer.clone(),
+                Arc::new(Mutex::new(Vec::new())),
+                test_prompts(),
+                writer,
+            )
+            .with_request_shape(crate::hook::RequestShape::new(
+                String::new(),
+                Default::default(),
+            ));
+            let mut items = vec![Item::user_message("mandatory input")];
+            let error = interceptor
+                .pre_llm_request(PreLlmRequestContext {
+                    invocation: Default::default(),
+                    items: &mut items,
+                    history: &[],
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                committed.lock().unwrap().is_empty(),
+                "{mode}: no request or successful delivery on failure"
+            );
+            let queued = buffer.drain();
+            if mode == "missing-writer" {
+                assert!(queued.is_empty());
+                assert!(
+                    error
+                        .to_string()
+                        .contains("append authority is unavailable")
+                );
+            } else {
+                assert!(
+                    matches!(&queued[0], crate::ipc::notify_buffer::PendingNotify::Notify { message, .. } if message == "accepted before failure")
+                );
+                assert_eq!(queued.len(), if mode == "late-overflow" { 2 } else { 1 });
+                if mode == "late-overflow" {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("final notifications exceed request input limit")
+                    );
+                    assert!(
+                        matches!(&queued[1], crate::ipc::notify_buffer::PendingNotify::Notify { message, .. } if message.starts_with("later notification")),
+                        "FIFO must survive a rejected final drain"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_ready_notifications_commit_in_same_request_with_normal_order_provenance_and_retry()
+     {
+        use session_store::Store;
+        for fail_once in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = session_store::FsStore::new(tmp.path()).unwrap();
+            let session = session_store::new_session_id();
+            let segment = session_store::new_segment_id();
+            store.create_segment(session, segment, &[]).unwrap();
+            let buffer = NotifyBuffer::new();
+            let mut builder = HookRegistryBuilder::new();
+            if !fail_once {
+                builder.add_pre_llm_request(AppendingPreRequestHook {
+                    saw_handle: Arc::new(AtomicBool::new(false)),
+                });
+            }
+            builder.add_request_ready(ReadyNotifyHook {
+                once: AtomicBool::new(false),
+                concurrent: buffer.clone(),
+            });
+            let interceptor = WorkerInterceptor::new(
+                Arc::new(builder.build()),
+                None,
+                None,
+                buffer.clone(),
+                Arc::new(Mutex::new(Vec::new())),
+                test_prompts(),
+                Some(Arc::new(StoredSystemItems {
+                    store: store.clone(),
+                    session,
+                    segment,
+                    fail_once: AtomicBool::new(fail_once),
+                })),
+            )
+            .with_request_shape(crate::hook::RequestShape::new(
+                String::new(),
+                Default::default(),
+            ));
+            let mut items = vec![Item::user_message("mandatory full input")];
+            let result = interceptor
+                .pre_llm_request(PreLlmRequestContext {
+                    invocation: Default::default(),
+                    items: &mut items,
+                    history: &[],
+                })
+                .await;
+            let appended = if fail_once {
+                assert!(
+                    result.is_err(),
+                    "failed notification commit cannot authorize a provider request"
+                );
+                assert!(store.read_all(session, segment).unwrap().is_empty());
+                assert_eq!(
+                    buffer.len(),
+                    2,
+                    "failed notifications remain queued exactly once"
+                );
+                interceptor
+                    .pending_history_appends(PendingHistoryAppendsContext {
+                        invocation: Default::default(),
+                        history: &[],
+                    })
+                    .await
+                    .unwrap()
+            } else {
+                let PreRequestAction::ContinueWith(appended) = result.unwrap() else {
+                    panic!("same-request append required")
+                };
+                appended
+            };
+            assert!(buffer.is_empty());
+            let saved = store
+                .read_all(session, segment)
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    let session_store::LogEntry::AnnotatedSystemItem { entry, .. } = entry else {
+                        panic!("typed system item required")
+                    };
+                    entry
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(saved.len(), if fail_once { 2 } else { 3 });
+            assert_eq!(
+                appended,
+                saved
+                    .iter()
+                    .map(|entry| entry.item.to_history_item())
+                    .collect::<Vec<_>>()
+            );
+            let notifications = &saved[saved.len() - 2..];
+            for (entry, expected) in notifications
+                .iter()
+                .zip(["queued during preparation", "ready notification"])
+            {
+                let SystemItem::Notification {
+                    message,
+                    body,
+                    prompt_provenance: Some(provenance),
+                } = &entry.item
+                else {
+                    panic!("normal notification with provenance required")
+                };
+                assert_eq!(message, expected);
+                assert!(body.starts_with("[Notification]"));
+                assert_eq!(provenance.logical_name, "internal.notify_wrapper");
+                assert!(matches!(
+                    entry.metadata.origin,
+                    session_store::LoggedSessionHistoryOrigin::BackendInstruction { .. }
+                ));
+            }
         }
     }
 

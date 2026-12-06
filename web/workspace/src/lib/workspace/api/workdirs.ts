@@ -9,13 +9,20 @@ import {
   type FailureReceipt,
   receiveProblem,
 } from "#lib/workspace/failure/receive.ts";
-import { type ApiResult, readBoundedJson } from "./http.ts";
+import {
+  type ApiResult,
+  readBoundedJson,
+  ResponseByteLimitError,
+  ResponseTextDecodeError,
+  workspaceApiPath,
+} from "./http.ts";
 import type {
   ExternalWorkdirPermissions,
   WorkingDirectoryCleanupTarget,
   WorkingDirectoryCreateRequest,
   WorkingDirectoryCreateResponse,
   WorkingDirectoryDetailResponse,
+  WorkingDirectoryFilesystemCapacityResponse,
   WorkingDirectoryListResponse,
   WorkingDirectoryManagementDiagnostic,
   WorkingDirectoryOccupancy,
@@ -60,6 +67,164 @@ const OCCUPANCY_KEYS = new Set([
   "display_name",
   "linked_at",
 ]);
+
+const CAPACITY_RESPONSE_KEYS = new Set([
+  "workspace_id",
+  "working_directory_id",
+  "capacity",
+]);
+const CAPACITY_KEYS = new Set([
+  "path",
+  "observed_at_epoch_millis",
+  "total_bytes",
+  "free_bytes",
+  "available_bytes",
+  "inodes",
+]);
+const INODE_KEYS = new Set(["total", "free"]);
+const U64_MAX_DECIMAL = "18446744073709551615";
+
+function capacityCount(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (
+    typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value) ||
+    value.length > U64_MAX_DECIMAL.length ||
+    (value.length === U64_MAX_DECIMAL.length && value > U64_MAX_DECIMAL)
+  ) {
+    throw new Error(`${key} must be a canonical decimal u64 string`);
+  }
+  return value;
+}
+
+export function parseWorkingDirectoryFilesystemCapacityResponse(
+  value: unknown,
+  workspaceId: string,
+  workingDirectoryId: string,
+): WorkingDirectoryFilesystemCapacityResponse {
+  const record = exactRecord(
+    value,
+    CAPACITY_RESPONSE_KEYS,
+    "Workdir filesystem capacity response",
+  );
+  const workspace_id = stringField(record, "workspace_id");
+  const working_directory_id = stringField(record, "working_directory_id");
+  if (
+    workspace_id !== workspaceId || working_directory_id !== workingDirectoryId
+  ) {
+    throw new Error("Workdir filesystem capacity response identity mismatch");
+  }
+  const capacity = exactRecord(
+    record.capacity,
+    CAPACITY_KEYS,
+    "Workdir filesystem capacity",
+  );
+  if (capacity.path !== "") {
+    throw new Error(
+      "Workdir filesystem capacity must describe the logical root",
+    );
+  }
+  const observed_at_epoch_millis = capacity.observed_at_epoch_millis;
+  if (
+    typeof observed_at_epoch_millis !== "number" ||
+    !Number.isSafeInteger(observed_at_epoch_millis) ||
+    observed_at_epoch_millis < 0
+  ) {
+    throw new Error(
+      "Workdir filesystem capacity timestamp must be a non-negative safe integer",
+    );
+  }
+  const inodes = capacity.inodes === null
+    ? null
+    : exactRecord(capacity.inodes, INODE_KEYS, "Workdir filesystem inodes");
+  return {
+    workspace_id,
+    working_directory_id,
+    capacity: {
+      path: "",
+      observed_at_epoch_millis,
+      total_bytes: capacityCount(capacity, "total_bytes"),
+      free_bytes: capacityCount(capacity, "free_bytes"),
+      available_bytes: capacityCount(capacity, "available_bytes"),
+      inodes: inodes === null ? null : {
+        total: capacityCount(inodes, "total"),
+        free: capacityCount(inodes, "free"),
+      },
+    },
+  };
+}
+
+export type WorkingDirectoryFilesystemCapacityApiResult =
+  & ApiResult<WorkingDirectoryFilesystemCapacityResponse>
+  & {
+    receipt?: FailureReceipt<DomainFailureDetails>;
+  };
+
+export async function fetchWorkingDirectoryFilesystemCapacity(
+  workspaceId: string,
+  workingDirectoryId: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<WorkingDirectoryFilesystemCapacityApiResult> {
+  let response: Response;
+  try {
+    response = await fetchFn(
+      workspaceApiPath(
+        workspaceId,
+        `/working-directories/${
+          encodeURIComponent(workingDirectoryId)
+        }/filesystem-capacity`,
+      ),
+      { method: "GET", credentials: "same-origin" },
+    );
+  } catch {
+    const receipt: FailureReceipt<DomainFailureDetails> = { kind: "transport" };
+    return { data: null, error: failureNotice(receipt).explanation, receipt };
+  }
+  if (!response.ok) {
+    let receipt = await receiveProblem(response, decodeDomainFailureDetails);
+    if (receipt.kind === "problem") {
+      const failure = receipt.problem.yoi_failure;
+      if (
+        failure.domain !== "workdir" || !("operation" in failure.details) ||
+        failure.details.operation !== "filesystem_capacity"
+      ) {
+        receipt = { kind: "unsupported" };
+      }
+    }
+    return {
+      data: null,
+      status: response.status,
+      error: failureNotice(receipt).explanation,
+      receipt,
+    };
+  }
+  let payload: unknown;
+  try {
+    payload = await readBoundedJson(response, 16 * 1024);
+  } catch (error) {
+    const receipt: FailureReceipt<DomainFailureDetails> = {
+      kind: error instanceof ResponseByteLimitError
+        ? "too_large"
+        : error instanceof ResponseTextDecodeError ||
+            error instanceof SyntaxError
+        ? "invalid"
+        : "transport",
+    };
+    return { data: null, error: failureNotice(receipt).explanation, receipt };
+  }
+  try {
+    return {
+      data: parseWorkingDirectoryFilesystemCapacityResponse(
+        payload,
+        workspaceId,
+        workingDirectoryId,
+      ),
+      error: null,
+    };
+  } catch {
+    const receipt: FailureReceipt<DomainFailureDetails> = { kind: "invalid" };
+    return { data: null, error: failureNotice(receipt).explanation, receipt };
+  }
+}
 
 export function parseWorkingDirectoryListResponse(
   value: unknown,

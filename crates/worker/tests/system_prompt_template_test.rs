@@ -141,6 +141,7 @@ async fn make_worker_with_body(
         scope,
     )
     .await?;
+    worker.install_compaction_feature()?;
 
     let template = SystemPromptTemplate::parse("test", loader)
         .map_err(|source| WorkerError::InvalidSystemPromptTemplate { source })?;
