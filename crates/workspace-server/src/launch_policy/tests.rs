@@ -137,7 +137,10 @@ fn assignment_delegation_keeps_finite_empty_bound_and_rechecks_revoked_parent_af
     );
     revoke_core_grant(&f.conn, "w", "owner", &root.grant_id, "revoke-root").unwrap();
     f.reopen();
-    assert!(validate_policy_lineage(&f.conn, &child).is_err());
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     // Immutable exact replay is not authority to launch or act again.
     assert_eq!(bind_core_grant(&f.conn, &child).unwrap(), child);
 }
@@ -237,10 +240,16 @@ fn authorization_replacement_revoke_delete_and_revert_never_revive_old_grants() 
         ))
         .policy;
     assert!(replaced.authorization_key != initial.authorization_key);
-    assert!(validate_policy_lineage(&f.conn, &child).is_err());
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     // Exact binding replay is historical, never permission to dispatch.
     assert_eq!(bind_core_grant(&f.conn, &child).unwrap(), child);
-    assert!(validate_policy_lineage(&f.conn, &child).is_err());
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     let new_child = grant(&replaced, "new-child");
     f.bind(&new_child);
     let revoked = f
@@ -250,7 +259,20 @@ fn authorization_replacement_revoke_delete_and_revert_never_revive_old_grants() 
             WorkerLaunchPolicyAction::Revoke,
         ))
         .policy;
-    assert!(validate_policy_lineage(&f.conn, &new_child).is_err());
+    assert!(matches!(
+        require_current_policy(
+            &f.conn,
+            "w",
+            "coder",
+            &revoked.authorization_key,
+            "builtin:coder"
+        ),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &new_child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     let active = f
         .change(&change(
             &revoked,
@@ -262,28 +284,34 @@ fn authorization_replacement_revoke_delete_and_revert_never_revive_old_grants() 
         ))
         .policy;
     f.reopen();
-    assert!(validate_policy_lineage(&f.conn, &child).is_err());
-    assert!(validate_policy_lineage(&f.conn, &new_child).is_err());
-    assert!(
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &new_child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
         require_current_policy(
             &f.conn,
             "w",
             "coder",
             &active.authorization_key,
             "project:coder"
-        )
-        .is_err()
-    );
-    assert!(
+        ),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
         require_current_policy(
             &f.conn,
             "other",
             "coder",
             &active.authorization_key,
             "builtin:coder"
-        )
-        .is_err()
-    );
+        ),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     let deleted = f
         .change(&change(&active, "delete", WorkerLaunchPolicyAction::Delete))
         .policy;
@@ -312,6 +340,69 @@ fn authorization_replacement_revoke_delete_and_revert_never_revive_old_grants() 
         policy(&f.conn, "w", "coder").unwrap().unwrap().state,
         WorkerLaunchPolicyState::Deleted
     );
+    assert!(matches!(
+        require_current_policy(
+            &f.conn,
+            "w",
+            "coder",
+            &deleted.authorization_key,
+            "builtin:coder"
+        ),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+}
+
+#[test]
+fn malformed_inputs_and_storage_failures_remain_distinct_from_authority_denial() {
+    let mut f = Fixture::new();
+    let p = f.change(&create()).policy;
+    let child = grant(&p, "child");
+    f.bind(&child);
+    assert!(matches!(
+        require_current_policy(&f.conn, "w", "coder", &p.authorization_key, ""),
+        Err(Error::InvalidInput(_))
+    ));
+    let mut malformed = child.clone();
+    malformed.profile.clear();
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &malformed),
+        Err(Error::InvalidInput(_))
+    ));
+    // A failed read is not evidence that current authority was rejected.
+    let unavailable = Connection::open_in_memory().unwrap();
+    assert!(matches!(
+        require_current_policy(
+            &unavailable,
+            "w",
+            "coder",
+            &p.authorization_key,
+            "builtin:coder"
+        ),
+        Err(Error::Sqlite(_))
+    ));
+    assert!(matches!(
+        validate_policy_lineage(&unavailable, &child),
+        Err(Error::Sqlite(_))
+    ));
+    f.conn
+        .execute(
+            "UPDATE worker_launch_policies SET policy_json='{}' WHERE workspace_id='w' AND policy_id='coder'",
+            [],
+        )
+        .unwrap();
+    f.reopen();
+    assert!(matches!(
+        require_current_policy(&f.conn, "w", "coder", &p.authorization_key, "builtin:coder"),
+        Err(Error::Store(_))
+    ));
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::Store(_))
+    ));
 }
 
 #[test]
@@ -331,14 +422,20 @@ fn immutable_grant_binding_and_parent_revocation_survive_reopen() {
     f.bind(&child);
     let mut conflicting = child.clone();
     conflicting.profile_digest = "latest-not-original".into();
-    assert!(bind_core_grant(&f.conn, &conflicting).is_err());
+    assert!(matches!(
+        bind_core_grant(&f.conn, &conflicting),
+        Err(Error::InvalidInput(_))
+    ));
     conflicting = child.clone();
     conflicting
         .issuance_ceiling
         .as_mut()
         .unwrap()
         .push(PermissionKey::parse("worker.stop").unwrap());
-    assert!(bind_core_grant(&f.conn, &conflicting).is_err());
+    assert!(matches!(
+        bind_core_grant(&f.conn, &conflicting),
+        Err(Error::InvalidInput(_))
+    ));
     f.reopen();
     assert_eq!(
         core_grant(&f.conn, "w", "r", "child").unwrap().unwrap(),
@@ -352,7 +449,41 @@ fn immutable_grant_binding_and_parent_revocation_survive_reopen() {
     revoke_core_grant(&tx, "w", "owner", &parent.grant_id, "revoke-parent").unwrap();
     tx.commit().unwrap();
     f.reopen();
-    assert!(validate_policy_lineage(&f.conn, &child).is_err());
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &parent),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    // Neither a different source nor a substituted parent can rewrite a bound
+    // child's lineage to bypass the revoked ancestor.
+    let mut source_substitution = child.clone();
+    source_substitution.source = CoreWorkerGrantSource::Account {
+        account_id: "owner".into(),
+    };
+    let mut parent_substitution = child.clone();
+    parent_substitution.source = grant(&p, "child").source;
+    for substituted in [source_substitution, parent_substitution] {
+        assert!(matches!(
+            bind_core_grant(&f.conn, &substituted),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(
+            core_grant(&f.conn, "w", "r", "child").unwrap(),
+            Some(child.clone())
+        );
+    }
+    f.reopen();
+    let stored_child = core_grant(&f.conn, "w", "r", "child").unwrap().unwrap();
+    assert_eq!(stored_child, child);
+    assert!(matches!(
+        validate_policy_lineage(&f.conn, &stored_child),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    // Exact historical replay still does not restore current authority.
+    assert_eq!(bind_core_grant(&f.conn, &child).unwrap(), child);
     revoke_core_grant(&f.conn, "w", "owner", &parent.grant_id, "revoke-parent").unwrap();
     assert!(revoke_core_grant(&f.conn, "w", "owner", &child.grant_id, "revoke-parent").is_err());
     assert!(
