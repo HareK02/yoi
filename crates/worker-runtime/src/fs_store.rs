@@ -33,7 +33,7 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -2436,6 +2436,44 @@ fn worker_record_serialized_size(worker: &PersistedWorkerRecord) -> Result<u64, 
     Ok(count.0)
 }
 
+// Batch serializer writes without an aggregate-sized allocation. Drain explicitly
+// before the caller's newline and durability barriers; Drop must never retry a
+// failed write or emit buffered bytes while unwinding a serializer panic.
+fn write_pretty_json_buffered<W: Write, T: Serialize>(
+    writer: W,
+    value: &T,
+) -> Result<(), serde_json::Error> {
+    struct DiscardOnDrop<W: Write>(Option<BufWriter<W>>);
+    impl<W: Write> Drop for DiscardOnDrop<W> {
+        fn drop(&mut self) {
+            if let Some(writer) = self.0.take() {
+                let _ = writer.into_parts();
+            }
+        }
+    }
+    let mut buffer = DiscardOnDrop(Some(BufWriter::with_capacity(8 * 1024, writer)));
+    let serialized = serde_json::to_writer_pretty(
+        buffer
+            .0
+            .as_mut()
+            .expect("buffer is present until serialization returns"),
+        value,
+    );
+    let writer = buffer.0.take().expect("buffer is taken only once");
+    if let Err(error) = serialized {
+        let _ = writer.into_parts();
+        return Err(error);
+    }
+    match writer.into_inner() {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let (error, writer) = error.into_parts();
+            let _ = writer.into_parts();
+            Err(serde_json::Error::io(error))
+        }
+    }
+}
+
 fn atomic_write_json<T>(path: &Path, value: &T, operation: &'static str) -> Result<(), RuntimeError>
 where
     T: Serialize,
@@ -2474,7 +2512,7 @@ where
                 path: tmp_path.clone(),
                 source,
             })?;
-        serde_json::to_writer_pretty(&mut file, value).map_err(|source| {
+        write_pretty_json_buffered(&mut file, value).map_err(|source| {
             RuntimeError::StoreCorrupt {
                 operation,
                 path: tmp_path.clone(),
@@ -2556,6 +2594,115 @@ mod future_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct JsonWriteProbe {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+        fail_after: Option<usize>,
+    }
+    impl Write for JsonWriteProbe {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            let limit = self.fail_after.unwrap_or(usize::MAX);
+            if self.bytes.len() >= limit {
+                return Err(std::io::Error::other("injected partial JSON write"));
+            }
+            let len = bytes.len().min(limit - self.bytes.len());
+            self.bytes.extend_from_slice(&bytes[..len]);
+            Ok(len)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    struct IncompleteJson {
+        panic: bool,
+    }
+    impl Serialize for IncompleteJson {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{Error, SerializeSeq};
+            let mut sequence = serializer.serialize_seq(Some(2))?;
+            sequence.serialize_element("unpublished partial JSON")?;
+            if self.panic {
+                panic!("injected serializer panic");
+            }
+            Err(S::Error::custom("injected serializer failure"))
+        }
+    }
+
+    #[test]
+    fn buffered_json_preserves_bytes_and_batches_small_serializer_writes() {
+        let value = serde_json::json!({"escaped": "日本語\\\"\n".repeat(12000), "nested": [true, null, 17]});
+        let mut direct = JsonWriteProbe::default();
+        serde_json::to_writer_pretty(&mut direct, &value).unwrap();
+        let mut buffered = JsonWriteProbe::default();
+        write_pretty_json_buffered(&mut buffered, &value).unwrap();
+        assert_eq!(buffered.bytes, direct.bytes);
+        assert!(buffered.writes < direct.writes / 20);
+        assert_eq!(buffered.flushes, 0, "draining must not add a file flush");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("record.json");
+        atomic_write_json(&path, &value, "write buffered fixture").unwrap();
+        direct.bytes.push(b'\n');
+        assert_eq!(fs::read(&path).unwrap(), direct.bytes);
+    }
+
+    #[test]
+    fn buffered_json_write_failures_do_not_retry_in_drop() {
+        // Small payload fails while draining; large payload fails in serialization.
+        for value in [
+            serde_json::json!("short payload for drain"),
+            serde_json::json!("\\\"\n".repeat(12000)),
+        ] {
+            let mut writer = JsonWriteProbe {
+                fail_after: Some(7),
+                ..Default::default()
+            };
+            let error = write_pretty_json_buffered(&mut writer, &value).unwrap_err();
+            assert!(error.is_io());
+            assert_eq!(writer.bytes.len(), 7);
+            assert_eq!(
+                writer.writes, 2,
+                "one short write and one error; no Drop retry"
+            );
+            assert_eq!(writer.flushes, 0);
+        }
+    }
+
+    #[test]
+    fn buffered_json_serialization_failure_preserves_canonical_and_discards_partial_bytes() {
+        for panic in [false, true] {
+            let mut writer = JsonWriteProbe::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_pretty_json_buffered(&mut writer, &IncompleteJson { panic })
+            }));
+            if panic {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_err());
+            }
+            assert!(writer.bytes.is_empty());
+            assert_eq!((writer.writes, writer.flushes), (0, 0));
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("record.json");
+        atomic_write_json(&path, &serde_json::json!({"old": true}), "seed JSON").unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            atomic_write_json(&path, &IncompleteJson { panic: false }, "replace JSON"),
+            Err(RuntimeError::StoreCorrupt { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::read_dir(temp.path()).unwrap().count(),
+            1,
+            "failed temporary must be removed"
+        );
+    }
 
     pub(super) fn write_current_session(root: &Path, session: session_store::SessionId) {
         use session_store::Store;
