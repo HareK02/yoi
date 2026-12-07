@@ -1666,7 +1666,7 @@ fn authorization_failure(
     diagnostic
 }
 
-fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
+pub(super) fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
     worker::WorkspaceClientError::AuthorizationFailed(authorization_failure(
         &error,
         workdir::authorization::HostAuthorizationVerification::Unverified,

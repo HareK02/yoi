@@ -32,6 +32,88 @@ struct LaunchExecutionBackend {
 }
 
 impl LaunchExecutionBackend {
+    // This fixture substitutes Worker execution, not provider policy or leases.
+    // Both legacy and policy-bearing opens retain the real materializer resources.
+    fn open_provider_session(
+        &self,
+        id: &str,
+        policy: Option<&workdir::http::ProviderWorkdirSourcePolicy>,
+    ) -> std::result::Result<
+        WorkdirSessionHandle,
+        worker_runtime::working_directory::WorkingDirectoryDiagnostic,
+    > {
+        use worker_runtime::working_directory::WorkingDirectoryDiagnostic;
+        let binding = self
+            .execution
+            .materializer
+            .bind_working_directory(id, None)?;
+        let (scope, capabilities) = if let Some(policy) = policy {
+            assert!(!policy.authority_id.trim().is_empty());
+            let resolve = |rules: &[workdir::WorkdirToolScopeRule]| {
+                rules
+                    .iter()
+                    .map(|rule| {
+                        assert!(!Path::new(rule.target.as_str()).is_absolute());
+                        assert!(
+                            !Path::new(rule.target.as_str())
+                                .components()
+                                .any(|part| matches!(part, std::path::Component::ParentDir))
+                        );
+                        let relative = workdir::WorkdirPath::new(rule.target.as_str()).unwrap();
+                        manifest::ScopeRule {
+                            target: binding.root().join(relative.as_str()),
+                            permission: match rule.permission {
+                                workdir::WorkdirToolScopePermission::Read => {
+                                    manifest::Permission::Read
+                                }
+                                workdir::WorkdirToolScopePermission::Write => {
+                                    manifest::Permission::Write
+                                }
+                            },
+                            recursive: rule.recursive,
+                            symlink_policy: rule.symlink_policy,
+                        }
+                    })
+                    .collect()
+            };
+            let config = manifest::ScopeConfig {
+                allow: resolve(&policy.allow),
+                deny: resolve(&policy.deny),
+            };
+            let scope = if config.allow.is_empty() {
+                manifest::Scope::empty()
+            } else {
+                manifest::Scope::from_config(&config).map_err(|error| {
+                    WorkingDirectoryDiagnostic::rejected(
+                        "fixture_provider_policy_invalid",
+                        error.to_string(),
+                    )
+                })?
+            };
+            (scope, policy.capabilities)
+        } else {
+            (
+                manifest::Scope::writable(binding.root()).unwrap(),
+                workdir::WorkdirSessionCapabilities::ALL,
+            )
+        };
+        let session: WorkdirSessionHandle = Arc::new(
+            workdir::LocalWorkdirSession::materialized_bound_with_environment(
+                workdir::Workdir::new(id),
+                binding.root().to_owned(),
+                binding.root().to_owned(),
+                manifest::SharedScope::new(scope),
+                capabilities,
+                binding.command_environment(),
+                binding.session_resources()?,
+            ),
+        );
+        Ok(match self.provider_close_gate.lock().unwrap().as_ref() {
+            Some(gate) => gate.wrap(session),
+            None => session,
+        })
+    }
+
     fn creates_for(&self, worker_id: &str) -> Vec<worker_runtime::catalog::CreateWorkerRequest> {
         self.creates
             .lock()
@@ -156,26 +238,28 @@ impl WorkerExecutionBackend for LaunchExecutionBackend {
         WorkdirSessionHandle,
         worker_runtime::working_directory::WorkingDirectoryDiagnostic,
     > {
-        let binding = self
-            .execution
-            .materializer
-            .bind_working_directory(id, None)?;
-        let scope = manifest::Scope::writable(binding.root()).unwrap();
-        let session: WorkdirSessionHandle = Arc::new(
-            workdir::LocalWorkdirSession::materialized_bound_with_environment(
-                workdir::Workdir::new(id),
-                binding.root().to_owned(),
-                binding.root().to_owned(),
-                manifest::SharedScope::new(scope),
-                workdir::WorkdirSessionCapabilities::ALL,
-                binding.command_environment(),
-                binding.session_resources()?,
-            ),
-        );
-        Ok(match self.provider_close_gate.lock().unwrap().as_ref() {
-            Some(gate) => gate.wrap(session),
-            None => session,
-        })
+        self.open_provider_session(id, None)
+    }
+
+    fn open_profile_workdir_session(
+        &self,
+        id: &str,
+        policy: &workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> std::result::Result<
+        WorkdirSessionHandle,
+        worker_runtime::working_directory::WorkingDirectoryDiagnostic,
+    > {
+        self.open_provider_session(id, Some(policy))
+    }
+
+    fn open_prepared_workdir_session(
+        &self,
+        binding: &workdir::http::PreparedWorkdirSessionBinding,
+    ) -> std::result::Result<
+        WorkdirSessionHandle,
+        worker_runtime::working_directory::WorkingDirectoryDiagnostic,
+    > {
+        self.open_provider_session(&binding.working_directory_id, Some(&binding.source_policy))
     }
 
     fn create_working_directory(

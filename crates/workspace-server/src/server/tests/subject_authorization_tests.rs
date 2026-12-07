@@ -2202,14 +2202,41 @@ async fn signed_host_ungranted_operation_does_not_disclose_ticket_or_subject_exi
             subject_permission("no-such-subject", "memory.resident.read"),
         ),
     ] {
-        let denial = f.check(&f.source, &existing).await;
-        assert_eq!(denial.0, StatusCode::FORBIDDEN);
+        let mut denial = f.check(&f.source, &existing).await;
+        let mut absent = f.check(&f.source, &missing).await;
+        let mut request_refs = Vec::new();
+        for (status, body) in [&mut denial, &mut absent] {
+            assert_eq!(*status, StatusCode::FORBIDDEN);
+            let diagnostic: workdir::authorization::HostAuthorizationFailure =
+                serde_json::from_value(body["authorization"].clone()).unwrap();
+            assert!(diagnostic.is_consistent());
+            assert_eq!(
+                diagnostic.classification,
+                workdir::authorization::HostAuthorizationClassification::Denied
+            );
+            assert_eq!(
+                diagnostic.reason,
+                workdir::authorization::HostAuthorizationReason::HostDenied
+            );
+            assert_eq!(
+                diagnostic.verification,
+                workdir::authorization::HostAuthorizationVerification::RequestVerified
+            );
+            request_refs.push(
+                diagnostic
+                    .request_ref
+                    .expect("each denial has a canonical request-local reference"),
+            );
+            assert!(!body.to_string().contains("PRIVATE_AUTHORIZATION_BODY"));
+            // Only this independently generated correlation identity may differ;
+            // all other authorization fields, diagnostics and body content remain compared.
+            body["authorization"]["request_ref"] = Value::Null;
+        }
+        assert_ne!(request_refs[0], request_refs[1]);
         assert_eq!(
-            denial,
-            f.check(&f.source, &missing).await,
+            denial, absent,
             "an ungranted operation must not distinguish existing and absent protected targets"
         );
-        assert!(!denial.1.to_string().contains("PRIVATE_AUTHORIZATION_BODY"));
     }
 }
 

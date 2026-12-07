@@ -186,6 +186,18 @@ mod sub_worker_runtime_recovery_tests {
                             }], next_offset: None, digest: "fixture-inventory".into(),
                         }) }
                     }));
+                    let open_session = served_session.clone();
+                    let app = app.route("/api/w/child-recovery-workspace/workers/self/workdir-session/open", axum::routing::post(move |axum::Json(input): axum::Json<workdir::workspace::WorkspaceWorkdirSessionOpenRequest>| {
+                        let session = open_session.lock().unwrap().clone().expect("restore fixture owns its provider");
+                        async move {
+                            assert_eq!(input.target_workdir, "checkout");
+                            assert_eq!(input.expected_connection_id, "fixture-restore-connection");
+                            let environment = session.environment();
+                            assert_eq!(session.capabilities(), WorkdirSessionCapabilities::READ_ONLY);
+                            assert_eq!(environment.capabilities, session.capabilities());
+                            axum::Json(environment)
+                        }
+                    }));
                     let app = app.route("/api/w/child-recovery-workspace/workers/self/workdir-session/operations", axum::routing::post(move |axum::Json(input): axum::Json<workdir::workspace::WorkspaceWorkdirSessionOperationRequest>| {
                         let session = served_session.lock().unwrap().clone().expect("ordinary create attached the fixture Workdir");
                         async move {

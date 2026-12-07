@@ -263,13 +263,7 @@ async fn management_owner_connection_failure_rolls_back_receipts_then_reopens_an
         },
     );
     let error = service.connect_owner(&owner(&f)).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            worker::WorkspaceClientError::AuthorizationRejected { status: 403 }
-        ),
-        "{error:?}"
-    );
+    assert!(error.is_authorization_denial(), "{error:?}");
     assert_eq!(
         service
             .authority
@@ -458,10 +452,12 @@ async fn management_revocation_overlapping_binding_is_monotonic_in_both_orders()
             .unwrap()
             .is_none()
     );
-    assert!(matches!(
-        f.service("owner-account").connect_spawned(&f.request),
-        Err(worker::WorkspaceClientError::AuthorizationRejected { status: 403 })
-    ));
+    assert!(
+        f.service("owner-account")
+            .connect_spawned(&f.request)
+            .unwrap_err()
+            .is_authorization_denial()
+    );
     f.service("owner-account")
         .connect_owner(&owner(&f))
         .unwrap();
@@ -495,12 +491,13 @@ async fn management_revocation_overlapping_binding_is_monotonic_in_both_orders()
         .store
         .revoke_worker_control_grant("workspace", "reply", "revoke-first")
         .unwrap();
-    assert!(matches!(
+    assert!(
         first
             .service("owner-account")
-            .connect_spawned(&first.request),
-        Err(worker::WorkspaceClientError::AuthorizationRejected { status: 403 })
-    ));
+            .connect_spawned(&first.request)
+            .unwrap_err()
+            .is_authorization_denial()
+    );
     first
         .service("owner-account")
         .connect_owner(&owner(&first))
