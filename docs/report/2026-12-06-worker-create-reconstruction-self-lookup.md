@@ -129,3 +129,27 @@ sourceは`c7acd2506b50f969b1e7aa6154e7bcf86cb3cc70`＋未commit差分。文書�
 現行sourceには、fresh factoryが`worker_backend.rs`の`LogicalWorkdirOpening::Immediate`で接続を開く一方、Serverの`spawn_workspace_worker`側はRuntimeのspawn成功後に`finalize_reserved_worker_workdir_attachment`で接続を確定する順序不整合がある。inventoryは`worker_workdir_links`の確定済み・未切断行だけを返し、作成予約を接続として投影しない。Runtimeの`WorkspaceAttachmentOpener::resolve_source`は要求aliasが一覧にない場合、`Unavailable`を返す。この順序ではfresh Workspace attachmentの接続が必要な時点にまだなく、今回の短時間の`session_open / provider_unavailable`と一致する。以前の逆向きidentity照会timeoutとは別の問題であり、provider processの停止を示す証拠ではない。
 
 個別のinventory HTTP応答・要求aliasは保存primaryと該当tmux出力にないため、その実測内容まで取得できたとは扱わない。稼働binaryの完全なsource同一性も未確認。対応方向は、起動中に未確定の接続を要求せず参照を保持し、Serverの接続確定後にproviderを開くことであり、認可を省略したり予約を確定済み接続と偽装することではない。この照合では製品コード変更・テスト実行・稼働データ変更・process/Worker操作を行っていない。
+
+## 作成段階の修正：Runtime起動前にServerの接続を準備
+
+利用者の指摘を受け、前節末尾の遅延接続案ではなく、作成要求の中で必要な段階を先に完了する修正を行った。先行する原因保持とinventory逆照会削除は`36e077c80218de414086bbcbdac36b888002c8e3`へコミット済み。その後の本修正は未commitである。
+
+外側のHTTP要求は、引き続き作成結果を待つ同期完了型である。非同期受付APIや新しい永続状態機械は追加していない。[Server](../../crates/workspace-server/src/server.rs)の`spawn_workspace_worker_inner`は、認可とWorker ID予約の後、Runtimeへの作成POSTより前にServer-owned Worker registryと正式なWorkdir link・connection IDを用意する。registryは所属の記録であり、Runtimeが作成済み・稼働中であるという観測は偽造しない。起動に使ったconnectionは成功後に付け直さず、既存の完了済み再送でも初期入力を再実行しない。
+
+既存Workdirに加え、新規materialize要求もBackendが先に採番したWorkdir IDへ結び付ける。実体のmaterialize・bindとfactory起動、初期Submit、Runtime側の作成commitは引き続きRuntimeが所有する。新規の物理attachmentはRuntime内で直接開かれる場合もあり、すべての起動がServerのsession/openを通ると主張しない。ServerはRuntime成功後に実観測と作成予約の完了を記録する。
+
+[session/open](../../crates/workspace-server/src/server/provider_source_environment.rs)に残っていたlive Worker取得も削除し、入口の署名検証済みidentityを使用する。未検証ヘッダを信用せずhintとの不一致拒否を共通化し、Workspace・正式link・connection ID・現行grant/Profile/providerの検査は維持する。これにより、起動中のServer inventory・session/openが、Runtimeの作成完了後のpublicationをidentity確認の条件にしない。
+
+失敗時は既存のRuntime不在確認を保ち、その後にServerが保持したprovider sourceをsession fence内で閉じてからcatalog/linkを削除する。closeを確認できなければ参照を残し、補償完了とは報告しない。公開DTO、保存schema、依存、features、lockfileは変更していない。
+
+### 限定検証と限界
+
+実Server・署名検証・SQLite・Runtime HTTP・Profile factory・materializerを接続する既存のExternal読取り/書込み拒否・混在attachment・完了済み再送テストを利用した。新規1件はRuntimeのPOST入口でWorker registryと新規Workdir linkがすでに存在すること、成功後もconnectionが同じこと、認証されたprovider open後の補償がsource・registry・linkを解放することを確認する。代替するのはモデル出力とExternal providerのsocket transportで、稼働環境は使わない。
+
+最終の対象は同じServer lib binaryの11件に限定し、**11 pass / 0 fail / 0 ignored / timeout 0**、残る2393件はfilter外で未実行。内訳は`external_spawn_connected::`の3件、`worker_identity_lookup_tests::`の2件、Runtime拒否時rollback・strict remote HTTP・catalog補償・Worker control再送・attachmentなし作成・不正relative cwdの6件。`final-targeted.log`の実行wall-clockは16.833秒（libtest 16.81秒）。root `cargo check`は121.093秒でpass。変更Rustの`rustfmt --check`、`git diff --check HEAD`、状態契約命名検査もpass。
+
+buildは`cargo test -p yoi-workspace-server --lib <対象filter> -- --test-threads=1`、最終の11件はその生成済み`target/debug/deps/yoi_workspace_server-1d58f7eabb456fa4`を同じfilter群で直接実行した。Linux開発環境、rustc 1.99.1、cargo 1.99.0、default features、既存Cargo cache、`RUSTC_WRAPPER=kache`、`RUSTFLAGS`未設定。Cargoのjobsは未指定、実効並列数は未測定。テストprocessは1 thread、接続fixtureのTokioは6 threads。ソースのhash一覧は`target/validation/create-startup-bindings/source-sha256.txt`、一覧SHA-256は`7a39d22d7ef77b6da372d0d6cb31519aeb4e8ff2852c37523ec5a50d4e6cdafa`。実行後の差はテストmodule説明の`Browser create`を`Worker create`へ直した1行と本報告だけで、実行コードは同一である。
+
+途中の初回buildは誤ったexact filterにより0件であり、成功件数に含めない。追加テストは、remote Runtimeが対応しないSocketReady受付と、新規物理attachmentも必ずServer sourceを開くというfixtureの誤った前提で各1回失敗し、前提を訂正した。これらをbaselineで実再現した製品不具合とは扱わない。Server libの再buildは4回、Cargo表示で約430 / 296 / 308 / 330秒を要した。最終のbuildと追加1件実行を含むコマンドは333.184秒、対話作業全体のwall-clockは別途測定していない。コマンド・途中失敗・最終結果は同じローカル検証ディレクトリのlogに保持した。
+
+比較sourceは上記commitだが、追加のbaseline buildを避けるため同等条件の再実行・性能比較はしていない。先行段階の広いsuite結果を今回の成功証拠に流用せず、最終sourceで上記11件を新規実行した。利用者の指示に従い、標準`deno task test`全体、Serverのfilter外・integration/bin target・doctest、他crate、Web、検証toolのテスト、opt-in E2Eは未実行であり、標準suite全体や全障害/再試行条件の成功は主張しない。`yoi.local/`への書込み、稼働Workerの作成・停止・復元、Server/Runtimeの再起動・binary更新は行っていない。

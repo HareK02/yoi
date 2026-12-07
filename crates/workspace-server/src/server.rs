@@ -6895,7 +6895,7 @@ impl WorkspaceApi {
             .iter()
             .filter_map(|attachment| attachment.working_directory.backend_workdir_id.clone())
             .collect::<Vec<_>>();
-        let attachment_reservations = request
+        let mut attachment_reservations = request
             .resolved_workdir_attachments
             .iter()
             .map(|attachment| {
@@ -6907,6 +6907,29 @@ impl WorkspaceApi {
                 )
             })
             .collect::<Vec<_>>();
+        // Materialization still belongs to Runtime, but its stable Backend identity
+        // must already be routable when the factory opens the resulting source.
+        for attachment in &request.resolved_workdir_attachment_requests {
+            let workdir_id = attachment
+                .working_directory
+                .backend_workdir_id
+                .as_ref()
+                .ok_or_else(|| Error::Config("spawn Workdir has no Backend identity".into()))?;
+            let mut capabilities = workdir::WorkdirSessionCapabilities::ALL;
+            if let Some(grant) = request.resolved_execution_grant.as_ref() {
+                capabilities = workdir_authorization::intersect_capabilities(
+                    &grant.permissions,
+                    workdir_id,
+                    capabilities,
+                );
+            }
+            attachment_reservations.push((
+                attachment.alias.to_string(),
+                workdir_id.clone(),
+                Uuid::new_v4().to_string(),
+                capabilities,
+            ));
+        }
         let request_fingerprint = worker_spawn_create_fingerprint(&request)
             .map_err(|message| Error::Config(message.to_string()))?;
         let singleton_key = request.singleton_key.clone();
@@ -7104,7 +7127,18 @@ impl WorkspaceApi {
             String,
             workdir::WorkdirSessionCapabilities,
         )> = Vec::new();
+        let prepared_links = self
+            .store
+            .list_worker_workdir_links(self.workspace_id(), &reserved_worker)?;
         for (alias, workdir_id, reservation_id, capabilities) in &attachment_reservations {
+            if prepared_links.iter().any(|link| {
+                link.unlinked_at.is_none()
+                    && link.alias == *alias
+                    && link.workdir_id == *workdir_id
+                    && link.capabilities == *capabilities
+            }) {
+                continue;
+            }
             if let Err(error) = self.store.reserve_worker_workdir_attachment(
                 &self.config.workspace_id,
                 workdir_id,
@@ -7177,6 +7211,26 @@ impl WorkspaceApi {
                 return Err(ApiError::with_diagnostics(error.error, diagnostics));
             }
         }
+        if let Err(error) =
+            prepare_worker_startup_bindings(self, &reserved_worker, &request, &reserved_attachments)
+        {
+            let diagnostics = compensate_failed_workspace_worker_create(
+                self,
+                runtime_id,
+                worker_id,
+                &reservation_fingerprint,
+                "startup_bindings",
+                None,
+                &compensation_context,
+                &reserved_attachments,
+            );
+            return Err(api_error_with_additional_diagnostics(error, diagnostics));
+        }
+        let display_name_policy = if request.requested_worker_name.is_some() {
+            WorkerRegistryDisplayNamePolicy::PreserveExisting
+        } else {
+            WorkerRegistryDisplayNamePolicy::UseProvided
+        };
         *dispatched = true;
         let mut result = match self
             .runtime
@@ -7191,6 +7245,11 @@ impl WorkspaceApi {
                     // uncertain singleton generation forever.
                     let mut diagnostics =
                         release_worker_workdir_attachment_reservations(self, &reserved_attachments);
+                    diagnostics.extend(finalize_spawn_compensation_after_worker_delete(
+                        self,
+                        &reserved_worker,
+                        &compensation_context,
+                    ));
                     if let Err(cleanup_error) = terminalize_failed_worker_create(
                         self,
                         runtime_id,
@@ -7378,7 +7437,7 @@ impl WorkspaceApi {
             worker,
             worker.label.as_str(),
             worker.profile.clone(),
-            WorkerRegistryDisplayNamePolicy::PreserveExisting,
+            display_name_policy,
         )
         .map(|_| ());
         if let Err(error) = finalize_worker_spawn_stage(
@@ -7401,41 +7460,6 @@ impl WorkspaceApi {
             return Err(api_error_with_additional_diagnostics(error, diagnostics));
         }
 
-        for (alias, workdir_id, reservation_id, capabilities) in &reserved_attachments {
-            let attachment = WorkerWorkdirLinkRecord {
-                connection_id: String::new(),
-                workspace_id: self.config.workspace_id.clone(),
-                worker: worker_ref.clone(),
-                workdir_id: workdir_id.clone(),
-                alias: alias.clone(),
-                capabilities: *capabilities,
-                linked_at: now_registry_timestamp(),
-                unlinked_at: None,
-            };
-            let attachment_result = self
-                .store
-                .finalize_reserved_worker_workdir_attachment(&attachment, reservation_id)
-                .map_err(ApiError::from);
-            if let Err(error) = finalize_worker_spawn_stage(
-                self,
-                worker,
-                &compensation_context,
-                WorkerSpawnFinalizeStage::WorkdirAttachment,
-                attachment_result,
-            ) {
-                let diagnostics = compensate_failed_workspace_worker_create(
-                    self,
-                    runtime_id,
-                    worker_id,
-                    &reservation_fingerprint,
-                    "workdir_attachment_finalize",
-                    None,
-                    &compensation_context,
-                    &reserved_attachments,
-                );
-                return Err(api_error_with_additional_diagnostics(error, diagnostics));
-            }
-        }
         if let Err(error) = self
             .config_store
             .complete_worker_create_reservation(&self.config.workspace_id, worker_id)
@@ -8204,28 +8228,38 @@ fn current_worker_contract_identity(
         ))
         .into_repository_api_error()
     })?;
-    let worker_id = source.worker_id.as_deref().ok_or_else(|| {
-        ApiError::from(Error::WorkspacePermissionDenied(
+    verified_worker_request_identity(
+        &contract_request_headers(context)?,
+        &source.runtime_id,
+        source.worker_id.as_deref(),
+    )
+    .map_err(|error| ApiError::from(error).into_repository_api_error())
+}
+
+fn verified_worker_request_identity(
+    headers: &HeaderMap,
+    runtime_id: &str,
+    worker_id: Option<&str>,
+) -> Result<RuntimeWorkerRef> {
+    let worker_id = worker_id.ok_or_else(|| {
+        Error::WorkspacePermissionDenied(
             "self Workdir requests require a Runtime-bound Worker identity".to_string(),
-        ))
-        .into_repository_api_error()
+        )
     })?;
-    let headers = contract_request_headers(context)?;
     for (name, expected) in [
-        ("x-yoi-runtime-id", source.runtime_id.as_str()),
+        ("x-yoi-runtime-id", runtime_id),
         ("x-yoi-worker-id", worker_id),
     ] {
         if headers
             .get(name)
             .is_some_and(|value| value.as_bytes() != expected.as_bytes())
         {
-            return Err(ApiError::from(Error::WorkspacePermissionDenied(
+            return Err(Error::WorkspacePermissionDenied(
                 "self Workdir request identity does not match its verified source".to_string(),
-            ))
-            .into_repository_api_error());
+            ));
         }
     }
-    Ok(RuntimeWorkerRef::new(&source.runtime_id, worker_id))
+    Ok(RuntimeWorkerRef::new(runtime_id, worker_id))
 }
 
 fn current_worker_contract_headers(
@@ -36755,6 +36789,63 @@ fn browser_worker_response_for_committed_summary(
     })
 }
 
+// Server membership and connection identities precede Runtime startup effects.
+// This does not publish a Runtime lifecycle observation or claim creation succeeded.
+fn prepare_worker_startup_bindings(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    request: &WorkerSpawnRequest,
+    reservations: &[(String, String, String, workdir::WorkdirSessionCapabilities)],
+) -> ApiResult<()> {
+    if api
+        .store
+        .get_worker_registry(api.workspace_id(), worker)?
+        .is_none()
+    {
+        let timestamp = now_registry_timestamp();
+        let profile = match &request.profile {
+            ProfileSelector::Builtin(name) | ProfileSelector::Named(name) => name.clone(),
+        };
+        let record = WorkerRegistryRecord {
+            workspace_id: api.workspace_id().to_owned(),
+            worker: worker.clone(),
+            display_name: request
+                .requested_worker_name
+                .clone()
+                .unwrap_or_else(|| worker.worker_id.clone()),
+            profile: Some(profile),
+            retention_state: "normal".into(),
+            transcript_ref: None,
+            session_ref: None,
+            summary_ref: None,
+            diagnostics_ref: None,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        api.worker_projection.publish_ordered(|| {
+            api.store
+                .upsert_worker_registry(&record)
+                .map(|commit| ((), commit))
+        })?;
+    }
+    for (alias, workdir_id, reservation_id, capabilities) in reservations {
+        api.store.finalize_reserved_worker_workdir_attachment(
+            &WorkerWorkdirLinkRecord {
+                connection_id: String::new(),
+                workspace_id: api.workspace_id().to_owned(),
+                worker: worker.clone(),
+                workdir_id: workdir_id.clone(),
+                alias: alias.clone(),
+                capabilities: *capabilities,
+                linked_at: now_registry_timestamp(),
+                unlinked_at: None,
+            },
+            reservation_id,
+        )?;
+    }
+    Ok(())
+}
+
 fn finalize_spawned_worker_workdir_attachments(
     api: &WorkspaceApi,
     worker: &InternalWorkerSummary,
@@ -37642,16 +37733,26 @@ fn finalize_spawn_compensation_after_worker_delete(
     context: &WorkerSpawnCompensationContext<'_>,
 ) -> Vec<RuntimeDiagnostic> {
     let mut diagnostics = Vec::new();
-    if let Err(error) = WorkerRemovalService::new(api).commit_catalog_removal(worker_ref) {
+    // Startup may already have opened provider sources. Keep their connection
+    // identities until closure is confirmed, under the same fence as session/open.
+    let cleanup = futures::executor::block_on(async {
+        let _guard = current_worker_session_lock(api, worker_ref)
+            .lock_owned()
+            .await;
+        close_current_worker_session_locked(api, worker_ref).await?;
+        WorkerRemovalService::new(api).commit_catalog_removal(worker_ref)
+    });
+    if let Err(error) = cleanup {
         diagnostics.push(spawn_compensation_diagnostic(
             "worker_spawn_compensation_registry_delete_failed",
             format!(
-                "Failed to remove Backend Worker registry for {}:{}: {}",
+                "Failed to close provider sources and remove Backend Worker registry for {}:{}: {}",
                 worker_ref.runtime_id,
                 worker_ref.worker_id,
                 sanitize_backend_error(&error.to_string())
             ),
         ));
+        return diagnostics;
     }
     for workdir_id in context.spawned_workdir_ids {
         match execute_workdir_removal(
