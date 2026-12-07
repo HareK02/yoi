@@ -3040,6 +3040,7 @@ mod tests {
     mod cancel_operation_tests;
     mod command_admission_result_tests;
     mod command_transport_tests;
+    mod create_reentry_tests;
     mod filesystem_capacity_tests;
     mod runtime_workdir_failure_tests;
     #[cfg(feature = "fs-store")]

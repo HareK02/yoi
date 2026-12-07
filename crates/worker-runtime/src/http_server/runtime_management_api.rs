@@ -707,12 +707,25 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         value: runtime_api::CreateWorkerRequest,
     ) -> Result<runtime_api::WorkerResponse, runtime_api::RuntimeApiError> {
         let request: CreateWorkerRequest = request(value)?;
-        let worker = match auth_workspace_scope(&self.state, auth_extension().as_ref())
-            .map_err(api_error)?
-        {
-            Some(scope) => self.state.runtime.create_worker_scoped(&scope, request),
-            None => self.state.runtime.create_worker(request),
-        }
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        // Reconstruction may synchronously call the Server, which authenticates
+        // by looking this Worker up over HTTP. Keep the reactor available, and
+        // capture the authenticated scope before leaving its task-local context.
+        // The blocking task owns creation even if the HTTP waiter disconnects.
+        let worker = tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.create_worker_scoped(&scope, request),
+            None => runtime.create_worker(request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                500,
+                "runtime_create_task_failed",
+                "Worker creation outcome is unknown",
+            )
+        })?
         .map_err(RuntimeHttpRestError::runtime)
         .map_err(api_error)?;
         let worker = response(worker)?;

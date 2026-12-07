@@ -13868,7 +13868,21 @@
           "metadata_read_failed",
           "provider_failed",
           "attribution_failed",
-          "feature_failed"
+          "feature_failed",
+          "workspace_connection_failed",
+          "profile_source_failed",
+          "manifest_resolve_failed",
+          "feature_binding_failed",
+          "prompt_projection_failed",
+          "session_store_failed",
+          "metadata_store_failed",
+          "runtime_layout_failed",
+          "feature_storage_failed",
+          "plugin_failed",
+          "backend_job_binding_failed",
+          "flow_feature_failed",
+          "workdir_scope_failed",
+          "retired_profile"
         ],
         "type": "string"
       },
@@ -16055,6 +16069,65 @@
                   },
                   "domain": {
                     "const": "worker_startup",
+                    "type": "string"
+                  },
+                  "explanation": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "reason": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "required_extensions": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "type": "array"
+                  },
+                  "version": {
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "version",
+                  "required_extensions",
+                  "domain",
+                  "reason",
+                  "category",
+                  "details_version",
+                  "details",
+                  "explanation",
+                  "context"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                "properties": {
+                  "category": {
+                    "$ref": "#/components/schemas/Category"
+                  },
+                  "context": {
+                    "$ref": "#/components/schemas/FailureContext"
+                  },
+                  "details": {
+                    "$ref": "#/components/schemas/WorkdirFailureDetails"
+                  },
+                  "details_version": {
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "domain": {
+                    "const": "workdir",
                     "type": "string"
                   },
                   "explanation": {
@@ -26615,7 +26688,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:73588e4bb77795912cdc09f7fbe6288b22cfce3b97681a5db8a70f03e810d182"
+    "x-yoi-source-digest": "sha256:1703a301d428b21100052ce6b7cdfa7df1690b07d8f6d3d44cca261cd3e9b9dc"
   },
   "openapi": "3.1.0",
   "paths": {

@@ -8195,9 +8195,9 @@ fn contract_request_headers(
 }
 
 /// Self APIs derive identity from authenticated middleware, never caller-supplied hints.
-fn current_worker_contract_headers(
+fn current_worker_contract_identity(
     context: &server_api::ServerRequestContext,
-) -> std::result::Result<HeaderMap, server_api::RepositoryApiError> {
+) -> std::result::Result<RuntimeWorkerRef, server_api::RepositoryApiError> {
     let source = context.runtime_source.as_ref().ok_or_else(|| {
         ApiError::from(Error::WorkspacePermissionDenied(
             "self Workdir requests require a verified Runtime Worker source".to_string(),
@@ -8210,7 +8210,7 @@ fn current_worker_contract_headers(
         ))
         .into_repository_api_error()
     })?;
-    let mut headers = contract_request_headers(context)?;
+    let headers = contract_request_headers(context)?;
     for (name, expected) in [
         ("x-yoi-runtime-id", source.runtime_id.as_str()),
         ("x-yoi-worker-id", worker_id),
@@ -8224,6 +8224,19 @@ fn current_worker_contract_headers(
             ))
             .into_repository_api_error());
         }
+    }
+    Ok(RuntimeWorkerRef::new(&source.runtime_id, worker_id))
+}
+
+fn current_worker_contract_headers(
+    context: &server_api::ServerRequestContext,
+) -> std::result::Result<HeaderMap, server_api::RepositoryApiError> {
+    let worker = current_worker_contract_identity(context)?;
+    let mut headers = contract_request_headers(context)?;
+    for (name, expected) in [
+        ("x-yoi-runtime-id", worker.runtime_id.as_str()),
+        ("x-yoi-worker-id", worker.worker_id.as_str()),
+    ] {
         headers.insert(
             name,
             HeaderValue::from_str(expected).map_err(|_| {
@@ -15941,23 +15954,12 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
-        let headers = current_worker_contract_headers(&context)?;
-        let stage_api = api.clone();
-        let worker = api
-            .host_executors
-            .host()
-            .map_err(ApiError::from)
-            .map_err(ApiError::into_repository_api_error)?
-            .run(move || -> ApiResult<_> {
-                validate_workspace_scope(&stage_api, &workspace_id)?;
-                Ok(current_worker_identity(
-                    &stage_api,
-                    &workspace_id,
-                    &headers,
-                )?)
-            })
-            .await
+        validate_workspace_scope(&api, &workspace_id)
             .map_err(ApiError::into_repository_api_error)?;
+        // The ingress proof already checked the Runtime binding, Worker membership
+        // or creation reservation, and singleton ownership. Querying that Runtime
+        // again would make its startup inventory depend on a callback to itself.
+        let worker = current_worker_contract_identity(&context)?;
         // This is an atomic inventory snapshot, not provider admission. Runtime may
         // resolve a fresh handle while its caller already owns the session fence
         // (for example Ticket rebind/restore). Dispatch still validates the exact
@@ -22953,8 +22955,11 @@ fn authenticate_worker_mutation_source(
             Error::WorkerSourceIdentity("missing Runtime-bound Worker id".to_string())
         })?;
     let worker = RuntimeWorkerRef::new(runtime_id, worker_id);
-    let summary = api.runtime.worker(&worker).map_err(|_| {
-        Error::WorkerSourceIdentity("Runtime-bound Worker identity does not exist".to_string())
+    let summary = api.runtime.worker(&worker).map_err(|error| match error {
+        RuntimeRegistryError::UnknownWorker { .. } | RuntimeRegistryError::UnknownRuntime(_) => {
+            Error::WorkerSourceIdentity("Runtime-bound Worker identity does not exist".to_string())
+        }
+        error => error.into_error(),
     })?;
     if summary.workspace.workspace_id.as_deref() != Some(workspace_id) {
         return Err(Error::WorkerSourceIdentity(format!(
@@ -42413,6 +42418,7 @@ mod tests {
     mod startup_result_tests;
     mod subject_authorization_tests;
     mod subject_deletion_tests;
+    mod worker_identity_lookup_tests;
     mod notification_source_authorization_tests {
         // Real Feature -> signed router -> Subject policy -> SQLite metadata and
         // diagnostics. Only transport scheduling and Runtime execution are fixtures.
