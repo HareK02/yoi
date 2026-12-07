@@ -1,4 +1,18 @@
-import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
+declare const Deno: { test(name: string, fn: () => void): void };
+function assertEquals(actual: string, expected: string): void {
+  if (actual !== expected) {
+    throw new Error(`Expected ${expected}, got ${actual}`);
+  }
+}
+function assertThrows(fn: () => void, type: typeof RangeError): void {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof type) return;
+    throw error;
+  }
+  throw new Error("Expected a RangeError");
+}
 import { formatCapacityBytes } from "./capacity-format.ts";
 
 Deno.test("capacity byte formatting preserves zero, unit boundaries and rounded promotion", () => {

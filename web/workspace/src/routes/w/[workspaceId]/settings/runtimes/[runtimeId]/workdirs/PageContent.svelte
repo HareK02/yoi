@@ -4,6 +4,8 @@
   import { loadWorkdirJson, parseWorkingDirectoryListResponse } from '#lib/workspace/api/workdirs.ts';
   import { canRemoveWorkdir, removalCause, removalGuard, WorkdirRemovalRequests, WorkdirRemovalError } from '#lib/workspace/settings/workdir-removal.ts';
   import { formatCurrentWorkdirCheckout } from '#lib/workspace/settings/workdir-checkout.ts';
+  import WorkdirCapacitySection from '#lib/workspace/settings/WorkdirCapacitySection.svelte';
+  import { readWorkdirCapacity } from '#lib/workspace/settings/capacity-client.ts';
   import type { CleanupWorkdirCandidate, RuntimeCleanupPlanResponse, WorkingDirectorySummary } from '#lib/workspace/sidebar/types.ts';
   import type { WorkingDirectoryManagementDiagnostic } from '#lib/generated/workdir-api.ts';
   import type { PageData as RouteData } from './$types';
@@ -209,6 +211,9 @@
         </tbody>
       </table>
     </div>
+  {/if}
+  {#if inventoryLoaded}
+    <WorkdirCapacitySection workspaceId={data.workspaceId} runtimeId={data.runtimeId} {workdirs} readCapacity={readWorkdirCapacity} />
   {/if}
 </section>
 

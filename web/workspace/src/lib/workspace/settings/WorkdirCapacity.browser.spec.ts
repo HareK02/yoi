@@ -41,7 +41,10 @@ for (
 ) {
   test(`${availability} is distinct from zero bytes, offers only manual retry and preserves list scope`, async () => {
     const read = vi.fn(async (): Promise<CapacityReadResult> => ({
-      failure: { availability, notice: failureNotice({ kind: "http" }) },
+      failure: {
+        availability,
+        notice: failureNotice({ kind: "http", status: 503 }),
+      },
     }));
     const ui = render(WorkdirCapacity, { targetKey: "workdir-a", read });
     await ui.findByRole("alert");
@@ -117,7 +120,7 @@ for (const oldOutcome of ["success", "failure", "rejection"] as const) {
         a1.resolve({
           failure: {
             availability: "denied",
-            notice: failureNotice({ kind: "http" }),
+            notice: failureNotice({ kind: "http", status: 503 }),
           },
         });
       } else a1.reject(new Error("old private error"));

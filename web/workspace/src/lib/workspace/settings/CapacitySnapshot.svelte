@@ -10,18 +10,18 @@
     inodeTotal?: bigint | null;
     inodeFree?: bigint | null;
   } = $props();
-  let observed = $derived(new Date(observedAt).toISOString());
+  let observed = $derived(observedAt <= 8640000000000000 ? new Date(observedAt).toISOString() : null);
 </script>
 
 <dl class="capacity-values">
   <div><dt>Logical directory</dt><dd><code>{path}</code></dd></div>
-  <div><dt>Observed at</dt><dd><time datetime={observed}>{observed}</time></dd></div>
+  <div><dt>Observed at</dt><dd>{#if observed}<time datetime={observed}>{observed}</time>{:else}{observedAt} ms since Unix epoch (outside calendar range){/if}</dd></div>
   <div><dt>Total</dt><dd>{formatCapacityBytes(total)}</dd></div>
-  <div><dt>Available to caller</dt><dd>{formatCapacityBytes(available)}</dd></div>
+  <div><dt>Available to provider user</dt><dd>{formatCapacityBytes(available)}</dd></div>
 </dl>
 <details>
   <summary>Free space, inodes and exact values</summary>
-  <p>Free includes blocks reserved by the filesystem. Available excludes those reserved blocks; the difference is not Workdir usage.</p>
+  <p>Free includes blocks reserved by the filesystem. Available is what the OS reports for the Workdir provider’s execution user, excluding reserved blocks. The difference is not Workdir usage.</p>
   <dl class="capacity-values exact">
     <div><dt>Total bytes</dt><dd>{total.toString()}</dd></div>
     <div><dt>Free bytes</dt><dd>{free.toString()} ({formatCapacityBytes(free)})</dd></div>
