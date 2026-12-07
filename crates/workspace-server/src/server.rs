@@ -42,6 +42,7 @@ mod launch_policy_registry;
 mod managed_workdirs;
 mod mr_open;
 mod mr_publication;
+mod mr_source;
 mod provider_source_environment;
 mod provider_source_policy;
 mod service_authority;
@@ -20804,51 +20805,7 @@ fn require_worker_workdir_source(
     selector: &str,
     resolved_ref: &str,
 ) -> ApiResult<()> {
-    let worker = api
-        .runtime
-        .worker(worker_ref)
-        .map_err(|error| error.into_error())?;
-    if worker.workdir_attachments.is_empty() {
-        return Err(
-            Error::MergeRequest(merge_request::MergeRequestError::Conflict(
-                "merge_request_source_workdir_missing: current Coder has no attached Workdir"
-                    .into(),
-            ))
-            .into(),
-        );
-    }
-    let mut last_diagnostic = None;
-    for attachment in &worker.workdir_attachments {
-        let Some(workdir) = api
-            .runtime
-            .working_directory(
-                &worker_ref.runtime_id,
-                &attachment.working_directory.summary.working_directory_id,
-            )
-            .map_err(|error| error.into_error())?
-            .working_directory
-            .map(|status| status.summary)
-        else {
-            continue;
-        };
-        match validate_assigned_workdir_source(&workdir, repository_id, selector, resolved_ref) {
-            Ok(()) => return Ok(()),
-            Err(diagnostic) => last_diagnostic = Some(diagnostic),
-        }
-    }
-    let diagnostic = last_diagnostic.unwrap_or_else(|| {
-        worker_runtime::working_directory::WorkingDirectoryDiagnostic {
-            reason: None,
-            code: "merge_request_source_workdir_unavailable".to_string(),
-            message: "No attached Coder Workdir could be observed".to_string(),
-        }
-    });
-    Err(Error::RuntimeOperationFailed {
-        runtime_id: worker_ref.runtime_id.clone(),
-        code: diagnostic.code,
-        message: diagnostic.message,
-    }
-    .into())
+    mr_source::resolve(api, worker_ref, repository_id, selector, resolved_ref).map(|_| ())
 }
 
 fn validate_assigned_workdir_source(

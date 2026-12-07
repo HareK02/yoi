@@ -2,6 +2,8 @@
 //! Runtime HTTP provider factory, Git materializer, SharedScope and resource leases.
 //! Declared by the parent under server::tests. No model input is submitted.
 use super::*;
+#[path = "tests/mr_source_tests.rs"]
+mod mr_source;
 use server_api::worker_workdirs::{
     ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirDesired as Desired,
     ManagedWorkerWorkdirInspectRequest as Inspect, ManagedWorkerWorkdirInspection as Inspection,
@@ -153,8 +155,45 @@ impl Drop for Servers {
     }
 }
 
+// Per-fixture, disabled by default. Faults run only on successful observation
+// responses AFTER the real Runtime router has authenticated and handled them.
+// This never replaces the Runtime, source resolver, or request authentication.
+type RuntimeObservationFault = Box<dyn FnMut(&str, &mut Value) + Send>;
+type RuntimeObservationFaultState = Arc<Mutex<Option<RuntimeObservationFault>>>;
+
+async fn fault_runtime_observation(
+    request: Request<Body>,
+    next: axum::middleware::Next,
+    faults: RuntimeObservationFaultState,
+) -> axum::response::Response {
+    let path = request.uri().path().to_owned();
+    let detail = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    };
+    let observation = (request.method() == axum::http::Method::GET
+        && (detail("/v1/workers/") || detail("/v1/working-directories/")))
+        || (request.method() == axum::http::Method::POST
+            && (path == runtime_api::RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE
+                || (path.starts_with("/v1/workers/")
+                    && path.ends_with("/workdir-attachments/observe"))));
+    let response = next.run(request).await;
+    if !observation || !response.status().is_success() || faults.lock().unwrap().is_none() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+    let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+    if let Some(fault) = faults.lock().unwrap().as_mut() {
+        fault(&path, &mut value);
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, Body::from(serde_json::to_vec(&value).unwrap()))
+}
+
 struct Fixture {
     _servers: Servers,
+    observation_fault: RuntimeObservationFaultState,
     _runtime_server: super::subject_authorization_tests::ConnectedRuntimeServer,
     api: WorkspaceApi,
     identity: RuntimeIdentityMaterial,
@@ -274,6 +313,8 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
+        let observation_fault: RuntimeObservationFaultState = Arc::new(Mutex::new(None));
+        let response_fault = observation_fault.clone();
         let runtime_router = worker_runtime::http_server::runtime_http_router_with_workspace_auth(
             runtime,
             None,
@@ -281,7 +322,10 @@ impl Fixture {
                 verifier,
                 runtime_id: RUNTIME.into(),
             },
-        );
+        )
+        .layer(axum::middleware::from_fn(move |request, next| {
+            fault_runtime_observation(request, next, response_fault.clone())
+        }));
         let runtime_server = super::subject_authorization_tests::ConnectedRuntimeServer::start(
             listener,
             runtime_router,
@@ -352,7 +396,13 @@ impl Fixture {
             .id;
         let child_assignment = test_operation_assignment(
             &api,
-            &["session.record", "filesystem.read", "filesystem.write"],
+            &[
+                "session.record",
+                "filesystem.read",
+                "filesystem.write",
+                "merge_request.open",
+                "merge_request.read",
+            ],
         );
         set_test_subject_policy_as_owner(
             &api,
@@ -437,6 +487,7 @@ impl Fixture {
         );
         Self {
             _servers: servers,
+            observation_fault,
             _runtime_server: runtime_server,
             api,
             identity,
