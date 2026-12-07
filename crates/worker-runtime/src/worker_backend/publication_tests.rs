@@ -131,6 +131,30 @@ fn publication_fences_live_workdir_and_requires_current_worker_on_each_execution
         .unwrap()
         .handle
         .clone();
+    // MockFactory's legacy bootstrap names its root locally. Install the actual
+    // materialized attachment route, as the production factory does, so source
+    // identity checks exercise the requested Workdir rather than that root.
+    let session = backend
+        .open_workdir_session(&request.binding.working_directory_id)
+        .unwrap();
+    let route_handle = handle.clone();
+    let route_alias = alias.clone();
+    backend
+        .run_joined_on_adapter_runtime(async move {
+            let generation = route_handle.workdir_route_generation(&route_alias);
+            route_handle
+                .reserve_workdir_change(
+                    "publication-local-source",
+                    route_alias,
+                    generation,
+                    Some((session, workdir::WorkdirPath::root())),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            route_handle.apply_reserved_workdir_change("publication-local-source")?;
+            route_handle.settle_reserved_workdir_change("publication-local-source", true)
+        })
+        .unwrap();
     let exclusion = backend
         .run_joined_on_adapter_runtime(async move {
             handle
