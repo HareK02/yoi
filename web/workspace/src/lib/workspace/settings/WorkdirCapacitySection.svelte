@@ -36,7 +36,7 @@
   <select id="capacity-workdir" value={selected} onchange={(event) => { selected = event.currentTarget.value; }}>
     <option value="">Choose a Workdir</option>
     {#each workdirs as workdir (workdir.working_directory_id)}
-      <option value={workdir.working_directory_id}>{workdir.display_name ?? workdir.working_directory_id} · {workdir.working_directory_id}</option>
+      <option value={workdir.working_directory_id}>{workdir.display_name && workdir.display_name !== workdir.working_directory_id ? `${workdir.display_name} · ${workdir.working_directory_id}` : workdir.working_directory_id}</option>
     {/each}
   </select>
   {#if selectedWorkdir}
@@ -56,6 +56,8 @@
   h2 { font-size: var(--font-size-body); line-height: var(--line-height-body); margin-block: 0 var(--space-3); }
   p { margin-block: var(--space-3); }
   label { display: block; margin-bottom: var(--space-1); }
-  select { display: block; max-width: 100%; width: min(100%, 32rem); }
+  select { display: block; max-width: 100%; width: min(100%, 32rem); min-height: 2rem; padding: var(--space-2); border: 1px solid var(--line-strong); border-radius: var(--radius-soft); background: var(--bg-raised); color: var(--text-strong); font: inherit; }
+  select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  select:hover { border-color: var(--text-muted); }
   .capacity-limit, .unobserved { color: var(--text-muted); }
 </style>

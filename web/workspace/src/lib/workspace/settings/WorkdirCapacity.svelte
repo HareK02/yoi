@@ -68,6 +68,10 @@
 
 <style>
   .capacity-observation { min-width: 0; overflow-wrap: anywhere; }
-  button { margin-block-start: var(--space-3); }
+  button { margin-block-start: var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius-soft); padding: var(--space-2) var(--space-3); background: var(--bg-raised); color: var(--text-strong); font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--interactive-hover); }
+  button:active:not(:disabled) { background: var(--interactive-selected); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  button:disabled { cursor: wait; opacity: 0.6; }
   p { margin-block: var(--space-3); }
 </style>

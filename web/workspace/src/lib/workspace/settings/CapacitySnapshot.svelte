@@ -38,8 +38,8 @@
 
 <style>
   .capacity-values { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); margin-block: var(--space-4); }
-  .capacity-values > div { min-width: 0; }
-  dt { color: var(--text-muted); margin-bottom: var(--space-1); }
+  .capacity-values > div { display: block; min-width: 0; }
+  dt { color: var(--text-muted); margin-bottom: var(--space-1); font-size: var(--font-size-body); text-transform: none; letter-spacing: normal; }
   dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
   summary { cursor: pointer; width: fit-content; }
   summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
