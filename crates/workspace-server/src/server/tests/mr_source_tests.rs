@@ -51,6 +51,13 @@ impl SourceFixture {
         )
         .bind_working_directory(&created.item.working_directory_id, None)
         .unwrap();
+        // Materialization deliberately starts detached; a Coder checks out its
+        // source branch before publishing and opening an MR.
+        git(binding.root(), &["checkout", "-B", "work/mr-source"]);
+        assert_eq!(
+            binding.status().summary.current_selector.as_deref(),
+            Some("work/mr-source")
+        );
         let mut input = ticket::NewTicket::new("MR current logical-only source");
         set_test_ticket_target(&mut input, "test-repository", "develop");
         let ticket = browser_ticket_backend(&provider.api)
@@ -103,6 +110,24 @@ async fn mr_open_accepts_current_logical_source_without_local_projection() {
 }
 
 impl SourceFixture {
+    fn link(&self) -> WorkerWorkdirLinkRecord {
+        self.provider
+            .api
+            .store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &self.provider.child)
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    fn fault(&self, fault: impl FnMut(&str, &mut Value) + Send + 'static) {
+        *self.provider.observation_fault.lock().unwrap() = Some(Box::new(fault));
+    }
+
+    fn clear_fault(&self) {
+        *self.provider.observation_fault.lock().unwrap() = None;
+    }
+
     async fn refused(&self, code: &str) {
         let (status, body) = self.open().await;
         assert!(!status.is_success(), "unexpected admission: {body}");
@@ -111,6 +136,187 @@ impl SourceFixture {
             "expected {code}: {status}: {body}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mr_open_rejects_runtime_worker_and_workdir_response_identity_faults() {
+    let f = SourceFixture::new().await;
+    let worker_path = format!("/v1/workers/{}", f.provider.child.worker_id);
+    let workdir_path = format!("/v1/working-directories/{}", f.link().workdir_id);
+    for (pointer, replacement, diagnostic) in [
+        (
+            "/worker/worker_id",
+            json!(uuid::Uuid::now_v7().to_string()),
+            "MR source Worker identity or Workspace mismatch",
+        ),
+        (
+            "/worker/workspace_id",
+            json!("another-workspace"),
+            "MR source Worker identity or Workspace mismatch",
+        ),
+        (
+            "/working_directory/summary/working_directory_id",
+            json!("another-workdir"),
+            "merge_request_source_workdir_identity_mismatch",
+        ),
+        (
+            "/working_directory/summary/repository_id",
+            json!("another-repository"),
+            "source_workdir_repository_mismatch",
+        ),
+    ] {
+        let path = if pointer.starts_with("/worker/") {
+            worker_path.clone()
+        } else {
+            workdir_path.clone()
+        };
+        let hits = Arc::new(Mutex::new(0));
+        let observed_hits = hits.clone();
+        let mut source_observed = false;
+        f.fault(move |observed_path, body| {
+            // Leave signed source authentication untouched. The real published
+            // source observation immediately precedes mr_source::resolve.
+            if observed_path == runtime_api::RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE {
+                source_observed = true;
+            }
+            if !source_observed || observed_path != path {
+                return;
+            }
+            assert!(
+                body.pointer(pointer).is_some(),
+                "real response shape: {body}"
+            );
+            if pointer == "/worker/worker_id" {
+                // Keep the wire DTO internally consistent, but not the identity
+                // of the Worker whose authenticated endpoint was requested.
+                *body.pointer_mut("/worker/worker_ref/worker_id").unwrap() = replacement.clone();
+            }
+            *body.pointer_mut(pointer).unwrap() = replacement.clone();
+            *observed_hits.lock().unwrap() += 1;
+        });
+        f.refused(diagnostic).await;
+        assert_eq!(*hits.lock().unwrap(), 1, "fault reached {pointer}");
+        f.clear_fault();
+    }
+    let (status, body) = f.open().await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unchanged real source without faults: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mr_open_rechecks_runtime_logical_generation_around_workdir_observation() {
+    let f = SourceFixture::new().await;
+    let logical_path = format!(
+        "/v1/workers/{}/workdir-attachments/observe",
+        f.provider.child.worker_id
+    );
+    let workdir_path = format!("/v1/working-directories/{}", f.link().workdir_id);
+    // Missing evidence must fail on either side; changed evidence must fail
+    // even though both genuine observations report the exact requested plan.
+    for (fault_at, missing, diagnostic) in [
+        (1, true, "merge_request_source_connection_unconfirmed"),
+        (2, true, "merge_request_source_connection_unconfirmed"),
+        (2, false, "merge_request_source_connection_changed"),
+    ] {
+        let logical_path = logical_path.clone();
+        let workdir_path = workdir_path.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed_events = events.clone();
+        let mut logical_reads = 0;
+        f.fault(move |path, body| {
+            if path == workdir_path {
+                observed_events.lock().unwrap().push("workdir");
+            }
+            if path != logical_path {
+                return;
+            }
+            let genuine: runtime_api::WorkerWorkdirAttachmentsObservation =
+                serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(
+                genuine.result,
+                runtime_api::WorkerWorkdirAttachmentsMatch::Matching
+            );
+            let generation = genuine.current_generation.expect("real live generation");
+            logical_reads += 1;
+            observed_events.lock().unwrap().push("logical");
+            if logical_reads == fault_at {
+                body["current_generation"] = if missing {
+                    Value::Null
+                } else {
+                    json!(format!("{generation}-replaced"))
+                };
+            }
+        });
+        f.refused(diagnostic).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            if fault_at == 1 {
+                vec!["logical"]
+            } else {
+                vec!["logical", "workdir", "logical"]
+            },
+            "fault must exercise the genuine before/after transport boundary"
+        );
+        f.clear_fault();
+    }
+    let (status, body) = f.open().await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "stable real generation without faults: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mr_open_rejects_backend_connection_replacement_during_workdir_observation() {
+    let f = SourceFixture::new().await;
+    let link = f.link();
+    let workdir_path = format!("/v1/working-directories/{}", link.workdir_id);
+    let store = f.provider.api.store.clone();
+    let old_connection = link.connection_id.clone();
+    let replacements = Arc::new(Mutex::new(Vec::new()));
+    let observed_replacements = replacements.clone();
+    f.fault(move |path, body| {
+        if path != workdir_path || !observed_replacements.lock().unwrap().is_empty() {
+            return;
+        }
+        assert_eq!(
+            body["working_directory"]["summary"]["working_directory_id"],
+            link.workdir_id
+        );
+        // Deliberate out-of-band ledger race, not a managed change (which is
+        // serialized by the production connection-use lock). Keep alias, plan,
+        // Workdir and Runtime projection identical; only the connection changes.
+        store
+            .detach_worker_workdir_connection(
+                TEST_WORKSPACE_ID,
+                &link.worker,
+                &link.alias,
+                &link.connection_id,
+                &Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        let replacement = store.attach_worker_workdir(&link).unwrap();
+        assert_ne!(replacement.connection_id, link.connection_id);
+        observed_replacements
+            .lock()
+            .unwrap()
+            .push(replacement.connection_id);
+    });
+    f.refused("merge_request_source_connection_changed: Backend connection lifetime changed")
+        .await;
+    f.clear_fault();
+    let replacements = replacements.lock().unwrap();
+    assert_eq!(
+        replacements.len(),
+        1,
+        "race reached real Workdir response boundary"
+    );
+    assert_ne!(replacements[0], old_connection);
+    assert_eq!(f.link().connection_id, replacements[0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -188,6 +394,15 @@ async fn mr_open_rejects_multiple_exact_source_aliases() {
     )
     .await
     .unwrap();
+    let second = worker_runtime::working_directory::RuntimeGitMaterializer::new(
+        f.provider
+            ._dir
+            .path()
+            .join(".test-embedded-runtime-store/provider-workdirs"),
+    )
+    .bind_working_directory(&created.item.working_directory_id, None)
+    .unwrap();
+    git(second.root(), &["checkout", "-B", "work/mr-source"]);
     let mutation = Mutation {
         operation_id: "second-source-connect".into(),
         target: f.provider.target(),
