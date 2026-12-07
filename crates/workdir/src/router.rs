@@ -247,6 +247,36 @@ impl RoutedSessionState {
 #[derive(Debug)]
 pub struct ExclusiveWorkdirOperation(Arc<RoutedSessionState>);
 
+impl ExclusiveWorkdirOperation {
+    /// Match the source pinned by this reservation, not a fresh alias lookup.
+    /// Local metadata cannot override a connected Backend-owned lifetime.
+    pub fn matches_attachment_source(
+        &self,
+        expected_workdir_id: &str,
+        expected_connection_id: &str,
+        local_materialization_matches: bool,
+    ) -> bool {
+        let state = &self.0;
+        if state.revoked.load(Ordering::Acquire)
+            || state.detached.load(Ordering::Acquire)
+            || state.session.workdir().id().as_str() != expected_workdir_id
+        {
+            return false;
+        }
+        // The passive identity check must precede the Backend marker: a deferred
+        // proxy must not open a source as a side effect of publication admission.
+        match state.session.attachment_connection_id() {
+            Some(connection_id) => {
+                !expected_connection_id.is_empty()
+                    && connection_id == expected_connection_id
+                    && state.session.backend_owned_attachment_connection()
+                        == Some(expected_connection_id)
+            }
+            None => local_materialization_matches,
+        }
+    }
+}
+
 impl Drop for ExclusiveWorkdirOperation {
     fn drop(&mut self) {
         self.0.exclusive.store(false, Ordering::Release);
@@ -1367,6 +1397,76 @@ mod tests {
     use manifest::Scope;
     use tempfile::TempDir;
 
+    #[derive(Debug)]
+    struct IdentitySource {
+        workdir: Workdir,
+        connection: Option<&'static str>,
+        backend: bool,
+    }
+
+    macro_rules! identity_source {
+        ($($name:ident($arg:ident: $input:ty) -> $output:ty;)*) => {
+            #[async_trait::async_trait]
+            impl WorkdirSession for IdentitySource {
+                fn workdir(&self) -> &Workdir { &self.workdir }
+                fn capabilities(&self) -> WorkdirSessionCapabilities { WorkdirSessionCapabilities::ALL }
+                fn attachment_connection_id(&self) -> Option<&str> { self.connection }
+                fn backend_owned_attachment_connection(&self) -> Option<&str> {
+                    assert!(self.connection.is_some(), "must not open an unbound deferred source");
+                    self.backend.then_some(self.connection.unwrap())
+                }
+                $(async fn $name(&self, $arg: $input) -> Result<$output, WorkdirError> {
+                    let _ = $arg;
+                    Err(WorkdirError::UnsupportedOperation(stringify!($name).into()))
+                })*
+                async fn close(&self) -> Result<(), WorkdirError> { Ok(()) }
+            }
+        };
+    }
+    identity_source! {
+        stat(request: crate::StatRequest) -> crate::StatResult;
+        read(request: crate::ReadRequest) -> crate::ReadResult;
+        write(request: crate::WriteRequest) -> crate::WriteResult;
+        edit(request: crate::EditRequest) -> crate::EditResult;
+        list(request: crate::ListRequest) -> crate::ListResult;
+        glob(request: crate::GlobRequest) -> crate::GlobResult;
+        grep(request: crate::GrepRequest) -> crate::GrepResult;
+        start_command(request: crate::CommandRequest) -> crate::CommandHandle;
+        command_status(handle: crate::CommandHandle) -> crate::CommandStatus;
+        command_output(request: crate::CommandOutputRequest) -> crate::CommandOutput;
+        cancel_command(handle: crate::CommandHandle) -> ();
+    }
+
+    #[tokio::test]
+    async fn exclusive_source_requires_exact_workdir_and_backend_connection() {
+        for (connection, backend, local, expected) in [
+            (Some("current"), true, false, true),
+            (Some("old"), true, true, false),
+            (Some("current"), false, true, false),
+            (None, false, false, false),
+            (None, false, true, true),
+        ] {
+            let router = WorkdirSessionRouter::new();
+            let alias = WorkdirAttachmentAlias::new("source").unwrap();
+            router
+                .attach(
+                    alias.clone(),
+                    Arc::new(IdentitySource {
+                        workdir: Workdir::new("wd"),
+                        connection,
+                        backend,
+                    }),
+                )
+                .unwrap();
+            let lease = router.reserve_exclusive(&alias).await.unwrap();
+            assert_eq!(
+                lease.matches_attachment_source("wd", "current", local),
+                expected
+            );
+            assert!(!lease.matches_attachment_source("other", "current", local));
+        }
+    }
+
     fn session(id: &str, dir: &TempDir) -> WorkdirSessionHandle {
         Arc::new(LocalWorkdirSession::materialized_bound(
             Workdir::new(id),
@@ -1848,6 +1948,9 @@ mod tests {
         router.attach(alias.clone(), session("wd", &root)).unwrap();
         let old = router.resolve(Some("checkout")).unwrap().session;
         let lease = router.reserve_exclusive(&alias).await.unwrap();
+        assert!(lease.matches_attachment_source("wd", "local", true));
+        assert!(!lease.matches_attachment_source("other", "local", true));
+        assert!(!lease.matches_attachment_source("wd", "local", false));
         assert!(router.reserve_exclusive(&alias).await.is_err());
         assert!(router.begin_detach(&alias).await.is_err());
         assert!(

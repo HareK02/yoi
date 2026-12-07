@@ -7456,11 +7456,6 @@ where
         if execution.workspace_id.as_deref() != Some(request.binding.workspace_id.as_str())
             || execution.shutdown_requested.load(Ordering::Acquire)
             || execution.handle.protocol_is_closed()
-            || !execution.workdir_attachments.iter().any(|a| {
-                a.alias == request.binding.alias
-                    && a.working_directory.summary.working_directory_id
-                        == request.binding.working_directory_id
-            })
         {
             return Err(denied(
                 "Publication live Worker or attachment mismatch".to_string(),
@@ -7468,7 +7463,7 @@ where
         }
         let handle = execution.handle.clone();
         let alias = request.binding.alias.clone();
-        let _exclusive = self
+        let exclusive = self
             .run_joined_on_adapter_runtime(async move {
                 tokio::time::timeout(
                     Duration::from_secs(10),
@@ -7479,7 +7474,26 @@ where
                 .map_err(|_| "Workdir has conflicting operations or commands".to_string())
             })
             .map_err(denied)?;
-        materializer.publish_repository_source(request)
+        let local_matches = execution.workdir_attachments.iter().any(|attachment| {
+            attachment.alias == request.binding.alias
+                && attachment.working_directory.summary.working_directory_id
+                    == request.binding.working_directory_id
+        });
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+            || !exclusive.matches_attachment_source(
+                &request.binding.working_directory_id,
+                &request.binding.connection_id,
+                local_matches,
+            )
+        {
+            return Err(denied(
+                "Publication reserved Workdir source mismatch".to_string(),
+            ));
+        }
+        let result = materializer.publish_repository_source(request);
+        drop(exclusive);
+        result
     }
 
     fn observe_repository_ref(

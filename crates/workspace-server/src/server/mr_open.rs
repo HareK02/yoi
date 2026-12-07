@@ -35,7 +35,7 @@ pub(super) fn open_merge_request(
         &repository_id,
         &input.selector_from,
     )?;
-    require_worker_workdir_source(
+    let source_workdir = mr_source::resolve(
         api,
         &RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id),
         &repository_id,
@@ -62,6 +62,7 @@ pub(super) fn open_merge_request(
             now: Utc::now(),
         },
         |tx| {
+            source_workdir.require_current_on(tx)?;
             // This exact provider read preceded creation; retain it atomically
             // so a later first read cannot erase the original source baseline.
             tx.execute(

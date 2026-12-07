@@ -2,6 +2,8 @@
 //! Runtime HTTP provider factory, Git materializer, SharedScope and resource leases.
 //! Declared by the parent under server::tests. No model input is submitted.
 use super::*;
+#[path = "tests/mr_source_tests.rs"]
+mod mr_source;
 use server_api::worker_workdirs::{
     ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirDesired as Desired,
     ManagedWorkerWorkdirInspectRequest as Inspect, ManagedWorkerWorkdirInspection as Inspection,
@@ -352,7 +354,13 @@ impl Fixture {
             .id;
         let child_assignment = test_operation_assignment(
             &api,
-            &["session.record", "filesystem.read", "filesystem.write"],
+            &[
+                "session.record",
+                "filesystem.read",
+                "filesystem.write",
+                "merge_request.open",
+                "merge_request.read",
+            ],
         );
         set_test_subject_policy_as_owner(
             &api,
