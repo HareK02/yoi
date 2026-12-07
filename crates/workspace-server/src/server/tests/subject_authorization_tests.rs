@@ -14,6 +14,8 @@ use super::*;
 mod chat_delegation_connected;
 #[path = "chat_tests.rs"]
 mod chat_tests;
+#[path = "core_worker_connected_tests.rs"]
+mod core_worker_connected;
 #[path = "external_spawn_connected_tests.rs"]
 mod external_spawn_connected;
 #[path = "journal_native_authority_tests.rs"]
@@ -162,7 +164,7 @@ fn standalone_assignment(source: &str) -> feature_permissions::PermissionAssignm
     .assignment()
 }
 
-fn key_assignment(keys: &[&str]) -> feature_permissions::PermissionAssignment {
+pub(super) fn key_assignment(keys: &[&str]) -> feature_permissions::PermissionAssignment {
     server_api::authorization::CurrentSubjectPolicy::from_legacy(SubjectPermissions {
         change_id: "fixture-keys".into(),
         execution: keys.iter().map(|key| workspace_operation(key)).collect(),
@@ -254,6 +256,8 @@ fn policy_create_request(
 mod core_grant_continuity;
 #[path = "mr_worker_assignment_tests.rs"]
 mod mr_worker_assignment_tests;
+#[path = "policy_failure_window_tests.rs"]
+mod policy_failure_windows;
 
 struct Fixture {
     api: WorkspaceApi,

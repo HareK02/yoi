@@ -1,5 +1,5 @@
 //! Runtime HTTP close integration: production local-token authentication, session registry,
-//! Local command teardown, and Runtime active-use guard. The execution-backend mapping is
+//! Local command teardown, and per-operation Runtime admission. The execution-backend mapping is
 //! a fixture, not a materializer; a provider wrapper gates a genuinely pending Local close.
 //! Run with `cargo test -p worker-runtime --lib http_server::workdir_close_tests`.
 
@@ -282,7 +282,7 @@ impl Fixture {
         let error = self
             .runtime
             .cleanup_working_directory("w")
-            .expect_err("unconfirmed close must retain the real Runtime use guard");
+            .expect_err("an admitted provider operation must block Runtime cleanup");
         assert!(
             matches!(error, RuntimeError::WorkingDirectory(ref d)
             if d.code == "working_directory_cleanup_resource_busy"),
@@ -339,15 +339,18 @@ async fn assert_pending<T>(mut future: std::pin::Pin<&mut impl Future<Output = T
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn duplicate_delete_waits_for_actual_local_teardown_and_runtime_guard_release() {
+async fn duplicate_delete_waits_for_actual_local_teardown_without_pinning_idle_runtime_use() {
     let fixture = Fixture::new(true, false).await;
-    fixture.assert_busy();
+    fixture.runtime.cleanup_working_directory("w").unwrap();
     let mut first = Box::pin(fixture.close());
     assert_pending(first.as_mut()).await;
     bounded(fixture.provider.entered.notified()).await;
     let mut duplicate = Box::pin(fixture.close());
     assert_pending(duplicate.as_mut()).await;
-    fixture.assert_busy();
+    fixture
+        .runtime
+        .cleanup_working_directory("w")
+        .expect("a held close alone must not acquire a Runtime operation guard");
     fixture.assert_operations_unavailable().await;
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
 
@@ -357,7 +360,7 @@ async fn duplicate_delete_waits_for_actual_local_teardown_and_runtime_guard_rele
     fixture
         .runtime
         .cleanup_working_directory("w")
-        .expect("confirmed close releases use guard");
+        .expect("confirmed close leaves Runtime cleanup available");
     assert_eq!(
         bounded(fixture.close()).await.status(),
         StatusCode::NO_CONTENT
@@ -376,7 +379,10 @@ async fn cancelled_http_waiter_does_not_cancel_provider_or_let_retries_ack_early
     let mut duplicate = Box::pin(fixture.close());
     assert_pending(retry.as_mut()).await;
     assert_pending(duplicate.as_mut()).await;
-    fixture.assert_busy();
+    fixture
+        .runtime
+        .cleanup_working_directory("w")
+        .expect("a lost DELETE waiter must not turn close into Runtime occupancy");
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.provider.cancelled.load(Ordering::SeqCst), 0);
 
@@ -396,7 +402,7 @@ async fn cancelled_http_waiter_does_not_cancel_provider_or_let_retries_ack_early
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn provider_close_error_retains_session_and_runtime_guard_for_retry() {
+async fn idle_provider_close_error_retains_retry_state_without_pinning_runtime_use() {
     let fixture = Fixture::new(false, true).await;
     let mut first = Box::pin(fixture.close());
     let mut duplicate = Box::pin(fixture.close());
@@ -411,7 +417,10 @@ async fn provider_close_error_retains_session_and_runtime_guard_for_retry() {
     let error: WorkdirTransportError =
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(error.code, WorkdirTransportErrorCode::Unavailable);
-    fixture.assert_busy();
+    fixture
+        .runtime
+        .cleanup_working_directory("w")
+        .expect("failed close of an idle handle must not retain Runtime occupancy");
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
 
     assert_eq!(
@@ -422,7 +431,7 @@ async fn provider_close_error_retains_session_and_runtime_guard_for_retry() {
     fixture
         .runtime
         .cleanup_working_directory("w")
-        .expect("retry releases the retained Runtime guard");
+        .expect("successful retry leaves Runtime cleanup available");
     assert_eq!(
         bounded(fixture.close()).await.status(),
         StatusCode::NO_CONTENT
@@ -455,7 +464,18 @@ async fn close_before_delayed_open_fences_only_the_exact_session_identity() {
     assert_eq!(opened.status(), StatusCode::NOT_FOUND);
     assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 0);
     // A close for an unknown/later ID did not touch the already-live session.
-    fixture.assert_busy();
+    let stat = fixture
+        .router
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("{}/operations", fixture.path),
+            r#"{"operation":{"operation":"stat","request":{"path":"hello.txt"}}}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stat.status(), StatusCode::OK);
+    fixture.runtime.cleanup_working_directory("w").unwrap();
     assert_eq!(fixture.close().await.status(), StatusCode::NO_CONTENT);
     fixture.runtime.cleanup_working_directory("w").unwrap();
 }
@@ -510,6 +530,7 @@ async fn cancelled_operation_waiter_keeps_admitted_use_until_provider_completion
     );
     let operation = tokio::spawn(fixture.router.clone().oneshot(request));
     bounded(fixture.provider.stat_entered.notified()).await;
+    fixture.assert_busy();
     operation.abort();
     assert!(operation.await.unwrap_err().is_cancelled());
     let mut close = Box::pin(fixture.close());

@@ -1,6 +1,8 @@
 // T-719 launch regressions. Parent wiring: mod ticket_worker_launch_tests;
 // under server::tests. Runtime execution is in-process; no Worker binary is spawned.
 use super::*;
+#[path = "policy_response_loss_tests.rs"]
+mod policy_response_loss;
 use crate::hosts::{InternalRuntimeSummary, WorkspaceWorkerRuntime};
 use worker_runtime::execution::{
     WorkerExecutionBackend, WorkerExecutionResult, WorkerExecutionSpawnRequest,
@@ -15,6 +17,7 @@ struct LaunchExecutionBackend {
     snapshot_script: Mutex<std::collections::VecDeque<Option<protocol::WorkerStateSnapshot>>>,
     snapshot_script_worker: Mutex<Option<String>>,
     lose_initial_ack: std::sync::atomic::AtomicBool,
+    lose_create_response: std::sync::atomic::AtomicBool,
     fail_stop: std::sync::atomic::AtomicBool,
     execution: DeterministicExecutionBackend,
     provider_close_gate: Mutex<Option<Arc<super::workdir_session_close_tests::ProviderCloseGate>>>,
@@ -498,6 +501,31 @@ impl LaunchFixture {
                     runtime_id,
                 },
             );
+            let faults = fixture.backend.clone();
+            let router = router.layer(axum::middleware::from_fn(
+                move |request: Request<Body>, next: axum::middleware::Next| {
+                    let faults = faults.clone();
+                    async move {
+                        let create = request.method() == Method::POST
+                            && request.uri().path() == "/v1/workers";
+                        let response = next.run(request).await;
+                        if create
+                            && response.status().is_success()
+                            && faults
+                                .lose_create_response
+                                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            // The authenticated Runtime has already committed.
+                            // Corrupt only its reply, not the create or recovery.
+                            return axum::http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Body::from("lost create response"))
+                                .unwrap();
+                        }
+                        response
+                    }
+                },
+            ));
             fixture.runtime_router = Some(router.clone());
             fixture.runtime_server = Some(tokio::spawn(async move {
                 axum::serve(listener, router).await.unwrap();

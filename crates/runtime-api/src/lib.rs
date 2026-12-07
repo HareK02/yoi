@@ -2359,6 +2359,8 @@ pub const RUNTIME_ROUTE_SSH_PROBE: &str = "/v1/repositories/ssh/probe";
 pub const RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE: &str = "/v1/repository-refs/observe";
 pub const RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH: &str =
     "/v1/repository-publications/publish";
+pub const RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY: &str =
+    "/v1/working-directories/{working_directory_id}/filesystem-capacity";
 pub const RUNTIME_ROUTE_WORKDIR_SESSIONS: &str =
     "/v1/working-directories/{working_directory_id}/sessions";
 pub const RUNTIME_ROUTE_WORKDIR_SESSION_OPERATIONS: &str =
@@ -2425,6 +2427,11 @@ pub const REMAINING_RUNTIME_ROUTES: &[RemainingRuntimeRoute] = &[
         method: "POST",
         path: RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH,
         reason: "Repository publication transport",
+    },
+    RemainingRuntimeRoute {
+        method: "POST",
+        path: RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY,
+        reason: "Read-only provider capacity transport",
     },
     RemainingRuntimeRoute {
         method: "POST",

@@ -15,11 +15,12 @@ use workdir::http::{
     WorkdirSessionOperation as Operation, WorkdirSessionOperationResult as ResultValue,
 };
 use workdir::{
-    CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest, CommandStatus, EditRequest,
-    EditResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest, ListResult,
-    ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult, Workdir,
-    WorkdirAttachmentSessionOpener, WorkdirAttachmentSessionRequest, WorkdirError,
-    WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
+    CheckedFilesystemCapacityRequest, CommandHandle, CommandOutput, CommandOutputRequest,
+    CommandRequest, CommandStatus, EditRequest, EditResult, FilesystemCapacityRequest,
+    FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest,
+    ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest,
+    StatResult, Workdir, WorkdirAttachmentSessionOpener, WorkdirAttachmentSessionRequest,
+    WorkdirError, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
     WorkdirSessionCapabilities, WorkdirSessionHandle, WriteRequest, WriteResult,
 };
 use worker::{WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceRequestMethod};
@@ -685,6 +686,26 @@ impl WorkdirSession for WorkspaceAttachedWorkdirSession {
             _ => Err(Self::mismatch("checkout_search")),
         }
     }
+    async fn filesystem_capacity(
+        &self,
+        request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        match self.operate(Operation::FilesystemCapacity(request))? {
+            ResultValue::FilesystemCapacity(result) => Ok(result),
+            _ => Err(Self::mismatch("filesystem_capacity")),
+        }
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        match self.operate(Operation::CheckedFilesystemCapacity(request))? {
+            ResultValue::CheckedFilesystemCapacity(result) => Ok(result),
+            _ => Err(Self::mismatch("checked_filesystem_capacity")),
+        }
+    }
+
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
         match self.operate(Operation::Stat(request))? {
             ResultValue::Stat(result) => Ok(result),

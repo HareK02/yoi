@@ -1781,6 +1781,9 @@ fn tool_output(
                     Ok(PublicStartupFailure::Runtime(failure)) => {
                         tools::failure::execution_failure(&failure, boundary, &restored, 64 * 1024)
                     }
+                    Ok(PublicStartupFailure::Workdir(failure)) => {
+                        tools::failure::execution_failure(&failure, boundary, &restored, 64 * 1024)
+                    }
                     Err(_) => worker_tool_failure(
                         C::ResultUnavailable,
                         B::Observation,

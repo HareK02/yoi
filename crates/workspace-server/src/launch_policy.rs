@@ -185,16 +185,19 @@ pub(crate) fn require_current_policy(
     profile: &str,
 ) -> Result<WorkerLaunchPolicy> {
     validate_canonical_profile(profile).map_err(invalid)?;
-    let p = policy(conn, workspace, id)?
-        .ok_or_else(|| invalid("Launch policy not found in this Workspace"))?;
+    // Well-formed requests still require current authority. Keep validation and
+    // storage failures distinct from an established policy authorization denial.
+    let p = policy(conn, workspace, id)?.ok_or_else(|| {
+        Error::WorkspacePermissionDenied("Launch policy not found in this Workspace".into())
+    })?;
     if p.state != WorkerLaunchPolicyState::Active || p.authorization_key != authorization_key {
-        return Err(invalid(
-            "Launch policy is revoked, deleted or has a different authorization key",
+        return Err(Error::WorkspacePermissionDenied(
+            "Launch policy is revoked, deleted or has a different authorization key".into(),
         ));
     }
     if !p.allowed_profiles.iter().any(|s| s == profile) {
-        return Err(invalid(
-            "Profile is not explicitly allowed by launch policy",
+        return Err(Error::WorkspacePermissionDenied(
+            "Profile is not explicitly allowed by launch policy".into(),
         ));
     }
     Ok(p)
@@ -309,7 +312,9 @@ pub(crate) fn validate_policy_lineage(
         }
         let revoked: Option<bool> = conn.query_row("SELECT revoked FROM core_worker_execution_grants WHERE workspace_id=?1 AND grant_id=?2",params![cursor.workspace_id,cursor.grant_id],|r|r.get(0)).optional()?;
         if revoked == Some(true) {
-            return Err(invalid("Core Worker grant revoked"));
+            return Err(Error::WorkspacePermissionDenied(
+                "Core Worker grant revoked".into(),
+            ));
         }
         let parent = match &cursor.source {
             CoreWorkerGrantSource::Account { .. } => {

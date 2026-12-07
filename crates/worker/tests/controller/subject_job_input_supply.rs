@@ -52,7 +52,7 @@ impl WorkspaceClient for JobHost {
         );
         self.checks.fetch_add(1, Ordering::SeqCst);
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: if self.denied.load(Ordering::SeqCst) { 403 } else { 200 },
             body: r#"{"scope":{"kind":"subject","workspace_id":"workspace-test","subject_id":"bound-subject"}}"#.into(),
         })

@@ -36,7 +36,9 @@ pub mod subject_policy;
 pub use subject_policy::*;
 
 mod drive;
+mod workdir_capacity;
 mod workdir_error;
+pub use workdir_capacity::WorkingDirectoryFilesystemCapacityResponse;
 pub mod workdir_management_error;
 pub mod worker_workdirs;
 pub use workdir_error::{WorkdirHttpApiError, WorkdirHttpBoundary};
@@ -542,6 +544,7 @@ impl_openapi_schema!(
     WorkingDirectoryCreateRequest,
     WorkingDirectoryListResponse,
     WorkingDirectoryDetailResponse,
+    WorkingDirectoryFilesystemCapacityResponse,
     WorkingDirectoryCreateResponse,
     CurrentWorkerWorkdirCatalogQuery,
     CurrentWorkerWorkdirCatalogResponse,
@@ -3912,6 +3915,23 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] working_directory_id: String,
     ) -> Result<WorkingDirectoryDetailResponse, WorkdirManagementApiError>;
+
+    #[get(
+        "/api/w/{workspace_id}/working-directories/{working_directory_id}/filesystem-capacity",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503],
+        additional_error_content_types = ["application/problem+json"],
+        client_error_hook = true,
+        bearer_auth = true,
+        browser_auth = true
+    )]
+    async fn workspace_workdir_filesystem_capacity(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+        #[path] working_directory_id: String,
+    ) -> Result<WorkingDirectoryFilesystemCapacityResponse, WorkdirHttpApiError>;
 
     #[delete(
         "/api/w/{workspace_id}/working-directories/{working_directory_id}",
@@ -11779,7 +11799,10 @@ pub struct CreateWorkspaceWorkerRequest {
     /// Explicit product Feature connections. Backend validation turns these into
     /// trusted host attachments; Runtime and Profile inputs cannot self-attest them.
     pub feature_connections: WorkspaceWorkerFeatureConnectionsRequest,
-    /// Backend idempotency key used only for authenticated Worker-owned spawn/control.
+    /// Caller-chosen idempotency key for ordinary Worker creation.
+    /// Account-origin creation requires it; Worker-origin creation binds it through
+    /// the authenticated worker-control reservation. Exact retries retain the same
+    /// key and full input.
     #[serde(default)]
     pub control_operation_id: Option<String>,
     /// Omission selects the shared Worker default; Host authenticates the issuer separately.

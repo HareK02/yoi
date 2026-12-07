@@ -8,6 +8,8 @@ pub use checkout::{
     CheckoutObservation, CheckoutOperation, CheckoutOutput, CheckoutRequest, CheckoutResult,
     CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult,
 };
+mod capacity;
+pub use capacity::CheckedFilesystemCapacityRequest;
 mod command_host;
 pub use command_host::CommandHost;
 mod environment;
@@ -38,15 +40,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub use fs_operation::{
-    BoundedReadLimits, ContentHash, EditRequest, EditResult, EntryKind, FsPath as WorkdirPath,
+    BoundedReadLimits, CapacityCount, ContentHash, EditRequest, EditResult, EntryKind,
+    FilesystemCapacityRequest, FilesystemCapacityResult, FilesystemInodes, FsPath as WorkdirPath,
     GlobRequest, GlobResult, GrepOutputMode, GrepRequest, GrepResult, ListCursor, ListEntry,
     ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult,
     StatRequest, StatResult, WriteRequest, WriteResult,
 };
 pub use http::dispatch_workdir_session_operation;
 pub use local::{
-    ExternalWorkdirRoot, LocalWorkdirSession, SymlinkInfo, WorkdirSessionResource, direct_symlink,
-    first_symlink,
+    ExternalWorkdirRoot, LocalWorkdirSession, SymlinkInfo, WorkdirOperationResources,
+    WorkdirSessionResource, direct_symlink, first_symlink,
 };
 pub use operation::*;
 pub use router::{
@@ -284,6 +287,30 @@ pub trait WorkdirSession: std::fmt::Debug + Send + Sync {
             "checked checkout execution".into(),
         ))
     }
+    async fn filesystem_capacity(
+        &self,
+        _request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        Err(WorkdirError::UnsupportedOperation(
+            "filesystem capacity".into(),
+        ))
+    }
+
+    /// Forward scope layers to the provider that pins and measures the target.
+    /// Legacy providers must not split authorization from measurement.
+    async fn checked_filesystem_capacity(
+        &self,
+        request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        request.validate()?;
+        if !request.scope_layers.is_empty() {
+            return Err(WorkdirError::UnsupportedOperation(
+                "checked filesystem capacity".into(),
+            ));
+        }
+        self.filesystem_capacity(request.request).await
+    }
+
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError>;
     async fn read(&self, request: ReadRequest) -> Result<ReadResult, WorkdirError>;
     async fn read_bytes(

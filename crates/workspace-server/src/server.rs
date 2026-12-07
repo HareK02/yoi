@@ -60,6 +60,7 @@ mod subjektiv_journal;
 mod subjektiv_journal_browser;
 mod subjektiv_memory_journal;
 mod workdir_authorization;
+mod workdir_capacity;
 mod worker_launch_policies;
 mod worker_operations;
 mod worker_protocol;
@@ -1699,6 +1700,8 @@ fn external_workdir_operation_kind(operation: &WorkdirSessionOperation) -> &'sta
         WorkdirSessionOperation::CheckoutExecute(_) => "checkout_execute",
         WorkdirSessionOperation::CheckoutSearch(_) => "checkout_search",
         WorkdirSessionOperation::Stat(_) => "stat",
+        WorkdirSessionOperation::FilesystemCapacity(_) => "filesystem_capacity",
+        WorkdirSessionOperation::CheckedFilesystemCapacity(_) => "checked_filesystem_capacity",
         WorkdirSessionOperation::Read(_) => "read",
         WorkdirSessionOperation::ReadBytes(_) => "read_bytes",
         WorkdirSessionOperation::Write(_) => "write",
@@ -1895,6 +1898,48 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
                         Ok(value)
                     }
                     _ => Err(Self::mismatch("checkout_search")),
+                }
+            },
+        )
+        .await
+    }
+    async fn checked_filesystem_capacity(
+        &self,
+        request: workdir::CheckedFilesystemCapacityRequest,
+    ) -> std::result::Result<workdir::FilesystemCapacityResult, workdir::WorkdirError> {
+        self.ensure_capability(workdir::WorkdirSessionCapability::Read)?;
+        let expected = request.request.path.clone();
+        self.operate(
+            WorkdirSessionOperation::CheckedFilesystemCapacity(request),
+            |result| async move {
+                match result? {
+                    WorkdirSessionOperationResult::CheckedFilesystemCapacity(value)
+                        if value.path == expected =>
+                    {
+                        Ok(value)
+                    }
+                    _ => Err(Self::mismatch("checked_filesystem_capacity")),
+                }
+            },
+        )
+        .await
+    }
+    async fn filesystem_capacity(
+        &self,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> std::result::Result<workdir::FilesystemCapacityResult, workdir::WorkdirError> {
+        self.ensure_capability(workdir::WorkdirSessionCapability::Read)?;
+        let expected = request.path.clone();
+        self.operate(
+            WorkdirSessionOperation::FilesystemCapacity(request),
+            |result| async move {
+                match result? {
+                    WorkdirSessionOperationResult::FilesystemCapacity(value)
+                        if value.path == expected =>
+                    {
+                        Ok(value)
+                    }
+                    _ => Err(Self::mismatch("filesystem_capacity")),
                 }
             },
         )
@@ -2301,6 +2346,14 @@ fn orchestrator_attention_state(
         .clone()
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLaunchCheckpoint {
+    BeforeReservation,
+    Bound,
+    BeforeDispatchAuthorization,
+}
+
 #[derive(Clone)]
 pub struct WorkspaceApi {
     host_executors: HostExecutors,
@@ -2352,6 +2405,8 @@ pub struct WorkspaceApi {
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     subject_effect_admission_observer: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    #[cfg(test)]
+    worker_launch_checkpoint: Option<Arc<dyn Fn(WorkerLaunchCheckpoint) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -5528,6 +5583,8 @@ impl WorkspaceApi {
             memory_before_effect: None,
             #[cfg(test)]
             subject_effect_admission_observer: None,
+            #[cfg(test)]
+            worker_launch_checkpoint: None,
         };
         // Restore the domain fence before this API can issue any Drive handle,
         // including blocked/failed deletions not scheduled for automatic recovery.
@@ -6838,7 +6895,7 @@ impl WorkspaceApi {
             .iter()
             .filter_map(|attachment| attachment.working_directory.backend_workdir_id.clone())
             .collect::<Vec<_>>();
-        let attachment_reservations = request
+        let mut attachment_reservations = request
             .resolved_workdir_attachments
             .iter()
             .map(|attachment| {
@@ -6850,6 +6907,29 @@ impl WorkspaceApi {
                 )
             })
             .collect::<Vec<_>>();
+        // Materialization still belongs to Runtime, but its stable Backend identity
+        // must already be routable when the factory opens the resulting source.
+        for attachment in &request.resolved_workdir_attachment_requests {
+            let workdir_id = attachment
+                .working_directory
+                .backend_workdir_id
+                .as_ref()
+                .ok_or_else(|| Error::Config("spawn Workdir has no Backend identity".into()))?;
+            let mut capabilities = workdir::WorkdirSessionCapabilities::ALL;
+            if let Some(grant) = request.resolved_execution_grant.as_ref() {
+                capabilities = workdir_authorization::intersect_capabilities(
+                    &grant.permissions,
+                    workdir_id,
+                    capabilities,
+                );
+            }
+            attachment_reservations.push((
+                attachment.alias.to_string(),
+                workdir_id.clone(),
+                Uuid::new_v4().to_string(),
+                capabilities,
+            ));
+        }
         let request_fingerprint = worker_spawn_create_fingerprint(&request)
             .map_err(|message| Error::Config(message.to_string()))?;
         let singleton_key = request.singleton_key.clone();
@@ -6882,6 +6962,10 @@ impl WorkspaceApi {
             .transpose()?;
         if let Some(subject) = subject {
             subjektiv_deletion::require_available(self, subject)?;
+        }
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.worker_launch_checkpoint {
+            checkpoint(WorkerLaunchCheckpoint::BeforeReservation);
         }
         let reservation_result = initialization_registry.reserve(
             self,
@@ -6959,6 +7043,10 @@ impl WorkspaceApi {
             }
         };
         let worker_id = reservation.worker_id;
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.worker_launch_checkpoint {
+            checkpoint(WorkerLaunchCheckpoint::Bound);
+        }
         if let Some(grant) = request.resolved_core_execution_grant.as_mut() {
             grant.worker_id = worker_id.to_string();
             subject_authorization::revalidate_core_grant(self, grant)?;
@@ -7039,7 +7127,18 @@ impl WorkspaceApi {
             String,
             workdir::WorkdirSessionCapabilities,
         )> = Vec::new();
+        let prepared_links = self
+            .store
+            .list_worker_workdir_links(self.workspace_id(), &reserved_worker)?;
         for (alias, workdir_id, reservation_id, capabilities) in &attachment_reservations {
+            if prepared_links.iter().any(|link| {
+                link.unlinked_at.is_none()
+                    && link.alias == *alias
+                    && link.workdir_id == *workdir_id
+                    && link.capabilities == *capabilities
+            }) {
+                continue;
+            }
             if let Err(error) = self.store.reserve_worker_workdir_attachment(
                 &self.config.workspace_id,
                 workdir_id,
@@ -7093,6 +7192,10 @@ impl WorkspaceApi {
                 return Err(ApiError::with_diagnostics(error.error, diagnostics));
             }
         }
+        #[cfg(test)]
+        if let Some(checkpoint) = &self.worker_launch_checkpoint {
+            checkpoint(WorkerLaunchCheckpoint::BeforeDispatchAuthorization);
+        }
         if let Some(grant) = request.resolved_core_execution_grant.as_ref() {
             if let Err(error) = subject_authorization::revalidate_core_grant(self, grant) {
                 let diagnostics = compensate_failed_workspace_worker_create(
@@ -7108,6 +7211,26 @@ impl WorkspaceApi {
                 return Err(ApiError::with_diagnostics(error.error, diagnostics));
             }
         }
+        if let Err(error) =
+            prepare_worker_startup_bindings(self, &reserved_worker, &request, &reserved_attachments)
+        {
+            let diagnostics = compensate_failed_workspace_worker_create(
+                self,
+                runtime_id,
+                worker_id,
+                &reservation_fingerprint,
+                "startup_bindings",
+                None,
+                &compensation_context,
+                &reserved_attachments,
+            );
+            return Err(api_error_with_additional_diagnostics(error, diagnostics));
+        }
+        let display_name_policy = if request.requested_worker_name.is_some() {
+            WorkerRegistryDisplayNamePolicy::PreserveExisting
+        } else {
+            WorkerRegistryDisplayNamePolicy::UseProvided
+        };
         *dispatched = true;
         let mut result = match self
             .runtime
@@ -7122,6 +7245,11 @@ impl WorkspaceApi {
                     // uncertain singleton generation forever.
                     let mut diagnostics =
                         release_worker_workdir_attachment_reservations(self, &reserved_attachments);
+                    diagnostics.extend(finalize_spawn_compensation_after_worker_delete(
+                        self,
+                        &reserved_worker,
+                        &compensation_context,
+                    ));
                     if let Err(cleanup_error) = terminalize_failed_worker_create(
                         self,
                         runtime_id,
@@ -7309,7 +7437,7 @@ impl WorkspaceApi {
             worker,
             worker.label.as_str(),
             worker.profile.clone(),
-            WorkerRegistryDisplayNamePolicy::PreserveExisting,
+            display_name_policy,
         )
         .map(|_| ());
         if let Err(error) = finalize_worker_spawn_stage(
@@ -7332,41 +7460,6 @@ impl WorkspaceApi {
             return Err(api_error_with_additional_diagnostics(error, diagnostics));
         }
 
-        for (alias, workdir_id, reservation_id, capabilities) in &reserved_attachments {
-            let attachment = WorkerWorkdirLinkRecord {
-                connection_id: String::new(),
-                workspace_id: self.config.workspace_id.clone(),
-                worker: worker_ref.clone(),
-                workdir_id: workdir_id.clone(),
-                alias: alias.clone(),
-                capabilities: *capabilities,
-                linked_at: now_registry_timestamp(),
-                unlinked_at: None,
-            };
-            let attachment_result = self
-                .store
-                .finalize_reserved_worker_workdir_attachment(&attachment, reservation_id)
-                .map_err(ApiError::from);
-            if let Err(error) = finalize_worker_spawn_stage(
-                self,
-                worker,
-                &compensation_context,
-                WorkerSpawnFinalizeStage::WorkdirAttachment,
-                attachment_result,
-            ) {
-                let diagnostics = compensate_failed_workspace_worker_create(
-                    self,
-                    runtime_id,
-                    worker_id,
-                    &reservation_fingerprint,
-                    "workdir_attachment_finalize",
-                    None,
-                    &compensation_context,
-                    &reserved_attachments,
-                );
-                return Err(api_error_with_additional_diagnostics(error, diagnostics));
-            }
-        }
         if let Err(error) = self
             .config_store
             .complete_worker_create_reservation(&self.config.workspace_id, worker_id)
@@ -8126,35 +8219,58 @@ fn contract_request_headers(
 }
 
 /// Self APIs derive identity from authenticated middleware, never caller-supplied hints.
-fn current_worker_contract_headers(
+fn current_worker_contract_identity(
     context: &server_api::ServerRequestContext,
-) -> std::result::Result<HeaderMap, server_api::RepositoryApiError> {
+) -> std::result::Result<RuntimeWorkerRef, server_api::RepositoryApiError> {
     let source = context.runtime_source.as_ref().ok_or_else(|| {
         ApiError::from(Error::WorkspacePermissionDenied(
             "self Workdir requests require a verified Runtime Worker source".to_string(),
         ))
         .into_repository_api_error()
     })?;
-    let worker_id = source.worker_id.as_deref().ok_or_else(|| {
-        ApiError::from(Error::WorkspacePermissionDenied(
+    verified_worker_request_identity(
+        &contract_request_headers(context)?,
+        &source.runtime_id,
+        source.worker_id.as_deref(),
+    )
+    .map_err(|error| ApiError::from(error).into_repository_api_error())
+}
+
+fn verified_worker_request_identity(
+    headers: &HeaderMap,
+    runtime_id: &str,
+    worker_id: Option<&str>,
+) -> Result<RuntimeWorkerRef> {
+    let worker_id = worker_id.ok_or_else(|| {
+        Error::WorkspacePermissionDenied(
             "self Workdir requests require a Runtime-bound Worker identity".to_string(),
-        ))
-        .into_repository_api_error()
+        )
     })?;
-    let mut headers = contract_request_headers(context)?;
     for (name, expected) in [
-        ("x-yoi-runtime-id", source.runtime_id.as_str()),
+        ("x-yoi-runtime-id", runtime_id),
         ("x-yoi-worker-id", worker_id),
     ] {
         if headers
             .get(name)
             .is_some_and(|value| value.as_bytes() != expected.as_bytes())
         {
-            return Err(ApiError::from(Error::WorkspacePermissionDenied(
+            return Err(Error::WorkspacePermissionDenied(
                 "self Workdir request identity does not match its verified source".to_string(),
-            ))
-            .into_repository_api_error());
+            ));
         }
+    }
+    Ok(RuntimeWorkerRef::new(runtime_id, worker_id))
+}
+
+fn current_worker_contract_headers(
+    context: &server_api::ServerRequestContext,
+) -> std::result::Result<HeaderMap, server_api::RepositoryApiError> {
+    let worker = current_worker_contract_identity(context)?;
+    let mut headers = contract_request_headers(context)?;
+    for (name, expected) in [
+        ("x-yoi-runtime-id", worker.runtime_id.as_str()),
+        ("x-yoi-worker-id", worker.worker_id.as_str()),
+    ] {
         headers.insert(
             name,
             HeaderValue::from_str(expected).map_err(|_| {
@@ -8678,6 +8794,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::workspace_workdir_detail(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::workspace_workdir_filesystem_capacity(service.clone()))
         .merge(server_api::server_api_axum::workspace_workdir_cleanup(
             service.clone(),
         ))
@@ -15871,23 +15988,12 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let api = self.workspace_api()?.clone();
-        let headers = current_worker_contract_headers(&context)?;
-        let stage_api = api.clone();
-        let worker = api
-            .host_executors
-            .host()
-            .map_err(ApiError::from)
-            .map_err(ApiError::into_repository_api_error)?
-            .run(move || -> ApiResult<_> {
-                validate_workspace_scope(&stage_api, &workspace_id)?;
-                Ok(current_worker_identity(
-                    &stage_api,
-                    &workspace_id,
-                    &headers,
-                )?)
-            })
-            .await
+        validate_workspace_scope(&api, &workspace_id)
             .map_err(ApiError::into_repository_api_error)?;
+        // The ingress proof already checked the Runtime binding, Worker membership
+        // or creation reservation, and singleton ownership. Querying that Runtime
+        // again would make its startup inventory depend on a callback to itself.
+        let worker = current_worker_contract_identity(&context)?;
         // This is an atomic inventory snapshot, not provider admission. Runtime may
         // resolve a fresh handle while its caller already owns the session fence
         // (for example Ticket rebind/restore). Dispatch still validates the exact
@@ -16174,6 +16280,21 @@ impl server_api::ServerApi for ServerApiContractService {
             )
         })?;
         Ok(response)
+    }
+
+    async fn workspace_workdir_filesystem_capacity(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        working_directory_id: String,
+    ) -> std::result::Result<
+        server_api::WorkingDirectoryFilesystemCapacityResponse,
+        server_api::WorkdirHttpApiError,
+    > {
+        let api = self.workspace_api().map_err(|e| {
+            server_api::WorkdirHttpApiError::from(server_api::WorkdirOperationApiError::api(e))
+        })?;
+        workdir_capacity::observe(api, &actor, workspace_id, working_directory_id).await
     }
 
     async fn workspace_workdir_cleanup(
@@ -22868,8 +22989,11 @@ fn authenticate_worker_mutation_source(
             Error::WorkerSourceIdentity("missing Runtime-bound Worker id".to_string())
         })?;
     let worker = RuntimeWorkerRef::new(runtime_id, worker_id);
-    let summary = api.runtime.worker(&worker).map_err(|_| {
-        Error::WorkerSourceIdentity("Runtime-bound Worker identity does not exist".to_string())
+    let summary = api.runtime.worker(&worker).map_err(|error| match error {
+        RuntimeRegistryError::UnknownWorker { .. } | RuntimeRegistryError::UnknownRuntime(_) => {
+            Error::WorkerSourceIdentity("Runtime-bound Worker identity does not exist".to_string())
+        }
+        error => error.into_error(),
     })?;
     if summary.workspace.workspace_id.as_deref() != Some(workspace_id) {
         return Err(Error::WorkerSourceIdentity(format!(
@@ -24403,6 +24527,8 @@ fn workdir_operation_label(operation: &WorkdirSessionOperation) -> &'static str 
         WorkdirSessionOperation::CheckoutObserve(_) => "checkout_observe",
         WorkdirSessionOperation::CheckoutExecute(_) => "checkout_execute",
         WorkdirSessionOperation::Stat(_) => "stat",
+        WorkdirSessionOperation::FilesystemCapacity(_) => "filesystem_capacity",
+        WorkdirSessionOperation::CheckedFilesystemCapacity(_) => "checked_filesystem_capacity",
         WorkdirSessionOperation::Read(_) => "read",
         WorkdirSessionOperation::ReadBytes(_) => "read_bytes",
         WorkdirSessionOperation::Write(_) => "write",
@@ -24545,6 +24671,8 @@ async fn scoped_execute_current_worker_workdir_operation(
         | WorkdirSessionOperation::CheckoutExecute(_)
         | WorkdirSessionOperation::CheckoutSearch(_)
         | WorkdirSessionOperation::Stat(_)
+        | WorkdirSessionOperation::FilesystemCapacity(_)
+        | WorkdirSessionOperation::CheckedFilesystemCapacity(_)
         | WorkdirSessionOperation::Read(_)
         | WorkdirSessionOperation::ReadBytes(_)
         | WorkdirSessionOperation::Write(_)
@@ -24648,6 +24776,14 @@ async fn execute_workdir_session_operation(
             .checkout_search(request)
             .await
             .map(WorkdirSessionOperationResult::CheckoutSearch),
+        WorkdirSessionOperation::CheckedFilesystemCapacity(request) => session
+            .checked_filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::CheckedFilesystemCapacity),
+        WorkdirSessionOperation::FilesystemCapacity(request) => session
+            .filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::FilesystemCapacity),
         WorkdirSessionOperation::Stat(request) => session
             .stat(request)
             .await
@@ -36653,6 +36789,63 @@ fn browser_worker_response_for_committed_summary(
     })
 }
 
+// Server membership and connection identities precede Runtime startup effects.
+// This does not publish a Runtime lifecycle observation or claim creation succeeded.
+fn prepare_worker_startup_bindings(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    request: &WorkerSpawnRequest,
+    reservations: &[(String, String, String, workdir::WorkdirSessionCapabilities)],
+) -> ApiResult<()> {
+    if api
+        .store
+        .get_worker_registry(api.workspace_id(), worker)?
+        .is_none()
+    {
+        let timestamp = now_registry_timestamp();
+        let profile = match &request.profile {
+            ProfileSelector::Builtin(name) | ProfileSelector::Named(name) => name.clone(),
+        };
+        let record = WorkerRegistryRecord {
+            workspace_id: api.workspace_id().to_owned(),
+            worker: worker.clone(),
+            display_name: request
+                .requested_worker_name
+                .clone()
+                .unwrap_or_else(|| worker.worker_id.clone()),
+            profile: Some(profile),
+            retention_state: "normal".into(),
+            transcript_ref: None,
+            session_ref: None,
+            summary_ref: None,
+            diagnostics_ref: None,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        api.worker_projection.publish_ordered(|| {
+            api.store
+                .upsert_worker_registry(&record)
+                .map(|commit| ((), commit))
+        })?;
+    }
+    for (alias, workdir_id, reservation_id, capabilities) in reservations {
+        api.store.finalize_reserved_worker_workdir_attachment(
+            &WorkerWorkdirLinkRecord {
+                connection_id: String::new(),
+                workspace_id: api.workspace_id().to_owned(),
+                worker: worker.clone(),
+                workdir_id: workdir_id.clone(),
+                alias: alias.clone(),
+                capabilities: *capabilities,
+                linked_at: now_registry_timestamp(),
+                unlinked_at: None,
+            },
+            reservation_id,
+        )?;
+    }
+    Ok(())
+}
+
 fn finalize_spawned_worker_workdir_attachments(
     api: &WorkspaceApi,
     worker: &InternalWorkerSummary,
@@ -37540,16 +37733,26 @@ fn finalize_spawn_compensation_after_worker_delete(
     context: &WorkerSpawnCompensationContext<'_>,
 ) -> Vec<RuntimeDiagnostic> {
     let mut diagnostics = Vec::new();
-    if let Err(error) = WorkerRemovalService::new(api).commit_catalog_removal(worker_ref) {
+    // Startup may already have opened provider sources. Keep their connection
+    // identities until closure is confirmed, under the same fence as session/open.
+    let cleanup = futures::executor::block_on(async {
+        let _guard = current_worker_session_lock(api, worker_ref)
+            .lock_owned()
+            .await;
+        close_current_worker_session_locked(api, worker_ref).await?;
+        WorkerRemovalService::new(api).commit_catalog_removal(worker_ref)
+    });
+    if let Err(error) = cleanup {
         diagnostics.push(spawn_compensation_diagnostic(
             "worker_spawn_compensation_registry_delete_failed",
             format!(
-                "Failed to remove Backend Worker registry for {}:{}: {}",
+                "Failed to close provider sources and remove Backend Worker registry for {}:{}: {}",
                 worker_ref.runtime_id,
                 worker_ref.worker_id,
                 sanitize_backend_error(&error.to_string())
             ),
         ));
+        return diagnostics;
     }
     for workdir_id in context.spawned_workdir_ids {
         match execute_workdir_removal(
@@ -42237,6 +42440,8 @@ mod tests {
     mod logical_provider_factory_tests;
     #[path = "../managed_workdirs_connected_tests.rs"]
     mod managed_workdirs_connected_tests;
+    #[path = "../workdir_capacity_tests.rs"]
+    mod workdir_capacity_tests;
 
     mod ticket_related_workers_tests {
         include!("server/ticket_related_workers_tests.rs");
@@ -42314,6 +42519,7 @@ mod tests {
     mod startup_result_tests;
     mod subject_authorization_tests;
     mod subject_deletion_tests;
+    mod worker_identity_lookup_tests;
     mod notification_source_authorization_tests {
         // Real Feature -> signed router -> Subject policy -> SQLite metadata and
         // diagnostics. Only transport scheduling and Runtime execution are fixtures.

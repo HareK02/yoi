@@ -43,9 +43,9 @@ use crate::segment_log_sink::SegmentLogSink;
 #[cfg(test)]
 use crate::session_history::history_entry;
 use crate::session_history::{
-    SessionHistoryDerivation, SessionHistoryEntryId, SessionHistoryMetadata,
-    WorkerHistoryProvenance, history_entry_with_id, metadata as new_history_metadata,
-    restore_history_entries, to_logged_history_entry, worker_subject,
+    SessionHistoryEntryId, SessionHistoryMetadata, WorkerHistoryProvenance, history_entry_with_id,
+    metadata as new_history_metadata, restore_history_entries, to_logged_history_entry,
+    worker_subject,
 };
 
 use manifest::{
@@ -54,14 +54,14 @@ use manifest::{
 };
 
 use crate::compact::diagnostic::{CompactDiagnostic, CompactFailureCapture};
+use crate::compact::feature::failure_category as compact_failure_category;
+#[cfg(test)]
+use crate::compact::input::*;
 use crate::compact::state::{
     AutomaticCompactBlock, AutomaticCompactDecision, AutomaticCompactTrigger, CompactState,
     CompactionOutcome,
 };
-use crate::compact::telemetry::{
-    CompactAttempt, CompactFailureCategory, CompactMode, CompactSuccessStats,
-    CompactThresholdPolicy, new_compact_metric_correlation_id,
-};
+use crate::compact::telemetry::CompactSuccessStats;
 use crate::compact::usage_tracker::{UsageTracker, persist_pending_usage};
 use crate::feature::background::{BackgroundTaskRewriteGuard, FeatureBackgroundTaskRegistry};
 use crate::feature::builtin::TaskFeature;
@@ -82,10 +82,8 @@ use crate::hook::{
     WorkerStoppingContext,
 };
 use crate::in_flight::InFlightEvents;
-use crate::internal_worker::{
-    InternalWorkerAuthority, InternalWorkerIdentity, InternalWorkerSpec, InternalWorkerVisibility,
-    prepare_internal_worker_from_spec,
-};
+#[cfg(test)]
+use crate::session_history::SessionHistoryDerivation;
 
 const LARGE_PASTE_INLINE_MAX_BYTES: usize = 32 * 1024;
 const FEATURE_HOOK_CHAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -579,8 +577,8 @@ use protocol::{
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 use workdir::{
-    LocalWorkdirSession, ReadOnlyWorkdirSession, WorkdirAttachmentAlias,
-    WorkdirSessionCapabilities, WorkdirSessionHandle, WorkdirSessionRouter,
+    LocalWorkdirSession, WorkdirAttachmentAlias, WorkdirSessionCapabilities, WorkdirSessionHandle,
+    WorkdirSessionRouter,
 };
 
 const RESTORE_RECONCILIATION_REACHABILITY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -2477,6 +2475,22 @@ pub struct SegmentLocation {
     pub segment_id: SegmentId,
 }
 
+/// A Host-sealed rewrite source. Features may carry it with a candidate but
+/// cannot manufacture writer authority or choose another Session for activation.
+#[derive(Clone)]
+pub(crate) struct SessionRewriteSource {
+    owner: Arc<SegmentState>,
+    location: SegmentLocation,
+    entries_written: usize,
+    history_ids: Vec<SessionHistoryEntryId>,
+}
+
+impl SessionRewriteSource {
+    pub(crate) fn location(&self) -> SegmentLocation {
+        self.location
+    }
+}
+
 use crate::metadata_lifecycle::{
     WorkerMetadataSegmentCas, WorkerMetadataWriter, worker_metadata_segment_cas_for_store,
     worker_metadata_writer_for_store,
@@ -4300,62 +4314,6 @@ impl ProtectedInputSupply {
     }
 }
 
-#[derive(Clone)]
-struct ProtectedCompactorClient {
-    inner: Box<dyn LlmClient>,
-    supply: ProtectedInputSupply,
-    failure_capture: CompactFailureCapture,
-}
-
-#[async_trait::async_trait]
-impl LlmClient for ProtectedCompactorClient {
-    async fn stream(
-        &self,
-        request: agen::llm_client::Request,
-    ) -> Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError> {
-        use futures_util::StreamExt;
-        self.failure_capture.clear();
-        self.supply
-            .authorize(std::iter::empty())
-            .await
-            .map_err(|error| {
-                self.failure_capture
-                    .record(CompactDiagnostic::new("protected_input_authorization"));
-                agen::llm_client::ClientError::Config(error)
-            })?;
-        let stream = self.inner.stream(request).await.inspect_err(|error| {
-            self.failure_capture
-                .record(CompactDiagnostic::client(error));
-        })?;
-        let capture = self.failure_capture.clone();
-        Ok(Box::pin(stream.map(move |event| {
-            match &event {
-                Err(error) => capture.record(CompactDiagnostic::client(error)),
-                Ok(agen::llm_client::event::Event::Error(_)) => {
-                    capture.record(CompactDiagnostic::new("provider_error_event"))
-                }
-                _ => {}
-            }
-            event
-        })))
-    }
-    fn clone_boxed(&self) -> Box<dyn LlmClient> {
-        Box::new(self.clone())
-    }
-    fn tool_call_completion_support(&self) -> agen::llm_client::ToolCallCompletionSupport {
-        self.inner.tool_call_completion_support()
-    }
-    fn validate_config(&self, config: &RequestConfig) -> Vec<agen::llm_client::ConfigWarning> {
-        self.inner.validate_config(config)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct PendingCompactionCleanup {
-    session_id: String,
-    compaction_id: String,
-}
-
 /// Retains startup task scopes after a consuming controller startup fails.
 ///
 /// Call `shutdown` only after startup has failed with no live Controller. Keep
@@ -4817,8 +4775,9 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// manifest-derived lifecycle Features before controller startup.
     manifest_lifecycle_features_enabled: bool,
     interceptor_installed: bool,
-    compaction_service_budget: Option<Arc<crate::compact::worker::CompactWorkerInterceptor>>,
-    /// Shared compaction state (present when threshold is configured).
+    /// Installed candidate provider; absent providers cannot rewrite history.
+    compaction_feature: Option<Arc<crate::compact::feature::CompactionFeature>>,
+    /// Feature-owned automatic attempt state used at Host safe yield boundaries.
     compact_state: Option<Arc<CompactState>>,
     /// Per-LLM-request Usage tracker. Always present after construction.
     /// Captures `(history_len, UsageEvent)` pairs until their authoritative
@@ -4870,8 +4829,6 @@ pub struct Worker<C: LlmClient, St: Store> {
     internal_worker_registry: Option<Arc<crate::spawn::registry::SpawnedWorkerRegistry>>,
     feature_external_storage:
         HashMap<String, session_store::external_storage::FeatureExternalStorage>,
-    /// Cleanup authority survives cancellation of an individual compaction future.
-    pending_compaction_cleanup: Mutex<Option<PendingCompactionCleanup>>,
     in_flight: Option<InFlightEvents>,
     /// Monotonic counter incremented by worker event bridges when an
     /// assistant-side execution artifact becomes visible to clients before
@@ -5262,7 +5219,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             feature_invocations: FeatureInvocationRegistry::default(),
             manifest_lifecycle_features_enabled: true,
             interceptor_installed: false,
-            compaction_service_budget: None,
+            compaction_feature: None,
             compact_state: None,
             usage_tracker: Arc::new(UsageTracker::new()),
             metrics_tracker: Arc::new(crate::compact::metrics_tracker::MetricsTracker::new()),
@@ -5277,7 +5234,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             working_event_tx: None,
             internal_worker_registry: None,
             feature_external_storage: HashMap::new(),
-            pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
             pending_notifies: NotifyBuffer::new(),
@@ -5771,6 +5727,25 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.plugin_tools.clone()
     }
 
+    /// Explicit trusted composition for callers that do not use the Controller.
+    /// Internal jobs install only their caller-selected Features instead.
+    pub(crate) fn has_compaction_feature(&self) -> bool {
+        self.compaction_feature.is_some()
+    }
+
+    pub fn install_compaction_feature(&mut self) -> Result<(), WorkerError> {
+        if self.has_compaction_feature() {
+            return Ok(());
+        }
+        let report = self.install_features(FeatureRegistryBuilder::new().with_module(
+            crate::compact::feature::CompactionFeature::new(&self.manifest),
+        ));
+        if report.has_errors() {
+            return Err(WorkerError::FeatureLifecycle(report.error_message()));
+        }
+        Ok(())
+    }
+
     /// Install enabled feature modules into the Worker host surfaces.
     pub fn install_features(
         &mut self,
@@ -5784,6 +5759,26 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         registry: FeatureRegistryBuilder,
         wip_mounts: Option<&mut crate::wip::WipMountRegistry>,
     ) -> FeatureRegistryInstallReport {
+        // Providers own live cleanup authority and are not hot-replaceable. Check
+        // before installation (also on restore), not after publishing new hooks.
+        if self.has_compaction_feature() {
+            if let Some(descriptor) = registry.descriptors().into_iter().find(|descriptor| {
+                descriptor.provides_services.iter().any(|service| {
+                    service.id == crate::compact::feature::CompactionFeature::service_id()
+                })
+            }) {
+                return FeatureRegistryInstallReport {
+                    plan_error: Some(crate::feature::FeaturePlanError::AmbiguousServiceProvider {
+                        service: crate::compact::feature::CompactionFeature::service_id(),
+                        providers: vec![
+                            crate::feature::FeatureId::builtin("compaction"),
+                            descriptor.id,
+                        ],
+                    }),
+                    ..Default::default()
+                };
+            }
+        }
         self.backend_job.get_or_init(|| None);
         let client = self.workspace_client_handle();
         let manifest = self.manifest().clone();
@@ -5798,6 +5793,21 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             registry.install_into_engine_with_wip(worker, &mut self.hook_builder, wip_mounts);
         if report.has_errors() {
             return report;
+        }
+        if report
+            .services
+            .provides(&crate::compact::feature::CompactionFeature::service_id())
+        {
+            // A successful typed installation publishes the provider and its policy together.
+            // Failed installs return above and cannot enable compaction accidentally.
+            let feature = report
+                .services
+                .service::<crate::compact::feature::CompactionFeature>(
+                    &crate::compact::feature::CompactionFeature::service_id(),
+                )
+                .expect("installed compaction service has its declared concrete type");
+            self.compact_state = Some(feature.state());
+            self.compaction_feature = Some(feature);
         }
         self.feature_background_tasks = report.background_tasks.clone();
         if let Some(cleanup) = &self.startup_feature_cleanup {
@@ -6427,24 +6437,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.pending_notifies.clone()
     }
 
-    pub(crate) fn install_compaction_budget(
-        &mut self,
-        budget: Option<crate::compact::worker::CompactWorkerInterceptor>,
-    ) {
-        self.assert_hooks_open();
-        self.compaction_service_budget = budget.map(|budget| {
-            Arc::new(
-                budget.with_request_shape(
-                    self.engine()
-                        .get_system_prompt()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    self.engine().tool_server_handle(),
-                ),
-            )
-        });
-    }
-
     // --- Hook registration ---
 
     fn assert_hooks_open(&self) {
@@ -6484,49 +6476,20 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.hook_builder.add_on_turn_end(hook);
     }
 
-    /// Install the hook-based interceptor on the Engine if not already done.
-    ///
-    /// When either compaction threshold (`threshold` or
-    /// `request_threshold`) is configured in the manifest, allocates
-    /// a shared [`CompactState`] and wires the interceptor to read current
-    /// occupancy through the `UsageRecord` timeline.
+    /// Wire installed Feature policy and hooks to the Host's request boundary.
+    /// Policy state is created by successful Feature installation, never implicitly
+    /// from configuration while dispatching the first request.
     fn ensure_interceptor_installed(&mut self) {
         if !self.interceptor_installed {
             let builder = std::mem::take(&mut self.hook_builder);
             let registry = Arc::new(builder.build());
             self.hook_registry = Some(registry.clone());
 
-            let (post_run_threshold, request_threshold, retained) = self
-                .manifest
-                .compaction
-                .as_ref()
-                .map(|c| (c.threshold, c.request_threshold, c.retained_tokens))
-                .unwrap_or((None, None, manifest::defaults::COMPACT_RETAINED_TOKENS));
-
             let tracker_for_usage = self.usage_tracker.clone();
             self.engine_mut().on_usage(move |event| {
                 tracker_for_usage.record_usage(event);
             });
-
-            let compact_state = {
-                if let (Some(post), Some(req)) = (post_run_threshold, request_threshold) {
-                    if post > req {
-                        warn!(
-                            post_run_threshold = post,
-                            request_threshold = req,
-                            "threshold > request_threshold; \
-                             proactive check will never fire before the safety net"
-                        );
-                    }
-                }
-                let state = Arc::new(CompactState::new(
-                    post_run_threshold,
-                    request_threshold,
-                    retained,
-                ));
-                self.compact_state = Some(state.clone());
-                Some(state)
-            };
+            let compact_state = self.compact_state.clone();
 
             let usage_history_handle = compact_state.as_ref().map(|_| self.usage_history.clone());
 
@@ -6540,7 +6503,13 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 self.log_writer.clone(),
                 self.pending_committed_history.clone(),
             )
-            .with_compaction_budget(self.compaction_service_budget.clone())
+            .with_request_shape(crate::hook::RequestShape::new(
+                self.engine()
+                    .get_system_prompt()
+                    .unwrap_or_default()
+                    .to_owned(),
+                self.engine().tool_server_handle(),
+            ))
             .with_notification_committer(self.notification_committer.clone())
             .with_usage_tracker(self.usage_tracker.clone())
             .with_metrics_tracker(self.metrics_tracker.clone())
@@ -8563,38 +8532,22 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         &mut self,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<ManualCompactResult, WorkerError> {
-        if self.manifest.compaction.is_none() {
+        let Some(feature) = self.compaction_feature.clone() else {
             let message =
-                "manual compact is unavailable because [compaction] is not configured".to_string();
+                "manual compact is unavailable because the Compaction Feature is not installed"
+                    .to_string();
             self.alert(AlertLevel::Warn, AlertSource::Compactor, message.clone());
             return Ok(ManualCompactResult::Skipped { message });
-        }
-
-        if self.history().is_empty() {
-            let message = "manual compact skipped: no conversation history to compact".to_string();
-            self.alert(AlertLevel::Warn, AlertSource::Compactor, message.clone());
-            return Ok(ManualCompactResult::Skipped { message });
-        }
-
+        };
         self.ensure_interceptor_installed();
         self.ensure_segment_head().await?;
-
-        let state = self.compact_state.clone();
-
-        let retained = state
-            .as_ref()
-            .map(|s| s.retained_tokens())
-            .or_else(|| self.manifest.compaction.as_ref().map(|c| c.retained_tokens))
-            .unwrap_or(manifest::defaults::COMPACT_RETAINED_TOKENS);
-        let current_tokens = self.total_tokens().tokens;
-        let cut = self.split_for_retained(retained);
-        if cut.index == 0 {
-            let message = format!(
-                "manual compact skipped: current context is within the retained tail ({current_tokens} <= {retained} tokens)"
-            );
-            self.alert(AlertLevel::Warn, AlertSource::Compactor, message.clone());
-            return Ok(ManualCompactResult::Skipped { message });
-        }
+        let retained = match feature.manual_request(&self.history(), &self.usage_history()) {
+            Ok(retained) => retained,
+            Err(message) => {
+                self.alert(AlertLevel::Warn, AlertSource::Compactor, message.clone());
+                return Ok(ManualCompactResult::Skipped { message });
+            }
+        };
 
         match self
             .compact_with_cancel(retained, cancel.take(), CompactionTrigger::Manual)
@@ -8820,45 +8773,23 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         trigger: CompactionTrigger,
     ) -> Result<SegmentId, WorkerError> {
         self.ensure_no_pending_usage_for_segment_replacement()?;
+        let feature = self.compaction_feature.clone().ok_or_else(|| {
+            WorkerError::FeatureLifecycle("compaction Feature provider is not installed".into())
+        })?;
         self.release_pending_compaction_service().await?;
         let _rewrite_guard = self
             .prepare_session_rewrite(SessionRewriteKind::Compact)
             .await?;
-        let mut lifecycle = CompactionLifecycle {
-            schema_version: 3,
-            compaction_id: uuid::Uuid::now_v7().to_string(),
-            internal_worker: None,
-            state: CompactionLifecycleState::Running,
-            started_at_ms: segment_log::now_millis(),
-            ended_at_ms: None,
-            summary: None,
-            error: None,
-            new_segment_id: None,
-        };
         let started = Instant::now();
-        let source_location = self.segment_state.location();
-        let history_items = self.session.history().items_cloned();
-        let usage_history = self.usage_history();
-        let pre_context = agen::token_counter::total_tokens(&history_items, &usage_history);
-        let metric_correlation_id = new_compact_metric_correlation_id(&lifecycle.compaction_id);
-        let attempt = CompactAttempt::new(
-            metric_correlation_id,
-            source_location.session_id,
-            source_location.segment_id,
-            match trigger {
-                CompactionTrigger::Manual => CompactMode::Manual,
-                CompactionTrigger::PreRun | CompactionTrigger::RequestThreshold => {
-                    CompactMode::Automatic
-                }
-            },
-            match trigger {
-                CompactionTrigger::Manual => CompactThresholdPolicy::Manual,
-                CompactionTrigger::PreRun => CompactThresholdPolicy::PreRun,
-                CompactionTrigger::RequestThreshold => CompactThresholdPolicy::RequestThreshold,
-            },
-            pre_context.tokens,
-            pre_context.source,
+        let pre_context = agen::token_counter::total_tokens(
+            &self.session.history().items_cloned(),
+            &self.usage_history(),
+        );
+        let (mut lifecycle, attempt) = crate::compact::feature::CompactionFeature::start_attempt(
+            self.segment_state.location(),
+            pre_context,
             retained_tokens,
+            trigger,
         );
         self.try_record_metric(&attempt.start_metric());
         let started_at_ms = lifecycle.started_at_ms;
@@ -8868,7 +8799,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             trigger,
         }));
         let failure_capture = CompactFailureCapture::default();
-        let outcome = if let Some(cancel) = cancel.as_mut() {
+        let outcome = if cancel.as_ref().is_some_and(|receiver| *receiver.borrow()) {
+            Err(WorkerError::CompactCancelled)
+        } else if let Some(cancel) = cancel.as_mut() {
             tokio::select! {
                 biased;
                 changed = cancel.changed() => {
@@ -8901,24 +8834,8 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 // Preserve primary diagnostics before cleanup can replace the operational
                 // error. They are observations, not authority to resume or skip cleanup.
                 let internal_worker_started = lifecycle.internal_worker.is_some();
-                let category = compact_failure_category(&error);
-                let diagnostic = if matches!(error, WorkerError::CompactCancelled) {
-                    CompactDiagnostic::new("cancelled")
-                } else {
-                    failure_capture
-                        .get()
-                        .unwrap_or_else(|| CompactDiagnostic::new(category.as_str()))
-                };
-                let detail = format!(
-                    "category={} {diagnostic} correlation_id={}",
-                    category.as_str(),
-                    attempt.correlation_id()
-                );
-                if trigger != CompactionTrigger::Manual {
-                    if let Some(state) = &self.compact_state {
-                        state.record_failure_diagnostic(detail.clone());
-                    }
-                }
+                let observation =
+                    feature.observe_failure(&error, &failure_capture, &attempt, trigger);
                 let mut cleanup_failed =
                     matches!(&error, WorkerError::CompactionCleanupPending { .. });
                 let error = if matches!(&error, WorkerError::CompactionCleanupPending { .. }) {
@@ -8933,49 +8850,26 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     }
                 };
                 let observed_segment_id = self.segment_state.location().segment_id;
-                for metric in
-                    attempt.failure_metrics(observed_segment_id, started.elapsed(), category)
-                {
-                    let metric = if metric.name == "compact.finish" {
-                        diagnostic
-                            .annotate(metric)
-                            .with_dimension("cleanup_failed", cleanup_failed.to_string())
-                    } else {
-                        metric
-                    };
+                for metric in observation.metrics(
+                    &attempt,
+                    observed_segment_id,
+                    started.elapsed(),
+                    cleanup_failed,
+                ) {
                     self.try_record_metric(&metric);
                 }
-                lifecycle.state = if matches!(&error, WorkerError::CompactCancelled) {
-                    CompactionLifecycleState::Interrupted
-                } else {
-                    CompactionLifecycleState::Failed
-                };
-                lifecycle.ended_at_ms = Some(segment_log::now_millis());
                 if !matches!(&error, WorkerError::CompactionCleanupPending { .. }) {
                     self.set_compaction_progress(None);
                 }
-                if internal_worker_started
-                    && matches!(
-                        &error,
-                        WorkerError::Engine(_) | WorkerError::InvalidState(_)
-                    )
-                {
-                    Err(WorkerError::CompactFailureDiagnostic {
-                        source: Box::new(error),
-                        diagnostic: detail,
-                    })
-                } else {
-                    Err(error)
-                }
+                Err(observation.finish(&mut lifecycle, error, internal_worker_started))
             }
         }
     }
 
     pub(crate) fn has_pending_compaction_cleanup(&self) -> bool {
-        self.pending_compaction_cleanup
-            .lock()
-            .expect("pending compaction cleanup mutex poisoned")
-            .is_some()
+        self.compaction_feature
+            .as_ref()
+            .is_some_and(|feature| feature.has_pending_cleanup())
     }
 
     fn fail_closed_segment_activation(&self, authority: SegmentActivationGuard) {
@@ -9017,46 +8911,24 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
     }
 
     async fn release_pending_compaction_service(&self) -> Result<(), WorkerError> {
-        let cleanup = self
-            .pending_compaction_cleanup
-            .lock()
-            .expect("pending compaction cleanup mutex poisoned")
-            .clone();
-        let Some(cleanup) = cleanup else {
+        let Some(feature) = &self.compaction_feature else {
             return Ok(());
         };
-        let Some(registry) = &self.internal_worker_registry else {
-            return Err(WorkerError::CompactionCleanupPending {
-                source: ScopeLockError::Io(std::io::Error::other(
-                    "compaction registry unavailable during cleanup",
-                )),
-            });
-        };
-        match registry.stop_service(&cleanup.session_id).await {
-            Ok(_) => {
-                let mut pending = self
-                    .pending_compaction_cleanup
-                    .lock()
-                    .expect("pending compaction cleanup mutex poisoned");
-                if pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.session_id == cleanup.session_id)
-                {
-                    *pending = None;
-                }
-                Ok(())
-            }
-            Err(source) => {
-                warn!(
-                    compaction_id = %cleanup.compaction_id,
-                    error = %source,
-                    "compaction service cleanup failed; retaining cleanup authority"
-                );
-                Err(WorkerError::CompactionCleanupPending {
-                    source: ScopeLockError::Io(source),
-                })
-            }
+        if !feature.has_pending_cleanup() {
+            return Ok(());
         }
+        let registry = self.internal_worker_registry.as_ref().ok_or_else(|| {
+            WorkerError::CompactionCleanupPending {
+                source: ScopeLockError::Io(std::io::Error::other(
+                    "internal service registry unavailable during cleanup",
+                )),
+            }
+        })?;
+        feature
+            .release_pending_service(&crate::internal_worker::InternalServiceHost::new(
+                registry.clone(),
+            ))
+            .await
     }
 
     async fn release_compaction_service(
@@ -9068,689 +8940,48 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         Ok(())
     }
 
-    async fn compact_impl(
+    fn session_rewrite_snapshot(
+        &self,
+    ) -> Result<
+        (
+            SessionRewriteSource,
+            Vec<HistoryEntry<SessionHistoryMetadata>>,
+        ),
+        WorkerError,
+    > {
+        let snapshot = {
+            let _guard = self
+                .segment_state
+                .append_lock
+                .lock()
+                .expect("segment append lock poisoned");
+            self.segment_state.ensure_append_allowed()?;
+            let history = self.session.history().entries().to_vec();
+            (
+                SessionRewriteSource {
+                    owner: self.segment_state.clone(),
+                    location: self.segment_state.location(),
+                    entries_written: self.segment_state.entries_written(),
+                    history_ids: history
+                        .iter()
+                        .map(|entry| entry.annotation.entry_id.clone())
+                        .collect(),
+                },
+                history,
+            )
+        };
+        Ok(snapshot)
+    }
+
+    /// Activate a prepared history only for the exact Host-sealed source. Staging,
+    /// allocation handoff and metadata CAS remain Host-owned; a Feature candidate
+    /// cannot mutate the append destination or publish an uncommitted replacement.
+    fn activate_session_rewrite(
         &mut self,
-        retained_tokens: u64,
-        lifecycle: &mut CompactionLifecycle,
-        trigger: CompactionTrigger,
-        failure_capture: CompactFailureCapture,
-    ) -> Result<(SegmentId, String, CompactSuccessStats), WorkerError> {
-        use crate::compact::worker::{
-            CompactWorkerContext, CompactWorkerInterceptor, CompactionOutputFeature,
-        };
-        use crate::fs_view::WorkerFsView;
-
-        // Decide the cut point by projecting the UsageRecord timeline onto
-        // the current history: keep the tail whose estimated token count is
-        // within `retained_tokens`. Item-granular, turn boundaries ignored.
-        let cut = self.split_for_retained(retained_tokens);
-
-        // Freeze one Host-owned read before starting the compactor. Background recording
-        // remains independent; never re-read when building the replacement segment.
-        self.protected_input_supply()
-            .authorize(
-                self.session
-                    .history()
-                    .entries()
-                    .iter()
-                    .map(|entry| &entry.annotation),
-            )
-            .await
-            .inspect_err(|_| {
-                failure_capture.record(CompactDiagnostic::new("protected_input_authorization"))
-            })
-            .map_err(WorkerError::InvalidState)?;
-        let frozen_context = match &self.session_context_source {
-            Some(source) => source
-                .load_compaction_context(self.session_id())
-                .await
-                .map_err(WorkerError::InvalidState)?,
-            None => Vec::new(),
-        };
-        for entry in &frozen_context {
-            entry
-                .validate_input_metadata()
-                .map_err(|e| WorkerError::InvalidState(e.to_string()))?;
-        }
-        self.protected_inputs
-            .lock()
-            .expect("protected input provenance poisoned")
-            .retain_context_items(
-                self.session_context_source
-                    .as_ref()
-                    .and_then(|s| s.protected_input_kind()),
-                &frozen_context,
-            )
-            .map_err(WorkerError::InvalidState)?;
-        let history_entries = self.session.history().entries();
-        let retain_from = cut.index.min(history_entries.len());
-        let initial_summary = initial_compaction_summary(history_entries)?;
-        // The old summary is consumed in full by the compaction service even when
-        // the cut falls before it. The replacement summary supersedes it: retaining
-        // it as well would duplicate inherited context on every compact.
-        let mut retained_history_entries = history_entries[retain_from..]
-            .iter()
-            .filter(|entry| {
-                crate::session_history::compaction_use(&entry.annotation)
-                    == session_store::InputCompactionUse::Retain
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let default_workdir_alias = (self.workdir_sessions.len() == 1)
-            .then(|| self.workdir_sessions.aliases().into_iter().next())
-            .flatten()
-            .map(|alias| alias.as_str().to_string());
-        let retained_image_references = project_compaction_attachments(
-            retained_history_entries
-                .iter_mut()
-                .map(|entry| &mut entry.item),
-            default_workdir_alias.as_deref(),
-        );
-        // The compactor explores summaries, text details, and ViewImage call arguments. It
-        // never needs durable image bodies; relevant images are nominated with add_reference.
-        let mut entries_to_summarise = history_entries[..retain_from]
-            .iter()
-            .filter(|entry| {
-                crate::session_history::compaction_use(&entry.annotation)
-                    == session_store::InputCompactionUse::Retain
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        project_compactor_capture_attachments(&mut entries_to_summarise);
-        // Project before Host selection so omitted summary/reference inputs never
-        // rebase the original source positions of the retained prefix entries.
-        let mut exploration_entries = history_entries[..retain_from].to_vec();
-        project_compactor_capture_attachments(&mut exploration_entries);
-        let summarised_ids = entries_to_summarise
-            .iter()
-            .map(|entry| entry.annotation.entry_id.0.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        let exploration_view = crate::session_capture::SessionCapture::from_complete_history(
-            self.session_id().to_string(),
-            self.segment_id().to_string(),
-            exploration_entries,
-        )
-        .map_err(|error| {
-            WorkerError::InvalidState(format!("capture compaction exploration: {error}"))
-        })?
-        .retain_entries(|entry_id| summarised_ids.contains(entry_id));
-        let items_to_summarise = entries_to_summarise
-            .iter()
-            .map(|entry| entry.item.clone())
-            .collect::<Vec<_>>();
-        // Compaction-related knobs. Fall through to manifest defaults when
-        // `[compaction]` is omitted entirely.
-        let (
-            auto_read_budget,
-            worker_context_max_tokens,
-            finish_warning_remaining_tokens,
-            final_reserve_tokens,
-            worker_max_turns,
-            overview_target_tokens,
-            overview_warning_tokens,
-            overview_deadline_tokens,
-            summary_target_tokens,
-            summary_max_tokens,
-            result_context_max_tokens,
-        ) = self
-            .manifest
-            .compaction
-            .as_ref()
-            .map(|c| {
-                (
-                    c.auto_read_budget_tokens,
-                    c.worker_context_max_tokens,
-                    c.finish_warning_remaining_tokens,
-                    c.final_reserve_tokens,
-                    c.worker_max_turns,
-                    c.overview_target_tokens,
-                    c.overview_warning_tokens,
-                    c.overview_deadline_tokens,
-                    c.summary_target_tokens,
-                    c.summary_max_tokens,
-                    c.result_context_max_tokens,
-                )
-            })
-            .unwrap_or((
-                manifest::defaults::COMPACT_AUTO_READ_BUDGET,
-                manifest::defaults::COMPACT_WORKER_MAX_INPUT_TOKENS,
-                manifest::defaults::COMPACT_FINISH_WARNING_REMAINING_TOKENS,
-                manifest::defaults::COMPACT_FINAL_RESERVE_TOKENS,
-                manifest::defaults::COMPACT_WORKER_MAX_TURNS,
-                manifest::defaults::COMPACT_OVERVIEW_TARGET_TOKENS,
-                manifest::defaults::COMPACT_OVERVIEW_WARNING_TOKENS,
-                manifest::defaults::COMPACT_OVERVIEW_DEADLINE_TOKENS,
-                manifest::defaults::COMPACT_SUMMARY_TARGET_TOKENS,
-                manifest::defaults::COMPACT_SUMMARY_MAX_TOKENS,
-                manifest::defaults::COMPACT_RESULT_CONTEXT_MAX_TOKENS,
-            ));
-
-        // Default references: the N most-recently-touched files in the
-        // session, surfaced so the compact worker can inspect them and
-        // decide which (if any) the next session needs.
-        let default_refs: Vec<PathBuf> = if self.workdir_sessions.len() == 1 {
-            self.tracker
-                .as_ref()
-                .map(|t| t.recent_files(manifest::defaults::COMPACT_DEFAULT_REFERENCE_COUNT))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        // The full Host summary is mandatory input, separate from the bounded
-        // prefix overview and current TaskStore snapshot.
-        let task_snapshot_text = self.task_feature.snapshot_text();
-        let mut summary_input = build_summary_input(
-            &items_to_summarise,
-            initial_summary.as_deref(),
-            &default_refs,
-            Some(task_snapshot_text.as_str()),
-            SummaryInputOptions {
-                overview_target_tokens,
-                overview_warning_tokens,
-                overview_deadline_tokens,
-                summary_target_tokens,
-            },
-        );
-        // Previous references are historical source material, not additional latest
-        // Journals. In particular, a failed/empty read must not silently lose context
-        // that the previous summary intentionally delegated to its injected Journal.
-        // Carry them only into the compactor, never alongside the new reference seed.
-        for entry in history_entries.iter().filter(|entry| {
-            crate::session_history::compaction_use(&entry.annotation)
-                == session_store::InputCompactionUse::ReferenceInput
-        }) {
-            if let Some(body) = entry.item.as_text() {
-                summary_input.text.push_str(
-                    "\n\n## Previous reference input (historical, not automatically retained)\n",
-                );
-                summary_input.text.push_str(body);
-                summary_input
-                    .text
-                    .push_str("\n## End previous reference input\n");
-            }
-        }
-        // Mandatory context, outside overview truncation. The internal Worker's normal
-        // request budget checks include this exact body and the full previous summary.
-        summary_input.text.push_str("\n\n");
-        for (index, entry) in frozen_context.iter().enumerate() {
-            if index != 0 {
-                summary_input.text.push_str("\n\n");
-            }
-            summary_input.text.push_str(&entry.item.history_text());
-        }
-        if summary_input.warning_exceeded {
-            self.alert(
-                AlertLevel::Warn,
-                AlertSource::Compactor,
-                format!(
-                    "compact overview is larger than expected (≈{} tokens; warning threshold {})",
-                    summary_input.overview_tokens, overview_warning_tokens
-                ),
-            );
-        }
-        if summary_input.deadline_fallback_used {
-            self.alert(
-                AlertLevel::Warn,
-                AlertSource::Compactor,
-                format!(
-                    "compact overview exceeded deadline ({} tokens); using coarse fallback",
-                    overview_deadline_tokens
-                ),
-            );
-        }
-
-        // Engine-side state collected by the compact worker's tool calls.
-        let ctx = Arc::new(std::sync::Mutex::new(CompactWorkerContext::with_budget(
-            auto_read_budget,
-        )));
-
-        // Build a normal parent-owned Internal Worker over a pinned immutable
-        // capture. Only SessionExplore and compaction output tools are installed.
-        let workdir = self.workdir_session();
-        let read_only_workdir = workdir.clone().map(|session| {
-            Arc::new(ReadOnlyWorkdirSession::new(session)) as workdir::WorkdirSessionHandle
-        });
-        let summary_tracker = tools::Tracker::new();
-        let summary_client: Box<dyn LlmClient> = Box::new(ProtectedCompactorClient {
-            inner: self.build_compactor_client()?,
-            supply: self.protected_input_supply(),
-            failure_capture: failure_capture.clone(),
-        });
-        let summary_system_prompt = self
-            .prompts
-            .load_full()
-            .compact_system()
-            .map_err(WorkerError::PromptCatalog)?;
-        let summary_usage_tracker = Arc::new(UsageTracker::new());
-        let compactor_warning_cb = self.alerter.clone().map(|alerter| {
-            Arc::new(move |message: String| {
-                alerter.alert(AlertLevel::Warn, AlertSource::Compactor, message);
-            }) as Arc<dyn Fn(String) + Send + Sync>
-        });
-        let interceptor = CompactWorkerInterceptor::new(
-            summary_usage_tracker.clone(),
-            worker_context_max_tokens,
-            finish_warning_remaining_tokens,
-            final_reserve_tokens,
-            compactor_warning_cb,
-        )
-        .with_failure_capture(failure_capture.clone());
-        let tracker_for_engine = summary_usage_tracker.clone();
-        let features = crate::feature::FeatureRegistryBuilder::new()
-            .with_module(
-                crate::feature::builtin::session_explore::SessionExploreFeature::new(
-                    crate::feature::builtin::session_explore::SessionExploreState::new(
-                        exploration_view,
-                    ),
-                ),
-            )
-            .with_module(CompactionOutputFeature::new(
-                read_only_workdir.clone(),
-                summary_tracker,
-                ctx.clone(),
-            ));
-        let required_tools: &'static [&'static str] = if read_only_workdir.is_some() {
-            &[
-                "ShowOverview",
-                "SearchEntries",
-                "ReadEntry",
-                "Read",
-                "mark_read_required",
-                "add_reference",
-                "write_summary",
-            ]
-        } else {
-            &[
-                "ShowOverview",
-                "SearchEntries",
-                "ReadEntry",
-                "add_reference",
-                "write_summary",
-            ]
-        };
-        let handle = prepare_internal_worker_from_spec(
-            InternalWorkerSpec {
-                identity: InternalWorkerIdentity {
-                    kind: "compaction",
-                    run_id: uuid::Uuid::parse_str(&lifecycle.compaction_id).map_err(|error| {
-                        WorkerError::InvalidState(format!("invalid compaction id: {error}"))
-                    })?,
-                },
-                manifest: self.manifest.clone(),
-                client: summary_client,
-                system_prompt: summary_system_prompt,
-                input: summary_input.text.clone(),
-                cache_key: Some(self.segment_id().to_string()),
-                max_turns: worker_max_turns,
-                compaction_budget: Some(interceptor),
-                engine_configurator: Some(Box::new(move |engine| {
-                    let tracker = tracker_for_engine;
-                    engine.on_usage(move |event| {
-                        tracker.record_usage(event);
-                    });
-                })),
-                features,
-                required_tools,
-                authority: InternalWorkerAuthority {
-                    workspace: WorkerWorkspaceContext::no_workspace(),
-                    filesystem: WorkerFilesystemAuthority::None,
-                    scope: Scope::empty(),
-                    workdir_session: read_only_workdir,
-                },
-            },
-            InternalWorkerVisibility::ParentClient,
-        )
-        .await
-        .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-        let registry = self
-            .internal_worker_registry
-            .get_or_insert_with(
-                crate::spawn::registry::SpawnedWorkerRegistry::new_for_internal_services,
-            )
-            .clone();
-        let internal_ref = registry
-            .attach_service(crate::spawn::registry::InternalServiceWorkerRecord::new(
-                "compaction",
-                "Compaction",
-                handle.clone(),
-            ))
-            .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-        lifecycle.internal_worker = Some(internal_ref);
-        let cleanup = PendingCompactionCleanup {
-            session_id: handle.session_id_string(),
-            compaction_id: lifecycle.compaction_id.clone(),
-        };
-        *self
-            .pending_compaction_cleanup
-            .lock()
-            .expect("pending compaction cleanup mutex poisoned") = Some(cleanup);
-        self.set_compaction_progress(Some(InFlightCompaction {
-            phase: CompactionPhase::Summarizing,
-            started_at_ms: lifecycle.started_at_ms,
-            trigger,
-        }));
-
-        if let Err(error) = handle.send(summary_input.text).await {
-            // Keep the registry record and Worker-owned cleanup authority. The
-            // outer compaction boundary performs the single stop attempt.
-            return Err(WorkerError::InvalidState(error.to_string()));
-        }
-        ensure_compaction_internal_turn_succeeded(
-            handle.wait_for_turn_outcome().await,
-            &failure_capture,
-        )?;
-
-        // Guard: nudge the worker once more if the expected outputs
-        // (summary, and any auto-read nominations when default refs
-        // existed) were not produced on the first pass. `write_summary`
-        // is idempotent-by-overwrite so a second call is safe.
-        let nudge = {
-            let snapshot = ctx.lock().expect("compact ctx poisoned").clone();
-            if snapshot.summary.is_none() {
-                Some(
-                    "You have not called `write_summary` yet. Deliver the structured \
-                     summary now (Completed Tasks / Active Task / Key Decisions / \
-                     User Directives / Current Work), preserving ongoing goals and user \
-                     directives from the initial summary and segment. Nominate any files the next \
-                     session needs with `mark_read_required` for UTF-8 text or \
-                     `add_reference` for images, binary files, and on-demand reads."
-                        .to_string(),
-                )
-            } else if snapshot.read_required.is_empty() && !default_refs.is_empty() {
-                Some(
-                    "Summary received. If any of the referenced UTF-8 text files must \
-                     be present in the next session, call `mark_read_required` on them. \
-                     Use `add_reference` for images, binary files, or files that can be \
-                     fetched on demand. Otherwise reply briefly to close out."
-                        .to_string(),
-                )
-            } else {
-                None
-            }
-        };
-        if let Some(prompt) = nudge {
-            handle
-                .send(prompt)
-                .await
-                .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-            ensure_compaction_internal_turn_succeeded(
-                handle.wait_for_turn_outcome().await,
-                &failure_capture,
-            )?;
-        }
-
-        let mut final_ctx = ctx.lock().expect("compact ctx poisoned").clone();
-        let mut summary_text = final_ctx
-            .summary
-            .clone()
-            .ok_or(WorkerError::CompactSummaryMissing)?;
-        let mut summary_tokens = estimate_text_tokens(summary_text.len());
-        if summary_max_tokens > 0 && summary_tokens > summary_max_tokens {
-            let prompt =
-                summary_shrink_prompt(summary_tokens, summary_max_tokens, summary_target_tokens);
-            handle
-                .send(prompt)
-                .await
-                .map_err(|error| WorkerError::InvalidState(error.to_string()))?;
-            ensure_compaction_internal_turn_succeeded(
-                handle.wait_for_turn_outcome().await,
-                &failure_capture,
-            )?;
-            final_ctx = ctx.lock().expect("compact ctx poisoned").clone();
-            summary_text = final_ctx
-                .summary
-                .clone()
-                .ok_or(WorkerError::CompactSummaryMissing)?;
-            summary_tokens = estimate_text_tokens(summary_text.len());
-            if summary_tokens > summary_max_tokens {
-                return Err(WorkerError::CompactSummaryTooLarge {
-                    tokens: summary_tokens,
-                    max: summary_max_tokens,
-                });
-            }
-        }
-
-        // Re-read each auto-read target via the Worker FS view. Errors are
-        // logged and skipped inside `render_auto_read` rather than
-        // aborting compaction — a missing / moved file should not fail
-        // the whole compact.
-        let auto_read_messages = if let Some(workdir) = workdir {
-            WorkerFsView::new(workdir)
-                .render_auto_read(&final_ctx.read_required)
-                .await
-        } else {
-            Vec::new()
-        };
-        let auto_read_tokens = agen::token_counter::total_tokens(&auto_read_messages, &[]).tokens;
-        let retained_estimate = agen::token_counter::total_tokens(
-            &retained_history_entries
-                .iter()
-                .map(|entry| entry.item.clone())
-                .collect::<Vec<_>>(),
-            &[],
-        );
-        let retained_item_count = u64::try_from(retained_history_entries.len()).unwrap_or(u64::MAX);
-        let summarized_item_count = u64::try_from(items_to_summarise.len()).unwrap_or(u64::MAX);
-        let compactor_entries = handle.entries();
-        let compactor_turns = compactor_entries
-            .iter()
-            .filter_map(|entry| match entry {
-                LogEntry::TurnEnd { turn_count, .. } => u64::try_from(*turn_count).ok(),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let compactor_tool_calls = u64::try_from(
-            compactor_entries
-                .iter()
-                .filter(|entry| {
-                    matches!(
-                        entry,
-                        LogEntry::AnnotatedAssistantItem { entry, .. }
-                            if matches!(&entry.item, session_store::LoggedItem::ToolCall { .. })
-                    )
-                })
-                .count(),
-        )
-        .unwrap_or(u64::MAX);
-        let mut compactor_usage = crate::compact::usage_tracker::UsageSnapshot::default();
-        let mut compactor_requests = 0_u64;
-        for entry in &compactor_entries {
-            if let LogEntry::LlmUsage {
-                input_total_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                output_tokens,
-                ..
-            } = entry
-            {
-                compactor_requests = compactor_requests.saturating_add(1);
-                compactor_usage.input_total_tokens = compactor_usage
-                    .input_total_tokens
-                    .saturating_add(*input_total_tokens);
-                compactor_usage.cache_read_tokens = compactor_usage
-                    .cache_read_tokens
-                    .saturating_add(*cache_read_tokens);
-                compactor_usage.cache_write_tokens = compactor_usage
-                    .cache_write_tokens
-                    .saturating_add(*cache_write_tokens);
-                compactor_usage.output_tokens =
-                    compactor_usage.output_tokens.saturating_add(*output_tokens);
-            }
-        }
-
-        // Related files are carried by name only. Retained ViewImage payloads are
-        // projected out above and become explicit on-demand image references here.
-        let reference_message =
-            build_related_file_message(&final_ctx.references, &retained_image_references);
-
-        // Count surviving user_messages before consuming the annotated retained tail
-        // — needed to align `self.user_segments` after the swap below.
-        let retained_user_msgs = retained_history_entries
-            .iter()
-            .filter(|entry| entry.item.is_user_message())
-            .count();
-
-        // Build new history: [summary, ...auto-read, references, ...retained, task snapshot, TaskList synthetic call/result].
-        // The TaskStore snapshot trails the retained items so that, on resume,
-        // `replay_history` walks any pre-compact Task* calls preserved verbatim
-        // in the retained tail first and the trailing snapshot's `replace_with`
-        // is the final word — pre-compact `TaskCreate` calls cannot leak as
-        // duplicate entries.
-        let mut compact_introduced_system_messages =
-            Vec::with_capacity(2 + auto_read_messages.len() + reference_message.is_some() as usize);
-        let summary_message = Item::system_message(format!(
-            "{}{summary_text}",
-            crate::session_history::COMPACTION_SUMMARY_HEADER
-        ));
-        compact_introduced_system_messages.push(summary_message.clone());
-        let context_messages = frozen_context
-            .iter()
-            .map(|entry| entry.item.to_history_item())
-            .collect::<Vec<_>>();
-        compact_introduced_system_messages.extend(context_messages.iter().cloned());
-        compact_introduced_system_messages.extend(auto_read_messages.iter().cloned());
-        if let Some(msg) = reference_message.as_ref() {
-            compact_introduced_system_messages.push(msg.clone());
-        }
-        let task_snapshot_message = Item::system_message(format!(
-            "[Session TaskStore snapshot]\n\n{task_snapshot_text}\n\n\
-             This is the retained session task list preserved across compaction. \
-             The following TaskList tool result presents the same state through the tool lane."
-        ));
-        compact_introduced_system_messages.push(task_snapshot_message.clone());
-
-        let original_entries = self.session.history().entries();
-        let derived_sources = original_entries
-            .iter()
-            .map(|entry| entry.annotation.entry_id.clone())
-            .collect::<Vec<_>>();
-        let generic_summary_input = session_store::SystemInputEnvelope::new(
-            summary_message
-                .as_text()
-                .expect("compaction summary is text"),
-            session_store::HistoryInputMetadata::new(
-                session_store::HistoryInputUsePolicy {
-                    recording_material: session_store::InputEvidenceUse::Exclude,
-                    memory_evidence: session_store::InputEvidenceUse::Exclude,
-                    observation: session_store::InputObservationUse::Hidden,
-                    compaction: session_store::InputCompactionUse::OpeningSummary,
-                },
-                None,
-                None,
-            )
-            .map_err(|e| WorkerError::InvalidState(e.to_string()))?,
-        )
-        .map_err(|e| WorkerError::InvalidState(e.to_string()))?;
-        let summary_entry = session_store::LoggedSystemHistoryEntry::from_input(
-            WorkerHistoryProvenance::Provided {
-                producer: "worker.compaction".into(),
-            },
-            Some(SessionHistoryDerivation {
-                sources: derived_sources.clone(),
-            }),
-            generic_summary_input,
-        );
-        let derived_entry = |item| {
-            let mut metadata = new_history_metadata(
-                WorkerHistoryProvenance::DerivedSummary,
-                Some(SessionHistoryDerivation {
-                    sources: derived_sources.clone(),
-                }),
-            );
-            metadata.input_metadata = Some(
-                session_store::HistoryInputMetadata::new(
-                    session_store::HistoryInputUsePolicy {
-                        recording_material: session_store::InputEvidenceUse::Exclude,
-                        memory_evidence: session_store::InputEvidenceUse::Exclude,
-                        observation: session_store::InputObservationUse::Hidden,
-                        compaction: session_store::InputCompactionUse::Retain,
-                    },
-                    None,
-                    None,
-                )
-                .expect("bounded private derived context policy"),
-            );
-            HistoryEntry::new(item, metadata)
-        };
-        // Retained items and annotations travel together, including when attachment
-        // projection changes an item. Equal model text never selects an identity.
-        let mut compacted_history_entries =
-            vec![HistoryEntry::new(summary_message, summary_entry.metadata)];
-        compacted_history_entries.extend(
-            frozen_context.iter().map(|entry| {
-                HistoryEntry::new(entry.item.to_history_item(), entry.metadata.clone())
-            }),
-        );
-        compacted_history_entries.extend(auto_read_messages.into_iter().map(&derived_entry));
-        if let Some(item) = reference_message {
-            compacted_history_entries.push(derived_entry(item));
-        }
-        compacted_history_entries.extend(retained_history_entries);
-        compacted_history_entries.push(derived_entry(task_snapshot_message));
-        compacted_history_entries.push(derived_entry(Item::tool_call(
-            "compact-tasklist",
-            "TaskList",
-            "{}",
-        )));
-        compacted_history_entries.push(derived_entry(Item::tool_result_with_content(
-            "compact-tasklist",
-            self.task_feature.snapshot_overview(),
-            task_snapshot_text.clone(),
-        )));
-        let new_history = compacted_history_entries
-            .iter()
-            .map(|entry| entry.item.clone())
-            .collect::<Vec<_>>();
-        let result_estimate = agen::token_counter::total_tokens(&new_history, &[]);
-        if result_context_max_tokens > 0 && result_estimate.tokens > result_context_max_tokens {
-            // This history estimate includes retained items and auto-read files, not
-            // just the summary. Treat the configured result target as advisory;
-            // request-time context safety checks still apply after activation.
-            warn!(
-                result_tokens = result_estimate.tokens,
-                warning_threshold = result_context_max_tokens,
-                retained_tokens = retained_estimate.tokens,
-                summary_tokens,
-                auto_read_tokens,
-                "compacted result context exceeds warning threshold; continuing"
-            );
-            self.alert(
-                AlertLevel::Warn,
-                AlertSource::Compactor,
-                format!(
-                    "compacted result context is larger than expected (≈{} tokens; warning threshold {}); continuing compaction",
-                    result_estimate.tokens, result_context_max_tokens
-                ),
-            );
-        }
-
-        let retained_user_segments = self
-            .user_segments
-            .iter()
-            .skip(self.user_segments.len().saturating_sub(retained_user_msgs))
-            .cloned()
-            .collect::<Vec<_>>();
-
-        // Build the SegmentStart entry for the new compacted segment.
-        // Inherits the source Segment's session_id so the compacted
-        // lineage stays grouped under the same Session. Atomically
-        // rotate: create on disk, swap location, reset the broadcast
-        // sink so existing subscribers see the new `SegmentStart
-        // { compacted_from }` and reset their view.
-        // The Compactor has produced and validated its output. Retire it before
-        // activation so no internal process or registry authority survives into
-        // the replacement's live lifetime. Cleanup failures retain this future
-        // (and Busy state) until a retry succeeds.
-        self.release_compaction_service(lifecycle).await?;
-
-        self.set_compaction_progress(Some(InFlightCompaction {
-            phase: CompactionPhase::Committing,
-            started_at_ms: lifecycle.started_at_ms,
-            trigger,
-        }));
-
+        source: SessionRewriteSource,
+        replacement_history: Vec<HistoryEntry<SessionHistoryMetadata>>,
+        replacement_user_segments: Vec<Vec<Segment>>,
+    ) -> Result<SegmentId, WorkerError> {
         // Activation lock order is append barrier -> allocation table -> metadata.
         // From this point through live publication, every accepted Submit/Notify
         // either completed on the source Segment or waits to observe the fully
@@ -9762,6 +8993,24 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .expect("segment append lock poisoned");
         segment_state.ensure_append_allowed()?;
 
+        if !Arc::ptr_eq(&source.owner, &segment_state)
+            || source.location != segment_state.location()
+            || source.entries_written != segment_state.entries_written()
+            || source.history_ids
+                != self
+                    .session
+                    .history()
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.annotation.entry_id.clone())
+                    .collect::<Vec<_>>()
+            || self
+                .store
+                .read_entry_count(source.location.session_id, source.location.segment_id)?
+                != source.entries_written
+        {
+            return Err(WorkerError::SessionRewriteSourceChanged);
+        }
         let new_segment_id = session_store::new_segment_id();
         let old_loc = segment_state.location();
         let source_turn_count = self.engine.as_ref().unwrap().turn_count();
@@ -9771,7 +9020,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             session_id: old_loc.session_id,
             system_prompt: w.get_system_prompt().map(String::from),
             config: w.request_config().clone(),
-            history: compacted_history_entries
+            history: replacement_history
                 .iter()
                 .map(to_logged_history_entry)
                 .collect(),
@@ -9785,7 +9034,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             entry.clone(),
             LogEntry::InputSegmentsCheckpoint {
                 ts: segment_log::now_millis(),
-                user_segments: retained_user_segments.clone(),
+                user_segments: replacement_user_segments.clone(),
             },
         ];
         if let Some(checkpoint) =
@@ -9870,8 +9119,8 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.segment_state.set_location(new_location);
         self.segment_state
             .set_entries_written(initial_entries.len());
-        self.user_segments = retained_user_segments;
-        self.session.replace_history(compacted_history_entries);
+        self.user_segments = replacement_user_segments;
+        self.session.replace_history(replacement_history);
         let worker = self.engine.as_mut().unwrap();
         worker.set_cache_anchor(Some(0));
         worker.set_cache_key(Some(new_segment_id.to_string()));
@@ -9885,47 +9134,133 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.sink
             .reset_with_initial_entries(initial_entries.clone());
 
-        // Compaction-introduced system messages are part of the new
-        // SegmentStart's history (broadcast above) — clients derive
-        // their blocks from `SegmentStart.history`. No per-item
-        // broadcast is required.
-        let _ = &compact_introduced_system_messages;
-        lifecycle.state = CompactionLifecycleState::Done;
-        lifecycle.ended_at_ms = Some(segment_log::now_millis());
-        Ok((
-            new_segment_id,
-            summary_text,
-            CompactSuccessStats {
-                retained_items: retained_item_count,
-                summarized_items: summarized_item_count,
-                retained_tokens: retained_estimate.tokens,
-                retained_tokens_source: retained_estimate.source,
-                overview_tokens: summary_input.overview_tokens,
-                summary_tokens,
-                auto_read_tokens,
-                result_context_tokens: result_estimate.tokens,
-                result_context_source: result_estimate.source,
-                usage: compactor_usage,
-                requests: compactor_requests,
-                turns: compactor_turns,
-                tool_calls: compactor_tool_calls,
-            },
-        ))
+        Ok(new_segment_id)
     }
 
-    /// Build the LlmClient for the compactor Engine.
-    ///
-    /// Uses `compaction.model` from manifest if set, otherwise clones
-    /// the main client.
-    fn build_compactor_client(&self) -> Result<Box<dyn LlmClient>, WorkerError> {
-        if let Some(ref compaction) = self.manifest.compaction {
-            if let Some(ref model_config) = compaction.model {
-                let client = crate::model_client::build_client(model_config)?;
-                return Ok(client);
-            }
+    async fn compact_impl(
+        &mut self,
+        retained_tokens: u64,
+        lifecycle: &mut CompactionLifecycle,
+        trigger: CompactionTrigger,
+        failure_capture: CompactFailureCapture,
+    ) -> Result<(SegmentId, String, CompactSuccessStats), WorkerError> {
+        use crate::compact::feature::{Execution, Snapshot};
+        let feature = self.compaction_feature.clone().ok_or_else(|| {
+            WorkerError::FeatureLifecycle("compaction Feature provider is not installed".into())
+        })?;
+        // Freeze one Host-owned read before starting the compactor. Background recording
+        // remains independent; never re-read when building the replacement segment.
+        self.protected_input_supply()
+            .authorize(
+                self.session
+                    .history()
+                    .entries()
+                    .iter()
+                    .map(|entry| &entry.annotation),
+            )
+            .await
+            .inspect_err(|_| {
+                failure_capture.record(CompactDiagnostic::new("protected_input_authorization"))
+            })
+            .map_err(WorkerError::InvalidState)?;
+        let frozen_context = match &self.session_context_source {
+            Some(source) => source
+                .load_compaction_context(self.session_id())
+                .await
+                .map_err(WorkerError::InvalidState)?,
+            None => Vec::new(),
+        };
+        for entry in &frozen_context {
+            entry
+                .validate_input_metadata()
+                .map_err(|e| WorkerError::InvalidState(e.to_string()))?;
         }
-        let worker = self.engine.as_ref().expect("worker taken during run");
-        Ok(worker.client().clone_boxed())
+        self.protected_inputs
+            .lock()
+            .expect("protected input provenance poisoned")
+            .retain_context_items(
+                self.session_context_source
+                    .as_ref()
+                    .and_then(|s| s.protected_input_kind()),
+                &frozen_context,
+            )
+            .map_err(WorkerError::InvalidState)?;
+        // Freeze the source identity and append position together. Concurrent accepted
+        // Submit/Notify invalidates the candidate rather than disappearing in a rewrite.
+        let (source, history) = self.session_rewrite_snapshot()?;
+        let registry = self
+            .internal_worker_registry
+            .get_or_insert_with(
+                crate::spawn::registry::SpawnedWorkerRegistry::new_for_internal_services,
+            )
+            .clone();
+        let snapshot = Snapshot {
+            source: source.clone(),
+            history,
+            usage: self.usage_history(),
+            retained_tokens,
+            frozen_context,
+            task_snapshot_text: self.task_feature.snapshot_text(),
+            task_snapshot_overview: self.task_feature.snapshot_overview(),
+            default_workdir_alias: (self.workdir_sessions.len() == 1)
+                .then(|| self.workdir_sessions.aliases().into_iter().next())
+                .flatten()
+                .map(|alias| alias.as_str().to_string()),
+            workdir: self.workdir_session(),
+            default_refs: if self.workdir_sessions.len() == 1 {
+                self.tracker
+                    .as_ref()
+                    .map(|tracker| {
+                        tracker.recent_files(manifest::defaults::COMPACT_DEFAULT_REFERENCE_COUNT)
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+        };
+        let execution = Execution {
+            manifest: self.manifest.clone(),
+            fallback_client: self
+                .engine
+                .as_ref()
+                .expect("worker taken during rewrite")
+                .client()
+                .clone_boxed(),
+            prompts: self.prompts.clone(),
+            protected_supply: self.protected_input_supply(),
+            failure_capture,
+            registry: crate::internal_worker::InternalServiceHost::new(registry),
+            alerter: self.alerter.clone(),
+        };
+        self.set_compaction_progress(Some(InFlightCompaction {
+            phase: CompactionPhase::Summarizing,
+            started_at_ms: lifecycle.started_at_ms,
+            trigger,
+        }));
+        let candidate = feature.execute(snapshot, execution, lifecycle).await?;
+        let retained_user_segments = self
+            .user_segments
+            .iter()
+            .skip(
+                self.user_segments
+                    .len()
+                    .saturating_sub(candidate.retained_user_msgs),
+            )
+            .cloned()
+            .collect();
+        self.set_compaction_progress(Some(InFlightCompaction {
+            phase: CompactionPhase::Committing,
+            started_at_ms: lifecycle.started_at_ms,
+            trigger,
+        }));
+        let segment_id = self.activate_session_rewrite(
+            candidate.source,
+            candidate.history,
+            retained_user_segments,
+        )?;
+        lifecycle.state = CompactionLifecycleState::Done;
+        lifecycle.ended_at_ms = Some(segment_log::now_millis());
+        Ok((segment_id, candidate.summary_text, candidate.stats))
     }
 }
 
@@ -10088,7 +9423,7 @@ where
             feature_invocations: FeatureInvocationRegistry::default(),
             manifest_lifecycle_features_enabled: true,
             interceptor_installed: false,
-            compaction_service_budget: None,
+            compaction_feature: None,
             compact_state: None,
             usage_tracker: Arc::new(UsageTracker::new()),
             metrics_tracker: Arc::new(crate::compact::metrics_tracker::MetricsTracker::new()),
@@ -10103,7 +9438,6 @@ where
             working_event_tx: None,
             internal_worker_registry: None,
             feature_external_storage: HashMap::new(),
-            pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
             pending_notifies: NotifyBuffer::new(),
@@ -10200,7 +9534,7 @@ where
             feature_invocations: FeatureInvocationRegistry::default(),
             manifest_lifecycle_features_enabled: false,
             interceptor_installed: false,
-            compaction_service_budget: None,
+            compaction_feature: None,
             compact_state: None,
             usage_tracker: Arc::new(UsageTracker::new()),
             metrics_tracker: Arc::new(crate::compact::metrics_tracker::MetricsTracker::new()),
@@ -10215,7 +9549,6 @@ where
             working_event_tx: None,
             internal_worker_registry: None,
             feature_external_storage: HashMap::new(),
-            pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
             pending_notifies: NotifyBuffer::new(),
@@ -10667,7 +10000,7 @@ where
             feature_invocations: FeatureInvocationRegistry::default(),
             manifest_lifecycle_features_enabled: true,
             interceptor_installed: false,
-            compaction_service_budget: None,
+            compaction_feature: None,
             compact_state: None,
             usage_tracker: Arc::new(UsageTracker::new()),
             metrics_tracker: Arc::new(crate::compact::metrics_tracker::MetricsTracker::new()),
@@ -10684,7 +10017,6 @@ where
             working_event_tx: None,
             internal_worker_registry: None,
             feature_external_storage: HashMap::new(),
-            pending_compaction_cleanup: Mutex::new(None),
             in_flight: None,
             ai_activity_counter: Arc::new(AtomicUsize::new(0)),
             pending_notifies: NotifyBuffer::new(),
@@ -11004,430 +10336,6 @@ impl From<EngineResult> for WorkerRunResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CompactionImageReference {
-    target_workdir: Option<String>,
-    path: String,
-}
-
-#[derive(serde::Deserialize)]
-struct ViewImageCallArguments {
-    #[serde(default)]
-    target_workdir: Option<String>,
-    path: String,
-}
-
-/// Remove binary bodies from the immutable capture exposed to the compactor.
-fn project_compactor_capture_attachments<A>(entries: &mut [HistoryEntry<A>]) -> usize {
-    let mut projected = 0;
-    for entry in entries {
-        if let Item::ToolResult { attachments, .. } = &mut entry.item
-            && !attachments.is_empty()
-        {
-            attachments.clear();
-            projected += 1;
-        }
-    }
-    projected
-}
-
-/// Remove every durable binary attachment from the compacted tail and preserve
-/// re-readable ViewImage origins as related-file references.
-fn project_compaction_attachments<'a>(
-    items: impl IntoIterator<Item = &'a mut Item>,
-    default_workdir_alias: Option<&str>,
-) -> Vec<CompactionImageReference> {
-    let items = items.into_iter().collect::<Vec<_>>();
-    let view_image_calls = items
-        .iter()
-        .filter_map(|item| match &**item {
-            Item::ToolCall {
-                call_id,
-                name,
-                arguments,
-                ..
-            } if name == "ViewImage" => serde_json::from_str::<ViewImageCallArguments>(arguments)
-                .ok()
-                .map(|arguments| {
-                    (
-                        call_id.clone(),
-                        CompactionImageReference {
-                            target_workdir: arguments
-                                .target_workdir
-                                .or_else(|| default_workdir_alias.map(str::to_string)),
-                            path: arguments.path,
-                        },
-                    )
-                }),
-            _ => None,
-        })
-        .collect::<HashMap<_, _>>();
-
-    let mut references = Vec::new();
-    for item in items {
-        let Item::ToolResult {
-            call_id,
-            attachments,
-            ..
-        } = item
-        else {
-            continue;
-        };
-        if attachments.is_empty() {
-            continue;
-        }
-        attachments.clear();
-        if let Some(reference) = view_image_calls.get(call_id)
-            && !references.contains(reference)
-        {
-            references.push(reference.clone());
-        }
-    }
-    references
-}
-
-fn build_related_file_message(
-    references: &[PathBuf],
-    image_references: &[CompactionImageReference],
-) -> Option<Item> {
-    if references.is_empty() && image_references.is_empty() {
-        return None;
-    }
-
-    let mut lines = Vec::with_capacity(references.len() + image_references.len());
-    for reference in references {
-        let path = reference.display().to_string();
-        if image_references
-            .iter()
-            .any(|image| image.target_workdir.is_none() && image.path == path)
-        {
-            continue;
-        }
-        lines.push(format!("- {path}"));
-    }
-    for reference in image_references {
-        match reference.target_workdir.as_deref() {
-            Some(target_workdir) => lines.push(format!(
-                "- {} (image; use ViewImage with target_workdir {:?})",
-                reference.path, target_workdir
-            )),
-            None => lines.push(format!("- {} (image; use ViewImage)", reference.path)),
-        }
-    }
-
-    Some(Item::system_message(format!(
-        "[Related files — contents not included]\n{}\n\
-         Use Read for text files and ViewImage for image references when their current contents \
-         are needed.",
-        lines.join("\n")
-    )))
-}
-
-fn summary_shrink_prompt(
-    summary_tokens: u64,
-    summary_max_tokens: u64,
-    summary_target_tokens: u64,
-) -> String {
-    format!(
-        "Your `write_summary` output is too large (≈{summary_tokens} tokens; max \
-         {summary_max_tokens}). Rewrite it now with `write_summary`, preserving the \
-         same five sections. Compress duplicate explanations and old work details \
-         first; preserve ongoing goals and user directives from the initial summary \
-         and segment, including scope, prohibitions, completion conditions and \
-         exception-reporting duties. Apply explicit later changes/retractions and \
-         retain uncertainty; do not replace the original request with recovery \
-         procedures or recent progress. Target ≈{summary_target_tokens} tokens."
-    )
-}
-
-/// Select only the Host's typed summary, never a marker in ordinary content.
-/// Invalid/duplicate Host summaries are a broken seed contract, not permission
-/// to silently omit inherited instructions.
-fn initial_compaction_summary(
-    entries: &[HistoryEntry<SessionHistoryMetadata>],
-) -> Result<Option<String>, WorkerError> {
-    let mut summaries = entries.iter().filter(|entry| {
-        crate::session_history::compaction_use(&entry.annotation)
-            == session_store::InputCompactionUse::OpeningSummary
-    });
-    let Some(entry) = summaries.next() else {
-        return Ok(None);
-    };
-    if summaries.next().is_some() {
-        return Err(WorkerError::InvalidState(
-            "multiple Host compaction summaries in active history".into(),
-        ));
-    }
-    if !matches!(
-        &entry.item,
-        Item::Message {
-            role: agen::Role::System,
-            ..
-        }
-    ) {
-        return Err(WorkerError::InvalidState(
-            "Host compaction summary must be a system message".into(),
-        ));
-    }
-    let body = entry
-        .item
-        .as_text()
-        .and_then(|text| text.strip_prefix(crate::session_history::COMPACTION_SUMMARY_HEADER))
-        .ok_or_else(|| {
-            WorkerError::InvalidState("Host compaction summary header is missing".into())
-        })?;
-    Ok(Some(body.to_string()))
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SummaryInputOptions {
-    overview_target_tokens: u64,
-    overview_warning_tokens: u64,
-    overview_deadline_tokens: u64,
-    summary_target_tokens: u64,
-}
-
-#[derive(Debug)]
-struct SummaryInputBuild {
-    text: String,
-    overview_tokens: u64,
-    warning_exceeded: bool,
-    deadline_fallback_used: bool,
-}
-
-/// Build mandatory full Host-summary input plus a bounded prefix overview,
-/// recently-touched files and current tasks. Overview budgets never apply to
-/// the summary; the complete request is checked by the compaction interceptor.
-fn build_summary_input(
-    items: &[Item],
-    initial_summary: Option<&str>,
-    default_refs: &[PathBuf],
-    task_snapshot: Option<&str>,
-    options: SummaryInputOptions,
-) -> SummaryInputBuild {
-    let overview = build_summary_overview(
-        items,
-        options.overview_target_tokens,
-        options.overview_deadline_tokens,
-    );
-    let overview_tokens = estimate_text_tokens(overview.len());
-    let warning_exceeded =
-        options.overview_warning_tokens > 0 && overview_tokens > options.overview_warning_tokens;
-    let deadline_fallback_used =
-        options.overview_deadline_tokens > 0 && overview_tokens > options.overview_deadline_tokens;
-    let overview = if deadline_fallback_used {
-        build_coarse_summary_overview(items, options.overview_deadline_tokens)
-    } else {
-        overview
-    };
-    let overview_tokens = estimate_text_tokens(overview.len());
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "Summarise this session into a structured summary of about {} tokens and \
-         nominate files the next session needs. The conversation below is a \
-         bounded overview/index, not the full transcript. A separately supplied initial \
-         compaction summary is complete, mandatory source material. Preserve ongoing \
-         user goals and directives from it and from this segment's user messages; \
-         confirm important wording with exploration rather than reconstructing the \
-         request from recent progress. Retained tail entries remain verbatim in the \
-         next session and are outside this prefix overview. Use tools to inspect \
-         current files when deciding auto-read/reference output.\n\n",
-        options.summary_target_tokens
-    ));
-    if let Some(summary) = initial_summary {
-        out.push_str("## Initial compaction summary (full text)\n");
-        out.push_str(summary);
-        out.push_str("\n\n## End initial compaction summary\n\n");
-    }
-    if !default_refs.is_empty() {
-        out.push_str(
-            "These files were touched recently in this session. Use `read_file` \
-             on text files as needed, then call `mark_read_required` for UTF-8 text \
-             whose contents the next session must have. Call `add_reference` for images, \
-             binary files, and files it should know about by name only.\n\n## Referenced files\n",
-        );
-        for p in default_refs {
-            out.push_str("- ");
-            out.push_str(&p.display().to_string());
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-    if let Some(task_snapshot) = task_snapshot {
-        out.push_str(
-            "## Current Session TaskStore\n\
-             This is the full current task list. Use it as source material for the \
-             summary, especially active (pending/inprogress) tasks, but not as a \
-             replacement for user goals, directives or completion conditions. Do not edit tasks \
-             from the compact worker.\n",
-        );
-        out.push_str(task_snapshot);
-        out.push_str("\n\n");
-    }
-    out.push_str("## Conversation overview/index\n");
-    out.push_str(&overview);
-    out.push_str("\n\nWhen you are done, call `write_summary` with the final 5-section text.");
-
-    SummaryInputBuild {
-        text: out,
-        overview_tokens,
-        warning_exceeded,
-        deadline_fallback_used,
-    }
-}
-
-fn build_summary_overview(items: &[Item], target_tokens: u64, deadline_tokens: u64) -> String {
-    let target_bytes = token_budget_bytes(target_tokens).max(1024);
-    let deadline_bytes = token_budget_bytes(deadline_tokens).max(target_bytes);
-    let mut out = String::new();
-    write_overview_header(items, &mut out);
-    out.push_str("\n## Recent user/assistant/system messages\n");
-
-    let mut selected = Vec::new();
-    let mut omitted_messages = 0usize;
-    for (idx, item) in items.iter().enumerate().rev() {
-        let Some(entry) = message_overview_entry(idx, item, 2_000) else {
-            continue;
-        };
-        let projected = out
-            .len()
-            .saturating_add(selected.iter().map(String::len).sum::<usize>())
-            .saturating_add(entry.len())
-            .saturating_add(2);
-        if projected > target_bytes && !selected.is_empty() {
-            omitted_messages += 1;
-            continue;
-        }
-        selected.push(entry);
-        if projected >= target_bytes {
-            break;
-        }
-    }
-    selected.reverse();
-    for entry in selected {
-        out.push_str(&entry);
-        out.push_str("\n\n");
-    }
-    if omitted_messages > 0 {
-        out.push_str(&format!(
-            "[Overview omitted {omitted_messages} older message(s) to stay near target.]\n\n"
-        ));
-    }
-
-    append_tool_index(items, &mut out, target_bytes, deadline_bytes);
-    out
-}
-
-fn build_coarse_summary_overview(items: &[Item], deadline_tokens: u64) -> String {
-    let deadline_bytes = token_budget_bytes(deadline_tokens).max(1024);
-    let mut out = String::new();
-    write_overview_header(items, &mut out);
-    out.push_str("\n## Coarse recent message index\n");
-    for (idx, item) in items.iter().enumerate().rev() {
-        let Some(entry) = message_overview_entry(idx, item, 240) else {
-            continue;
-        };
-        if out.len().saturating_add(entry.len()).saturating_add(2) > deadline_bytes {
-            break;
-        }
-        out.push_str(&entry);
-        out.push_str("\n\n");
-    }
-    out
-}
-
-fn write_overview_header(items: &[Item], out: &mut String) {
-    let mut messages = 0usize;
-    let mut tool_calls = 0usize;
-    let mut tool_results = 0usize;
-    let mut reasoning = 0usize;
-    for item in items {
-        match item {
-            Item::Message { .. } => messages += 1,
-            Item::AssistantResponseBoundary { .. } => {}
-            Item::ToolCall { .. } => tool_calls += 1,
-            Item::ToolResult { .. } => tool_results += 1,
-            Item::Reasoning { .. } => reasoning += 1,
-        }
-    }
-    out.push_str(&format!(
-        "Items summarized: {} total; {messages} message(s), {tool_calls} tool call(s), \
-         {tool_results} tool result(s), {reasoning} reasoning item(s). Tool call \
-         arguments, tool result full content, and reasoning bodies are omitted from \
-         this initial input.\n",
-        items.len()
-    ));
-}
-
-fn append_tool_index(items: &[Item], out: &mut String, target_bytes: usize, deadline_bytes: usize) {
-    let mut entries = Vec::new();
-    for (idx, item) in items.iter().enumerate().rev() {
-        match item {
-            Item::ToolCall { name, .. } => entries.push(format!("[{idx} ToolCall] {name}")),
-            Item::ToolResult { summary, .. } => entries.push(format!(
-                "[{idx} ToolResult] {}",
-                truncate_chars(summary, 240)
-            )),
-            _ => {}
-        }
-        if entries.len() >= 24 {
-            break;
-        }
-    }
-    if entries.is_empty() {
-        return;
-    }
-    entries.reverse();
-    out.push_str("## Recent tool index (content omitted)\n");
-    for entry in entries {
-        let projected = out.len().saturating_add(entry.len()).saturating_add(1);
-        if projected > deadline_bytes || (projected > target_bytes && out.contains("ToolResult")) {
-            out.push_str("[Additional tool index entries omitted.]\n");
-            break;
-        }
-        out.push_str(&entry);
-        out.push('\n');
-    }
-}
-
-fn message_overview_entry(idx: usize, item: &Item, max_chars: usize) -> Option<String> {
-    let Item::Message { role, content, .. } = item else {
-        return None;
-    };
-    let role_label = match role {
-        agen::Role::User => "User",
-        agen::Role::Assistant => "Assistant",
-        agen::Role::System => "System",
-    };
-    let text: String = content
-        .iter()
-        .map(|p| p.as_text())
-        .collect::<Vec<_>>()
-        .join("");
-    Some(format!(
-        "[{idx} {role_label}] {}",
-        truncate_chars(&text, max_chars)
-    ))
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out = text.chars().take(max_chars).collect::<String>();
-    out.push_str("… [truncated]");
-    out
-}
-
-fn estimate_text_tokens(bytes: usize) -> u64 {
-    (bytes as u64).div_ceil(4)
-}
-
-fn token_budget_bytes(tokens: u64) -> usize {
-    tokens.saturating_mul(4).min(usize::MAX as u64) as usize
-}
-
 /// Worker errors.
 #[derive(Debug, thiserror::Error)]
 pub enum RewindError {
@@ -11548,57 +10456,6 @@ fn restored_flow_runtime_state(
         .transpose()
 }
 
-fn ensure_compaction_internal_turn_succeeded(
-    outcome: Option<crate::internal_worker::InternalWorkerTurnOutcome>,
-    capture: &CompactFailureCapture,
-) -> Result<(), WorkerError> {
-    use crate::internal_worker::InternalWorkerTurnOutcome;
-
-    match &outcome {
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Finished)) => capture.clear(),
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached)) => {
-            capture.record_fallback("turn_limit")
-        }
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Interrupted {
-            code, ..
-        })) => capture.record_fallback(match code {
-            ErrorCode::ProviderError => "provider_interrupted",
-            ErrorCode::ToolError => "tool_interrupted",
-            _ => "engine_interrupted",
-        }),
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Paused)) => {
-            capture.record_fallback("unexpected_pause")
-        }
-        Some(InternalWorkerTurnOutcome::Failed { .. }) => capture.record_fallback("worker_failed"),
-        None => capture.record_fallback("missing_turn_outcome"),
-        _ => {}
-    }
-    match outcome {
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Finished)) => Ok(()),
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::LimitReached)) => {
-            Err(WorkerError::Engine(EngineError::Aborted(
-                "compactor Internal Worker reached its turn limit".to_string(),
-            )))
-        }
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Interrupted {
-            message,
-            ..
-        })) => Err(WorkerError::Engine(EngineError::Aborted(message))),
-        Some(InternalWorkerTurnOutcome::Completed(
-            WorkerRunResult::Cancelled | WorkerRunResult::RolledBack,
-        )) => Err(WorkerError::CompactCancelled),
-        Some(InternalWorkerTurnOutcome::Completed(WorkerRunResult::Paused)) => Err(
-            WorkerError::InvalidState("compactor Internal Worker paused unexpectedly".to_string()),
-        ),
-        Some(InternalWorkerTurnOutcome::Failed { message }) => {
-            Err(WorkerError::InvalidState(message))
-        }
-        None => Err(WorkerError::InvalidState(
-            "compactor Internal Worker stopped without a typed turn outcome".to_string(),
-        )),
-    }
-}
-
 fn automatic_compact_block_error(
     block: AutomaticCompactBlock,
     diagnostic: Option<String>,
@@ -11613,31 +10470,6 @@ fn automatic_compact_block_error(
             "automatic compaction attempt already claimed for this logical run".to_string(),
         ),
         AutomaticCompactBlock::Cancelled => WorkerError::CompactCancelled,
-    }
-}
-
-fn compact_failure_category(error: &WorkerError) -> CompactFailureCategory {
-    match error {
-        WorkerError::CompactFailureDiagnostic { source, .. } => compact_failure_category(source),
-        WorkerError::CompactCancelled => CompactFailureCategory::Cancelled,
-        WorkerError::CompactSummaryMissing => CompactFailureCategory::SummaryMissing,
-        WorkerError::CompactSummaryTooLarge { .. } => CompactFailureCategory::SummaryTooLarge,
-        WorkerError::WorkerStore(_)
-        | WorkerError::CompactActiveSegmentChanged
-        | WorkerError::SegmentActivationIncomplete { .. } => {
-            CompactFailureCategory::ActiveSegmentCommit
-        }
-        WorkerError::Store(_) | WorkerError::PendingUsagePersistence { .. } => {
-            CompactFailureCategory::Storage
-        }
-        WorkerError::InvalidState(_) | WorkerError::Engine(_) => {
-            CompactFailureCategory::InternalWorker
-        }
-        WorkerError::Provider(_)
-        | WorkerError::PromptCatalog(_)
-        | WorkerError::FeatureLifecycle(_)
-        | WorkerError::FeatureInstall(_) => CompactFailureCategory::Preparation,
-        _ => CompactFailureCategory::Other,
     }
 }
 
@@ -11781,7 +10613,7 @@ pub enum WorkerError {
     #[error("invalid automatic compaction state: {0}")]
     AutomaticCompactState(String),
 
-    #[error("compact worker did not produce a summary (write_summary was never called)")]
+    #[error("compaction service did not produce a summary")]
     CompactSummaryMissing,
 
     #[error("compaction was cancelled")]
@@ -11832,6 +10664,9 @@ pub enum WorkerError {
         #[source]
         source: ScopeLockError,
     },
+
+    #[error("session rewrite source changed while its candidate was prepared")]
+    SessionRewriteSourceChanged,
 
     #[error("compaction cleanup is pending; retry or shut down the Worker")]
     CompactionCleanupPending {
@@ -16321,6 +15156,7 @@ status: 200,
         )
         .await
         .unwrap();
+        worker.install_compaction_feature().unwrap();
         worker.internal_worker_registry = Some(registry);
         worker.ensure_segment_head().await.unwrap();
         let session = worker.session_id();
@@ -16376,13 +15212,25 @@ status: 200,
             started_at_ms: 1,
             trigger: CompactionTrigger::Manual,
         }));
-        *worker
-            .pending_compaction_cleanup
-            .lock()
-            .expect("pending cleanup lock poisoned") = Some(PendingCompactionCleanup {
-            session_id: cleanup_session_id.clone(),
-            compaction_id: "compaction".into(),
-        });
+        worker.install_compaction_feature().unwrap();
+        worker
+            .compaction_feature
+            .as_ref()
+            .unwrap()
+            .retain_pending_service_for_test(cleanup_session_id.clone(), "compaction".into());
+        let original = worker.compaction_feature.clone().unwrap();
+        let replacement = crate::compact::feature::CompactionFeature::new(&worker.manifest);
+        let report =
+            worker.install_features(FeatureRegistryBuilder::new().with_module(replacement));
+        assert!(
+            report.has_errors(),
+            "reinstallation must not discard live cleanup authority"
+        );
+        assert!(Arc::ptr_eq(
+            &original,
+            worker.compaction_feature.as_ref().unwrap()
+        ));
+        assert!(worker.has_pending_compaction_cleanup());
 
         let cleanup = worker.finish_pending_compaction_cleanup_for_shutdown();
         tokio::pin!(cleanup);
@@ -16894,6 +15742,106 @@ status: 200,
         .unwrap();
         worker.ensure_segment_head().await.unwrap();
         (dir, worker)
+    }
+
+    #[tokio::test]
+    async fn rewrite_source_rejects_late_notification_without_losing_accepted_input() {
+        let (_dir, mut worker) = rewind_test_worker().await;
+        let location = worker.segment_state.location();
+        let (source, history) = worker.session_rewrite_snapshot().unwrap();
+        worker
+            .pending_submission_handle()
+            .accept_notification(
+                "late-notify".into(),
+                "preserve after candidate freeze".into(),
+            )
+            .unwrap();
+        let error = worker
+            .activate_session_rewrite(source, history, vec![])
+            .unwrap_err();
+        assert!(error.to_string().contains("rewrite source changed"));
+        assert_eq!(worker.segment_state.location(), location);
+        let saved = worker
+            .store
+            .read_all(location.session_id, location.segment_id)
+            .unwrap();
+        assert!(
+            serde_json::to_string(&saved)
+                .unwrap()
+                .contains("preserve after candidate freeze")
+        );
+        assert!(!worker.has_failed_segment_activation());
+    }
+
+    #[tokio::test]
+    async fn rewrite_source_rejects_other_writer_and_untracked_store_append() {
+        let (_dir, mut worker) = rewind_test_worker().await;
+        let (_other_dir, other) = rewind_test_worker().await;
+        let (mut source, history) = worker.session_rewrite_snapshot().unwrap();
+        source.owner = other.segment_state.clone();
+        assert!(
+            worker
+                .activate_session_rewrite(source, history, vec![])
+                .is_err()
+        );
+        let (source, history) = worker.session_rewrite_snapshot().unwrap();
+        append_test_entry(
+            &worker,
+            LogEntry::TurnEnd {
+                ts: 1,
+                turn_count: 0,
+            },
+        );
+        assert!(
+            worker
+                .activate_session_rewrite(source, history, vec![])
+                .is_err()
+        );
+        assert!(!worker.has_failed_segment_activation());
+    }
+
+    #[tokio::test]
+    async fn compaction_missing_or_failed_provider_cannot_rewrite_history() {
+        let (_dir, mut worker) = rewind_test_worker().await;
+        let location = worker.segment_state.location();
+        assert!(matches!(
+            worker.compact(0).await,
+            Err(WorkerError::FeatureLifecycle(_))
+        ));
+        assert_eq!(worker.segment_state.location(), location);
+        assert!(worker.internal_worker_registry.is_none());
+        // A fresh Host keeps failed installation separate from enabled runtime policy.
+        let (_dir, mut worker) = rewind_test_worker().await;
+        let feature = crate::compact::feature::CompactionFeature::new(&worker.manifest);
+        let report = worker.install_features(
+            FeatureRegistryBuilder::new()
+                .with_module(feature.clone())
+                .with_module(feature),
+        );
+        assert!(report.has_errors());
+        assert!(worker.compaction_feature.is_none());
+        assert!(worker.compact_state.is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_replacement_cannot_discard_pending_cleanup_authority() {
+        let (_dir, mut worker) = rewind_test_worker().await;
+        worker.install_compaction_feature().unwrap();
+        let owner = worker.compaction_feature.clone().unwrap();
+        owner.retain_pending_service_for_test("unconfirmed-child".into(), "attempt".into());
+        let report = worker.install_features(FeatureRegistryBuilder::new().with_module(
+            crate::compact::feature::CompactionFeature::new(&worker.manifest),
+        ));
+        assert!(report.has_errors());
+        // Idempotent explicit composition also keeps the original live provider.
+        worker.install_compaction_feature().unwrap();
+        assert!(Arc::ptr_eq(
+            &owner.state(),
+            &worker.compaction_feature.as_ref().unwrap().state(),
+        ));
+        assert!(worker.has_pending_compaction_cleanup());
+        assert!(worker.retry_pending_compaction_cleanup().await.is_err());
+        assert!(owner.has_pending_cleanup());
     }
 
     fn append_test_entry(worker: &Worker<NoopClient, session_store::FsStore>, entry: LogEntry) {
@@ -21957,6 +20905,7 @@ permission = "write"
                 SystemPromptTemplate::parse("default", PromptCatalogSource::builtins_only())
                     .unwrap(),
             );
+            worker.install_compaction_feature().unwrap();
             install_memory(&mut worker, &manifest, host);
             worker.materialize_durable_session_head().await.unwrap();
             worker
@@ -22545,6 +21494,7 @@ permission = "write"
             .await
             .unwrap();
             worker.engine_mut().set_system_prompt("local instructions");
+            worker.install_compaction_feature().unwrap();
             install_journal(&mut worker, client);
             worker.materialize_durable_session_head().await.unwrap();
             worker

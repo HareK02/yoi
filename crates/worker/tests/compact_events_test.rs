@@ -486,6 +486,7 @@ where
     )
     .await
     .unwrap();
+    worker.install_compaction_feature().unwrap();
     worker.enable_worker_metadata_write_through().unwrap();
     worker.attach_log_writer(Arc::new(worker.log_writer_handle()));
     (worker, observed_store)
@@ -535,6 +536,7 @@ async fn make_faulting_worker(
     )
     .await
     .unwrap();
+    worker.install_compaction_feature().unwrap();
     worker.enable_worker_metadata_write_through().unwrap();
     (worker, metadata_store, segment_store)
 }
@@ -2124,6 +2126,7 @@ impl SummaryInputFixture {
         )
         .await
         .unwrap();
+        worker.install_compaction_feature().unwrap();
         worker.enable_worker_metadata_write_through().unwrap();
         worker.attach_log_writer(Arc::new(worker.log_writer_handle()));
         Self {
@@ -2831,6 +2834,7 @@ async fn budget_warning_is_durable_and_keeps_full_summary_in_first_model_request
         single_text_events("fixture"),
         write_summary_tool_use_events("summary", "replacement"),
         single_text_events("done"),
+        single_text_events("parent continuation"),
     ]);
     let observed = client.clone();
     let mut fixture = SummaryInputFixture::new(&manifest, client).await;
@@ -2847,16 +2851,45 @@ async fn budget_warning_is_durable_and_keeps_full_summary_in_first_model_request
     let (tx, mut rx) = broadcast::channel::<Event>(128);
     fixture.worker.attach_alerter(worker::Alerter::new(tx));
     fixture.worker.compact(0).await.unwrap();
+    fixture.worker.run_text("continue parent").await.unwrap();
     let requests = observed.requests();
     assert_full_initial_summary(&first_compactor_input(&requests[1]), &inherited);
     let warning = requests[1]
         .items
         .iter()
         .filter_map(Item::as_text)
-        .find(|text| text.starts_with("[Compact worker budget warning]"))
-        .expect("normal internal Worker must preserve the budget interceptor warning");
+        .find(|text| text.contains("[Compact worker budget warning]"))
+        .expect("normal internal Worker must preserve the wrapped Feature budget notification");
+    assert!(warning.starts_with("[Notification]"));
     assert!(warning.contains("full initial summary and segment"));
     assert!(warning.contains("changes/retractions"));
+    for request in [&requests[1], &requests[2]] {
+        assert_eq!(
+            request
+                .items
+                .iter()
+                .filter_map(Item::as_text)
+                .filter(|text| text.contains("[Compact worker budget warning]"))
+                .count(),
+            1
+        );
+    }
+    assert!(
+        !requests[0]
+            .items
+            .iter()
+            .filter_map(Item::as_text)
+            .any(|text| text.contains("[Compact worker budget warning]")),
+        "budget notifications target the compactor, never the parent model"
+    );
+    assert!(
+        !requests[3]
+            .items
+            .iter()
+            .filter_map(Item::as_text)
+            .any(|text| text.contains("[Compact worker budget warning]")),
+        "the next parent request must not drain the compactor notification"
+    );
     assert!(
         requests[2]
             .items
@@ -2866,11 +2899,63 @@ async fn budget_warning_is_durable_and_keeps_full_summary_in_first_model_request
         "warning must remain in history, not be a transient request insertion"
     );
     assert!(
-        drain(&mut rx)
+        !drain(&mut rx)
             .iter()
             .any(|event| matches!(event, Event::Alert(alert)
         if alert.message.contains("compact worker context budget is low")))
     );
+
+    // Reuse the observed production request shape, leaving room for its full
+    // mandatory input but not the wrapped notification. This exercises the
+    // public compact -> Feature -> internal Worker failure boundary without
+    // introducing a second fake compactor or a fixed tool-schema size assumption.
+    let mandatory = requests[1]
+        .items
+        .iter()
+        .filter(|item| {
+            !item
+                .as_text()
+                .is_some_and(|text| text.contains("[Compact worker budget warning]"))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let shape_bytes = requests[1]
+        .system_prompt
+        .as_deref()
+        .unwrap_or_default()
+        .len()
+        + serde_json::to_vec(&requests[1].tools).unwrap().len();
+    let cap = agen::token_counter::total_tokens(&mandatory, &[]).tokens
+        + (shape_bytes as u64).div_ceil(4)
+        + 16;
+    let tight_manifest = MANUAL_ONLY_MANIFEST_TOML.replace("[compaction]", &format!(
+        "[compaction]\nworker_context_max_tokens = {cap}\nfinish_warning_remaining_tokens = {cap}\nfinal_reserve_tokens = 0"
+    ));
+    let client = MockClient::new(vec![single_text_events("fixture")]);
+    let observed = client.clone();
+    let mut tight = SummaryInputFixture::new(&tight_manifest, client).await;
+    tight
+        .restore_seed(
+            vec![summary_entry(
+                Item::system_message(format!("{SUMMARY_MARKER}{inherited}")),
+                CompactionSummary,
+            )],
+            true,
+        )
+        .await;
+    let source = tight.worker.segment_id();
+    let history = tight.worker.history();
+    assert!(
+        tight.worker.compact(0).await.is_err(),
+        "notification overflow must fail closed"
+    );
+    assert_eq!(
+        observed.requests().len(),
+        1,
+        "no compactor provider request may be sent when its notification does not fit"
+    );
+    assert_eq!(tight.worker.segment_id(), source);
+    assert_eq!(tight.worker.history(), history);
 }
 
 const COMPACTION_HOST_WORKSPACE_ID: &str = "journal-transport-host-workspace";
@@ -3979,3 +4064,82 @@ async fn identical_reference_and_retained_inputs_preserve_distinct_metadata_afte
 
 #[path = "compact_events/failure_diagnostics.rs"]
 mod failure_diagnostics;
+
+// The model is scripted, but the concurrent append crosses the real Host writer
+// while the Feature's immutable candidate is being generated.
+#[tokio::test]
+async fn compaction_rejects_source_append_during_candidate_generation_without_losing_history() {
+    let client = MockClient::new(vec![
+        single_text_events("source response"),
+        write_summary_tool_use_events("summary", "candidate must not replace changed source"),
+        single_text_events("done"),
+    ]);
+    let observed = client.clone();
+    let (mut worker, store) =
+        make_worker_with_manifest_and_store(MANUAL_ONLY_MANIFEST_TOML, client).await;
+    worker
+        .run_text("source input remains authoritative")
+        .await
+        .unwrap();
+    let location = worker.segment_id();
+    let source_history = serde_json::to_value(worker.history()).unwrap();
+    let writer = worker.log_writer_handle();
+    observed.set_observer(move |request| {
+        if request == 1 {
+            writer
+                .append_entry(LogEntry::Extension {
+                    ts: 1,
+                    domain: "test.accepted-during-candidate".into(),
+                    payload: serde_json::json!({"accepted":"must survive rejected rewrite"}),
+                })
+                .unwrap();
+        }
+    });
+    let error = worker.compact(0).await.unwrap_err();
+    assert!(matches!(error, WorkerError::SessionRewriteSourceChanged));
+    assert_eq!(worker.segment_id(), location);
+    assert_eq!(
+        serde_json::to_value(worker.history()).unwrap(),
+        source_history
+    );
+    assert_eq!(
+        store.list_segments(worker.session_id()).unwrap(),
+        vec![location]
+    );
+    assert!(
+        store
+            .read_all(worker.session_id(), location)
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                matches!(entry, LogEntry::Extension {domain, payload, ..}
+            if domain == "test.accepted-during-candidate"
+                && payload["accepted"] == "must survive rejected rewrite")
+            })
+    );
+}
+
+#[tokio::test]
+async fn manual_compaction_obeys_initial_cancel_without_starting_compactor() {
+    let client = MockClient::new(vec![single_text_events("seed response")]);
+    let observed = client.clone();
+    let mut worker = make_worker_with_manifest(MANUAL_ONLY_MANIFEST_TOML, client).await;
+    worker
+        .run_text("keep the original conversation")
+        .await
+        .unwrap();
+    let source = worker.segment_id();
+    let history = serde_json::to_value(worker.history()).unwrap();
+    let (_sender, receiver) = tokio::sync::watch::channel(true);
+    assert!(matches!(
+        worker.manual_compact_with_cancel(receiver).await,
+        Err(WorkerError::CompactCancelled)
+    ));
+    assert_eq!(
+        observed.requests().len(),
+        1,
+        "no internal model dispatch after cancellation"
+    );
+    assert_eq!(worker.segment_id(), source);
+    assert_eq!(serde_json::to_value(worker.history()).unwrap(), history);
+}

@@ -174,6 +174,8 @@ impl_deferred_session! {
     checkout_search(request: CheckoutSearchRequest) -> CheckoutSearchResult;
     checkout_observe(path: WorkdirPath) -> CheckoutObservation;
     checkout_execute(request: CheckoutRequest) -> CheckoutResult;
+    filesystem_capacity(request: FilesystemCapacityRequest) -> FilesystemCapacityResult;
+    checked_filesystem_capacity(request: CheckedFilesystemCapacityRequest) -> FilesystemCapacityResult;
     stat(request: StatRequest) -> StatResult;
     read(request: ReadRequest) -> ReadResult;
     read_bytes(request: ReadBytesRequest) -> ReadBytesResult;
@@ -235,6 +237,14 @@ mod tests {
         session.close().await.unwrap();
         assert!(matches!(
             session.read(read_request()).await,
+            Err(WorkdirError::SessionClosed)
+        ));
+        assert!(matches!(
+            session
+                .filesystem_capacity(FilesystemCapacityRequest {
+                    path: WorkdirPath::root()
+                })
+                .await,
             Err(WorkdirError::SessionClosed)
         ));
         assert_eq!(attempts.load(Ordering::SeqCst), 0);
@@ -340,6 +350,16 @@ mod tests {
             session.read(read_request()).await.unwrap().bytes,
             b"restored"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let capacity = session
+                .filesystem_capacity(FilesystemCapacityRequest {
+                    path: WorkdirPath::root(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(capacity.path, WorkdirPath::root());
+        }
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(
             session

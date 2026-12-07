@@ -7,6 +7,7 @@ use protocol::startup_failure::{
     RuntimeStartupCause, RuntimeStartupReason, StartupFailureAttachment, StartupSecondaryFailure,
     StartupStage,
 };
+use workdir::failure::{WorkdirFailureDetails, WorkdirFailureVisibility};
 
 impl WorkerError {
     pub fn session_registration_cause(
@@ -116,6 +117,13 @@ pub fn reproject_internal_startup_failure(
     {
         return StartupFailureAttachment::from_projected(&projected);
     }
+    if let Ok(projected) =
+        failure.project_for::<InternalTransfer, WorkdirFailureDetails>(&WorkdirFailureVisibility {
+            can_view_cause: true,
+        })
+    {
+        return StartupFailureAttachment::from_projected(&projected);
+    }
     let projected = failure.project_for::<InternalTransfer, RuntimeStartupCause>(&())?;
     StartupFailureAttachment::from_projected(&projected)
 }
@@ -126,6 +134,7 @@ pub enum PublicStartupFailure<A: error_contract::Audience> {
         error_contract::ProjectedFailure<A, protocol::session_failure::SessionRegistrationCause>,
     ),
     Runtime(error_contract::ProjectedFailure<A, RuntimeStartupCause>),
+    Workdir(error_contract::ProjectedFailure<A, WorkdirFailureDetails>),
 }
 
 impl<A: error_contract::Audience> PublicStartupFailure<A> {
@@ -133,6 +142,7 @@ impl<A: error_contract::Audience> PublicStartupFailure<A> {
         match self {
             Self::Session(value) => value.explanation(),
             Self::Runtime(value) => value.explanation(),
+            Self::Workdir(value) => value.explanation(),
         }
     }
 
@@ -140,6 +150,7 @@ impl<A: error_contract::Audience> PublicStartupFailure<A> {
         match self {
             Self::Session(value) => StartupFailureAttachment::from_projected(value),
             Self::Runtime(value) => StartupFailureAttachment::from_projected(value),
+            Self::Workdir(value) => StartupFailureAttachment::from_projected(value),
         }
     }
 }
@@ -159,6 +170,11 @@ where
         >,
     RuntimeStartupCause:
         error_contract::ProjectFor<A, Authorization = (), Details = RuntimeStartupCause>,
+    WorkdirFailureDetails: error_contract::ProjectFor<
+            A,
+            Authorization = WorkdirFailureVisibility,
+            Details = WorkdirFailureDetails,
+        >,
 {
     if !visibility.can_view_cause {
         return Err(error_contract::ContractError::ProjectionUnavailable);
@@ -167,6 +183,13 @@ where
         source.project_for::<A, protocol::session_failure::SessionRegistrationCause>(&visibility)
     {
         return Ok(PublicStartupFailure::Session(projected));
+    }
+    if let Ok(projected) =
+        source.project_for::<A, WorkdirFailureDetails>(&WorkdirFailureVisibility {
+            can_view_cause: true,
+        })
+    {
+        return Ok(PublicStartupFailure::Workdir(projected));
     }
     source
         .project_for::<A, RuntimeStartupCause>(&())
@@ -409,6 +432,141 @@ mod tests {
         assert!(
             project_public_startup_failure::<error_contract::Browser>(&future, visibility).is_err()
         );
+    }
+
+    fn workdir_attachment() -> (StartupFailureAttachment, WorkdirFailureDetails) {
+        use workdir::failure::{WorkdirFailure, WorkdirFailureOperation};
+        let source = WorkdirFailure::new(
+            WorkdirFailureOperation::SessionOpen,
+            workdir::WorkdirError::Unavailable(
+                "TEST_ONLY_CREDENTIAL /private/provider/path raw_http_body".into(),
+            )
+            .with_failure_reason(workdir::WorkdirFailureReason::HttpTimeout),
+        );
+        let expected = *source.details();
+        let projected = project_failure::<InternalTransfer, _>(
+            &FailureFacts::new(source).unwrap(),
+            &WorkdirFailureVisibility {
+                can_view_cause: true,
+            },
+        )
+        .unwrap();
+        (
+            StartupFailureAttachment::from_projected(&projected).unwrap(),
+            expected,
+        )
+    }
+
+    #[test]
+    fn workdir_reprojection_preserves_cause_and_requires_current_public_visibility() {
+        let (source, expected) = workdir_attachment();
+        let encoded: String =
+            serde_json::from_value(serde_json::to_value(source).unwrap()).unwrap();
+        let mut envelope: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        envelope["explanation"] = "PRIVATE_RECEIVED_TEXT /private/provider/path".into();
+        envelope["context"]["correlation"] = "private-received-correlation".into();
+        envelope["context"]["operations"][0]["operation_ref"] = "private-received-reference".into();
+        let source: StartupFailureAttachment =
+            serde_json::from_value(serde_json::json!(envelope.to_string())).unwrap();
+        let visible = protocol::session_failure::SessionFailureVisibility {
+            can_view_cause: true,
+        };
+        let browser =
+            project_public_startup_failure::<error_contract::Browser>(&source, visible).unwrap();
+        let tool =
+            project_public_startup_failure::<error_contract::Tool>(&source, visible).unwrap();
+        assert!(matches!(&browser, PublicStartupFailure::Workdir(_)));
+        assert!(matches!(&tool, PublicStartupFailure::Workdir(_)));
+        assert!(browser.explanation().contains("Workdir"));
+        assert_eq!(browser.explanation(), tool.explanation());
+        assert!(
+            project_public_startup_failure::<error_contract::Browser>(
+                &source,
+                protocol::session_failure::SessionFailureVisibility::default()
+            )
+            .is_err()
+        );
+        assert!(
+            project_public_startup_failure::<error_contract::Tool>(
+                &source,
+                protocol::session_failure::SessionFailureVisibility::default()
+            )
+            .is_err()
+        );
+        for projected in [
+            reproject_internal_startup_failure(&source).unwrap(),
+            browser.attachment().unwrap(),
+            tool.attachment().unwrap(),
+        ] {
+            let error_contract::DecodeFailure::Known(decoded) =
+                projected.decode::<WorkdirFailureDetails>()
+            else {
+                panic!("Workdir cause must survive startup reprojection");
+            };
+            assert_eq!(decoded.facts().cause(), &expected);
+            let encoded = serde_json::to_string(&projected).unwrap();
+            for secret in [
+                "TEST_ONLY_CREDENTIAL",
+                "/private/provider/path",
+                "raw_http_body",
+                "PRIVATE_RECEIVED_TEXT",
+                "private-received-correlation",
+                "private-received-reference",
+            ] {
+                assert!(
+                    !encoded.contains(secret),
+                    "unexpected disclosure of {secret}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workdir_startup_metadata_save_reopens_safe_domain_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsWorkerStore::new(dir.path()).unwrap();
+        let original = metadata();
+        store.write(&original).unwrap();
+        let expected = StartupFailureExpectation::from_metadata(&original).unwrap();
+        let (primary, cause) = workdir_attachment();
+        let source = error().with_startup_failure(primary.clone());
+        let retained = persist_startup_failure::<_, WorkdirFailureDetails>(
+            &store,
+            &expected,
+            source,
+            StartupStage::Binding,
+            &WorkdirFailureVisibility {
+                can_view_cause: true,
+            },
+        );
+        assert_eq!(retained.startup_failure(), Some(&primary));
+        assert_eq!(
+            retained.startup_metadata_save(),
+            Some(StartupPersistenceOutcome::Persisted)
+        );
+        let reopened = FsWorkerStore::new(dir.path())
+            .unwrap()
+            .read_by_name("startup")
+            .unwrap()
+            .unwrap();
+        let StartupFailureRead::Present(error_contract::DecodeFailure::Known(decoded)) =
+            reopened.decode_startup_failure::<WorkdirFailureDetails>()
+        else {
+            panic!("stored Workdir cause must remain known");
+        };
+        assert_eq!(decoded.facts().cause(), &cause);
+        let encoded = serde_json::to_string(&reopened.startup_failure).unwrap();
+        for secret in [
+            "TEST_ONLY_CREDENTIAL",
+            "/private/provider/path",
+            "/private/internal/path",
+            "raw_http_body",
+        ] {
+            assert!(
+                !encoded.contains(secret),
+                "unexpected disclosure of {secret}"
+            );
+        }
     }
 
     struct LostSaveResponse(FsWorkerStore);

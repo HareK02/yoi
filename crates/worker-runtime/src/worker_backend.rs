@@ -499,17 +499,15 @@ impl std::error::Error for RuntimeRestoreFailure {
 
 impl std::fmt::Display for RuntimeRestoreFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let cause: String = self
-            .legacy_diagnostic
-            .as_deref()
-            .unwrap_or(self.cause)
-            .chars()
-            .take(160)
-            .collect();
         write!(
             f,
             "restore {:?}: {}; io={:?}; resources={:?}; cleanup={:?}; prior_cleanup={:?}",
-            self.stage, cause, self.io_kind, self.resources, self.cleanup, self.cleanup_failure
+            self.stage,
+            self.cause,
+            self.io_kind,
+            self.resources,
+            self.cleanup,
+            self.cleanup_failure
         )
     }
 }
@@ -2153,12 +2151,36 @@ fn runtime_local_workdir_session(
     )
 }
 
+// HTTP bindings retain policy and coordinates, not an active materialization lease.
+// Local operations acquire that lease; command supervisors own it through cleanup.
+fn runtime_operation_workdir_session(
+    binding: &WorkingDirectoryBinding,
+    scope: manifest::SharedScope,
+    capabilities: WorkdirSessionCapabilities,
+) -> WorkdirSessionHandle {
+    Arc::new(
+        LocalWorkdirSession::materialized_bound_with_environment(
+            Workdir::new(&binding.working_directory.id),
+            binding.root().to_path_buf(),
+            binding.cwd().to_path_buf(),
+            scope,
+            capabilities,
+            binding.command_environment(),
+            binding.retained_session_resources(),
+        )
+        .with_command_host(binding.command_host())
+        .expect("new provider session is not shared")
+        .with_operation_resources(binding.operation_resources())
+        .expect("new provider session is not shared"),
+    )
+}
+
 fn runtime_local_workdir_router(
     attachments: &BTreeMap<WorkdirAttachmentAlias, WorkingDirectoryBinding>,
     capabilities: &BTreeMap<WorkdirAttachmentAlias, WorkdirSessionCapabilities>,
     authorization_client: Option<Arc<dyn WorkspaceClient>>,
     worker_scope: Option<manifest::SharedScope>,
-) -> Result<Arc<WorkdirSessionRouter>, String> {
+) -> Result<Arc<WorkdirSessionRouter>, RuntimeRestoreFailure> {
     let router = WorkdirSessionRouter::new();
     let router = Arc::new(match &authorization_client {
         Some(client) => {
@@ -2175,7 +2197,13 @@ fn runtime_local_workdir_router(
         // the filesystem Worker's live policy, including its deny rules.
         let scope = match &worker_scope {
             Some(scope) => scope.clone(),
-            None => runtime_attachment_scope(binding.root(), capabilities)?,
+            None => runtime_attachment_scope(binding.root(), capabilities).map_err(|error| {
+                RuntimeRestoreFailure::factory(
+                    RuntimeRestoreStage::Binding,
+                    protocol::startup_failure::RuntimeStartupReason::WorkdirScopeFailed,
+                    error,
+                )
+            })?,
         };
         let source = runtime_local_workdir_session(
             &binding.working_directory.id,
@@ -2187,7 +2215,13 @@ fn runtime_local_workdir_router(
             binding.command_environment(),
             binding
                 .session_resources()
-                .map_err(|error| format!("open Workdir attachment `{alias}` resources: {error}"))?,
+                .map_err(crate::working_directory::workdir_observation_error)
+                .map_err(|error| {
+                    RuntimeRestoreFailure::from_workdir(
+                        workdir::failure::WorkdirFailureOperation::SessionOpen,
+                        error,
+                    )
+                })?,
         );
         let source = match authorization_client.as_ref() {
             Some(client) => worker::authorized_workdir::authorized_workdir_session(
@@ -2197,18 +2231,34 @@ fn runtime_local_workdir_router(
             ),
             None => source,
         };
-        let cwd = binding
-            .cwd()
-            .strip_prefix(binding.root())
-            .map_err(|_| format!("Workdir attachment `{alias}` cwd is outside its logical root"))?;
-        let cwd = workdir::WorkdirPath::new(
-            cwd.to_str()
-                .ok_or_else(|| format!("Workdir attachment `{alias}` cwd is not UTF-8"))?,
-        )
-        .map_err(|error| error.to_string())?;
+        let cwd = binding.cwd().strip_prefix(binding.root()).map_err(|_| {
+            RuntimeRestoreFailure::from_workdir(
+                workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                workdir::WorkdirError::InvalidArgument(
+                    "Workdir cwd is outside its logical root".into(),
+                ),
+            )
+        })?;
+        let cwd = workdir::WorkdirPath::new(cwd.to_str().ok_or_else(|| {
+            RuntimeRestoreFailure::from_workdir(
+                workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                workdir::WorkdirError::InvalidArgument("Workdir cwd is not UTF-8".into()),
+            )
+        })?)
+        .map_err(|error| {
+            RuntimeRestoreFailure::from_workdir(
+                workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                error.into(),
+            )
+        })?;
         router
             .attach_at_cwd(alias.clone(), source, cwd)
-            .map_err(|error| format!("bind Workdir attachment `{alias}`: {error}"))?;
+            .map_err(|error| {
+                RuntimeRestoreFailure::from_workdir(
+                    workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                    error.into(),
+                )
+            })?;
     }
     Ok(router)
 }
@@ -2220,7 +2270,7 @@ fn restored_workdir_router(
     claims: &[crate::catalog::WorkingDirectoryAttachmentClaim],
     workspace_client: Arc<dyn WorkspaceClient>,
     worker_scope: Option<manifest::SharedScope>,
-) -> Result<Arc<WorkdirSessionRouter>, String> {
+) -> Result<Arc<WorkdirSessionRouter>, RuntimeRestoreFailure> {
     workdir_router(
         local_attachments,
         logical_attachments,
@@ -2246,7 +2296,7 @@ fn workdir_router(
     workspace_client: Arc<dyn WorkspaceClient>,
     worker_scope: Option<manifest::SharedScope>,
     opening: LogicalWorkdirOpening,
-) -> Result<Arc<WorkdirSessionRouter>, String> {
+) -> Result<Arc<WorkdirSessionRouter>, RuntimeRestoreFailure> {
     let mut local_capabilities = local_attachments
         .keys()
         .map(|alias| {
@@ -2273,7 +2323,12 @@ fn workdir_router(
     for (alias, session) in deferred_sessions {
         if let Some(attachment) = logical_attachments.iter().find(|item| &item.alias == alias) {
             if session.workdir().id().as_str() != attachment.working_directory_id {
-                return Err(format!("conflicting restored Workdir attachment {alias}"));
+                return Err(RuntimeRestoreFailure::from_workdir(
+                    workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                    workdir::WorkdirError::Conflict(
+                        "conflicting restored Workdir attachment".into(),
+                    ),
+                ));
             }
             let workspace_owned = claims.iter().any(|claim| {
                 &claim.alias == alias
@@ -2286,7 +2341,10 @@ fn workdir_router(
             }
         }
         if local_attachments.contains_key(alias) {
-            return Err(format!("duplicate restored Workdir attachment {alias}"));
+            return Err(RuntimeRestoreFailure::from_workdir(
+                workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                workdir::WorkdirError::Conflict("duplicate restored Workdir attachment".into()),
+            ));
         }
         let source = worker::authorized_workdir::authorized_workdir_session(
             session.clone(),
@@ -2298,17 +2356,29 @@ fn workdir_router(
             .find(|claim| &claim.alias == alias)
             .and_then(|claim| claim.relative_cwd.as_deref())
             .unwrap_or("");
-        let cwd = workdir::WorkdirPath::new(cwd).map_err(|error| error.to_string())?;
+        let cwd = workdir::WorkdirPath::new(cwd).map_err(|error| {
+            RuntimeRestoreFailure::from_workdir(
+                workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                error.into(),
+            )
+        })?;
         router
             .attach_at_cwd(alias.clone(), source, cwd)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                RuntimeRestoreFailure::from_workdir(
+                    workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                    error.into(),
+                )
+            })?;
     }
     for attachment in logical_attachments {
         if let Some(session) = router.session(&attachment.alias) {
             if session.workdir().id().as_str() != attachment.working_directory_id {
-                return Err(format!(
-                    "conflicting restored Workdir attachment {}",
-                    attachment.alias
+                return Err(RuntimeRestoreFailure::from_workdir(
+                    workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                    workdir::WorkdirError::Conflict(
+                        "conflicting restored Workdir attachment".into(),
+                    ),
                 ));
             }
             continue;
@@ -2321,9 +2391,14 @@ fn workdir_router(
             environment: None,
         };
         let source = match opening {
-            LogicalWorkdirOpening::Immediate => router
-                .open_attachment(request)
-                .map_err(|error| format!("open logical Workdir attachment: {error}"))?,
+            LogicalWorkdirOpening::Immediate => {
+                router.open_attachment(request).map_err(|error| {
+                    RuntimeRestoreFailure::from_workdir(
+                        workdir::failure::WorkdirFailureOperation::SessionOpen,
+                        error,
+                    )
+                })?
+            }
             LogicalWorkdirOpening::Deferred => {
                 WorkspaceAttachmentOpener::new(workspace_client.clone()).deferred(request)
             }
@@ -2331,9 +2406,9 @@ fn workdir_router(
         router
             .attach(attachment.alias.clone(), source)
             .map_err(|error| {
-                format!(
-                    "bind logical Workdir attachment `{}`: {error}",
-                    attachment.alias
+                RuntimeRestoreFailure::from_workdir(
+                    workdir::failure::WorkdirFailureOperation::AttachmentProjection,
+                    error.into(),
                 )
             })?;
     }
@@ -2659,7 +2734,12 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
         &self,
         request: WorkerExecutionSpawnRequest,
     ) -> Result<RuntimeWorkerController, RuntimeRestoreFailure> {
-        Self::reject_retired_memory_profile(&request.request)?;
+        use protocol::startup_failure::RuntimeStartupReason as Reason;
+        let failed = |reason, error: String| {
+            RuntimeRestoreFailure::factory(RuntimeRestoreStage::Reconstruction, reason, error)
+        };
+        Self::reject_retired_memory_profile(&request.request)
+            .map_err(|error| failed(Reason::RetiredProfile, error))?;
         let worker_name = Self::runtime_worker_name(&request);
         let profile = Self::runtime_profile(&request);
         let logical_attachments = request.request.workspace_workdir_attachments();
@@ -2682,7 +2762,8 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
         let workspace_backend_ref = RuntimeWorkspaceBackendRef::from_worker_request(
             &request.request,
             self.runtime_id.as_deref(),
-        )?;
+        )
+        .map_err(|error| failed(Reason::WorkspaceConnectionFailed, error.into()))?;
         let observation_runtime_id = self.runtime_id.clone();
         let observation_workspace_id = request
             .request
@@ -2717,52 +2798,62 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
                 &request.request.profile_source,
                 request.config_bundle.as_ref(),
             )
-            .await?;
+            .await
+            .map_err(|error| failed(Reason::ProfileSourceFailed, error))?;
         let (mut manifest, mut loader) = {
             let manifest = archive
                 .resolve_profile(selector, &worker_root, &worker_name)
-                .map_err(|err| format!("failed to resolve profile source archive: {err}"))?;
+                .map_err(|error| failed(Reason::ManifestResolveFailed, error.to_string()))?;
             if has_local_filesystem {
                 worker::profile_manifest::resolve_runtime_profile_manifest_from_manifest(
                     manifest,
                     &worker_root,
                     &worker_name,
-                )?
+                )
+                .map_err(|error| failed(Reason::ManifestResolveFailed, error))?
             } else {
                 worker::profile_manifest::resolve_runtime_profile_manifest_from_manifest_without_filesystem(
                     manifest,
                     &worker_root,
                     &worker_name,
-                )?
+                ).map_err(|error| failed(Reason::ManifestResolveFailed, error))?
             }
         };
-        self.initialization_registry.bind_manifest(
-            &mut manifest,
-            &feature_initialization_context(&request.request),
-        )?;
+        self.initialization_registry
+            .bind_manifest(
+                &mut manifest,
+                &feature_initialization_context(&request.request),
+            )
+            .map_err(|error| failed(Reason::FeatureBindingFailed, error))?;
         if let Some(bundle) = request.config_bundle.as_ref()
-            && let Some(resolution) =
-                self.observe_bundle_prompt_projection(bundle, observation_workspace_id.as_deref())?
+            && let Some(resolution) = self
+                .observe_bundle_prompt_projection(bundle, observation_workspace_id.as_deref())
+                .map_err(|error| failed(Reason::PromptProjectionFailed, error))?
         {
             loader = loader.with_effective_catalog(resolution.projection.catalog.clone());
         }
         let flow_transition_enabled = manifest.feature.flow.enabled;
 
-        let worker_aggregate_dir = self.worker_aggregate_dir(&request.worker_ref)?;
+        let worker_aggregate_dir = self
+            .worker_aggregate_dir(&request.worker_ref)
+            .map_err(|error| failed(Reason::RuntimeLayoutFailed, error))?;
         let session_dir = worker_aggregate_dir.join("session");
-        let session_store =
-            WorkerSessionStore::new_with_retention(&session_dir, self.session_retention()?)
-                .map_err(|err| {
-                    format!(
-                        "failed to initialize canonical Worker Session store at {}: {err}",
-                        session_dir.display()
-                    )
-                })?;
+        let session_store = WorkerSessionStore::new_with_retention(
+            &session_dir,
+            self.session_retention()
+                .map_err(|error| failed(Reason::SessionStoreFailed, error))?,
+        )
+        .map_err(|error| failed(Reason::SessionStoreFailed, error.to_string()))?;
         let session_store = if let Some(workspace_id) = observation_workspace_id.as_ref() {
             let runtime_root = worker_aggregate_dir
                 .parent()
                 .and_then(|root| root.parent())
-                .ok_or("Runtime aggregate root unavailable")?;
+                .ok_or_else(|| {
+                    failed(
+                        Reason::RuntimeLayoutFailed,
+                        "Runtime aggregate root unavailable".into(),
+                    )
+                })?;
             session_store
                 .with_runtime_owner(
                     session_store::worker_sources::WorkerSessionSources::new(
@@ -2772,24 +2863,20 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
                             worker_id: request.worker_ref.worker_id.to_string(),
                         },
                     )
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| failed(Reason::SessionStoreFailed, error.to_string()))?,
                 )
-                .map_err(|error| error.to_string())?
+                .map_err(|error| failed(Reason::SessionStoreFailed, error.to_string()))?
         } else {
             session_store
         };
         let worker_metadata_store =
-            WorkerAggregateStore::new(&worker_aggregate_dir, worker_name.clone()).map_err(
-                |err| {
-                    format!(
-                        "failed to initialize canonical Worker metadata store at {}: {err}",
-                        worker_aggregate_dir.display()
-                    )
-                },
-            )?;
+            WorkerAggregateStore::new(&worker_aggregate_dir, worker_name.clone())
+                .map_err(|error| failed(Reason::MetadataStoreFailed, error.to_string()))?;
         let store = CombinedStore::new(session_store, worker_metadata_store);
 
-        let run_dir = self.worker_run_dir(&request.worker_ref)?;
+        let run_dir = self
+            .worker_run_dir(&request.worker_ref)
+            .map_err(|error| failed(Reason::RuntimeLayoutFailed, error))?;
         let bootstrap = WorkerBootstrap::new(
             manifest,
             store,
@@ -2845,8 +2932,12 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             let storage = session_store::external_storage::FeatureExternalStorage::open(
                 worker_aggregate_dir.join("external/builtin.sub-worker"),
             )
-            .map_err(|error| format!("allocate Feature storage: {error}"))?
-            .with_parent_retention(self.session_retention()?, worker.session_id());
+            .map_err(|error| failed(Reason::FeatureStorageFailed, error.to_string()))?
+            .with_parent_retention(
+                self.session_retention()
+                    .map_err(|error| failed(Reason::SessionStoreFailed, error))?,
+                worker.session_id(),
+            );
             worker.bind_feature_external_storage("builtin.sub-worker", storage);
         }
         {
@@ -2863,30 +2954,38 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
         }
         if let Some(snapshot) = &request.request.plugin_execution {
             if self.runtime_id.as_deref() != Some(snapshot.plan.execution().runtime_id.as_str()) {
-                return Err("Plugin plan Runtime identity mismatch".into());
+                return Err(failed(
+                    Reason::PluginFailed,
+                    "Plugin plan Runtime identity mismatch".into(),
+                ));
             }
-            let runtime = self
-                .plugin_runtime
-                .as_ref()
-                .ok_or("Plugin runtime provider unavailable")?;
+            let runtime = self.plugin_runtime.as_ref().ok_or_else(|| {
+                failed(
+                    Reason::PluginFailed,
+                    "Plugin runtime provider unavailable".into(),
+                )
+            })?;
             let tools = runtime
                 .prepare(
                     &request.worker_ref,
                     snapshot,
                     &worker.session_id().to_string(),
                 )
-                .await?;
+                .await
+                .map_err(|error| failed(Reason::PluginFailed, error.to_string()))?;
             worker.bind_plugin_tools(tools);
         }
         if let Some(binding) = request.request.backend_job.as_ref() {
             worker
                 .bind_backend_job(binding.clone())
-                .map_err(str::to_string)?;
+                .map_err(|error| failed(Reason::BackendJobBindingFailed, error.to_string()))?;
         }
-        self.initialization_registry.validate_manifest(
-            worker.manifest(),
-            &feature_initialization_context(&request.request),
-        )?;
+        self.initialization_registry
+            .validate_manifest(
+                worker.manifest(),
+                &feature_initialization_context(&request.request),
+            )
+            .map_err(|error| failed(Reason::FeatureBindingFailed, error))?;
         startup_failure::finalize_startup_binding(
             &self.initialization_registry,
             worker,
@@ -2926,22 +3025,24 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
         if flow_transition_enabled {
             let report = worker
                 .install_runtime_flow_transition_feature()
-                .map_err(|error| format!("install Flow transition feature: {error}"))?;
+                .map_err(|error| failed(Reason::FlowFeatureFailed, error.to_string()))?;
             if report.reports.iter().any(|report| !report.installed) {
-                return Err(format!(
-                    "install Flow transition feature failed: {:?}",
-                    report.reports
-                )
-                .into());
+                return Err(failed(
+                    Reason::FlowFeatureFailed,
+                    "Flow transition Feature was not installed".into(),
+                ));
             }
         }
 
         let workdir_source_policy = if has_local_filesystem {
-            Some(RuntimeWorkdirSourcePolicy::capture(
-                worker.scope().clone(),
-                &request.workdir_attachments,
-                &request.request.workdir_attachments,
-            )?)
+            Some(
+                RuntimeWorkdirSourcePolicy::capture(
+                    worker.scope().clone(),
+                    &request.workdir_attachments,
+                    &request.request.workdir_attachments,
+                )
+                .map_err(|error| failed(Reason::WorkdirScopeFailed, error))?,
+            )
         } else if request.request.workspace_api.is_some() {
             self.runtime_id
                 .clone()
@@ -3724,7 +3825,11 @@ impl ProfileRuntimeWorkerFactory {
                 workspace_client.clone(),
                 worker_scope,
             )
-            .map_err(|_| "restored Workdir binding failed")?;
+            .map_err(|mut failure| {
+                failure.resources = RuntimeRestoreResources::WorkerStartup;
+                primary_failure = Some(failure);
+                "restored Workdir binding failed"
+            })?;
             self.failed_restore_resources
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7459,15 +7564,41 @@ where
         // This factory owns the real policy and materializer leases. Worker-facing
         // local filesystem authority remains absent for logical attachments.
         let scope = manifest::SharedScope::new(scope);
-        Ok(runtime_local_workdir_session(
-            id,
-            binding.root(),
-            binding.cwd(),
+        Ok(runtime_operation_workdir_session(
+            &binding,
             scope,
             policy.capabilities,
-            binding.command_host(),
-            binding.command_environment(),
-            binding.session_resources()?,
+        ))
+    }
+
+    fn open_workdir_observation_session(
+        &self,
+        id: &str,
+    ) -> Result<WorkdirSessionHandle, workdir::WorkdirError> {
+        use workdir::{WorkdirError, WorkdirFailureReason};
+        let materializer = self
+            .working_directory_materializer
+            .as_ref()
+            .ok_or_else(|| {
+                WorkdirError::UnsupportedOperation("read-only Workdir observation".into())
+            })?;
+        let observation = materializer.bind_working_directory_for_observation(id)?;
+        let scope =
+            runtime_attachment_scope(&observation.root, WorkdirSessionCapabilities::READ_ONLY)
+                .map_err(|_| {
+                    WorkdirError::Unavailable("Workdir observation scope is unavailable".into())
+                        .with_failure_reason(WorkdirFailureReason::SessionOpenFailed)
+                })?;
+        Ok(Arc::new(
+            LocalWorkdirSession::materialized_bound_with_environment(
+                Workdir::new(id),
+                observation.root.clone(),
+                observation.root,
+                scope,
+                WorkdirSessionCapabilities::READ_ONLY,
+                BTreeMap::new(),
+                vec![observation.lease],
+            ),
         ))
     }
 
@@ -7489,15 +7620,10 @@ where
             )
         })?;
         let scope = manifest::SharedScope::new(scope);
-        Ok(runtime_local_workdir_session(
-            working_directory_id,
-            binding.root(),
-            binding.cwd(),
+        Ok(runtime_operation_workdir_session(
+            &binding,
             scope,
             WorkdirSessionCapabilities::ALL,
-            binding.command_host(),
-            binding.command_environment(),
-            binding.session_resources()?,
         ))
     }
 
@@ -17842,7 +17968,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn local_sessions_exclude_cleanup_until_close_releases_resources() {
+    async fn idle_source_session_does_not_replace_attachment_router_cleanup_ownership() {
         let runtime_base = tempfile::tempdir().unwrap();
         let repo = create_clean_repo();
         let materializer = RuntimeGitMaterializer::new(runtime_base.path());
@@ -17856,10 +17982,12 @@ mod tests {
         let session = backend.open_workdir_session(id).unwrap();
         let session_clone = session.clone();
         drop(session);
-        assert_eq!(
-            materializer.cleanup_working_directory(id).unwrap_err().code,
-            "working_directory_cleanup_resource_busy"
-        );
+        session_clone
+            .stat(workdir::StatRequest {
+                path: workdir::WorkdirPath::new("README.md").unwrap(),
+            })
+            .await
+            .unwrap();
 
         let alias = WorkdirAttachmentAlias::new("checkout").unwrap();
         let attachments = BTreeMap::from([(alias, binding.clone())]);

@@ -1,4 +1,4 @@
-//! Signed Browser create -> Backend reservation -> real Runtime/materializer/Controller
+//! Signed Worker create -> Backend reservation -> real Runtime/materializer/Controller
 //! -> signed Workdir proxy -> external local session. Only model output and the
 //! provider socket transport are substituted; roots, SQLite and authorization are real.
 //! Run with the normal Server library `external_spawn_connected` filter.
@@ -134,10 +134,223 @@ async fn mixed_external_and_repository_spawn_preserves_provider_capabilities() {
     assert_external_spawn(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn spawn_materialization_uses_prebound_identity_and_compensation_closes_sources() {
+    let (completed, _completion) = tokio::sync::mpsc::channel(4);
+    let callback_api = Arc::new(Mutex::new(None::<WorkspaceApi>));
+    let callback_source = callback_api.clone();
+    let before_create = Arc::new(Mutex::new(Vec::new()));
+    let captured = before_create.clone();
+    let harness = ConnectedWorkerHarness::start_prepared_layers(
+        ConnectedAuthorizationModel { completed },
+        None,
+        |router| router,
+        |_| {},
+        move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let api = callback_source.clone();
+                    let captured = captured.clone();
+                    async move {
+                        if request.method() != "POST" || request.uri().path() != "/v1/workers" {
+                            return next.run(request).await;
+                        }
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                        let create: runtime_api::CreateWorkerRequest =
+                            serde_json::from_slice(&bytes).unwrap();
+                        let api = api.lock().unwrap().clone().unwrap();
+                        let worker =
+                            RuntimeWorkerRef::new(CONNECTED_RUNTIME, create.worker_id.to_string());
+                        assert!(
+                            api.store
+                                .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+                                .unwrap()
+                                .is_some()
+                        );
+                        let links = api
+                            .store
+                            .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+                            .unwrap();
+                        assert_eq!(
+                            links.len(),
+                            1,
+                            "binding must exist before Runtime materialization"
+                        );
+                        assert_eq!(
+                            Some(&links[0].workdir_id),
+                            create.workdir_attachment_requests[0]
+                                .working_directory
+                                .backend_workdir_id
+                                .as_ref()
+                        );
+                        *captured.lock().unwrap() = links;
+                        next.run(Request::from_parts(parts, Body::from(bytes)))
+                            .await
+                    }
+                },
+            ))
+        },
+    )
+    .await;
+    *callback_api.lock().unwrap() = Some(harness.api.clone());
+    let (status, created) = harness
+        .human(
+            reqwest::Method::POST,
+            &format!("/api/w/{TEST_WORKSPACE_ID}/runtimes/{CONNECTED_RUNTIME}/workers"),
+            json!({
+                "control_operation_id": "new-workdir-startup",
+                "intent": {"kind": "workspace_coding"},
+                "acceptance": {"kind": "run_accepted", "expected_segments": 0},
+                "profile": {"kind": "builtin", "value": "coder"},
+                "workdir_attachment_requests": [{
+                    "alias": "workdir",
+                    "working_directory": {"repository_key": "test-repository", "selector": "HEAD"}
+                }],
+                "authorization": {"kind": "assignment"}
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["state"], "accepted", "{created}");
+    let worker = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        created["worker"]["worker_id"].as_str().unwrap(),
+    );
+    let links = harness
+        .api
+        .store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].alias, "workdir");
+    assert!(!links[0].connection_id.is_empty());
+    assert_eq!(
+        links,
+        *before_create.lock().unwrap(),
+        "creation must not replace the startup connection"
+    );
+    let (status, opened) = connected_worker_request(
+        &harness.backend_url,
+        &harness.identity,
+        &worker,
+        "POST",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/open"),
+        &json!({"target_workdir": "workdir", "expected_connection_id": links[0].connection_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    assert!(
+        !harness
+            .api
+            .workdir_sessions
+            .lock()
+            .unwrap()
+            .observe_worker(&worker)
+            .is_empty(),
+        "canonical provider open must retain a source for compensation"
+    );
+    let summary = harness.api.runtime.worker(&worker).unwrap();
+    assert_eq!(
+        harness
+            .api
+            .store
+            .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .unwrap()
+            .display_name,
+        summary.label,
+        "Runtime's default name must replace the provisional identity"
+    );
+    let cleanup_api = harness.api.clone();
+    let workdir_id = links[0].workdir_id.clone();
+    let (diagnostics, outcome) =
+        run_host_workflow(harness.api.host_executors.host().unwrap(), async move {
+            Ok::<_, Error>(compensate_failed_worker_spawn_observed(
+                &cleanup_api,
+                &summary,
+                &WorkerSpawnCompensationContext {
+                    spawned_workdir_ids: &[workdir_id],
+                },
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        outcome,
+        runtime_api::startup::CompensationOutcome::Completed
+    );
+    assert!(
+        harness
+            .api
+            .workdir_sessions
+            .lock()
+            .unwrap()
+            .observe_worker(&worker)
+            .is_empty()
+    );
+    assert!(
+        harness
+            .api
+            .store
+            .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        harness
+            .api
+            .store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 async fn assert_external_spawn(mixed: bool) {
     use worker_runtime::working_directory::WorkingDirectoryMaterializer;
     let (completed, mut completion) = tokio::sync::mpsc::channel(4);
-    let harness = ConnectedWorkerHarness::start(ConnectedAuthorizationModel { completed }).await;
+    let boundaries = Arc::new(Mutex::new(Vec::new()));
+    let captured = boundaries.clone();
+    let harness = ConnectedWorkerHarness::start_with_layer(
+        ConnectedAuthorizationModel { completed },
+        move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let captured = captured.clone();
+                    async move {
+                        let boundary = if request.uri().path().ends_with("/workdir-attachments") {
+                            Some("attachment_inventory")
+                        } else if request.uri().path().ends_with("/workdir-session/open") {
+                            Some("provider_open")
+                        } else {
+                            None
+                        };
+                        let response = next.run(request).await;
+                        if let Some(boundary) = boundary {
+                            let (parts, body) = response.into_parts();
+                            let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+                            let count = (boundary == "attachment_inventory")
+                                .then(|| {
+                                    serde_json::from_slice::<Value>(&bytes).unwrap()["items"]
+                                        .as_array()
+                                        .map(Vec::len)
+                                })
+                                .flatten();
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push((boundary, parts.status.as_u16(), count));
+                            return Response::from_parts(parts, Body::from(bytes));
+                        }
+                        response
+                    }
+                },
+            ))
+        },
+    )
+    .await;
     let share = ExternalShare::new(&harness.api, "shared-code");
     let reference = mixed.then(|| ExternalShare::new(&harness.api, "shared-reference"));
     assert!(
@@ -195,8 +408,35 @@ async fn assert_external_spawn(mixed: bool) {
     assert_eq!(
         status,
         StatusCode::OK,
-        "{created}; {:?}",
-        harness.runtime_errors.lock().unwrap()
+        "{created}; runtime={:?}; boundaries={:?}; authorization_statuses={:?}",
+        harness.runtime_errors.lock().unwrap(),
+        boundaries.lock().unwrap(),
+        harness
+            .authorizations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(input, status)| (input["operation"].clone(), *status))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        boundaries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(
+                |(boundary, status, count)| *boundary == "attachment_inventory"
+                    && *status == 200
+                    && count == &Some(attachments.len())
+            ),
+        "startup must resolve all reserved aliases before the create response"
+    );
+    assert!(
+        boundaries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(boundary, status, _)| *boundary == "provider_open" && *status == 200)
     );
     let worker = RuntimeWorkerRef::new(CONNECTED_RUNTIME, created["worker_id"].as_str().unwrap());
     let links = harness

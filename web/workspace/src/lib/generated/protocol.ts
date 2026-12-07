@@ -21,7 +21,7 @@ export type StoredStartupFailureAttachment = StartupFailureAttachment;
 
 export type StartupStage = "preflight" | "metadata" | "reconstruction" | "recovery" | "binding" | "feature" | "activation_effects" | "controller";
 
-export type RuntimeStartupReason = "startup_failed" | "segment_empty" | "system_prompt_missing" | "metadata_pending" | "metadata_missing" | "metadata_inactive" | "manifest_missing" | "allocation_failed" | "session_read_failed" | "metadata_read_failed" | "provider_failed" | "attribution_failed" | "feature_failed";
+export type RuntimeStartupReason = "startup_failed" | "segment_empty" | "system_prompt_missing" | "metadata_pending" | "metadata_missing" | "metadata_inactive" | "manifest_missing" | "allocation_failed" | "session_read_failed" | "metadata_read_failed" | "provider_failed" | "attribution_failed" | "feature_failed" | "workspace_connection_failed" | "profile_source_failed" | "manifest_resolve_failed" | "feature_binding_failed" | "prompt_projection_failed" | "session_store_failed" | "metadata_store_failed" | "runtime_layout_failed" | "feature_storage_failed" | "plugin_failed" | "backend_job_binding_failed" | "flow_feature_failed" | "workdir_scope_failed" | "retired_profile";
 
 export type RuntimeStartupCause = { stage: StartupStage, reason: RuntimeStartupReason, };
 

@@ -15,8 +15,8 @@
 //! there is no HTTP-to-outcome conversion, default rejection or retry authorization.
 //! These observations are **not** a second durable result authority.
 //!
-//! `StartupCause` is an untagged concrete union of the adopted Session and Runtime
-//! causes and the enum-only `StartupBoundaryCause`. The existing `session_registration`
+//! `StartupCause` is an untagged concrete union of the adopted Session, Runtime and
+//! Workdir causes and the enum-only `StartupBoundaryCause`. The existing `session_registration`
 //! and `worker_startup` identities and details remain unchanged. Boundary observations
 //! use `startup_boundary` and distinguish timeout, transport, decode, invalid response,
 //! size limit, unsupported version/reason and finalize failure. The cause does not carry
@@ -40,7 +40,9 @@
 //!    deliberately emit the **minimum public-safe schema**, using a fresh Browser/public
 //!    projection; Runtime does not relabel InternalTransfer output as Browser output.
 //!    Session disclosure requires an explicit current `SessionFailureVisibility` under
-//!    authenticated Runtime scope, never a received/public label.
+//!    authenticated Runtime scope, never a received/public label. Workdir disclosure
+//!    requires the same current cause visibility before invoking its concrete projector
+//!    with an explicit `WorkdirFailureVisibility`.
 //!    `ProblemResponse::from_projected` supports callers already holding a
 //!    `ProjectedFailure<Browser, StartupCause>` and typed facts.
 //! 5. Remote clients call `decode_startup_problem(bytes, status, content_type, sender_boundary)`.
@@ -73,13 +75,13 @@
 //! | Runtime empty Segment / missing prompt | 400 | 400 |
 //! | Runtime metadata pending/missing/inactive / manifest missing | 409 | 409 |
 //! | Runtime allocation failure | 503 | 503 |
-//! | Other closed Runtime startup reasons | 500 | 500 |
+//! | Other closed Runtime startup reasons / Workdir startup failure | 500 | 500 |
 //!
 //! Classification uses typed causes only, never severity, diagnostic order, explanation,
 //! HTTP hints, compensation or resources. Browser Session explanations explicitly name
 //! `session.record`, the principal class and the Worker impact. Domain projectors retain
-//! only their allowlisted context and remove operation references; received text is not
-//! a source of public explanations.
+//! only their allowlisted details and context; received explanations and arbitrary context
+//! references are not sources of public output.
 //!
 //! `yoi_startup` retains independently: acceptance, execution, optional finalization stage
 //! and compensation, optional **Backend compensation** even without finalization, optional
@@ -180,6 +182,7 @@ use protocol::session_failure::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use workdir::failure::{WorkdirFailureDetails, WorkdirFailureVisibility};
 
 use crate::{
     RuntimeStartupCause, RuntimeStartupReason, StartupFailureAttachment, StartupIoKind,
@@ -201,6 +204,7 @@ fn budget() -> Budget {
 pub enum StartupCause {
     Session(SessionRegistrationCause),
     Runtime(RuntimeStartupCause),
+    Workdir(WorkdirFailureDetails),
     Boundary(StartupBoundaryCause),
 }
 
@@ -278,6 +282,7 @@ impl FailureCause for StartupCause {
         match self {
             Self::Session(cause) => cause.identity(),
             Self::Runtime(cause) => cause.identity(),
+            Self::Workdir(cause) => cause.identity(),
             Self::Boundary(cause) => cause.identity(),
         }
     }
@@ -286,6 +291,7 @@ impl FailureCause for StartupCause {
         match self {
             Self::Session(cause) => cause.validate(),
             Self::Runtime(cause) => cause.validate(),
+            Self::Workdir(cause) => cause.validate(),
             Self::Boundary(cause) => cause.validate(),
         }
     }
@@ -295,6 +301,7 @@ impl WireDetails for StartupCause {
     fn supports(domain: &str, reason: &str, version: u16) -> bool {
         SessionRegistrationCause::supports(domain, reason, version)
             || RuntimeStartupCause::supports(domain, reason, version)
+            || WorkdirFailureDetails::supports(domain, reason, version)
             || StartupBoundaryCause::supports(domain, reason, version)
     }
 }
@@ -322,6 +329,23 @@ fn wrap<D>(
         explanation,
         context: disclosure.context,
     }
+}
+
+fn workdir_startup_disclosure<A>(
+    cause: &WorkdirFailureDetails,
+    facts: &FailureFacts<StartupCause>,
+    visibility: &WorkdirFailureVisibility,
+) -> Result<Disclosure<StartupCause>, ContractError>
+where
+    A: error_contract::Audience,
+    WorkdirFailureDetails:
+        ProjectFor<A, Authorization = WorkdirFailureVisibility, Details = WorkdirFailureDetails>,
+{
+    let concrete = domain_facts(*cause, facts)?;
+    let disclosed =
+        <WorkdirFailureDetails as ProjectFor<A>>::disclose(cause, &concrete, visibility)?;
+    let explanation = disclosed.explanation.clone();
+    Ok(wrap(disclosed, StartupCause::Workdir, explanation))
 }
 
 fn session_explanation(cause: &SessionRegistrationCause) -> String {
@@ -367,6 +391,20 @@ fn runtime_explanation(cause: &RuntimeStartupCause) -> &'static str {
         ProviderFailed => "Worker startup provider initialization failed.",
         AttributionFailed => "Worker startup attribution failed.",
         FeatureFailed => "Worker startup feature initialization failed.",
+        WorkspaceConnectionFailed
+        | ProfileSourceFailed
+        | ManifestResolveFailed
+        | FeatureBindingFailed
+        | PromptProjectionFailed
+        | SessionStoreFailed
+        | MetadataStoreFailed
+        | RuntimeLayoutFailed
+        | FeatureStorageFailed
+        | PluginFailed
+        | BackendJobBindingFailed
+        | FlowFeatureFailed
+        | WorkdirScopeFailed
+        | RetiredProfile => cause.public_explanation(),
     }
 }
 
@@ -436,6 +474,8 @@ where
     SessionRegistrationCause:
         ProjectFor<A, Authorization = SessionFailureVisibility, Details = SessionRegistrationCause>,
     RuntimeStartupCause: ProjectFor<A, Authorization = (), Details = RuntimeStartupCause>,
+    WorkdirFailureDetails:
+        ProjectFor<A, Authorization = WorkdirFailureVisibility, Details = WorkdirFailureDetails>,
 {
     match cause {
         StartupCause::Session(cause) => {
@@ -458,6 +498,18 @@ where
                 StartupCause::Runtime,
                 runtime_explanation(cause).into(),
             ))
+        }
+        StartupCause::Workdir(cause) => {
+            if !visibility.can_view_cause {
+                return Err(ContractError::ProjectionUnavailable);
+            }
+            workdir_startup_disclosure::<A>(
+                cause,
+                facts,
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            )
         }
         StartupCause::Boundary(boundary) => Ok(Disclosure::new(
             cause.clone(),
@@ -500,6 +552,13 @@ impl ProjectFor<InternalTransfer> for StartupCause {
                     runtime_explanation(cause).into(),
                 ))
             }
+            Self::Workdir(cause) => workdir_startup_disclosure::<InternalTransfer>(
+                cause,
+                facts,
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            ),
             Self::Boundary(cause) => Ok(Disclosure::new(self.clone(), boundary_explanation(cause))),
         }
     }
@@ -515,10 +574,22 @@ impl ProjectFor<Telemetry> for StartupCause {
         _: &(),
     ) -> Result<Disclosure<Self>, ContractError> {
         // Reuse concrete domain allowlists, not arbitrary received context.
-        let mut disclosure = <Self as ProjectFor<InternalTransfer>>::disclose(self, facts, &())?;
+        let mut disclosure = match self {
+            Self::Workdir(cause) => workdir_startup_disclosure::<Telemetry>(
+                cause,
+                facts,
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            )?,
+            _ => <Self as ProjectFor<InternalTransfer>>::disclose(self, facts, &())?,
+        };
+        // Only the operation owner's validated correlation may reach telemetry.
+        disclosure.context.correlation = None;
         let stage = match self {
             Self::Session(_) => "binding",
             Self::Runtime(_) => "runtime",
+            Self::Workdir(_) => "workdir",
             Self::Boundary(StartupBoundaryCause {
                 reason: StartupBoundaryReason::FinalizeFailed,
             }) => "finalize",
@@ -595,8 +666,23 @@ impl ApiBoundary<StartupCause> for StartupBoundary {
                 | RuntimeStartupReason::MetadataReadFailed
                 | RuntimeStartupReason::ProviderFailed
                 | RuntimeStartupReason::AttributionFailed
-                | RuntimeStartupReason::FeatureFailed => Internal,
+                | RuntimeStartupReason::FeatureFailed
+                | RuntimeStartupReason::WorkspaceConnectionFailed
+                | RuntimeStartupReason::ProfileSourceFailed
+                | RuntimeStartupReason::ManifestResolveFailed
+                | RuntimeStartupReason::FeatureBindingFailed
+                | RuntimeStartupReason::PromptProjectionFailed
+                | RuntimeStartupReason::SessionStoreFailed
+                | RuntimeStartupReason::MetadataStoreFailed
+                | RuntimeStartupReason::RuntimeLayoutFailed
+                | RuntimeStartupReason::FeatureStorageFailed
+                | RuntimeStartupReason::PluginFailed
+                | RuntimeStartupReason::BackendJobBindingFailed
+                | RuntimeStartupReason::FlowFeatureFailed
+                | RuntimeStartupReason::WorkdirScopeFailed
+                | RuntimeStartupReason::RetiredProfile => Internal,
             },
+            (_, StartupCause::Workdir(_)) => Internal,
             (_, StartupCause::Boundary(cause)) => match cause.reason {
                 StartupBoundaryReason::Timeout => GatewayTimeout,
                 StartupBoundaryReason::FinalizeFailed => Internal,
@@ -807,6 +893,10 @@ fn startup_envelope_schema(generator: &mut schemars::SchemaGenerator) -> schemar
         (
             "worker_startup",
             FailureEnvelope::<RuntimeStartupCause>::json_schema(generator),
+        ),
+        (
+            "workdir",
+            FailureEnvelope::<WorkdirFailureDetails>::json_schema(generator),
         ),
         (
             "startup_boundary",
@@ -1122,6 +1212,148 @@ pub fn decode_startup_problem(
                     failure.with_backend_result_persistence(extension.backend_result_persistence),
                 ),
                 Err(_) => Invalid,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Connect the Workdir projector to the startup codec, public response and storage codec.
+    //! These checks do not claim Runtime router integration or durable storage effects.
+    use super::*;
+    use workdir::failure::{WorkdirFailure, WorkdirFailureOperation};
+    use workdir::{WorkdirError, WorkdirFailureReason};
+
+    #[test]
+    fn workdir_startup_roundtrips_public_and_storage_without_source_or_received_text() {
+        let visible = SessionFailureVisibility {
+            can_view_cause: true,
+        };
+        for operation in [
+            WorkdirFailureOperation::SessionOpen,
+            WorkdirFailureOperation::AttachmentProjection,
+        ] {
+            let source = WorkdirFailure::new(
+                operation,
+                WorkdirError::Unavailable(
+                    "TEST_ONLY_CREDENTIAL /private/provider/path raw_http_body".into(),
+                )
+                .with_failure_reason(WorkdirFailureReason::HttpTimeout),
+            );
+            let expected = StartupCause::Workdir(*source.details());
+            let projected = project_failure::<InternalTransfer, _>(
+                &FailureFacts::new(source).unwrap(),
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            )
+            .unwrap();
+            let primary = StartupFailureAttachment::from_projected(&projected).unwrap();
+            let encoded: String =
+                serde_json::from_value(serde_json::to_value(primary).unwrap()).unwrap();
+            let mut envelope: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            envelope["explanation"] = "PRIVATE_RECEIVED_TEXT /private/provider/path".into();
+            envelope["context"]["correlation"] = "private-received-correlation".into();
+            envelope["context"]["operations"][0]["operation_ref"] =
+                "private-received-reference".into();
+            let primary: StartupFailureAttachment =
+                serde_json::from_value(serde_json::json!(envelope.to_string())).unwrap();
+            let DecodeFailure::Known(decoded) = primary.decode::<StartupCause>() else {
+                panic!("Workdir details must decode as a concrete startup cause");
+            };
+            assert_eq!(decoded.facts().cause(), &expected);
+            assert!(
+                primary
+                    .project_for::<Browser, StartupCause>(&SessionFailureVisibility::default())
+                    .is_err()
+            );
+            assert!(
+                primary
+                    .project_for::<error_contract::Tool, StartupCause>(
+                        &SessionFailureVisibility::default()
+                    )
+                    .is_err()
+            );
+            let tool = primary
+                .project_for::<error_contract::Tool, StartupCause>(&visible)
+                .unwrap();
+            assert_eq!(tool.details(), &expected);
+            let failure = WorkerCreateFailure::new(
+                WorkerStartupFailure {
+                    primary,
+                    secondary: Vec::new(),
+                    resources: None,
+                    persistence: None,
+                    io_kind: None,
+                },
+                StartupOperationFacts {
+                    acceptance: CreationAcceptance::Unknown,
+                    execution: ExecutionOutcome::Unknown,
+                    finalize: None,
+                    backend_compensation: None,
+                    correlation: None,
+                },
+            )
+            .unwrap();
+            let telemetry = failure.telemetry().unwrap();
+            assert_eq!(telemetry.details(), &expected);
+            assert!(telemetry.context().correlation.is_none());
+            let telemetry = StartupFailureAttachment::from_projected(&telemetry).unwrap();
+            let stored = failure.encode_storage().unwrap();
+            let DecodeStoredWorkerCreateFailure::Known(restored) =
+                decode_stored_worker_create_failure(&stored)
+            else {
+                panic!("Workdir startup cause must survive the storage codec");
+            };
+            assert_eq!(restored.operation(), failure.operation());
+            let DecodeFailure::Known(decoded) = restored.startup().primary.decode::<StartupCause>()
+            else {
+                panic!("stored Workdir startup cause must remain known");
+            };
+            assert_eq!(decoded.facts().cause(), &expected);
+            let mut outputs = vec![
+                stored,
+                serde_json::to_string(&telemetry).unwrap(),
+                serde_json::to_string(&StartupFailureAttachment::from_projected(&tool).unwrap())
+                    .unwrap(),
+            ];
+            for boundary in [StartupBoundary::Browser, StartupBoundary::Runtime] {
+                let response = restored
+                    .problem(boundary, &visible, "/workers/create")
+                    .unwrap();
+                assert_eq!(response.status, 500);
+                let DecodeStartupProblem::Known(normalized) = decode_startup_problem(
+                    response.body(),
+                    response.status,
+                    response.content_type,
+                    boundary,
+                ) else {
+                    panic!("Workdir Problem must survive receiver normalization");
+                };
+                let DecodeFailure::Known(decoded) =
+                    normalized.startup().primary.decode::<StartupCause>()
+                else {
+                    panic!("normalized Workdir startup cause must remain known");
+                };
+                assert_eq!(decoded.facts().cause(), &expected);
+                assert_eq!(normalized.operation(), failure.operation());
+                outputs.push(String::from_utf8(response.into_body()).unwrap());
+            }
+            for output in outputs {
+                for secret in [
+                    "TEST_ONLY_CREDENTIAL",
+                    "/private/provider/path",
+                    "raw_http_body",
+                    "PRIVATE_RECEIVED_TEXT",
+                    "private-received-correlation",
+                    "private-received-reference",
+                ] {
+                    assert!(
+                        !output.contains(secret),
+                        "unexpected disclosure of {secret}"
+                    );
+                }
             }
         }
     }

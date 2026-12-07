@@ -380,8 +380,15 @@ impl WorkerAuthorityView {
                 |row| row.get::<_, bool>(0),
             )?)
         })?;
-        if deleting
-            || self
+        if deleting {
+            return Err(denied("Worker belonged to an explicitly deleted Subject"));
+        }
+        // A core binding is positive provenance, not a failed Subject lookup.
+        // Its lineage checks consult the Subject provider only for Subject roots;
+        // Account-root Workers must not depend on that provider being available.
+        // Retained legacy Workers still need the provider's deletion tombstone.
+        if self.core_grant(worker)?.is_none()
+            && self
                 .subject_store()?
                 .worker_subject_deleted(&worker.runtime_id, &worker.worker_id)
                 .map_err(subjektiv_store_error)?
@@ -897,7 +904,7 @@ pub(super) fn has_subject_authority(
         let Some(grant) = core else { break };
         use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
         match grant.source {
-            CoreWorkerGrantSource::Account { .. } => break,
+            CoreWorkerGrantSource::Account { .. } => return Ok(false),
             CoreWorkerGrantSource::LaunchPolicy { parent, .. }
             | CoreWorkerGrantSource::Delegation { parent } => match parent {
                 CoreWorkerGrantParent::SubjectBody { .. }
@@ -1006,7 +1013,15 @@ pub(super) fn plugin_execution_identity(
     worker: &RuntimeWorkerRef,
 ) -> ApiResult<crate::plugin_plan::HostExecutionIdentity> {
     validate_worker(api, worker)?;
-    let (principal_id, delegation_id) = if let Some(grant) = live_child_grant(api, worker)? {
+    let (principal_id, delegation_id) = if WorkerAuthorityView::from(api)
+        .live_core_grant(worker)?
+        .is_some()
+    {
+        (
+            format!("worker:{}/{}", worker.runtime_id, worker.worker_id),
+            None,
+        )
+    } else if let Some(grant) = live_child_grant(api, worker)? {
         (
             format!("subject:{}", grant.subject_id),
             Some(grant.source_change_id),

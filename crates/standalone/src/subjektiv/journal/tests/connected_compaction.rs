@@ -317,6 +317,7 @@ async fn local_host_compaction_freezes_pending_journal_through_request_and_durab
                 .session_fully_reflected(&fixture.context.session_id)
                 .unwrap()
         );
+        prepared.worker_mut().install_compaction_feature().unwrap();
         prepared.worker_mut().compact(0).await.unwrap();
         assert!(model.updated.load(Ordering::SeqCst));
         let worker = prepared.worker();

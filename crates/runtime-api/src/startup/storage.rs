@@ -65,6 +65,13 @@ impl ProjectFor<Storage> for StartupCause {
                     runtime_explanation(cause).into(),
                 ))
             }
+            Self::Workdir(cause) => workdir_startup_disclosure::<Storage>(
+                cause,
+                facts,
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            ),
             Self::Boundary(cause) => {
                 let concrete = domain_facts(*cause, facts)?;
                 let disclosed =
