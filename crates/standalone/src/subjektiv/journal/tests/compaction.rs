@@ -256,9 +256,10 @@ async fn public_mid_turn_compactions_preserve_originals_and_drain_after_cancel_a
         );
         model.partial_stream_paused.notified().await;
         cancel_and_wait(&mut client, 1).await;
+        let rollback_request_id = protocol::new_submission_request_id();
         client
             .send(&protocol::Method::submit_text(
-                protocol::new_submission_request_id(),
+                rollback_request_id.clone(),
                 ROLLED_BACK,
             ))
             .await
@@ -271,9 +272,10 @@ async fn public_mid_turn_compactions_preserve_originals_and_drain_after_cancel_a
             .flat_map(|segment| source_store.read_all(session, *segment).unwrap())
             .collect();
         assert!(
-            serde_json::to_string(&before_rollback)
-                .unwrap()
-                .contains(ROLLED_BACK),
+            before_rollback.iter().any(|entry| matches!(entry,
+                session_store::LogEntry::AnnotatedUserInput { segments, .. }
+                    if segments.iter().any(|segment| matches!(segment,
+                        protocol::Segment::Text { content } if content == ROLLED_BACK)))),
             "the submitted input must reach the actual durable rollback boundary"
         );
         cancel_and_wait(&mut client, 2).await;
@@ -333,10 +335,46 @@ async fn public_mid_turn_compactions_preserve_originals_and_drain_after_cancel_a
                 .count(),
             2
         );
+        let checkpoint_metadata =
+            session_store::FsWorkerStore::new(workers.worker_metadata_dir(host.record().worker_id))
+                .unwrap()
+                .read_by_name(&host.record().storage_key)
+                .unwrap()
+                .unwrap();
+        let active_segment = checkpoint_metadata.active.unwrap().segment_id.unwrap();
+        let active_records = source_store.read_all(session, active_segment).unwrap();
+        let active_checkpoint = active_records.iter().rev().find_map(|record| match record {
+            session_store::LogEntry::Extension { domain, payload, .. }
+                if domain == "worker.pending_activations.v1" => Some(payload),
+            _ => None,
+        }).expect("active head must retain the admission checkpoint");
         assert!(
-            !serde_json::to_string(&raw).unwrap().contains(ROLLED_BACK),
-            "pre-AI cancellation must roll back the speculative input"
+            !active_checkpoint.to_string().contains(ROLLED_BACK),
+            "the recovery checkpoint must not retain executable rolled-back input"
         );
+        for record in &raw {
+            let mut value = serde_json::to_value(record).unwrap();
+            if !value.to_string().contains(ROLLED_BACK) {
+                continue;
+            }
+            // Historical admission is not speculative conversation history.
+            // Allow only this request's exact input field, never arbitrary extensions.
+            assert!(matches!(record, session_store::LogEntry::Extension { domain, .. }
+                if domain == "worker.pending_activations.v1"));
+            assert_eq!(
+                value["payload"]["activating"]["submission_request_id"].as_str(),
+                Some(rollback_request_id.as_str())
+            );
+            let input = value.pointer_mut("/payload/activating/input").unwrap();
+            assert_eq!(
+                std::mem::take(input),
+                serde_json::to_value(vec![protocol::Segment::text(ROLLED_BACK)]).unwrap()
+            );
+            assert!(
+                !value.to_string().contains(ROLLED_BACK),
+                "pre-AI cancellation must roll back all speculative history"
+            );
+        }
         assert!(
             serde_json::to_string(&raw).unwrap().contains(SUMMARY),
             "real rewrite did not persist its summary"

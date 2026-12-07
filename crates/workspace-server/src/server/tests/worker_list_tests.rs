@@ -222,6 +222,42 @@ async fn known_list_projects_live_state_without_launch_or_workdir_details() {
             .state,
         WorkerListState::Idle
     );
+    let item = listed
+        .items
+        .iter()
+        .find(|item| item.subject.worker_id == f.worker.worker_id)
+        .unwrap();
+    let json = serde_json::to_value(item).unwrap();
+    assert!(
+        json.as_object().unwrap().keys().all(|field| matches!(
+            field.as_str(),
+            "subject" | "worker" | "display_name" | "state" | "relation" | "permissions"
+        )),
+        "registry fallback must disclose only the list projection: {json}"
+    );
+    // Removing the retained registry also removes its control relation; it must
+    // disappear from discovery, and the former public identity must stay unknown.
+    let removed_worker = item.worker.clone();
+    f.api
+        .store
+        .delete_worker_registry(TEST_WORKSPACE_ID, &f.worker)
+        .unwrap();
+    let removed = list(&f, &controller).await;
+    assert_eq!(removed.items.len(), 1);
+    assert_eq!(removed.items[0].subject.worker_id, other.worker_id);
+    assert_eq!(removed.items[0].state, WorkerListState::Idle);
+    assert!(!removed.truncated);
+    let error = known_worker_details(
+        State(f.api.clone()),
+        AxumPath(ScopedRuntimeWorkerPath {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            worker: RuntimeWorkerRef::new(&f.worker.runtime_id, removed_worker),
+        }),
+        ticket_check_headers(&controller),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -466,6 +502,35 @@ async fn known_list_is_grant_bounded_and_same_names_do_not_collapse_identity() {
     assert_eq!(both.items[0].display_name, both.items[1].display_name);
     assert_ne!(both.items[0].worker, both.items[1].worker);
     assert_ne!(both.items[0].subject, both.items[1].subject);
+    f.runtime
+        .workers
+        .lock()
+        .unwrap()
+        .retain(|worker| worker.worker != f.worker);
+    let with_unavailable = list(&f, &controller).await;
+    assert_eq!(with_unavailable.items.len(), 2);
+    for item in &with_unavailable.items {
+        assert_eq!(
+            item.state,
+            if item.subject.worker_id == f.worker.worker_id {
+                WorkerListState::Unavailable
+            } else {
+                WorkerListState::Idle
+            }
+        );
+    }
+    assert_eq!(
+        with_unavailable
+            .items
+            .iter()
+            .map(|item| &item.subject)
+            .collect::<Vec<_>>(),
+        both.items
+            .iter()
+            .map(|item| &item.subject)
+            .collect::<Vec<_>>(),
+        "one failed Runtime detail must not hide its authorized peer"
+    );
     f.api.config.max_records = 1;
     let bounded = list(&f, &controller).await;
     assert_eq!(bounded.limit, 1);

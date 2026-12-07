@@ -549,6 +549,12 @@ async fn exercise_restored_parent_control(reopen_runtime: bool) {
             restored_clients[0].0.worker_id.to_string(),
             parent.worker_id
         );
+        assert!(child_handle.same_controller(&handle(&captures, &child)));
+        assert_eq!(
+            captures.handles.lock().unwrap().len(),
+            3,
+            "two original Controllers and only the restored parent"
+        );
         let client = restored_clients[0].1.clone();
         assert_eq!(client.kind(), "runtime-owned-workspace-client");
         let tools = tools_for_restored_client(root.path(), client).await;

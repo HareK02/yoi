@@ -431,6 +431,14 @@ mod objective_retirement_contract {
                     version: 148,
                     name: schema_convergence::MIGRATION_NAME.into()
                 },
+                WorkspaceSchemaMigrationStep {
+                    version: 149,
+                    name: external_workdir_owner::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 150,
+                    name: runtime_enrollment_store::MIGRATION_NAME.into()
+                },
             ]
         );
         drop(conn);
@@ -686,6 +694,14 @@ mod objective_retirement_contract {
                 WorkspaceSchemaMigrationStep {
                     version: 148,
                     name: schema_convergence::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 149,
+                    name: external_workdir_owner::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 150,
+                    name: runtime_enrollment_store::MIGRATION_NAME.into()
                 },
             ]
         );

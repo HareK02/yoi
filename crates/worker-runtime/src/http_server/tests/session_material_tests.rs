@@ -714,12 +714,10 @@ fn archive_scope_and_legacy_active_pointer_are_checked_and_erase_retry_never_res
     );
     let staged_diagnostics =
         diagnostics.with_file_name(format!(".{}.tmp-42-1", request.operation_id));
-    std::fs::create_dir_all(&staged_diagnostics).unwrap();
-    std::fs::write(
-        staged_diagnostics.join("partial-original.log"),
-        "incomplete copy",
-    )
-    .unwrap();
+    // This exact operation's interrupted diagnostics copy will fail cleanup.
+    // Unlike replacing the Session root, it does not corrupt the ownership
+    // inventory that must be checked before the permanent erase is admitted.
+    std::fs::write(&staged_diagnostics, "interrupted diagnostics copy").unwrap();
     let unrelated = diagnostics.with_file_name("another-operation");
     std::fs::create_dir_all(&unrelated).unwrap();
     std::fs::write(unrelated.join("untouched.log"), "unrelated diagnostic").unwrap();
@@ -777,24 +775,36 @@ fn archive_scope_and_legacy_active_pointer_are_checked_and_erase_retry_never_res
     )
     .unwrap();
     assert!(!staged.join("session.json").exists());
-    // Simulate the documented fence-before-physical-removal failure boundary.
+    // Enter through Runtime so it saves the real parent ownership checkpoint
+    // before fencing the Session and attempting copy cleanup. A bare retention
+    // tombstone cannot authorize a later parent-source erase.
     let retention = runtime_session_retention(f.temp.path());
+    let error = f
+        .runtime
+        .delete_session_public_source_scoped(
+            &f.scope,
+            &source,
+            &f.session.to_string(),
+            SessionDeletionIntent::ErasePermanently,
+        )
+        .unwrap_err();
     assert!(
-        retention
-            .delete(
-                f.session,
-                SessionDeletionIntent::ErasePermanently,
-                || Err::<(), _>(session_store::StoreError::Io(std::io::Error::other(
-                    "injected erase failure"
-                )))
-            )
-            .is_err()
+        error
+            .to_string()
+            .contains("Archived diagnostics erasure identity mismatch"),
+        "{error}"
     );
+    assert!(matches!(
+        retention.ensure_live(f.session),
+        Err(session_store::StoreError::SessionErased(id)) if id == f.session
+    ));
     assert!(root.exists());
     assert!(matches!(
         reader.read_content(&descriptor, 0, 64),
         Err(session_store::public_material::PublicMaterialError::Erased)
     ));
+    // Clear only the failed copy artifact; never restore erased original bytes.
+    std::fs::remove_file(&staged_diagnostics).unwrap();
     f.runtime
         .delete_session_public_source_scoped(
             &f.scope,

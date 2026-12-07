@@ -877,7 +877,10 @@ impl InternalWorkerSessionHandle {
                 }
                 result => result?,
             };
-            if receipt.disposition == protocol::SubmissionDisposition::Started || !can_start {
+            if receipt.outcome != protocol::SubmissionOutcome::Accepted
+                || receipt.disposition == protocol::SubmissionDisposition::Started
+                || !can_start
+            {
                 return Ok(receipt);
             }
             state.interrupted = false;

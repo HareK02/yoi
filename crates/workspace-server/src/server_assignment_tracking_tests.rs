@@ -1615,6 +1615,38 @@ async fn public_assignment_pages_and_diagnostics_require_scoped_read_and_reject_
         format!("/api/w/{TEST_WORKSPACE_ID}"),
         format!("/workspaces/{TEST_WORKSPACE_ID}"),
     ] {
+        for suffix in [
+            "assignment-tracking/assignments?limit=1".to_string(),
+            format!(
+                "assignment-diagnostics?assignment_id={}&limit=1",
+                current.assignment_id
+            ),
+        ] {
+            let denied = tracking_response(
+                app.clone(),
+                Request::builder()
+                    .uri(format!("{prefix}/tickets/{ticket}/{suffix}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            if prefix.starts_with("/api/") {
+                assert_eq!(denied["message"], "Workspace membership required");
+            } else {
+                assert!(denied.is_null(), "{denied}");
+            }
+            for field in ["items", "assignment_id", "payload_json"] {
+                assert!(denied.get(field).is_none(), "{denied}");
+            }
+        }
+    }
+    seed_test_workspace_member(&api, "diagnostics-reader").await;
+    for prefix in [
+        format!("/api/w/{TEST_WORKSPACE_ID}"),
+        format!("/workspaces/{TEST_WORKSPACE_ID}"),
+    ] {
         let path = format!("{prefix}/tickets/{ticket}/assignment-tracking/assignments?limit=1");
         tracking_response(
             app.clone(),
