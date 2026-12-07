@@ -6346,15 +6346,22 @@ async fn memory_native_admission_reads_reserved_authority_while_host_writer_owns
         assert!(writer_result.is_ok(), "job={job_worker}: {writer_result:?}");
         assert!(result.is_ok(), "job={job_worker}: {result:?}");
         fixture.adopt_policy("{}", "{}").await;
-        let revoked = subject_authorization::subject_effect_store(
-            &fixture.api,
-            &store,
-            &worker,
-            &fixture.subject,
-            "memory.surface.prepare",
+        // Reuse the same prepared store: no overlay may outlive an admission.
+        // Ordinary authorization must also observe the replacement immediately.
+        assert!(
+            subject_authorization::authorize_scope(
+                &fixture.api,
+                &worker,
+                &server_api::authorization::OperationAuthorizationRequest {
+                    operation: "memory.surface.prepare".into(),
+                    resource: subject_permission(&fixture.subject, "memory.surface.prepare")
+                        .resource,
+                },
+            )
+            .is_err()
         );
         let result = subjektiv::api::execute(
-            &revoked,
+            &effect_store,
             &context,
             server_api::SubjektivMemoryBackendOperation::PrepareSurface(
                 serde_json::from_value(json!({})).unwrap(),
