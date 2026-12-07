@@ -4,6 +4,11 @@
 use super::super::core_worker_creation_tests::configure_worker_default;
 use super::*;
 
+#[path = "ordinary_account_acceptance_tests.rs"]
+mod ordinary_account_acceptance;
+#[path = "ordinary_unbound_acceptance_tests.rs"]
+mod ordinary_unbound_acceptance;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn account_default_runs_standard_profile_without_subject_provider_and_empty_stays_denied() {
     use worker_runtime::working_directory::WorkingDirectoryMaterializer;

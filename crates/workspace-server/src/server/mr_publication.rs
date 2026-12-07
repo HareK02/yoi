@@ -163,48 +163,14 @@ pub(super) fn publish(
         )
         .into());
     }
-    let runtime_worker = api
-        .runtime
-        .worker(&worker)
-        .map_err(RuntimeRegistryError::into_error)?;
-    let mut selected = None;
-    for link in api
-        .store
-        .list_worker_workdir_links(api.workspace_id(), &worker)?
-        .into_iter()
-        .filter(|l| l.unlinked_at.is_none())
-    {
-        if !runtime_worker.workdir_attachments.iter().any(|a| {
-            a.alias.as_str() == link.alias
-                && a.working_directory.summary.working_directory_id == link.workdir_id
-        }) {
-            continue;
-        }
-        let Some(status) = api
-            .runtime
-            .working_directory(&worker.runtime_id, &link.workdir_id)
-            .map_err(RuntimeRegistryError::into_error)?
-            .working_directory
-        else {
-            continue;
-        };
-        if validate_assigned_workdir_source(
-            &status.summary,
-            &mr.repository_id,
-            selector,
-            &approval.subject_ref,
-        )
-        .is_ok()
-        {
-            selected = Some(link);
-            break;
-        }
-    }
-    let link = selected.ok_or_else(|| {
-        merge_request::MergeRequestError::NotReady(
-            "no clean exact-source MR Workdir is currently available".into(),
-        )
-    })?;
+    let source_workdir = mr_source::resolve(
+        api,
+        &worker,
+        &mr.repository_id,
+        selector,
+        &approval.subject_ref,
+    )?;
+    let link = source_workdir.link.clone();
     let target = observe_published_merge_ref(
         api,
         api.workspace_id(),

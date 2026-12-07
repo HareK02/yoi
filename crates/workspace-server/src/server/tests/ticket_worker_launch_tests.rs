@@ -1081,6 +1081,7 @@ async fn mr_open_retains_source_before_first_review_and_observed_result() {
             control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
             authorization: test_worker_operation_authorization(&[
                 ("ticket", &["ticket.implementation_result.write"]),
+                ("filesystem", &["filesystem.read"]),
                 (
                     "merge_request",
                     &["merge_request.open", "merge_request.read"],
