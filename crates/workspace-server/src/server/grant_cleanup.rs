@@ -238,6 +238,35 @@ pub(super) async fn execute(
     }
 }
 
+async fn retire_completed(
+    api: &WorkspaceApi,
+    guard: &Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    grant: &ExternalWorkdirGrantRecord,
+    owner: &LoadedCleanupOperation,
+) -> ApiResult<()> {
+    let grant = grant.clone();
+    let owner = owner.clone();
+    db(
+        api,
+        guard,
+        Reason::GrantCleanupPersistenceFailed,
+        move |api| {
+            let response = external_workdir_grant_response(&api, &grant)?;
+            if !api
+                .store
+                .retire_external_workdir_registration(&owner, &response, &now())?
+            {
+                return Err(Error::WorkdirAttachmentConflict(
+                    "External cleanup retirement awaits attachment reservation release".into(),
+                )
+                .into());
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
 async fn execute_inner(
     api: &WorkspaceApi,
     workdir_id: &str,
@@ -297,7 +326,15 @@ async fn execute_inner(
             Ok((grant, target, state, owner, intent))
         })
         .await?;
-    if state == "completed" || (owner.is_none() && intent.is_none()) {
+    if state == "completed" {
+        if let Some(owner) = &owner {
+            return retire_completed(api, &guard, &grant, owner).await;
+        }
+        // Legacy completion without a structured release proof is retained;
+        // it cannot acquire dispatch authority or be erased on restart.
+        return Ok(());
+    }
+    if owner.is_none() && intent.is_none() {
         // A legacy row cannot acquire never-dispatched authority on inspection
         // or restart, even when the present attachment set happens to match.
         return Ok(());
@@ -644,6 +681,7 @@ async fn execute_inner(
             .await?;
         }
         let grant_id = grant.grant_id.clone();
+        let grant = grant.clone();
         if let Err(error) = db(api, &guard, Reason::GrantAuditFailed, move |api| {
             Ok(api.store.record_external_workdir_audit(
                 &grant.workspace_id,
@@ -694,6 +732,6 @@ async fn execute_inner(
             }
             Err(error)
         }
-        None => Ok(()),
+        None => retire_completed(api, &guard, &grant, &owner).await,
     }
 }

@@ -30635,14 +30635,20 @@ fn external_workdir_grant_response(
     api: &WorkspaceApi,
     grant: &ExternalWorkdirGrantRecord,
 ) -> Result<ExternalWorkdirGrantResponse> {
-    let fresh = api
+    let Some(fresh) = api
         .store
         .get_external_workdir_grant(&grant.workspace_id, &grant.grant_id)?
-        .ok_or_else(|| {
-            Error::RegistryInconsistency(
-                "External Workdir grant disappeared during observation".into(),
-            )
-        })?;
+    else {
+        return api
+            .store
+            .completed_external_workdir_receipt(&grant.workspace_id, &grant.grant_id)?
+            .map(|(_, response)| response)
+            .ok_or_else(|| {
+                Error::RegistryInconsistency(
+                    "External Workdir grant disappeared during observation".into(),
+                )
+            });
+    };
     let grant = &fresh;
     let (cleanup_state, cleanup_failures) = external_grant_failure::observation(api, grant);
     Ok(ExternalWorkdirGrantResponse {
@@ -31543,11 +31549,59 @@ async fn serve_external_workdir_provider(
     }
 }
 
+// Historical responses support inspection/replay only; attachment and provider
+// admission continue to resolve exclusively through the live registry/grants.
+fn completed_external_workdir_response(
+    api: &WorkspaceApi,
+    workspace: &str,
+    grant: &str,
+    actor: &RequestActor,
+    operation: workdir::management_failure::WorkdirManagementOperation,
+) -> ApiResult<Option<ExternalWorkdirGrantResponse>> {
+    validate_workspace_scope(api, workspace)?;
+    let Some((creator, response)) = api
+        .store
+        .completed_external_workdir_receipt(workspace, grant)?
+    else {
+        return Ok(None);
+    };
+    if creator != actor.account_id {
+        return Err(ApiError::workdir_management_source(
+            Error::WorkspacePermissionDenied(
+                "External Workdir history requires the grant creator".into(),
+            ),
+            operation,
+            workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
+        ));
+    }
+    Ok(Some(response))
+}
+
 async fn scoped_get_external_workdir_grant(
     State(api): State<WorkspaceApi>,
     Extension(actor): Extension<RequestActor>,
     AxumPath((workspace_id, grant_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<ExternalWorkdirGrantResponse>> {
+    let stage = api.clone();
+    let workspace = workspace_id.clone();
+    let id = grant_id.clone();
+    let principal = actor.clone();
+    if let Some(response) = api
+        .store
+        .db_executor()
+        .run(move || {
+            completed_external_workdir_response(
+                &stage,
+                &workspace,
+                &id,
+                &principal,
+                workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+            )
+        })
+        .await?
+    {
+        return Ok(Json(response));
+    }
     let stage_api = api.clone();
     let stage_workspace_id = workspace_id.clone();
     let stage_grant_id = grant_id.clone();
@@ -31589,6 +31643,26 @@ async fn scoped_revoke_external_workdir_grant(
     Extension(actor): Extension<RequestActor>,
     AxumPath((workspace_id, grant_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<ExternalWorkdirGrantResponse>> {
+    let stage = api.clone();
+    let workspace = workspace_id.clone();
+    let id = grant_id.clone();
+    let principal = actor.clone();
+    if let Some(response) = api
+        .store
+        .db_executor()
+        .run(move || {
+            completed_external_workdir_response(
+                &stage,
+                &workspace,
+                &id,
+                &principal,
+                workdir::management_failure::WorkdirManagementOperation::GrantRevoke,
+            )
+        })
+        .await?
+    {
+        return Ok(Json(response));
+    }
     let stage_api = api.clone();
     let stage_workspace_id = workspace_id.clone();
     let stage_grant_id = grant_id.clone();
@@ -43955,32 +44029,24 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                let current = api
+                if api
                     .store
-                    .get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+                    .completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id)
                     .unwrap()
-                    .unwrap();
-                if current.status == "expired" {
-                    let cleanup_state: String = api
-                        .config_store
-                        .with_conn(|conn| {
-                            conn.query_row(
-                                "SELECT cleanup_state FROM external_workdir_grants WHERE workspace_id = ?1 AND grant_id = ?2",
-                                rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id],
-                                |row| row.get(0),
-                            )
-                            .map_err(Error::from)
-                        })
-                        .unwrap();
-                    if cleanup_state == "completed"
-                        && !api
-                            .external_workdir_expiry_tasks
-                            .lock()
+                    .is_some()
+                    && !api
+                        .external_workdir_expiry_tasks
+                        .lock()
+                        .unwrap()
+                        .contains_key(&grant.grant_id)
+                {
+                    assert!(
+                        api.store
+                            .get_workdir_registry(TEST_WORKSPACE_ID, &grant.workdir_id)
                             .unwrap()
-                            .contains_key(&grant.grant_id)
-                    {
-                        break;
-                    }
+                            .is_none()
+                    );
+                    break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

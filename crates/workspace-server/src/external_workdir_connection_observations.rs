@@ -27,7 +27,7 @@ pub(crate) fn record(
     let reason = serde_json::to_value(reason).expect("closed reason serialization");
     // No authority mutation: this conditional insert only attributes evidence to
     // the current provider and accepted generation or its rejected reconnect.
-    Ok(conn.execute(
+    let recorded = conn.execute(
         "INSERT INTO external_workdir_connection_observations
          (workspace_id,grant_id,provider_instance_id,grant_generation,connection_generation,closed_reason,failures_json,observed_at)
          SELECT workspace_id,grant_id,provider_instance_id,generation,?4,?5,?6,?7
@@ -36,6 +36,21 @@ pub(crate) fn record(
            AND (generation=?4 OR (status='offline' AND generation+1=?4 AND ?5='activation_failed'))",
         params![grant.workspace_id, grant.grant_id, grant.provider_instance_id,
             connection_generation as i64, reason.as_str().expect("closed reason string"), failures, now],
+    )? > 0;
+    if recorded {
+        return Ok(true);
+    }
+    // Socket shutdown can arrive after registration retirement. Retain its
+    // bound evidence in history, without recreating grant/session authority.
+    Ok(conn.execute(
+        "UPDATE external_workdir_cleanup_receipts
+         SET connection_history_json=json_insert(connection_history_json,'$[#]',json_object(
+           'grant_generation',?4,'connection_generation',?4,'closed_reason',?5,'failures_json',?6,'observed_at',?7))
+         WHERE workspace_id=?1 AND grant_id=?2
+           AND json_extract(cleanup_document,'$.request.provider_instance_id')=?3
+           AND json_extract(cleanup_document,'$.request.grant_generation')=?4",
+        params![grant.workspace_id,grant.grant_id,grant.provider_instance_id,connection_generation as i64,
+            reason.as_str().expect("closed reason string"),failures,now],
     )? > 0)
 }
 

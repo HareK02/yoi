@@ -106,7 +106,7 @@ impl CleanupOperation {
 
 /// The exact committed preimage for CAS, not time ordering or retry permission.
 /// A caller cannot reconstruct it from displayed causes or cleanup state.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoadedCleanupOperation {
     operation: CleanupOperation,
     raw: String,
@@ -442,11 +442,29 @@ pub(crate) fn read(
     workspace: &str,
     grant: &str,
 ) -> Result<Option<LoadedCleanupOperation>> {
-    let raw: Option<String> = conn.query_row(
+    let live: Option<Option<String>> = conn.query_row(
         "SELECT cleanup_error FROM external_workdir_grants WHERE workspace_id=?1 AND grant_id=?2",
         params![workspace, grant],
         |row| row.get(0),
-    )?;
+    ).optional()?;
+    let Some(raw) = live else {
+        let raw: Option<String> = conn.query_row(
+            "SELECT cleanup_document FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2",
+            params![workspace, grant], |row| row.get(0),
+        ).optional()?;
+        return raw
+            .map(|raw| {
+                let operation = parse(&raw)?;
+                if !operation.settled
+                    || operation.request.workspace_id != workspace
+                    || operation.request.grant_id != grant
+                {
+                    return Err(conflict());
+                }
+                Ok(LoadedCleanupOperation { operation, raw })
+            })
+            .transpose();
+    };
     if has_intent(conn, workspace, grant)? {
         return Ok(None);
     }

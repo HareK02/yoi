@@ -126,7 +126,12 @@ impl ExternalShare {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn external_spawn_initial_turn_reads_provider_and_replay_keeps_one_worker() {
-    assert_external_spawn(false).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        assert_external_spawn(false),
+    )
+    .await
+    .expect("finite connected external startup and retirement test");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -313,8 +318,11 @@ async fn assert_external_spawn(mixed: bool) {
     let (completed, mut completion) = tokio::sync::mpsc::channel(4);
     let boundaries = Arc::new(Mutex::new(Vec::new()));
     let captured = boundaries.clone();
-    let harness = ConnectedWorkerHarness::start_with_layer(
+    let runtime_mutations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured_runtime = runtime_mutations.clone();
+    let harness = ConnectedWorkerHarness::start_prepared_layers(
         ConnectedAuthorizationModel { completed },
+        None,
         move |router| {
             router.layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -345,6 +353,22 @@ async fn assert_external_spawn(mixed: bool) {
                             return Response::from_parts(parts, Body::from(bytes));
                         }
                         response
+                    }
+                },
+            ))
+        },
+        |_| {},
+        move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let captured = captured_runtime.clone();
+                    async move {
+                        if request.method() != "GET"
+                            && request.uri().path().starts_with("/v1/workers")
+                        {
+                            captured.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        next.run(request).await
                     }
                 },
             ))
@@ -473,7 +497,9 @@ async fn assert_external_spawn(mixed: bool) {
         fs::read_to_string(share.root.path().join("README.md")).unwrap(),
         "external clean\n"
     );
-    let (status, replay) = harness.human(reqwest::Method::POST, &path, request).await;
+    let (status, replay) = harness
+        .human(reqwest::Method::POST, &path, request.clone())
+        .await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["worker_id"], created["worker_id"]);
     assert_eq!(
@@ -500,4 +526,163 @@ async fn assert_external_spawn(mixed: bool) {
             },
         )
         .unwrap();
+
+    // One representative startup proves that receipt history cannot become a
+    // source again through either fresh create or signed dynamic Attach.
+    if !mixed {
+        let grant_id = format!("grant-{}", share.id);
+        let grant_path = format!("/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants/{grant_id}");
+        let (status, retired) = harness
+            .human(reqwest::Method::DELETE, &grant_path, Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK, "cleanup: {retired}");
+        assert_eq!(retired["status"], "revoked");
+        assert_eq!(retired["cleanup_state"], "completed");
+        let archived = harness.api.config_store.with_conn(|conn| {
+            let live: i64 = conn.query_row(
+                "SELECT count(*) FROM external_workdir_grants WHERE workspace_id=?1 AND grant_id=?2",
+                rusqlite::params![TEST_WORKSPACE_ID, grant_id], |row| row.get(0),
+            )?;
+            assert_eq!(live, 0, "cleanup must physically retire the live grant");
+            Ok(conn.query_row(
+                "SELECT response_json FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2 AND workdir_id=?3",
+                rusqlite::params![TEST_WORKSPACE_ID, grant_id, share.id], |row| row.get::<_, String>(0),
+            )?)
+        }).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&archived).unwrap(), retired);
+        assert!(
+            harness
+                .api
+                .store
+                .get_workdir_registry(TEST_WORKSPACE_ID, &share.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            harness
+                .api
+                .store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            harness
+                .api
+                .workdir_sessions
+                .lock()
+                .unwrap()
+                .observe_worker(&worker)
+                .is_empty()
+        );
+        assert!(
+            harness
+                .api
+                .runtime
+                .worker(&worker)
+                .unwrap()
+                .workdir_attachments
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read_to_string(share.root.path().join("README.md")).unwrap(),
+            "external clean\n"
+        );
+
+        let state = || {
+            harness.api.config_store.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT
+                    (SELECT count(*) FROM worker_registry WHERE workspace_id=?1),
+                    (SELECT count(*) FROM worker_workdir_links WHERE workspace_id=?1),
+                    (SELECT count(*) FROM worker_workdir_attachment_reservations WHERE workspace_id=?1)",
+                [TEST_WORKSPACE_ID],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            )?)
+        }).unwrap()
+        };
+        let before_state = state();
+        assert_eq!(
+            before_state.2, 0,
+            "cleanup must release attachment reservations"
+        );
+        let before_reservations = reservations();
+        let before_runtime = runtime_mutations.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            before_runtime > 0,
+            "observer must see the real startup/cleanup boundary"
+        );
+        let before_workers = harness.runtime.list_workers().unwrap().len();
+        let mut fresh = request;
+        fresh["control_operation_id"] = json!("external-create-retired-id");
+        fresh["initial_submit"] = json!([]);
+        let (status, denied) = harness.human(reqwest::Method::POST, &path, fresh).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "retired source cannot start a new Worker: {denied}"
+        );
+        assert_eq!(
+            runtime_mutations.load(std::sync::atomic::Ordering::SeqCst),
+            before_runtime,
+            "fresh create must fail before Runtime execution"
+        );
+        assert_eq!(
+            reservations(),
+            before_reservations,
+            "rejected create leaves no reservation"
+        );
+        assert_eq!(
+            state(),
+            before_state,
+            "rejected create leaves no Worker or attachment"
+        );
+        assert_eq!(
+            harness.runtime.list_workers().unwrap().len(),
+            before_workers
+        );
+
+        let (status, denied) = connected_worker_request(
+            &harness.backend_url,
+            &harness.identity,
+            &worker,
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-attachments"),
+            &json!({"alias":"retired-source", "working_directory_id":share.id}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "retired source is absent from Attach registry: {denied}"
+        );
+        assert_eq!(
+            runtime_mutations.load(std::sync::atomic::Ordering::SeqCst),
+            before_runtime,
+            "dynamic Attach must fail before Runtime execution"
+        );
+        assert_eq!(reservations(), before_reservations);
+        assert_eq!(
+            state(),
+            before_state,
+            "rejected Attach leaves no residual binding or reservation"
+        );
+        assert!(
+            harness
+                .api
+                .workdir_sessions
+                .lock()
+                .unwrap()
+                .observe_worker(&worker)
+                .is_empty()
+        );
+        assert!(
+            completion.try_recv().is_err(),
+            "stale ID must not dispatch model input"
+        );
+        assert_eq!(
+            fs::read_to_string(share.root.path().join("README.md")).unwrap(),
+            "external clean\n"
+        );
+    }
 }
