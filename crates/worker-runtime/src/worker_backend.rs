@@ -12193,6 +12193,7 @@ mod tests {
                     },
                 )),
                 workspace_id: Some("workspace-saved-subjektiv".into()),
+                cancel_results: Default::default(),
                 workdir_attachments: Vec::new(),
                 logical_workdir_attachments: Vec::new(),
             })
