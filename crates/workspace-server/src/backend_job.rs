@@ -69,6 +69,8 @@ use crate::{Error, Result};
 
 pub use protocol::background_failure::{BackgroundFailure, StoredFailure};
 
+pub(crate) mod observation;
+
 /// Preserve the retained Runtime primary via its domain Storage projector.
 /// Secondary cleanup/save facts remain independent; this is not a durable write.
 pub fn background_failure_from_startup(
