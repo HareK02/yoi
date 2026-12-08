@@ -130,7 +130,23 @@ fn with_service_effect<A, T>(
         operation,
         check,
         |tx, admitted, checked| {
-            if admitted.plan != previous.plan
+            // Worker publication may start HostReady while the create owner
+            // atomically promotes its pending references to active. This one
+            // retention transition does not change the pinned execution input.
+            // The current-owner scope above still rechecks identity, live grants,
+            // installation/artifact and the reference matching the current state.
+            let same_retention = admitted.plan.pin_state == previous.plan.pin_state
+                || matches!(
+                    (previous.plan.pin_state, admitted.plan.pin_state),
+                    (
+                        crate::plugin_plan::PlanPinState::Pending,
+                        crate::plugin_plan::PlanPinState::Active
+                    )
+                );
+            if admitted.plan.plan_id != previous.plan.plan_id
+                || admitted.plan.fingerprint != previous.plan.fingerprint
+                || admitted.plan.plan != previous.plan.plan
+                || !same_retention
                 || admitted.pin != previous.pin
                 || admitted.binding != previous.binding
                 || admitted.data_collections != previous.data_collections
