@@ -1437,7 +1437,7 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         let WorkdirSessionOperationResult::Read(current) = current.result else { panic!("replacement read result"); };
         let (status, body) = f.dispatch(&replacement_connection, WorkdirSessionOperation::Write(workdir::WriteRequest {
             path: workdir::WorkdirPath::new("probe.txt").unwrap(), content:b"new share remains live\n".to_vec(),
-            expected_hash:current.content_hash,
+            expected_hash:Some(current.content_hash),
         })).await;
         assert_eq!(status, StatusCode::OK, "old cleanup cannot fence new share: {body}");
         assert_eq!(fs::read(root.path().join("probe.txt")).unwrap(), b"new share remains live\n");
