@@ -1,6 +1,11 @@
 //! User-authenticated, read-only Web Journal API. Saved Journal and immutable Memory edges
 //! never depend on a live source Worker, original history reads, or model execution.
 use super::*;
+use crate::backend_job::{
+    BackendJobAttemptState, BackendJobFailureObservation, BackendJobState,
+    BackendJobWorkerCleanupState, BackgroundJobFailureVisibility, JobInputDisposition,
+    JobResultApplicationDisposition,
+};
 use subjektiv::journal::memory_links::*;
 use subjektiv::journal::*;
 
@@ -81,6 +86,122 @@ pub(super) struct BrowserSession {
     pub unreflected_sources: bool,
     pub original_source: SourceStatus,
     pub input_handoff: Option<InputHandoffObservation>,
+    pub recording_job: Option<RecordingJobObservation>,
+}
+
+/// Latest retained Job only: neither absence nor success attests full Journal coverage.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct RecordingJobObservation {
+    pub job_id: String,
+    pub state: BackendJobState,
+    pub attempt_id: String,
+    pub attempt: u8,
+    pub attempt_state: BackendJobAttemptState,
+    pub result_accepted: bool,
+    pub application: Option<JobResultApplicationDisposition>,
+    pub cleanup_state: Option<BackendJobWorkerCleanupState>,
+    pub input_disposition: JobInputDisposition,
+    pub failure: Option<RecordingJobFailure>,
+    pub cleanup_failure: Option<RecordingJobFailure>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecordingFailureState {
+    Known,
+    LegacyWithoutFacts,
+    Unsupported,
+    Corrupt,
+    NotVisible,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct RecordingJobFailure {
+    pub state: RecordingFailureState,
+    pub domain: Option<String>,
+    pub reason: Option<String>,
+    pub explanation: Option<String>,
+}
+
+fn recording_failure(
+    observation: BackendJobFailureObservation<error_contract::Browser>,
+) -> RecordingJobFailure {
+    macro_rules! known {
+        ($value:expr) => {{
+            let value = $value;
+            let identity = value.identity();
+            return RecordingJobFailure {
+                state: RecordingFailureState::Known,
+                domain: Some(identity.domain.into()),
+                reason: Some(identity.reason.into()),
+                explanation: Some(value.explanation().into()),
+            };
+        }};
+    }
+    use BackendJobFailureObservation as O;
+    let state = match observation {
+        O::Job(value) => known!(value),
+        O::Control(value) => known!(value),
+        O::Session(value) => known!(value),
+        O::Startup(value) => known!(value),
+        O::LegacyWithoutFacts => RecordingFailureState::LegacyWithoutFacts,
+        O::Unsupported => RecordingFailureState::Unsupported,
+        O::Corrupt => RecordingFailureState::Corrupt,
+        O::NotVisible => RecordingFailureState::NotVisible,
+    };
+    RecordingJobFailure {
+        state,
+        domain: None,
+        reason: None,
+        explanation: None,
+    }
+}
+
+fn recording_job(
+    api: &WorkspaceApi,
+    journal: &JournalMetadata,
+) -> Result<Option<RecordingJobObservation>> {
+    let Some((job, attempt)) = api
+        .store
+        .latest_backend_journal_job(api.workspace_id(), &journal.id)?
+    else {
+        return Ok(None);
+    };
+    let grant = job
+        .request
+        .grants
+        .subjektiv_journal
+        .as_ref()
+        .ok_or_else(|| Error::RepositoryConflict("Observed Journal Job lacks provenance".into()))?;
+    if grant.subject_id != journal.subject_id
+        || grant.session_id != journal.source_session_id
+        || grant.journal_id != journal.id
+        || job.input_digest != attempt.input_digest
+    {
+        return Err(Error::RepositoryConflict(
+            "Observed Journal Job provenance differs".into(),
+        ));
+    }
+    let failures = attempt.failure_for_browser(&BackgroundJobFailureVisibility {
+        can_view_cause: true,
+    });
+    Ok(Some(RecordingJobObservation {
+        job_id: job.request.job_id,
+        state: job.state,
+        attempt_id: attempt.attempt_id,
+        attempt: attempt.attempt,
+        attempt_state: attempt.state,
+        result_accepted: attempt.result_digest.is_some(),
+        application: attempt.result_application_disposition,
+        cleanup_state: attempt.worker_cleanup_state,
+        input_disposition: job.input_disposition,
+        failure: (attempt.failure_cause.is_some()
+            || attempt.state == BackendJobAttemptState::Failed)
+            .then(|| recording_failure(failures.primary)),
+        cleanup_failure: (attempt.worker_cleanup_failure_cause.is_some()
+            || attempt.worker_cleanup_state == Some(BackendJobWorkerCleanupState::Failed))
+        .then(|| recording_failure(failures.cleanup)),
+    }))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -342,11 +463,15 @@ fn execute(
                     input_handoff(api, store, subject_id, &journal.source_session_id).map_err(
                         |_| JournalError::Conflict("Input handoff observation unavailable".into()),
                     )?;
+                let recording_job = recording_job(api, &journal).map_err(|_| {
+                    JournalError::Conflict("Recording Job observation unavailable".into())
+                })?;
                 items.push(BrowserSession {
                     journal,
                     unreflected_sources,
                     original_source,
                     input_handoff,
+                    recording_job,
                 });
             }
             BrowserResponse::Sessions(JournalPage {

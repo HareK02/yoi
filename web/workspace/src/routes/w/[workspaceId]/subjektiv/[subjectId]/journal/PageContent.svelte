@@ -2,6 +2,7 @@
   import { subjectHref, subjectMemoryHref } from '#lib/workspace/subjektiv/routes.ts';
   import DocumentMarkdown from '#lib/workspace/markdown/DocumentMarkdown.svelte';
   import OriginalSource from '#lib/workspace/memory/OriginalSource.svelte';
+  import RecordingJob from '#lib/workspace/memory/RecordingJob.svelte';
   import { journalHref, type JournalEntry, type TextPage } from '#lib/workspace/memory/journal-api.ts';
   import { formatDate, type ApiResult } from '#lib/workspace/api/http.ts';
   import type { ResolvedPageData } from '#lib/workspace/navigation/deferred.ts';
@@ -123,6 +124,7 @@
           {#if session.input_handoff?.status !== 'subject_deleted'}
             {#if session.unreflected_sources}<p class="attention">記録待ち・未反映の原資料があります。</p>{:else}<p class="muted">保存された原資料に未反映は確認されていません。</p>{/if}
           {/if}
+          <RecordingJob job={session.recording_job} />
           <details><summary>原資料とSession識別情報</summary><code>{session.journal.source_session_id}</code><OriginalSource source={session.original_source} /></details>
         </li>{/each}</ul>
         {#if data.sessions.data.next}<a href={href({ after: data.sessions.data.next })}>次のページ →</a>{/if}
