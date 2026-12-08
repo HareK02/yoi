@@ -48,7 +48,7 @@ impl WorkspaceClient for SignedClient {
                 .issue(
                     "server-test",
                     TEST_WORKSPACE_ID,
-                    Some("1"),
+                    Some(self.fixture.worker_id("1")),
                     worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
                     method,
                     &request.path,
@@ -61,7 +61,7 @@ impl WorkspaceClient for SignedClient {
             .method(method)
             .uri(&request.path)
             .header("x-yoi-runtime-id", WorkdirlessFixtureRuntime::RUNTIME_ID)
-            .header("x-yoi-worker-id", "1")
+            .header("x-yoi-worker-id", self.fixture.worker_id("1"))
             .header(
                 worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
                 proof,
@@ -275,7 +275,7 @@ async fn run_with_external_provider(capabilities: Caps) {
         .core_worker_execution_grant(
             TEST_WORKSPACE_ID,
             WorkdirlessFixtureRuntime::RUNTIME_ID,
-            "1",
+            f.worker_id("1"),
         )
         .unwrap()
         .unwrap();

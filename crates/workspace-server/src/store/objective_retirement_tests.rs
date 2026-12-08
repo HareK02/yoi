@@ -439,6 +439,10 @@ mod objective_retirement_contract {
                     version: 150,
                     name: runtime_enrollment_store::MIGRATION_NAME.into()
                 },
+                WorkspaceSchemaMigrationStep {
+                    version: 151,
+                    name: ticket_worker_separation::MIGRATION_NAME.into()
+                },
             ]
         );
         drop(conn);
@@ -702,6 +706,10 @@ mod objective_retirement_contract {
                 WorkspaceSchemaMigrationStep {
                     version: 150,
                     name: runtime_enrollment_store::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 151,
+                    name: ticket_worker_separation::MIGRATION_NAME.into()
                 },
             ]
         );

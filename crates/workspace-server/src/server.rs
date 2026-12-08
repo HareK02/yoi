@@ -42538,11 +42538,16 @@ mod tests {
                             .await
                             .unwrap();
                         let status = response.status().as_u16();
+                        let content_type = response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
                         let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
                             .await
                             .unwrap();
                         Ok(WorkspaceResponse {
-                            content_type: None,
+                            content_type,
                             status,
                             body: String::from_utf8(body.to_vec()).unwrap(),
                         })
@@ -42768,7 +42773,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("403")
+                    .contains("host_authorization_denied")
             );
             assert_eq!(client.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             assign(&api, &subject, vec![job("Job-A")]);
@@ -42779,7 +42784,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string();
-                assert!(denied.contains("403"), "{denied}");
+                assert!(denied.contains("host_authorization_denied"), "{denied}");
                 refusals.push(denied);
             }
             assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
@@ -46275,7 +46280,6 @@ mod tests {
         for handler in [
             "scoped_list_merge_requests",
             "scoped_show_merge_request",
-            "scoped_open_merge_request",
             "scoped_repair_merge_request_selector",
             "scoped_register_merge_request_review_capability",
             "scoped_submit_merge_request_review",
@@ -46287,6 +46291,17 @@ mod tests {
             );
             assert!(!handler.contains("repository_reader()"));
         }
+        let open = handler_source(source, "scoped_open_merge_request");
+        assert!(open.contains("mr_open::open_merge_request("));
+        assert!(!open.contains("repository_reader()"));
+        let open = include_str!("server/mr_open.rs");
+        assert!(open.contains("observe_published_source_ref("));
+        assert!(open.contains("observe_published_merge_ref("));
+        assert!(open.contains("mr_source::resolve("));
+        assert!(
+            open.find("store.authorize_open(").unwrap()
+                < open.find("observe_published_source_ref(").unwrap()
+        );
         let publication = include_str!("server/mr_publication.rs");
         assert!(publication.contains(".record_confirmed_publication("));
         assert!(publication.contains(".publish_repository_source("));

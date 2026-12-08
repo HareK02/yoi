@@ -61,6 +61,11 @@ impl WorkspaceClient for TicketRouterClient {
                 .await
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
                 .await
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
@@ -81,7 +86,7 @@ impl WorkspaceClient for TicketRouterClient {
                 ));
             }
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type,
                 status,
                 body,
             })
@@ -367,7 +372,10 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
             .call("TicketAssignmentAnswer", input.clone(), context("denied"))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("401"), "{error}");
+        assert!(
+            error.to_string().contains("worker_catalog_membership"),
+            "{error}"
+        );
         assert_eq!(
             runtime.input_requests.lock().unwrap().len(),
             input_count,
@@ -485,7 +493,10 @@ async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_thre
                 )
                 .await
                 .unwrap_err();
-            assert!(denied.to_string().contains("403"), "{denied}");
+            assert!(
+                denied.to_string().contains("host_authorization_denied"),
+                "{denied}"
+            );
         }
         set_test_subject_policy_as_owner(
             &api,
@@ -565,7 +576,10 @@ async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_thre
                 )
                 .await
                 .unwrap_err();
-            assert!(denied.to_string().contains("403"), "{denied}");
+            assert!(
+                denied.to_string().contains("host_authorization_denied"),
+                "{denied}"
+            );
         }
         assert_eq!(backend.show(bound_id.into()).unwrap(), bound);
         assert_eq!(backend.show(related.id.into()).unwrap(), related_before);
@@ -642,7 +656,10 @@ async fn reviewer_read_uses_live_backend_membership_and_cannot_mutate_saved_tick
             )
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("401"), "{error}");
+        assert!(
+            error.to_string().contains("worker_catalog_membership"),
+            "{error}"
+        );
         assert!(
             transport
                 .requests
@@ -741,7 +758,10 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_witho
             )
             .await
             .unwrap_err();
-        assert!(denied.to_string().contains("403"), "{denied}");
+        assert!(
+            denied.to_string().contains("host_authorization_denied"),
+            "{denied}"
+        );
         // Writing a result does not implicitly authorize reading it.
         grant_test_ticket_operations(
             &api,
