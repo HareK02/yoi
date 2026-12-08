@@ -1429,7 +1429,16 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert_eq!(f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap().operation(), settled.operation());
         assert_eq!(external_workdir_cleanup_reconciliation_count(&grant.working_directory_id), 1);
         assert_eq!(f.inspect().await.connection, Some(replacement_connection.clone()));
-        let (status, body) = f.write(&replacement_connection, b"new share remains live\n").await;
+        // The replacement root already contains probe.txt: use its production
+        // read preimage rather than a create-only write without expected_hash.
+        let (status, current) = f.read(&replacement_connection).await;
+        assert_eq!(status, StatusCode::OK, "replacement preimage: {current}");
+        let current: workdir::http::WorkdirSessionOperationResponse = serde_json::from_value(current).unwrap();
+        let WorkdirSessionOperationResult::Read(current) = current.result else { panic!("replacement read result"); };
+        let (status, body) = f.dispatch(&replacement_connection, WorkdirSessionOperation::Write(workdir::WriteRequest {
+            path: workdir::WorkdirPath::new("probe.txt").unwrap(), content:b"new share remains live\n".to_vec(),
+            expected_hash:current.content_hash,
+        })).await;
         assert_eq!(status, StatusCode::OK, "old cleanup cannot fence new share: {body}");
         assert_eq!(fs::read(root.path().join("probe.txt")).unwrap(), b"new share remains live\n");
         assert_eq!(f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &replacement.grant_id).unwrap().unwrap().status, "online");
