@@ -57,15 +57,33 @@ async fn explicit_release_recording_transfers_to_later_removal_without_losing_sc
 
 async fn idle_source() -> RemovalFixture {
     let f = RemovalFixture::with_live_source(true).await;
-    // The Runtime bridge may still hold initial Idle after the Controller has
-    // entered the model. Keep that turn blocked until Busy is observed, then
-    // accept only a strictly later Idle; release itself still reserves reality.
+    // A request observed after a snapshot can belong to a Run that started
+    // after initial Idle was read. Hold the original model call through an
+    // observed Run Busy, then wait for its post-Submit teardown, not initial Idle.
     tokio::time::timeout(Duration::from_secs(30), async {
         let running_sequence = loop {
+            let original_entered = f
+                .model
+                .source_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request
+                        .items
+                        .iter()
+                        .filter_map(Item::as_text)
+                        .any(|text| text.contains("pending-original-model-turn"))
+                });
             let summary = f.api().runtime.worker(&f.source).unwrap();
-            if !f.model.source_requests.lock().unwrap().is_empty()
+            if original_entered
                 && let Some(state) = summary.worker_state.as_ref()
-                && matches!(state.state, protocol::WorkerState::Busy(_))
+                && matches!(
+                    state.state,
+                    protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+                        protocol::WorkerRunState::Running
+                    ))
+                )
             {
                 break state.state_sequence;
             }
@@ -74,10 +92,11 @@ async fn idle_source() -> RemovalFixture {
         f.model.source_release.send_replace(true);
         loop {
             let summary = f.api().runtime.worker(&f.source).unwrap();
-            if summary.worker_state.as_ref().is_some_and(|state| {
-                state.state == protocol::WorkerState::Idle
-                    && state.state_sequence > running_sequence
-            }) {
+            if summary
+                .worker_state
+                .as_ref()
+                .is_some_and(|state| original_turn_finished(state, running_sequence))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -86,6 +105,34 @@ async fn idle_source() -> RemovalFixture {
     .await
     .expect("original Controller finishes its turn before release");
     f
+}
+
+// This fresh fixture has exactly one Submit. Its finished id is a teardown
+// fence, not success or release authority; release still needs exclusive Reserve.
+fn original_turn_finished(state: &protocol::WorkerStateSnapshot, running_sequence: u64) -> bool {
+    state.state == protocol::WorkerState::Idle
+        && state.state_sequence > running_sequence
+        && state.last_finished_submission_request_id.is_some()
+}
+
+#[test]
+fn original_turn_completion_rejects_initial_idle_and_unfinished_snapshots() {
+    let mut state: protocol::WorkerStateSnapshot = protocol::WorkerStatus::Idle.into();
+    let running_sequence = state.state_sequence + 1;
+    assert!(!original_turn_finished(&state, running_sequence));
+    state.last_finished_submission_request_id = Some("original-submit".into());
+    state.state_sequence = running_sequence;
+    assert!(!original_turn_finished(&state, running_sequence));
+    state.state_sequence += 1;
+    state.last_finished_submission_request_id = None;
+    assert!(!original_turn_finished(&state, running_sequence));
+    state.last_finished_submission_request_id = Some("original-submit".into());
+    state.state = protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+        protocol::WorkerRunState::Running,
+    ));
+    assert!(!original_turn_finished(&state, running_sequence));
+    state.state = protocol::WorkerState::Idle;
+    assert!(original_turn_finished(&state, running_sequence));
 }
 
 async fn release(f: &RemovalFixture, operation: &str) -> runtime_api::SubjectReleaseResponse {
