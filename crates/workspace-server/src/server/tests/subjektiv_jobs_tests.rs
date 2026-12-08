@@ -259,6 +259,11 @@ async fn subjektiv_job_bounds_batch_auth_partial_receipts_surface_and_cleanup() 
         replay.memory.as_ref().unwrap().id
     );
     assert_eq!(receipt.memory_fingerprint, replay.memory_fingerprint);
+    // This case owns explicit result acceptance and its forged-result refusals.
+    // Autonomous receipt recovery is exercised separately; it must not retire the
+    // live grant between FailSurface's committed effect and these assertions.
+    let recovery_gate = api.backend_job_recovery.dispatch_gate(&attempt.attempt_id);
+    let recovery_guard = recovery_gate.lock().unwrap();
     let generation = store
         .prepare_job_surface_generation(
             &subject.id,
@@ -310,6 +315,7 @@ async fn subjektiv_job_bounds_batch_auth_partial_receipts_surface_and_cleanup() 
             .is_some()
     );
     assert!(subjektiv_subject_scope(&api, TEST_WORKSPACE_ID, &context(&api, worker)).is_err());
+    drop(recovery_guard);
     wait_for_backend_job_worker_cleanup(
         &api,
         &job.request.job_id,

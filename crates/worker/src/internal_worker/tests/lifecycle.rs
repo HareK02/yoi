@@ -720,7 +720,12 @@ async fn exact_replay_while_running_or_finished_never_repeats_a_committed_input(
         .await
         .unwrap();
     assert_eq!(accepted.submission_id, replay.submission_id);
-    assert_eq!(replay.disposition, protocol::SubmissionDisposition::Started);
+    assert_eq!(
+        accepted.disposition,
+        protocol::SubmissionDisposition::Queued
+    );
+    assert_eq!(replay.disposition, accepted.disposition);
+    assert_eq!(replay.outcome, protocol::SubmissionOutcome::InputCommitted);
     assert_eq!(handle.entries().len(), count);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(handle.status(), InternalWorkerSessionStatus::Idle);
@@ -1103,7 +1108,12 @@ async fn file_store_reopen_preserves_pending_ids_and_committed_replay_fences() {
         .await
         .unwrap();
     assert_eq!(replay.submission_id, accepted.submission_id);
-    assert_eq!(replay.disposition, protocol::SubmissionDisposition::Started);
+    assert_eq!(
+        accepted.disposition,
+        protocol::SubmissionDisposition::Queued
+    );
+    assert_eq!(replay.disposition, accepted.disposition);
+    assert_eq!(replay.outcome, protocol::SubmissionOutcome::InputCommitted);
     assert_eq!(handle.status(), InternalWorkerSessionStatus::Paused);
     assert_eq!(handle.entries().len(), before);
     assert!(

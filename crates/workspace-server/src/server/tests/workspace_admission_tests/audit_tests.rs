@@ -156,8 +156,8 @@ impl Fixture {
                 .execute(
                     "UPDATE worker_workdir_links SET capabilities='read_write' \
                      WHERE workspace_id=?1 AND runtime_id='workdirless-runtime' \
-                     AND worker_id='1' AND alias='attachment' AND unlinked_at IS NULL",
-                    [TEST_WORKSPACE_ID],
+                     AND worker_id=?2 AND alias='attachment' AND unlinked_at IS NULL",
+                    [TEST_WORKSPACE_ID, self.worker_id("1")],
                 )
                 .unwrap(),
             1

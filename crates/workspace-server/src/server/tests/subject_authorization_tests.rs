@@ -1960,6 +1960,40 @@ fn ticket_read_permission(reference: &str) -> ScopedPermission {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only() {
+    fn assert_same_refusal(mut actual: (StatusCode, Value), mut absent: (StatusCode, Value)) {
+        let mut refs = Vec::new();
+        for (status, body) in [&mut actual, &mut absent] {
+            assert_eq!(*status, StatusCode::FORBIDDEN);
+            let diagnostic: workdir::authorization::HostAuthorizationFailure =
+                serde_json::from_value(body["authorization"].clone()).unwrap();
+            assert!(diagnostic.is_consistent());
+            assert_eq!(
+                diagnostic.classification,
+                workdir::authorization::HostAuthorizationClassification::Denied
+            );
+            assert_eq!(
+                diagnostic.reason,
+                workdir::authorization::HostAuthorizationReason::HostDenied
+            );
+            assert_eq!(
+                diagnostic.verification,
+                workdir::authorization::HostAuthorizationVerification::RequestVerified
+            );
+            refs.push(
+                diagnostic
+                    .request_ref
+                    .expect("canonical request-local denial reference"),
+            );
+            assert!(!body.to_string().contains("PRIVATE_AUTHORIZATION_BODY"));
+            // Compare the complete refusal except its independently validated identity.
+            body["authorization"]["request_ref"] = Value::Null;
+        }
+        assert_ne!(refs[0], refs[1]);
+        assert_eq!(
+            actual, absent,
+            "existing and absent targets must have the same refusal"
+        );
+    }
     let f = Fixture::new().await;
     let a = seed_resource_ticket(&f, "Allowed resource A", "resource-a-slug").to_vec();
     let b = seed_resource_ticket(&f, "Denied resource B", "objective:alpha");
@@ -1993,10 +2027,9 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
             .await;
         assert_eq!(absent.0, StatusCode::FORBIDDEN);
         for requested in b.iter().chain(&c) {
-            assert_eq!(
+            assert_same_refusal(
                 f.check(&f.source, &ticket_read_permission(requested)).await,
-                absent,
-                "another existing Ticket and a missing Ticket must have the same refusal"
+                absent.clone(),
             );
         }
         let cross_workspace = ScopedPermission {
@@ -2045,10 +2078,9 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
         .check(&f.source, &ticket_read_permission("missing-ticket"))
         .await;
     for reference in &a {
-        assert_eq!(
+        assert_same_refusal(
             f.check(&f.source, &ticket_read_permission(reference)).await,
-            absent,
-            "a saved canonical Ticket grant must not authorize the colliding Objective"
+            absent.clone(),
         );
     }
     let legacy_path = |reference: &str| {
@@ -2127,10 +2159,9 @@ async fn signed_host_ticket_grant_accepts_same_ticket_and_migrated_aliases_only(
         )
         .await;
     for reference in a.iter().chain(&b) {
-        assert_eq!(
+        assert_same_refusal(
             f.check(&f.source, &ticket_read_permission(reference)).await,
-            absent,
-            "revocation must deny all spellings of an existing target just like an absent target"
+            absent.clone(),
         );
     }
 }
@@ -2202,14 +2233,41 @@ async fn signed_host_ungranted_operation_does_not_disclose_ticket_or_subject_exi
             subject_permission("no-such-subject", "memory.resident.read"),
         ),
     ] {
-        let denial = f.check(&f.source, &existing).await;
-        assert_eq!(denial.0, StatusCode::FORBIDDEN);
+        let mut denial = f.check(&f.source, &existing).await;
+        let mut absent = f.check(&f.source, &missing).await;
+        let mut request_refs = Vec::new();
+        for (status, body) in [&mut denial, &mut absent] {
+            assert_eq!(*status, StatusCode::FORBIDDEN);
+            let diagnostic: workdir::authorization::HostAuthorizationFailure =
+                serde_json::from_value(body["authorization"].clone()).unwrap();
+            assert!(diagnostic.is_consistent());
+            assert_eq!(
+                diagnostic.classification,
+                workdir::authorization::HostAuthorizationClassification::Denied
+            );
+            assert_eq!(
+                diagnostic.reason,
+                workdir::authorization::HostAuthorizationReason::HostDenied
+            );
+            assert_eq!(
+                diagnostic.verification,
+                workdir::authorization::HostAuthorizationVerification::RequestVerified
+            );
+            request_refs.push(
+                diagnostic
+                    .request_ref
+                    .expect("each denial has a canonical request-local reference"),
+            );
+            assert!(!body.to_string().contains("PRIVATE_AUTHORIZATION_BODY"));
+            // Only this independently generated correlation identity may differ;
+            // all other authorization fields, diagnostics and body content remain compared.
+            body["authorization"]["request_ref"] = Value::Null;
+        }
+        assert_ne!(request_refs[0], request_refs[1]);
         assert_eq!(
-            denial,
-            f.check(&f.source, &missing).await,
+            denial, absent,
             "an ungranted operation must not distinguish existing and absent protected targets"
         );
-        assert!(!denial.1.to_string().contains("PRIVATE_AUTHORIZATION_BODY"));
     }
 }
 
@@ -2789,7 +2847,11 @@ async fn unset_subject_mcp_activation_denies_before_discovery_process_spawn() {
         }
         Err(error) => format!("{error:?}"),
     };
-    assert!(error.contains("403"), "{error}");
+    assert!(error.contains("host_authorization_denied"), "{error}");
+    let checked = client.authorization_requests.lock().unwrap();
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0].operation, "mcp");
+    assert_eq!(checked[0].resource, PermissionResource::Feature);
     assert!(
         !marker.exists(),
         "denial must precede discovery's process effect"
@@ -4262,7 +4324,7 @@ impl Drop for ConnectedRuntimeServer {
 }
 
 #[tokio::test]
-async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subject_assignment() {
+async fn delegated_subject_child_with_operation_key_cannot_report_parent_subject_handling() {
     let f = Fixture::new().await;
     let grandchild_policy = seed_owner_launch_policy(
         &f.api,
@@ -4280,7 +4342,7 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         key_assignment(&[
             "worker.create",
             "worker.launch.ticket-grandchild",
-            "ticket.assignment.assign",
+            "ticket.assignment.update",
         ]),
     )
     .await;
@@ -4291,7 +4353,7 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         key_assignment(&[
             "worker.create",
             "worker.launch.ticket-parent",
-            "ticket.assignment.assign",
+            "ticket.assignment.update",
         ]),
     )
     .await;
@@ -4306,8 +4368,8 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         created["runtime_id"].as_str().unwrap(),
         created["worker_id"].as_str().unwrap(),
     );
-    // The child's ordinary redelegation remains valid: body ownership is a
-    // Ticket-initiation condition, not a blanket ban on general Worker creation.
+    // Ordinary redelegation remains valid. A handling self-report additionally
+    // requires the assigned Subject's current body; the child's key is not that identity.
     let (status, ordinary) = f
         .spawn(
             &child,
@@ -4322,19 +4384,51 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         .unwrap();
     assign_test_orchestrator(&f.api, &ticket.id);
     let spawns = f.runtime.spawn_requests().len();
+    let before = f
+        .api
+        .store
+        .get_current_ticket_role_assignment(
+            TEST_WORKSPACE_ID,
+            &ticket.id,
+            TicketAssignmentRole::Orchestrator,
+        )
+        .unwrap()
+        .unwrap();
+    let tracking_before = f
+        .api
+        .store
+        .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id, &before.assignment_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        subject_authorization::authorize_scope(
+            &f.api,
+            &child,
+            &server_api::authorization::OperationAuthorizationRequest {
+                operation: "ticket.assignment.update".into(),
+                resource: PermissionResource::Ticket {
+                    workspace_id: TEST_WORKSPACE_ID.into(),
+                    ticket_id: ticket.id.clone()
+                },
+            }
+        )
+        .unwrap()
+        .is_some(),
+        "operation key alone cannot replace current-body ownership"
+    );
     let request = json!({
-        "operation_id":"child-ticket-start-without-assignment", "expected_assignment_id":null,
-        "principal":{"kind":"worker", "runtime_id":ordinary["runtime_id"], "worker_id":ordinary["worker_id"]},
-        "workdir_bindings":[],
+        "operation_key":"child-ticket-start-without-assignment", "assignment_id":before.assignment_id,
+        "expected_last_event_id":tracking_before.last_event_id,
+        "tracking":{"status":"done","waiting_reason":null,"progress":"forged parent handling","next_action":null,"result":"not authorized"},
     });
     let (status, denied) = response(
         &f.api,
         runtime_source_request(
             &f.identity,
             Some(&child.worker_id),
-            "PUT",
+            "POST",
             &format!(
-                "/api/w/{TEST_WORKSPACE_ID}/tickets/{}/assignments/worker",
+                "/workspaces/{TEST_WORKSPACE_ID}/tickets/{}/assignment-tracking",
                 ticket.id
             ),
             serde_json::to_vec(&request).unwrap(),
@@ -4343,8 +4437,30 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(
-        denied["yoi_failure"]["category"], "authorization",
+        f.api
+            .store
+            .get_current_ticket_role_assignment(
+                TEST_WORKSPACE_ID,
+                &ticket.id,
+                TicketAssignmentRole::Orchestrator,
+            )
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert_eq!(denied["error"], "Forbidden", "{denied}");
+    assert_eq!(
+        denied["message"],
+        "Workspace permission denied: Assignment self-report requires current Subject body ownership",
         "{denied}"
+    );
+    assert_eq!(
+        f.api
+            .store
+            .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id, &before.assignment_id,)
+            .unwrap()
+            .unwrap(),
+        tracking_before
     );
     assert_eq!(f.runtime.spawn_requests().len(), spawns);
     assert!(
@@ -5219,13 +5335,13 @@ impl agen::llm_client::LlmClient for ConcurrentTicketAuthorizationModel {
             } else if result("delegate-assign").is_some() {
                 (
                     "delegate-replay",
-                    "TicketWorkerAssign",
+                    "TicketRelatedWorkerAdd",
                     input["assign"].clone(),
                 )
             } else {
                 (
                     "delegate-assign",
-                    "TicketWorkerAssign",
+                    "TicketRelatedWorkerAdd",
                     input["assign"].clone(),
                 )
             };
@@ -5453,7 +5569,7 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
                 "memory.resident.supply",
                 "journal.startup.read",
                 "journal.startup.supply",
-                "ticket.assignment.assign",
+                "ticket.related_worker.add",
                 "worker.create",
                 "worker.send_input",
                 &format!("worker.launch.parallel-{label}"),
@@ -5610,25 +5726,16 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
         children.push(child);
     }
     assert_ne!(children[0], children[1]);
-    // Workdir identities come from the authoritative live links, not a guessed
-    // alias or a key permission. The Subject then invokes real public Tools:
-    // independent assignment (and exact replay) followed by typed user input.
+    // Creation already established the live connection. Record retained Ticket
+    // involvement (with exact replay), then submit independently authorized input.
     for (case, child) in cases.iter().zip(&children) {
-        let links = api
-            .store
-            .list_worker_workdir_links(TEST_WORKSPACE_ID, child)
-            .unwrap();
-        let bindings: Vec<_> = links.iter().map(|link| json!({
-            "alias":link.alias, "working_directory_id":link.workdir_id, "connection_id":link.connection_id,
-        })).collect();
         let content = format!(
             "connected-ticket-case:{}",
             json!({"ticket":case.ticket,"content":case.content})
         );
         let input = json!({
             "assign":{"ticket":case.ticket, "runtime_id":child.runtime_id, "worker_id":child.worker_id,
-                "orchestrator_assignment_id":case.delegation, "operation_id":format!("{}-existing-worker",case.subject),
-                "workdir_bindings":bindings},
+                "operation_key":format!("{}-involvement",case.subject)},
             "send":{"target":{"kind":"runtime_worker", "runtime_id":child.runtime_id,"worker_id":child.worker_id},
                 "content":content,"segments":[{"kind":"text","content":content}]},
         });
@@ -5657,29 +5764,34 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
             .iter()
             .position(|other| other.ticket == case.ticket)
             .unwrap()];
-        let assigned = api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &case.ticket)
-            .unwrap()
-            .unwrap();
-        assert_eq!(&assigned.worker, child);
-        assert_eq!(
-            receipt["assigned"]["assignment"]["assignment_id"],
-            assigned.assignment_id
+        assert!(
+            api.store
+                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &case.ticket)
+                .unwrap()
+                .is_none(),
+            "involvement must not recreate retired Worker assignment"
         );
-        let operation = api
-            .store
-            .get_ticket_assignment_operation(
-                TEST_WORKSPACE_ID,
-                &format!("{}-existing-worker", case.subject),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(operation.worker.as_ref(), Some(child));
+        let record = &receipt["assigned"];
+        assert_eq!(record["ticket_id"], case.ticket);
+        assert_eq!(record["runtime_id"], child.runtime_id);
+        assert_eq!(record["worker_id"], child.worker_id);
+        assert_eq!(record["provenance"]["kind"], "added");
+        let saved = browser_ticket_detail(api, &case.ticket).unwrap().0;
         assert_eq!(
-            operation.assignment_id.as_deref(),
-            Some(assigned.assignment_id.as_str())
+            saved.related_workers.items.len(),
+            1,
+            "exact replay must not duplicate involvement"
         );
+        assert_eq!(
+            saved.related_workers.items[0].record.worker_id,
+            child.worker_id
+        );
+        let links = api
+            .store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, child)
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].workdir_id, case.workdir);
     }
     let mut completions = std::collections::BTreeMap::new();
     for _ in 0..2 {

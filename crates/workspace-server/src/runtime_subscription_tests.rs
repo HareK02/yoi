@@ -603,3 +603,27 @@ async fn strict_runtime_subscription_rejects_private_endpoint_before_websocket_c
     };
     assert!(error.contains("endpoint host is not public"), "{error}");
 }
+
+#[tokio::test]
+async fn embedded_shutdown_join_releases_runtime_store_owner_but_live_owner_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("runtime");
+    let options = worker_runtime::FsRuntimeStoreOptions::new(&root);
+    let runtime = Runtime::with_fs_store(options.clone()).unwrap();
+    let broker = RuntimeSubscriptionBroker::new("workspace-a");
+    broker.register_embedded_runtime("embedded-test", runtime.clone());
+    drop(runtime);
+    // The broker task owns its Runtime even before its first poll on this
+    // current-thread executor. This is a real lock conflict, not a status check.
+    assert!(matches!(
+        Runtime::with_fs_store(options.clone()).unwrap_err(),
+        worker_runtime::error::RuntimeError::RuntimeStoreAlreadyOpen { path } if path == root
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        broker.unregister_embedded_runtime_and_join_for_test("embedded-test"),
+    )
+    .await
+    .expect("embedded broker shutdown did not join");
+    let _reopened = Runtime::with_fs_store(options).unwrap();
+}

@@ -30,7 +30,7 @@ Workspace全体、`--all-targets`、Nix/Dockerなどの重い検証は、変更�
 
 Linuxで通常suite全体を選ぶ場合は、rootの `deno task test` を使える。Cargoが選択した通常Rust test targetを毎回build・列挙し、doctest、Web unit/component、検証toolのテストも実行する。大きいRust targetは列挙した全ケースを重複なくprocessへ分配し、同一process内の共有資源への競合を減らす。`--jobs N` は同時実行するtop-level suite数の上限で、内部のCargoやWeb runnerの並列性とは別である。個別調査には引き続きCargoのtarget/filterを使う。
 
-外側buildと実行の壁時計時間を分け、通常テストの失敗・timeout・列挙失敗は全体の失敗とする。各processの途中ログ、選択したケース、結果は `target/normal-tests/` に保存する。timeout・取消時の回収はLinuxの同じprocess group内を対象とし、自ら別sessionへ離脱した子孫までは保証しない。E2E/browserなど明示選択のsuiteは別に実行し、このrunnerの成功で代替しない。
+外側build・Rust列挙・doctestのCargo compile準備・本体実行と総待ち時間を分けて計時する。doctestは隔離した一つのCargo commandを一度だけ実行し、依存・ライブラリbuildの成功した`build-finished`から本体のsuite予算を開始する。rustdocによる個々の例のcompileと実行は本体予算に含む。Cargo compile準備中は他のsuiteを起動せず、compile失敗・境界未到達を本体成功へ読み替えない。準備の移動を速度改善と呼ばず、総待ち時間も比較する。通常テストの失敗・timeout・列挙失敗は全体の失敗とする。各processの途中ログ、選択したケース、結果は `target/normal-tests/` に保存する。timeout・取消時の回収はLinuxの同じprocess group内を対象とし、自ら別sessionへ離脱した子孫までは保証しない。E2E/browserなど明示選択のsuiteは別に実行し、このrunnerの成功で代替しない。
 
 ## 状態契約の命名検査
 

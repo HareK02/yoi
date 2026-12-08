@@ -1,6 +1,7 @@
 //! Component tests of the production SQL authority using temporary SQLite files.
-//! The only replaced boundary is the unrelated Workspace catalog schema. These
-//! tests do not assert HTTP owner authentication, Host issuance or Runtime dispatch.
+//! Policy-only tests replace the unrelated Workspace catalog. Account-root binding
+//! uses the composed production schema to connect real membership checks. HTTP owner
+//! authentication, Host issuance and Runtime dispatch are outside this boundary.
 
 use super::*;
 use feature_permissions::{PermissionAssignment, PermissionReference, PermissionSetId};
@@ -23,6 +24,41 @@ impl Fixture {
             CREATE TABLE user_activations (user_id TEXT);
         ").unwrap();
         conn.execute_batch(CURRENT_SCHEMA).unwrap();
+        Self {
+            _dir: dir,
+            path,
+            conn,
+        }
+    }
+    fn with_account_authority() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.db");
+        let store = crate::store::SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        store
+            .with_conn(|conn| {
+                let now = chrono::Utc::now().to_rfc3339();
+                for account in ["owner", "outsider"] {
+                    conn.execute(
+                        "INSERT INTO accounts (account_id, kind, handle, display_name, created_at, updated_at)
+                         VALUES (?1, 'user', ?1, ?1, ?2, ?2)",
+                        params![account, now],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO users (user_id, account_id, handle, display_name, created_at, updated_at)
+                         VALUES (?1, ?1, ?1, ?1, ?2, ?2)",
+                        params![account, now],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO workspaces (workspace_id, owner_account_id, display_name, state, created_at, updated_at)
+                     VALUES ('w', 'owner', 'Workspace', 'active', ?1, ?1)",
+                    params![now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         Self {
             _dir: dir,
             path,
@@ -111,13 +147,26 @@ fn grant(p: &WorkerLaunchPolicy, id: &str) -> CoreWorkerExecutionGrant {
 
 #[test]
 fn assignment_delegation_keeps_finite_empty_bound_and_rechecks_revoked_parent_after_reopen() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::with_account_authority();
     let p = f.change(&create()).policy;
     let mut root = grant(&p, "account-root");
     root.source = CoreWorkerGrantSource::Account {
         account_id: "owner".into(),
     };
     root.issuance_ceiling = None;
+    let mut outsider = root.clone();
+    outsider.source = CoreWorkerGrantSource::Account {
+        account_id: "outsider".into(),
+    };
+    assert!(matches!(
+        bind_core_grant(&f.conn, &outsider),
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(
+        core_grant(&f.conn, "w", &root.runtime_id, &root.worker_id)
+            .unwrap()
+            .is_none()
+    );
     f.bind(&root);
     let mut child = grant(&p, "assignment-child");
     child.source = CoreWorkerGrantSource::Delegation {

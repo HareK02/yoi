@@ -68,8 +68,8 @@ fn handling(ticket: &str, row: &Value, key: &str, result: &str) -> Value {
         "tracking":{"status":"done","waiting_reason":null,"progress":null,
             "next_action":null,"result":result}})
 }
-// Creation is deliberately idle and Ticket-free. Observe the exact live
-// connections through the public Tool, confirm the claim, then submit typed input.
+// Creation is deliberately idle and Ticket-free. Record involvement separately
+// from observing/managing the exact live connections, then submit typed input.
 fn assign_and_submit(
     request: &agen::llm_client::Request,
     prefix: &str,
@@ -140,26 +140,76 @@ fn assign_and_submit(
         json!({"alias":connection["alias"],"working_directory_id":connection["working_directory_id"],
             "connection_id":connection["connection_id"]})
     }).collect();
+    let involvement = json!({"ticket":ticket,"runtime_id":spawned["runtime_id"],
+        "worker_id":spawned["worker_id"],"operation_key":format!("{prefix}-involvement-{ticket}")});
     let claim_id = format!("{prefix}-claim");
     let Some(claimed) = success(request, &claim_id) else {
         return Some(call(
             request,
             &claim_id,
-            "TicketWorkerAssign",
-            json!({
-            "ticket":ticket,"runtime_id":spawned["runtime_id"],"worker_id":spawned["worker_id"],
-            "orchestrator_assignment_id":row["assignment_id"],
-            "operation_id":format!("{prefix}-claim-{ticket}"),"workdir_bindings":bindings}),
+            "TicketRelatedWorkerAdd",
+            involvement.clone(),
         ));
     };
     assert_eq!(claimed["ticket_id"], ticket);
-    assert_eq!(claimed["assignment"]["role"], "worker");
-    assert!(claimed["assignment"]["assignment_id"].is_string());
-    assert_eq!(
-        claimed["assignment"]["principal"],
-        json!({"kind":"worker",
-        "runtime_id":spawned["runtime_id"],"worker_id":spawned["worker_id"]})
+    assert_eq!(claimed["runtime_id"], spawned["runtime_id"]);
+    assert_eq!(claimed["worker_id"], spawned["worker_id"]);
+    assert_eq!(claimed["provenance"]["kind"], "added");
+    assert!(
+        row["assignment_id"].is_string(),
+        "Subject responsibility remains separate"
     );
+    let replay_id = format!("{prefix}-involvement-replay");
+    let Some(replayed) = success(request, &replay_id) else {
+        return Some(call(
+            request,
+            &replay_id,
+            "TicketRelatedWorkerAdd",
+            involvement,
+        ));
+    };
+    assert_eq!(replayed, claimed);
+    for binding in &bindings {
+        let alias = binding["alias"].as_str().unwrap();
+        let inspect_id = format!("{prefix}-inspect-{alias}");
+        let target = json!({"runtime_id":spawned["runtime_id"],"worker_id":spawned["worker_id"]});
+        let Some(inspected) = success(request, &inspect_id) else {
+            return Some(call(
+                request,
+                &inspect_id,
+                "WorkerWorkdirInspect",
+                json!({"target":target,"alias":alias}),
+            ));
+        };
+        assert_eq!(
+            inspected["connection"]["connection_id"],
+            binding["connection_id"]
+        );
+        assert_eq!(
+            inspected["connection"]["working_directory_id"],
+            binding["working_directory_id"]
+        );
+        let change = json!({"operation_id":format!("{prefix}-retain-{ticket}-{alias}"),
+            "target":target,"alias":alias,"expected_connection":inspected["connection"],
+            "desired":{"working_directory_id":binding["working_directory_id"],
+                "capabilities":inspected["connection"]["capabilities"]}});
+        let change_id = format!("{prefix}-retain-{alias}");
+        let Some(changed) = success(request, &change_id) else {
+            return Some(call(
+                request,
+                &change_id,
+                "WorkerWorkdirChange",
+                change.clone(),
+            ));
+        };
+        assert_eq!(changed["state"]["state"], "applied", "{changed}");
+        assert_eq!(changed["state"]["connection"], inspected["connection"]);
+        let replay_id = format!("{prefix}-retain-replay-{alias}");
+        let Some(replayed) = success(request, &replay_id) else {
+            return Some(call(request, &replay_id, "WorkerWorkdirChange", change));
+        };
+        assert_eq!(replayed, changed);
+    }
     let submit_id = format!("{prefix}-submit");
     let Some(accepted) = success(request, &submit_id) else {
         return Some(call(

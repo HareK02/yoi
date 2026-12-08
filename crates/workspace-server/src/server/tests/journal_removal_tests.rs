@@ -910,6 +910,131 @@ impl RemovalFixture {
     }
 }
 
+fn prepare_recording_owner_query(conn: &rusqlite::Connection) -> rusqlite::Statement<'_> {
+    conn.prepare("SELECT job_id FROM backend_job_recording_inputs WHERE workspace_id=?1 AND json_extract(scope_json,'$.session_id')=?2").unwrap()
+}
+
+fn recording_owner_ids(statement: &mut rusqlite::Statement<'_>, session_id: &str) -> Vec<String> {
+    // Collect and drop Rows before yielding; retain the query plan, not its snapshot or result.
+    statement
+        .query_map(rusqlite::params![TEST_WORKSPACE_ID, session_id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+#[test]
+fn reused_recording_owner_query_observes_committed_insertions_and_removals() {
+    // This is the real SQLite projection boundary, not Job completion/cleanup evidence.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owners.sqlite3");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE backend_job_recording_inputs (workspace_id TEXT NOT NULL, scope_json TEXT NOT NULL, job_id TEXT NOT NULL)").unwrap();
+    let mut writer = rusqlite::Connection::open(&path).unwrap();
+    writer.busy_timeout(Duration::from_millis(100)).unwrap();
+    writer
+        .execute(
+            "INSERT INTO backend_job_recording_inputs VALUES (?1, ?2, 'first')",
+            rusqlite::params![
+                TEST_WORKSPACE_ID,
+                json!({"session_id":"selected"}).to_string()
+            ],
+        )
+        .unwrap();
+    let mut statement = prepare_recording_owner_query(&conn);
+    assert_eq!(
+        recording_owner_ids(&mut statement, "selected"),
+        vec!["first"]
+    );
+    assert!(conn.is_autocommit());
+    let tx = writer.transaction().unwrap();
+    for (workspace, session, job) in [
+        (TEST_WORKSPACE_ID, "selected", "later"),
+        (TEST_WORKSPACE_ID, "other", "other-session"),
+        ("other-workspace", "selected", "other-workspace"),
+    ] {
+        tx.execute(
+            "INSERT INTO backend_job_recording_inputs VALUES (?1, ?2, ?3)",
+            rusqlite::params![workspace, json!({"session_id":session}).to_string(), job],
+        )
+        .unwrap();
+    }
+    tx.commit()
+        .expect("an idle reused query must not pin a reader lock");
+    let mut ids = recording_owner_ids(&mut statement, "selected");
+    ids.sort();
+    assert_eq!(ids, vec!["first", "later"]);
+    assert_eq!(
+        recording_owner_ids(&mut statement, "other"),
+        vec!["other-session"]
+    );
+    writer
+        .execute(
+            "DELETE FROM backend_job_recording_inputs WHERE job_id='first'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        recording_owner_ids(&mut statement, "selected"),
+        vec!["later"]
+    );
+    assert!(conn.is_autocommit());
+}
+
+fn recording_job_completed(
+    state: BackendJobState,
+    failure: (&Option<String>, &Option<String>),
+) -> bool {
+    assert_ne!(
+        state,
+        BackendJobState::Failed,
+        "owning Job failed: {failure:?}"
+    );
+    state == BackendJobState::Completed
+}
+
+#[test]
+#[should_panic(expected = "owning Job failed")]
+fn recording_wait_rejects_failed_owner_even_after_unfinished_owner() {
+    let mut complete = true;
+    for (state, category, detail) in [
+        (BackendJobState::Pending, None, None),
+        (
+            BackendJobState::Failed,
+            Some("recording_failed".into()),
+            Some("retained for diagnosis".into()),
+        ),
+    ] {
+        complete &= recording_job_completed(state, (&category, &detail));
+    }
+    assert!(!complete);
+}
+
+#[test]
+fn recording_wait_requires_all_owners_completed_not_pending_cleanup() {
+    let complete = |states: &[BackendJobState]| {
+        states.iter().fold(true, |complete, &state| {
+            // As in the wait, inspect every owner rather than short-circuiting its failure guard.
+            recording_job_completed(state, (&None, &None)) & complete
+        })
+    };
+    assert!(complete(&[BackendJobState::Completed]));
+    assert!(!complete(&[
+        BackendJobState::Completed,
+        BackendJobState::Pending
+    ]));
+    assert!(!complete(&[
+        BackendJobState::Completed,
+        BackendJobState::Finalizing
+    ]));
+    assert!(complete(&[
+        BackendJobState::Completed,
+        BackendJobState::Completed
+    ]));
+}
+
 /// Observe the owning finite Jobs and the real checkpoint/Worker cleanup fences.
 /// A terminal input handoff alone is deliberately insufficient for this wait.
 async fn wait_members_recorded(
@@ -917,25 +1042,37 @@ async fn wait_members_recorded(
     members: &[crate::store::WorkerInputHandoffMember],
 ) {
     tokio::time::timeout(Duration::from_secs(240), async {
+        let conn = rusqlite::Connection::open(&f.api().config.database_path).unwrap();
+        let mut statement = prepare_recording_owner_query(&conn);
         loop {
             let mut complete = true;
             for member in members {
-                let conn = rusqlite::Connection::open(&f.api().config.database_path).unwrap();
-                let ids = conn.prepare("SELECT job_id FROM backend_job_recording_inputs WHERE workspace_id=?1 AND json_extract(scope_json,'$.session_id')=?2")
-                    .unwrap().query_map(rusqlite::params![TEST_WORKSPACE_ID, member.session_id], |r| r.get::<_, String>(0))
-                    .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-                assert!(!ids.is_empty(), "each frozen member must have a finite owning Job");
+                let ids = recording_owner_ids(&mut statement, &member.session_id);
+                assert!(
+                    !ids.is_empty(),
+                    "each frozen member must have a finite owning Job"
+                );
                 for id in ids {
-                    let job = f.api().store.get_backend_job(TEST_WORKSPACE_ID, &id).unwrap().unwrap();
-                    assert_ne!(job.state, BackendJobState::Failed,
-                        "owning Job failed: {:?}", (&job.failure_category, &job.failure_detail));
-                    complete &= job.state == BackendJobState::Completed;
+                    let job = f
+                        .api()
+                        .store
+                        .get_backend_job(TEST_WORKSPACE_ID, &id)
+                        .unwrap()
+                        .unwrap();
+                    complete &= recording_job_completed(
+                        job.state,
+                        (&job.failure_category, &job.failure_detail),
+                    );
                 }
             }
-            if complete { break; }
+            if complete {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.expect("finite owning Jobs complete, independently of handoff admission");
+    })
+    .await
+    .expect("finite owning Jobs complete, independently of handoff admission");
     let store = open_subjektiv_store(f.api()).unwrap();
     for member in members {
         if !member.materialized {

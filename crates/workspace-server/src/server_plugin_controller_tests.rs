@@ -352,12 +352,12 @@ mod plugin_controller_tests {
                 .join(&worker.worker_id)
         }
 
-        fn execution_request(&self, worker: &RuntimeWorkerRef) -> Value {
+        fn execution_request(&self, worker: &RuntimeWorkerRef, expected_state: &str) -> Value {
             let saved: Value = serde_json::from_slice(
                 &fs::read(self.aggregate(worker).join("worker.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(saved["execution_state"]["state"], "available");
+            assert_eq!(saved["execution_state"]["state"], expected_state);
             saved["execution_state"]["execution"]["request"].clone()
         }
 
@@ -828,7 +828,7 @@ mod plugin_controller_tests {
             }).unwrap()
         };
         let before = until("initial factory lease", &state, |c| c.lease_token.is_some()).await;
-        let pin = f.execution_request(&worker)["plugin_execution"].clone();
+        let pin = f.execution_request(&worker, "runnable")["plugin_execution"].clone();
         assert_eq!(pin["plan_id"], before.plan_id);
         assert_eq!(f.model_clients.load(Ordering::SeqCst), 1);
         let router = build_router(f.api.clone());
@@ -1066,7 +1066,7 @@ mod plugin_controller_tests {
         assert!(restored.pause.is_none());
         assert!(restored.current_event_id.is_none());
         assert_ne!(restored.lease_token, checkpoint.lease_token);
-        assert_eq!(f.execution_request(&worker)["plugin_execution"], pin);
+        assert_eq!(f.execution_request(&worker, "runnable")["plugin_execution"], pin);
         let retained = f
             .api
             .config_store
@@ -1101,7 +1101,7 @@ mod plugin_controller_tests {
             })
             .unwrap();
         assert!(matches!(selected, Some(None)));
-        assert!(f.execution_request(&worker)["plugin_execution"].is_null());
+        assert!(f.execution_request(&worker, "runnable")["plugin_execution"].is_null());
         let mut connection = connect_workspace_worker_protocol(&f.api, &worker, None)
             .await
             .unwrap();
@@ -1151,7 +1151,7 @@ mod plugin_controller_tests {
             plan: saved.plan.clone(),
         };
         assert_eq!(
-            f.execution_request(&worker)["plugin_execution"],
+            f.execution_request(&worker, "runnable")["plugin_execution"],
             serde_json::to_value(&expected).unwrap()
         );
         let mut connection = connect_workspace_worker_protocol(&f.api, &worker, None)
@@ -1267,7 +1267,7 @@ mod plugin_controller_tests {
             "cold restore must refetch and verify the exact package"
         );
         assert_eq!(
-            f.execution_request(&worker)["plugin_execution"],
+            f.execution_request(&worker, "runnable")["plugin_execution"],
             serde_json::to_value(&expected).unwrap()
         );
         let retained = f
@@ -1459,7 +1459,7 @@ mod plugin_controller_tests {
         f.install(&peer).await;
         let worker = f.create(PROFILE).await;
         let public_name = f.model_tool.lock().unwrap().clone();
-        let persisted = f.execution_request(&worker)["plugin_execution"].clone();
+        let persisted = f.execution_request(&worker, "runnable")["plugin_execution"].clone();
         let mut connection = connect_workspace_worker_protocol(&f.api, &worker, None)
             .await
             .unwrap();
@@ -1514,7 +1514,7 @@ mod plugin_controller_tests {
             server_api::WorkerRestoreState::Accepted,
             "{restored:?}"
         );
-        assert_eq!(f.execution_request(&worker)["plugin_execution"], persisted);
+        assert_eq!(f.execution_request(&worker, "runnable")["plugin_execution"], persisted);
         let mut connection = connect_workspace_worker_protocol(&f.api, &worker, None)
             .await
             .unwrap();
@@ -1554,7 +1554,7 @@ mod plugin_controller_tests {
                 let (installed, package) = f.install_component(&peer, https).await;
                 let worker = f.create(PROFILE).await;
                 let public_name = f.model_tool.lock().unwrap().clone();
-                let persisted = f.execution_request(&worker)["plugin_execution"].clone();
+                let persisted = f.execution_request(&worker, "runnable")["plugin_execution"].clone();
                 let mut connection = connect_workspace_worker_protocol(&f.api, &worker, None)
                     .await
                     .unwrap();
@@ -1598,7 +1598,10 @@ mod plugin_controller_tests {
                         .is_err(),
                     "failed preparation must not publish a usable Controller"
                 );
-                assert_eq!(f.execution_request(&worker)["plugin_execution"], persisted);
+                assert_eq!(
+                    f.execution_request(&worker, "stopped")["plugin_execution"],
+                    persisted
+                );
                 let after = f
                     .api
                     .config_store
