@@ -26,7 +26,7 @@ pub use edit::{edit_tool, routed_edit_tool};
 pub use error::ToolsError;
 pub use glob::{glob_tool, routed_glob_tool};
 pub use grep::{grep_tool, routed_grep_tool};
-pub use read::{read_tool, routed_read_tool};
+pub use read::{ReadSource, read_tool, routed_read_tool, routed_read_tool_with_output};
 pub use tracker::{ChangeStat, Tracker};
 pub use view_image::{
     detect_image_mime, read_workdir_bytes, routed_view_image_tool, view_image_tool,
@@ -47,8 +47,14 @@ pub fn core_builtin_tools(
     let capabilities = session.capabilities();
     let router = routing::singleton_router(session);
     let mut tools = Vec::with_capacity(6);
-    if capabilities.supports(WorkdirSessionCapability::Read) {
-        tools.push(read::routed_read_tool(router.clone(), tracker.clone()));
+    if capabilities.supports(WorkdirSessionCapability::Read)
+        || capabilities.supports(WorkdirSessionCapability::Command)
+    {
+        tools.push(read::routed_read_tool_with_output(
+            router.clone(),
+            tracker.clone(),
+            bash_output.clone(),
+        ));
     }
     if capabilities.supports(WorkdirSessionCapability::Write) {
         tools.push(write::routed_write_tool(router.clone(), tracker.clone()));
@@ -79,7 +85,7 @@ pub fn routed_builtin_tools(
     bash_output: bash_output::BashOutputView,
 ) -> Vec<agen::tool::ToolDefinition> {
     vec![
-        read::routed_read_tool(router.clone(), tracker.clone()),
+        read::routed_read_tool_with_output(router.clone(), tracker.clone(), bash_output.clone()),
         write::routed_write_tool(router.clone(), tracker.clone()),
         edit::routed_edit_tool(router.clone(), tracker),
         glob::routed_glob_tool(router.clone()),
@@ -97,8 +103,14 @@ pub fn routed_builtin_tools_for_current_capabilities(
 
     let capabilities = router.capabilities();
     let mut tools = Vec::with_capacity(6);
-    if capabilities.supports(WorkdirSessionCapability::Read) {
-        tools.push(read::routed_read_tool(router.clone(), tracker.clone()));
+    if capabilities.supports(WorkdirSessionCapability::Read)
+        || capabilities.supports(WorkdirSessionCapability::Command)
+    {
+        tools.push(read::routed_read_tool_with_output(
+            router.clone(),
+            tracker.clone(),
+            bash_output.clone(),
+        ));
     }
     if capabilities.supports(WorkdirSessionCapability::Write) {
         tools.push(write::routed_write_tool(router.clone(), tracker.clone()));

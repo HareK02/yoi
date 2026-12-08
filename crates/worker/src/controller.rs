@@ -1712,11 +1712,16 @@ where
         use workdir::WorkdirSessionCapability as Capability;
         let mut workdir_tools = Vec::new();
         if feature_config.filesystem.enabled {
-            if supplied(Capability::Read) {
-                workdir_tools.push(tools::routed_read_tool(
-                    workdir_sessions.clone(),
-                    tracker.clone(),
-                ));
+            if supplied(Capability::Read) || feature_config.bash.enabled {
+                workdir_tools.push(if feature_config.bash.enabled {
+                    tools::routed_read_tool_with_output(
+                        workdir_sessions.clone(),
+                        tracker.clone(),
+                        bash_output.clone(),
+                    )
+                } else {
+                    tools::routed_read_tool(workdir_sessions.clone(), tracker.clone())
+                });
             }
             if feature_config.filesystem_write.enabled {
                 if supplied(Capability::Write) {
@@ -5415,3 +5420,7 @@ mod tests {
         assert!(shutdown.contains("if child_cleanup_succeeded"));
     }
 }
+
+#[cfg(test)]
+#[path = "controller_bash_read_tests.rs"]
+mod bash_read_tests;
