@@ -161,6 +161,92 @@ async fn lifecycle_diagnostic(f: &ConnectedBody, id: &str) -> Value {
     rows[0].clone()
 }
 
+// Bind model observations to the exact committed input, not the next arrival on
+// a fixture-wide FIFO. Replaying only through that entry excludes an older
+// occurrence of the same marker and requests from other Workers/segments.
+pub(super) fn lifecycle_entries(
+    f: &ConnectedBody,
+    worker: &RuntimeWorkerRef,
+) -> (String, Vec<session_store::LogEntry>) {
+    let worker_ref = worker_runtime::identity::WorkerRef::try_from(worker).unwrap();
+    let retained = f
+        .connected
+        .factory
+        .retained_session_snapshot(&worker_ref)
+        .unwrap();
+    let store = session_store::WorkerSessionStore::open_read_only(
+        f.connected
+            .runtime_root
+            .join("workers")
+            .join(&worker.worker_id)
+            .join("session"),
+    )
+    .unwrap();
+    let (entries, _) = store
+        .read_all_read_only_bounded(
+            retained.identity.session_id.parse().unwrap(),
+            retained.identity.segment_id.parse().unwrap(),
+            session_store::DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES,
+        )
+        .unwrap();
+    (retained.identity.segment_id, entries)
+}
+
+pub(super) async fn lifecycle_input_completed(
+    f: &mut ConnectedBody,
+    events: &mut tokio::sync::broadcast::Receiver<
+        worker_runtime::observation::WorkerObservationEvent,
+    >,
+    worker: &RuntimeWorkerRef,
+    marker: &str,
+    after: usize,
+    expected_kind: protocol::InvokeKind,
+) -> String {
+    tokio::time::timeout(DEADLINE, async {
+        let worker_ref = worker_runtime::identity::WorkerRef::try_from(worker).unwrap();
+        let mut invoke = None;
+        let mut input = None;
+        let mut turn = None;
+        let mut ended = false;
+        loop {
+            let event = events.recv().await.expect("bounded real Runtime observation");
+            if event.worker_ref != worker_ref { continue; }
+            match event.payload {
+                protocol::Event::Error { code, .. } => panic!("input turn failed: {code:?}"),
+                protocol::Event::InvokeStart { kind, .. } => {
+                    invoke = Some(kind);
+                }
+                event @ (protocol::Event::UserMessage { .. } | protocol::Event::SystemItem { .. }) => {
+                    let id = match event {
+                        protocol::Event::UserMessage { entry_id, segments } if expected_kind == protocol::InvokeKind::UserSend && segments.iter().any(|s| {
+                            matches!(s, protocol::Segment::Text { content } if content.contains(marker))
+                        }) => entry_id,
+                        protocol::Event::SystemItem { entry_id, item } if expected_kind == protocol::InvokeKind::Notify && item.to_string().contains(marker) => entry_id,
+                        _ => continue,
+                    }.expect("new input must have durable identity");
+                    assert_eq!(invoke, Some(expected_kind), "expected the matching activation kind");
+                    let (segment, entries) = lifecycle_entries(f, worker);
+                    let position = entries.iter().position(|entry| match entry {
+                        session_store::LogEntry::AnnotatedUserInput { history, .. } => history.iter().any(|entry| entry.metadata.entry_id.0 == id),
+                        session_store::LogEntry::AnnotatedSystemItem { entry, .. } => entry.metadata.entry_id.0 == id,
+                        _ => false,
+                    }).expect("observed input must be committed in the active segment");
+                    let history = session_store::collect_state(&entries[..=position]).history;
+                    let observed = f.inputs.activation(after, &segment, &history).await;
+                    assert!(observed.text().contains(marker));
+                    input = Some(observed.text());
+                }
+                protocol::Event::TurnStart { turn: current } if input.is_some() => turn = Some(current),
+                protocol::Event::TurnEnd { turn: current, .. } if turn == Some(current) => ended = true,
+                protocol::Event::WorkerState { snapshot } if ended && snapshot.state == protocol::WorkerState::Idle => {
+                    return input.expect("matching activation completed");
+                }
+                _ => {}
+            }
+        }
+    }).await.expect("matching committed input/model request/terminal Idle before deadline")
+}
+
 pub(super) async fn lifecycle_child_turn(
     f: &mut ConnectedBody,
     parent: &RuntimeWorkerRef,
@@ -168,6 +254,7 @@ pub(super) async fn lifecycle_child_turn(
     marker: &str,
 ) {
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let after = f.inputs.len();
     let (status, result) = connected_worker_request(
         &f.connected.backend_url,
         &f.connected.identity,
@@ -182,12 +269,15 @@ pub(super) async fn lifecycle_child_turn(
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["state"], "accepted");
-    let input = tokio::time::timeout(DEADLINE, f.inputs.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(input.contains(marker));
-    body_idle(&mut events, &child.worker_id).await;
+    lifecycle_input_completed(
+        f,
+        &mut events,
+        child,
+        marker,
+        after,
+        protocol::InvokeKind::UserSend,
+    )
+    .await;
 }
 
 pub(super) async fn lifecycle_body_turn(
@@ -197,6 +287,7 @@ pub(super) async fn lifecycle_body_turn(
     marker: &str,
 ) -> String {
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let after = f.inputs.len();
     let result = f
         .ok(
             "POST",
@@ -205,13 +296,15 @@ pub(super) async fn lifecycle_body_turn(
         )
         .await;
     assert_eq!(result["delivery"]["state"], "accepted");
-    let input = tokio::time::timeout(DEADLINE, f.inputs.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(input.contains(marker));
-    body_idle(&mut events, &parent.worker_id).await;
-    input
+    lifecycle_input_completed(
+        f,
+        &mut events,
+        parent,
+        marker,
+        after,
+        protocol::InvokeKind::UserSend,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

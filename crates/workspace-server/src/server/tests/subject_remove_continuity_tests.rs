@@ -5,7 +5,9 @@
 use super::super::active_control::{
     removal_operations, remove_fixture_worker, remove_fixture_worker_at, retention_policy,
 };
-use super::super::lifecycle_notification::{LifecycleFailureFacts, lifecycle_child_turn};
+use super::super::lifecycle_notification::{
+    LifecycleFailureFacts, lifecycle_child_turn, lifecycle_entries, lifecycle_input_completed,
+};
 use super::*;
 use crate::retention::WorkerRemovalPlanState;
 
@@ -366,6 +368,10 @@ async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusa
                 .to_string()
                 .contains("CHILD_SURVIVES_OLD_PARENT_RETENTION")
         );
+        // Force the valid Notify-before-next-explicit-input schedule. The old
+        // FIFO oracle would consume this request as a later child/body input.
+        let after_reply = f.inputs.len();
+        let mut reply_events = f.connected.runtime.subscribe_worker_observation().unwrap();
         let (status, accepted) = connected_worker_request(
             &f.connected.backend_url, &f.connected.identity, child, "POST",
             &format!("{}/{}/{}/input", control_path(), next.runtime_id, next.worker_id),
@@ -373,6 +379,31 @@ async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusa
         ).await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
         assert_eq!(accepted["disposition"], "accepted");
+        lifecycle_input_completed(
+            &mut f,
+            &mut reply_events,
+            &next,
+            &format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}"),
+            after_reply,
+            protocol::InvokeKind::Notify,
+        )
+        .await;
+        let queued = f.inputs.since(after_reply);
+        assert!(!queued.is_empty());
+        assert!(
+            !queued[0]
+                .text()
+                .contains("EXPLICIT_BODY_AFTER_OLD_PARENT_CLEANUP_REFUSAL")
+        );
+        assert!(
+            !queued[0]
+                .text()
+                .contains("CHILD_SURVIVES_OLD_PARENT_RETENTION")
+        );
+        eprintln!(
+            "NOTIFY_INPUT_SELECTION_FACTS reply={i} notify_before_explicit=true old_fifo_marker_oracle=false retained_requests={}",
+            queued.len()
+        );
     }
     let conversation = f
         .ok(
@@ -394,6 +425,20 @@ async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusa
     .await;
     for i in 0..2 {
         assert!(model_input.contains(&format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}")));
+    }
+    for (recipient, expected) in [(&next, 1), (&parent, 0)] {
+        let (_, entries) = lifecycle_entries(&f, recipient);
+        for i in 0..2 {
+            let marker = format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}");
+            let count = entries.iter().filter(|entry| matches!(entry,
+                session_store::LogEntry::AnnotatedSystemItem { entry, .. }
+                if matches!(&entry.item, session_store::SystemItem::Notification { message, .. } if message.contains(&marker))
+            )).count();
+            assert_eq!(
+                count, expected,
+                "reply {i} must be committed once only to the successor"
+            );
+        }
     }
     assert_eq!(retention_policy(&f), policy);
     assert_eq!(

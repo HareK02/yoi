@@ -19,10 +19,14 @@ use std::time::Duration;
 #[path = "subject_body_embedded_tests.rs"]
 mod embedded;
 
+#[path = "subject_model_inputs.rs"]
+mod model_inputs;
+use model_inputs::{ModelInputRecorder, ModelInputs};
+
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
-struct BodyModel(tokio::sync::mpsc::Sender<String>);
+struct BodyModel(ModelInputRecorder);
 
 #[async_trait::async_trait]
 impl agen::llm_client::LlmClient for BodyModel {
@@ -46,7 +50,7 @@ impl agen::llm_client::LlmClient for BodyModel {
                 "the unchanged Subject conversation profile must expose {name}"
             );
         }
-        self.0.send(format!("{:?}", request.items)).await.unwrap();
+        self.0.record(&request);
         Ok(Box::pin(futures::stream::iter([
             Ok(Event::text_block_start(0)),
             Ok(Event::text_delta(0, "Retained internal body turn")),
@@ -59,7 +63,7 @@ struct ConnectedBody {
     connected: ConnectedWorkerHarness,
     lose_stop_ack: Arc<AtomicBool>,
     lose_start_ack: Arc<AtomicBool>,
-    inputs: tokio::sync::mpsc::Receiver<String>,
+    inputs: ModelInputs,
 }
 
 impl ConnectedBody {
@@ -68,13 +72,13 @@ impl ConnectedBody {
     }
 
     async fn with_model<M: agen::llm_client::LlmClient + Clone + 'static>(
-        model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
+        model: impl FnOnce(ModelInputRecorder) -> M,
     ) -> Self {
         Self::with_model_and_runtime_layer(model, |r| r).await
     }
 
     async fn with_model_and_runtime_layer<M: agen::llm_client::LlmClient + Clone + 'static>(
-        model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
+        model: impl FnOnce(ModelInputRecorder) -> M,
         runtime_layer: impl FnOnce(Router) -> Router,
     ) -> Self {
         Self::with_model_runtime_layer_and_limit(model, runtime_layer, None).await
@@ -83,13 +87,13 @@ impl ConnectedBody {
     async fn with_model_runtime_layer_and_limit<
         M: agen::llm_client::LlmClient + Clone + 'static,
     >(
-        model: impl FnOnce(tokio::sync::mpsc::Sender<String>) -> M,
+        model: impl FnOnce(ModelInputRecorder) -> M,
         runtime_layer: impl FnOnce(Router) -> Router,
         list_limit: Option<usize>,
     ) -> Self {
         // Fail before starting either server or touching restore allocation paths.
         crate::restore_test_environment::require_restore_test_environment();
-        let (tx, inputs) = tokio::sync::mpsc::channel(8);
+        let (tx, inputs) = ModelInputs::new();
         let lose_stop_ack = Arc::new(AtomicBool::new(false));
         let fault = lose_stop_ack.clone();
         let lose_start_ack = Arc::new(AtomicBool::new(false));
@@ -1177,7 +1181,7 @@ async fn denied_session_registration_releases_failed_body_and_allows_a_new_start
 // This model supports both the Subject and its ordinary child. No model chooses
 // authority or fabricates execution receipts; it only records real caller input.
 #[derive(Clone)]
-struct ManagementModel(tokio::sync::mpsc::Sender<String>);
+struct ManagementModel(ModelInputRecorder);
 #[async_trait::async_trait]
 impl agen::llm_client::LlmClient for ManagementModel {
     fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
@@ -1189,7 +1193,7 @@ impl agen::llm_client::LlmClient for ManagementModel {
     ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
     {
         use agen::llm_client::event::{Event, StopReason};
-        self.0.send(format!("{:?}", request.items)).await.unwrap();
+        self.0.record(&request);
         Ok(Box::pin(futures::stream::iter([
             Ok(Event::text_block_start(0)),
             Ok(Event::text_delta(0, "scripted management turn")),

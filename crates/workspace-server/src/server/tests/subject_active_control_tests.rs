@@ -9,7 +9,7 @@ use super::*;
 
 #[derive(Clone)]
 struct ActiveControlModel {
-    inputs: tokio::sync::mpsc::Sender<String>,
+    inputs: ModelInputRecorder,
     gated: Arc<AtomicBool>,
     release: Arc<tokio::sync::Semaphore>,
 }
@@ -27,7 +27,7 @@ impl agen::llm_client::LlmClient for ActiveControlModel {
         let input = format!("{:?}", request.items);
         let block =
             input.contains("ACTIVE_CANCEL_TARGET") && !self.gated.swap(true, Ordering::SeqCst);
-        self.inputs.send(input).await.unwrap();
+        self.inputs.record(&request);
         if block {
             self.release.acquire().await.unwrap().forget();
         }
