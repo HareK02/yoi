@@ -1127,12 +1127,25 @@ async fn external_fixture() -> (
     server_api::ExternalWorkdirGrantResponse,
     Connection,
 ) {
+    let mut f = Fixture::new().await;
+    let root = tempfile::tempdir().unwrap();
+    let grant = external_share_at(&mut f, root.path()).await;
+    let connection = f
+        .change("external-new-alias", Some(&grant.working_directory_id))
+        .await
+        .unwrap();
+    (f, root, grant, connection)
+}
+
+async fn external_share_at(
+    f: &mut Fixture,
+    root: &std::path::Path,
+) -> server_api::ExternalWorkdirGrantResponse {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use workdir::external::{
         EXTERNAL_WORKDIR_SESSION_KEY_HEADER, ExternalWorkdirProviderFrame,
         ExternalWorkdirProviderMessage, ExternalWorkdirProviderRegistration,
     };
-    let mut f = Fixture::new().await;
     let secret = "b".repeat(64);
     let (status, body) = public_request(
         &f.api,
@@ -1158,10 +1171,9 @@ async fn external_fixture() -> (
     .await;
     assert_eq!(status, StatusCode::CREATED, "public external grant: {body}");
     let grant: server_api::ExternalWorkdirGrantResponse = serde_json::from_value(body).unwrap();
-    let root = tempfile::tempdir().unwrap();
     let session = workdir::LocalWorkdirSession::external_read_write_pinned(
         workdir::Workdir::new(&grant.working_directory_id),
-        workdir::ExternalWorkdirRoot::pin(root.path()).unwrap(),
+        workdir::ExternalWorkdirRoot::pin(root).unwrap(),
         workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
     )
     .unwrap();
@@ -1222,12 +1234,7 @@ async fn external_fixture() -> (
     })
     .await
     .expect("provider registration readiness");
-    let connection = f
-        .change("external-new-alias", Some(&grant.working_directory_id))
-        .await
-        .unwrap();
-
-    (f, root, grant, connection)
+    grant
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1286,7 +1293,8 @@ async fn signed_subject_external_provider_enforces_current_profile_at_real_pinne
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_external_provider_recovers_same_cleanup_after_durable_release() {
     tokio::time::timeout(Duration::from_secs(120), async {
-        let (f, _root, grant, next) = external_fixture().await;
+        let (mut f, root, grant, next) = external_fixture().await;
+        let creator = f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap().created_by;
         let (status, body) = f.write(&next, b"expiry source\n").await;
         assert_eq!(status, StatusCode::OK, "live source before expiry: {body}");
         // Expiry enters from a signed operation, freezes the real Controller's
@@ -1303,7 +1311,17 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert!(owner.operation().release_confirmed);
         assert!(!owner.operation().runtime_dispatched);
         assert!(!owner.operation().failures().is_empty());
+        assert!(f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_some());
+        assert!(f.api.store.get_workdir_registry(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().is_some());
+        assert!(f.api.store.completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_none(),
+            "failed cleanup must retain its recoverable live registration, not manufacture completion history");
         assert!(f.api.store.list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().iter().all(|link| link.unlinked_at.is_some()));
+        // Seed a known owner observation through its production writer. The
+        // in-process provider fixture does not drive socket shutdown logging.
+        let terminal = f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap();
+        assert!(f.api.store.record_external_workdir_connection_observation(&terminal, terminal.generation,
+            server_api::ExternalWorkdirConnectionClosedReason::RevokeAcknowledged, None, &Utc::now().to_rfc3339()).unwrap());
+        let connection_history = f.api.store.external_workdir_connection_observations(TEST_WORKSPACE_ID, &grant.grant_id).unwrap();
         assert!(expire_external_workdir_grant(&f.api, &grant.grant_id).await.unwrap());
         cancel_external_workdir_expiry(&f.api, &grant.grant_id);
         let settled = f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap();
@@ -1313,6 +1331,119 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert_eq!(external_workdir_cleanup_reconciliation_count(&grant.working_directory_id), 1);
         assert!(f.api.runtime.worker(&f.child).unwrap().workdir_attachments.is_empty());
         assert_ne!(f.read(&next).await.0, StatusCode::OK);
+
+        // Read the physical rows, not the live-list projection: terminal history
+        // must survive without retaining an attachable registration.
+        let (saved_creator, document, response, history, retired_at) = f.api.config_store.with_conn(|conn| {
+            for (table, key, id) in [
+                ("external_workdir_grants", "grant_id", &grant.grant_id),
+                ("workdir_registry", "workdir_id", &grant.working_directory_id),
+                ("worker_workdir_links", "workdir_id", &grant.working_directory_id),
+                ("external_workdir_connection_observations", "grant_id", &grant.grant_id),
+                ("worker_workdir_attachment_reservations", "workdir_id", &grant.working_directory_id),
+            ] {
+                let count: i64 = conn.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE workspace_id=?1 AND {key}=?2"),
+                    rusqlite::params![TEST_WORKSPACE_ID, id], |row| row.get(0),
+                )?;
+                assert_eq!(count, 0, "retired registration remains in {table}");
+            }
+            Ok(conn.query_row(
+                "SELECT created_by,cleanup_document,response_json,connection_history_json,retired_at
+                 FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2 AND workdir_id=?3",
+                rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id, grant.working_directory_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
+            )?)
+        }).unwrap();
+        assert_eq!(saved_creator, creator);
+        assert!(serde_json::from_str::<Value>(&document).unwrap().is_object());
+        let history: Value = serde_json::from_str(&history).unwrap();
+        let history = history.as_array().unwrap();
+        assert!(history.len() >= connection_history.len(), "late provider shutdown diagnostics may append but never discard history");
+        for observation in &connection_history {
+            assert!(history.iter().any(|saved| {
+                saved["grant_generation"] == observation.grant_generation
+                    && saved["connection_generation"] == observation.connection_generation
+                    && saved["closed_reason"] == serde_json::to_value(observation.closed_reason).unwrap()
+            }), "connection evidence must survive physical retirement");
+        }
+        chrono::DateTime::parse_from_rfc3339(&retired_at).unwrap();
+        let response_json = response.clone();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        let mut immutable_response = response.clone();
+        immutable_response.as_object_mut().unwrap().remove("connection_observations");
+        let mut observations = response["connection_observations"].as_array().unwrap().clone();
+        assert_eq!(response["grant_id"], grant.grant_id);
+        assert_eq!(response["working_directory_id"], grant.working_directory_id);
+        assert_eq!(response["status"], "expired");
+        assert_eq!(response["cleanup_state"], "completed");
+        assert!(f.api.external_workdir_providers.lock().unwrap().connection(&grant.grant_id).is_none());
+        assert!(f.api.workdir_sessions.lock().unwrap().observe_worker(&f.child).is_empty());
+        assert_eq!(fs::read(root.path().join("probe.txt")).unwrap(), b"expiry source\n");
+
+        // Re-share the identical pinned root through a new grant and the real
+        // provider pump. Replaying old cleanup is history, never authority over it.
+        let replacement = external_share_at(&mut f, root.path()).await;
+        assert_ne!(replacement.grant_id, grant.grant_id);
+        assert_ne!(replacement.working_directory_id, grant.working_directory_id);
+        let replacement_connection = f.change("external-after-retirement", Some(&replacement.working_directory_id)).await.unwrap();
+        let (status, body) = f.read(&replacement_connection).await;
+        assert_eq!(status, StatusCode::OK, "new share of preserved source: {body}");
+        assert_eq!(read_bytes(&body), b"expiry source\n");
+        assert_eq!(f.read(&next).await.0, StatusCode::CONFLICT, "old connection cannot borrow the replacement share");
+        let non_creator = seed_test_api_token(f.api.store.as_ref(), "cleanup-history-reader");
+        seed_test_workspace_member(&f.api, "cleanup-history-reader").await;
+        // Deterministically deliver an old socket's diagnostic after retirement
+        // and re-share. It may supplement history, never rewrite the snapshot.
+        assert!(f.api.store.record_external_workdir_connection_observation(&terminal, terminal.generation,
+            server_api::ExternalWorkdirConnectionClosedReason::PeerClosed, None, &Utc::now().to_rfc3339()).unwrap());
+        for method in ["GET", "DELETE", "DELETE"] {
+            let path = format!("/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants/{}", grant.grant_id);
+            let (status, body) = public_request(&f.api, Request::builder()
+                .method(method).uri(&path)
+                .header("authorization", format!("Bearer {}", f.owner_token))
+                .body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "archived {method}: {body}");
+            let mut immutable = body.clone();
+            immutable.as_object_mut().unwrap().remove("connection_observations");
+            assert_eq!(immutable, immutable_response, "archived authority/result fields remain frozen");
+            let current = body["connection_observations"].as_array().unwrap();
+            for observation in &observations {
+                assert!(current.contains(observation), "late history must retain earlier observations");
+            }
+            assert!(current.iter().any(|item| item["closed_reason"] == "peer_closed"
+                && item["grant_generation"] == terminal.generation
+                && item["connection_generation"] == terminal.generation));
+            observations = current.clone();
+            let (status, denied) = public_request(&f.api, Request::builder()
+                .method(method).uri(&path)
+                .header("authorization", format!("Bearer {non_creator}"))
+                .body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "archive remains creator-only: {denied}");
+        }
+        let persisted_response: String = f.api.config_store.with_conn(|conn| {
+            Ok(conn.query_row("SELECT response_json FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2",
+                rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id], |row| row.get(0))?)
+        }).unwrap();
+        assert_eq!(persisted_response, response_json, "late diagnostics do not rewrite the retirement snapshot");
+        assert_eq!(f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap().operation(), settled.operation());
+        assert_eq!(external_workdir_cleanup_reconciliation_count(&grant.working_directory_id), 1);
+        assert_eq!(f.inspect().await.connection, Some(replacement_connection.clone()));
+        // The replacement root already contains probe.txt: use its production
+        // read preimage rather than a create-only write without expected_hash.
+        let (status, current) = f.read(&replacement_connection).await;
+        assert_eq!(status, StatusCode::OK, "replacement preimage: {current}");
+        let current: workdir::http::WorkdirSessionOperationResponse = serde_json::from_value(current).unwrap();
+        let WorkdirSessionOperationResult::Read(current) = current.result else { panic!("replacement read result"); };
+        let (status, body) = f.dispatch(&replacement_connection, WorkdirSessionOperation::Write(workdir::WriteRequest {
+            path: workdir::WorkdirPath::new("probe.txt").unwrap(), content:b"new share remains live\n".to_vec(),
+            expected_hash:Some(current.content_hash),
+        })).await;
+        assert_eq!(status, StatusCode::OK, "old cleanup cannot fence new share: {body}");
+        assert_eq!(fs::read(root.path().join("probe.txt")).unwrap(), b"new share remains live\n");
+        assert_eq!(f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &replacement.grant_id).unwrap().unwrap().status, "online");
+        assert!(f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_none());
+        assert!(f.api.store.get_workdir_registry(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().is_none());
     })
     .await
     .expect("finite production External expiry test");
