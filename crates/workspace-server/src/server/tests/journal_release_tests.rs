@@ -57,16 +57,27 @@ async fn explicit_release_recording_transfers_to_later_removal_without_losing_sc
 
 async fn idle_source() -> RemovalFixture {
     let f = RemovalFixture::with_live_source(true).await;
-    f.model.source_release.send_replace(true);
+    // The Runtime bridge may still hold initial Idle after the Controller has
+    // entered the model. Keep that turn blocked until Busy is observed, then
+    // accept only a strictly later Idle; release itself still reserves reality.
     tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+        let running_sequence = loop {
             let summary = f.api().runtime.worker(&f.source).unwrap();
             if !f.model.source_requests.lock().unwrap().is_empty()
-                && summary
-                    .worker_state
-                    .as_ref()
-                    .is_some_and(|state| state.state == protocol::WorkerState::Idle)
+                && let Some(state) = summary.worker_state.as_ref()
+                && matches!(state.state, protocol::WorkerState::Busy(_))
             {
+                break state.state_sequence;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        f.model.source_release.send_replace(true);
+        loop {
+            let summary = f.api().runtime.worker(&f.source).unwrap();
+            if summary.worker_state.as_ref().is_some_and(|state| {
+                state.state == protocol::WorkerState::Idle
+                    && state.state_sequence > running_sequence
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

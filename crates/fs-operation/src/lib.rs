@@ -704,14 +704,19 @@ mod tests {
 
     #[test]
     fn cancellation_stops_a_read_already_in_progress() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Condvar, Mutex};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        struct ReadState {
+            started: bool,
+            cancelled: bool,
+        }
 
         struct CancellableAccess {
             root: PathBuf,
             checks: AtomicUsize,
-            cancelled: AtomicBool,
-            state: Mutex<()>,
+            before_read_wait: Barrier,
+            state: Mutex<ReadState>,
             changed: Condvar,
         }
 
@@ -726,9 +731,13 @@ mod tests {
 
             fn check_cancelled(&self) -> std::io::Result<()> {
                 if self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
-                    self.changed.notify_all();
+                    self.before_read_wait.wait();
                     let mut state = self.state.lock().unwrap();
-                    while !self.cancelled.load(Ordering::Acquire) {
+                    // Publish the wait predicate under the waiter's mutex so
+                    // readiness cannot be notified between its check and wait.
+                    state.started = true;
+                    self.changed.notify_all();
+                    while !state.cancelled {
                         state = self.changed.wait(state).unwrap();
                     }
                     return Err(std::io::Error::new(
@@ -746,10 +755,17 @@ mod tests {
         let access = Arc::new(CancellableAccess {
             root: root.clone(),
             checks: AtomicUsize::new(0),
-            cancelled: AtomicBool::new(false),
-            state: Mutex::new(()),
+            before_read_wait: Barrier::new(2),
+            state: Mutex::new(ReadState {
+                started: false,
+                cancelled: false,
+            }),
             changed: Condvar::new(),
         });
+        // Hold the predicate mutex until the read reaches its second check.
+        // The reader must then publish readiness through the same mutex that
+        // the parent atomically releases when entering the condition wait.
+        let mut state = access.state.lock().unwrap();
         let task_access = access.clone();
         let task_root = root.clone();
         let task = std::thread::spawn(move || {
@@ -766,11 +782,11 @@ mod tests {
             )
         });
 
-        let mut state = access.state.lock().unwrap();
-        while access.checks.load(Ordering::SeqCst) < 2 {
+        access.before_read_wait.wait();
+        while !state.started {
             state = access.changed.wait(state).unwrap();
         }
-        access.cancelled.store(true, Ordering::Release);
+        state.cancelled = true;
         access.changed.notify_all();
         drop(state);
 
