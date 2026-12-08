@@ -1581,8 +1581,22 @@ async fn runtime_connection_post_ping_sql_waits_off_tokio_while_host_control_pro
     assert!(futures::poll!(&mut test).is_pending());
     observed(fixture.executor.drain()).await.unwrap();
     assert!(futures::poll!(&mut test).is_pending());
-    let request = observed(reply.entered.take().unwrap()).await.unwrap();
+    // A drain covers accepted jobs, not later async binding checks. Keep
+    // driving the handler until the actual ping, rather than counting polls.
+    let request = observed(async {
+        tokio::select! {
+            biased;
+            result = &mut test => panic!("connection test completed before ping release: {result:?}"),
+            request = reply.entered.take().unwrap() => request,
+        }
+    })
+    .await
+    .unwrap();
     assert!(request.contains("/ping"), "{request}");
+    assert!(
+        !reply.upstream_released.load(Ordering::SeqCst),
+        "ping watchdog released the reply before DB contention was installed"
+    );
     let (mut busy, waiting) = BusyObservation::install_store(fixture.store.clone());
     let mut lock = WriteLock::acquire(fixture.api.config.database_path.clone());
     let writer = fixture.store.clone();

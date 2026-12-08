@@ -42504,11 +42504,16 @@ mod tests {
                             .await
                             .unwrap();
                         let status = response.status().as_u16();
+                        let content_type = response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
                         let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
                             .await
                             .unwrap();
                         Ok(WorkspaceResponse {
-                            content_type: None,
+                            content_type,
                             status,
                             body: String::from_utf8(body.to_vec()).unwrap(),
                         })
@@ -42734,7 +42739,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("403")
+                    .contains("host_authorization_denied")
             );
             assert_eq!(client.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             assign(&api, &subject, vec![job("Job-A")]);
@@ -42745,7 +42750,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string();
-                assert!(denied.contains("403"), "{denied}");
+                assert!(denied.contains("host_authorization_denied"), "{denied}");
                 refusals.push(denied);
             }
             assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
@@ -43957,7 +43962,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_open_expiry_retains_unknown_runtime_observation_without_dispatch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = restored_parent_control_tests::connected_restore_tempdir();
         init_clean_git_workspace(dir.path());
         let api = test_api(dir.path()).await;
         let Json(created_worker) = create_workspace_worker_as_owner(
@@ -44772,9 +44777,9 @@ mod tests {
 
     #[tokio::test]
     async fn external_provider_websocket_runs_production_cli_pump_for_images_and_revoke() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = restored_parent_control_tests::connected_restore_tempdir();
         init_clean_git_workspace(dir.path());
-        let api = test_api(dir.path()).await;
+        let api = test_api_with_attachment_execution(dir.path()).await;
         let Json(created_worker) = create_workspace_worker_as_owner(
             State(api.clone()),
             HeaderMap::new(),
@@ -45359,6 +45364,28 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(revoked.status, "revoked");
+        assert_eq!(revoked.cleanup_state, "completed");
+        assert!(
+            revoked.cleanup_failures.is_empty(),
+            "{:?}",
+            revoked.cleanup_failures
+        );
+        let cleanup = api
+            .store
+            .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
+            .unwrap()
+            .expect("revoke must reconcile an observed Runtime generation");
+        assert!(cleanup.operation().release_confirmed);
+        assert!(cleanup.operation().runtime_dispatched);
+        assert!(cleanup.operation().settled);
+        let target = cleanup.operation().request.target.as_ref().unwrap();
+        assert!(
+            target
+                .expected_generation
+                .as_ref()
+                .is_some_and(|g| !g.is_empty())
+        );
+        assert_eq!(target.worker, worker);
         let active_links = api
             .store
             .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
@@ -45389,6 +45416,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(provider_end, yoi::workdir_share::ProviderEnd::Revoked);
+        // The old issued handle stays fenced after the CLI has drained and closed.
+        assert!(
+            broker_session
+                .read(workdir::ReadRequest {
+                    path: workdir::WorkdirPath::new("events.jsonl").unwrap(),
+                    offset: 0,
+                    limit: 10,
+                    max_bytes: 1024,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            broker_session
+                .start_command(workdir::CommandRequest {
+                    start_id: uuid::Uuid::now_v7().to_string(),
+                    command: "printf must-not-run".to_string(),
+                    timeout_secs: 1,
+                    transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
+                    cwd: workdir::WorkdirPath::root(),
+                    tool_call_id: None,
+                })
+                .await
+                .is_err()
+        );
+        // The Controller was created without live Workdir attachments. The
+        // repository above is a logical DB link, not a materialized live route.
+        // Cleanup must not invent live attachments from that retained link.
+        assert!(
+            api.runtime
+                .worker(&worker)
+                .unwrap()
+                .workdir_attachments
+                .is_empty()
+        );
         server.abort();
     }
 
@@ -46184,7 +46246,6 @@ mod tests {
         for handler in [
             "scoped_list_merge_requests",
             "scoped_show_merge_request",
-            "scoped_open_merge_request",
             "scoped_repair_merge_request_selector",
             "scoped_register_merge_request_review_capability",
             "scoped_submit_merge_request_review",
@@ -46196,6 +46257,17 @@ mod tests {
             );
             assert!(!handler.contains("repository_reader()"));
         }
+        let open = handler_source(source, "scoped_open_merge_request");
+        assert!(open.contains("mr_open::open_merge_request("));
+        assert!(!open.contains("repository_reader()"));
+        let open = include_str!("server/mr_open.rs");
+        assert!(open.contains("observe_published_source_ref("));
+        assert!(open.contains("observe_published_merge_ref("));
+        assert!(open.contains("mr_source::resolve("));
+        assert!(
+            open.find("store.authorize_open(").unwrap()
+                < open.find("observe_published_source_ref(").unwrap()
+        );
         let publication = include_str!("server/mr_publication.rs");
         assert!(publication.contains(".record_confirmed_publication("));
         assert!(publication.contains(".publish_repository_source("));
@@ -51643,7 +51715,7 @@ mod tests {
     async fn management_continuity_owner_receipt_replay_does_not_restore_subject_authority() {
         let workspace = tempfile::tempdir().unwrap();
         init_clean_git_workspace(workspace.path());
-        let (api, _) = test_api_with_recording_backend(workspace.path()).await;
+        let (api, execution) = test_api_with_recording_backend(workspace.path()).await;
         let subject = open_subjektiv_store(&api)
             .unwrap()
             .create_subject(crate::subjektiv::SubjectRole::new("management-api").unwrap())
@@ -51788,20 +51860,34 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
-        // The actor here is the authenticated Workspace owner, not the revoked
-        // Subject body. Current owner admission runs before saved launch lookup;
-        // the receipt is historical evidence, never a new Subject delegation.
-        let workers_before: i64 = api
-            .config_store
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT COUNT(*) FROM worker_registry WHERE workspace_id=?1",
+        let counts = || {
+            api.config_store.with_conn(|connection| {
+                Ok(connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM worker_create_reservations WHERE workspace_id=?1),
+                            (SELECT COUNT(*) FROM worker_registry WHERE workspace_id=?1),
+                            (SELECT COUNT(*) FROM worker_control_grants WHERE workspace_id=?1),
+                            (SELECT COUNT(*) FROM worker_create_operation_bindings WHERE workspace_id=?1)",
                     [api.workspace_id()],
-                    |row| row.get(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
                 )?)
-            })
+            }).unwrap()
+        };
+        let before = counts();
+        let policy = open_subjektiv_store(&api)
+            .unwrap()
+            .current_subject_policy(&subject.id)
             .unwrap();
-        let owner_replay = create_workspace_worker_as_owner(
+        let executions = execution.contexts.lock().unwrap().len();
+        // Owner receipt recovery reconnects the existing Feature-owned identity;
+        // it neither reissues policy nor authorizes a child-management action.
+        let recovered = create_workspace_worker_as_owner(
             State(api.clone()),
             HeaderMap::new(),
             Json(parent_request.clone()),
@@ -51809,21 +51895,8 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(owner_replay.worker_id, first.worker_id);
-        let workers_after: i64 = api
-            .config_store
-            .with_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT COUNT(*) FROM worker_registry WHERE workspace_id=?1",
-                    [api.workspace_id()],
-                    |row| row.get(0),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(
-            workers_before, workers_after,
-            "receipt replay cannot create a Worker"
-        );
+        assert_eq!(recovered.runtime_id, first.runtime_id);
+        assert_eq!(recovered.worker_id, first.worker_id);
         let mut foreign = test_owner_actor();
         foreign.account_id = "unprivileged-account".into();
         let foreign_context =
@@ -51838,34 +51911,44 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(refused.into_response().status(), StatusCode::FORBIDDEN);
-        let refused = spawn_known_worker(
+        let denied = list_known_workers(
             State(api.clone()),
             AxumPath(ScopedWorkspacePath {
                 workspace_id: api.workspace_id().into(),
             }),
             ticket_check_headers(&parent),
-            Json(child_request),
         )
         .await
         .unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        for key in ["management-child", "management-child-after-shrink"] {
+            let mut request = child_request.clone();
+            request.control_operation_id = Some(key.into());
+            let denied = spawn_known_worker(
+                State(api.clone()),
+                AxumPath(ScopedWorkspacePath {
+                    workspace_id: api.workspace_id().into(),
+                }),
+                ticket_check_headers(&parent),
+                Json(request),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+        }
         assert_eq!(
-            refused.into_response().status(),
-            StatusCode::FORBIDDEN,
-            "Subject-origin exact retry still requires current worker.create authority"
+            counts(),
+            before,
+            "recovery/denial must not allocate or grant"
         );
-        let refused = list_known_workers(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: api.workspace_id().into(),
-            }),
-            ticket_check_headers(&parent),
-        )
-        .await
-        .unwrap_err();
+        assert_eq!(execution.contexts.lock().unwrap().len(), executions);
         assert_eq!(
-            refused.into_response().status(),
-            StatusCode::FORBIDDEN,
-            "owner receipt did not resurrect the Subject operation grant"
+            open_subjektiv_store(&api)
+                .unwrap()
+                .current_subject_policy(&subject.id)
+                .unwrap(),
+            policy,
+            "receipt recovery must not reissue the shrunken policy"
         );
         let after = api
             .store
@@ -54888,6 +54971,7 @@ mod tests {
             >,
         >,
         inputs: std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, String)>>,
+        inputs_changed: tokio::sync::Notify,
         protocol_methods:
             Arc<std::sync::Mutex<Vec<(worker_runtime::identity::WorkerRef, protocol::Method)>>>,
         stops: std::sync::Mutex<Vec<worker_runtime::identity::WorkerRef>>,
@@ -54931,6 +55015,7 @@ mod tests {
                 reconcile_operations: std::sync::Mutex::new(Vec::new()),
                 restore_owners: Default::default(),
                 inputs: std::sync::Mutex::new(Vec::new()),
+                inputs_changed: tokio::sync::Notify::new(),
                 protocol_methods: Arc::new(std::sync::Mutex::new(Vec::new())),
                 stops: std::sync::Mutex::new(Vec::new()),
             }
@@ -55006,6 +55091,42 @@ mod tests {
             )
         }
 
+        fn record_input(&self, worker: &worker_runtime::identity::WorkerRef, content: &str) {
+            self.inputs
+                .lock()
+                .expect("inputs lock")
+                .push((worker.clone(), content.into()));
+            self.inputs_changed.notify_waiters();
+        }
+
+        // A durable Dispatched attempt can precede this Runtime callback. Observe
+        // the exact Worker and encoded Job/attempt input without consuming other
+        // generations, and register before inspecting to avoid a lost wakeup.
+        async fn wait_for_input(&self, worker: &RuntimeWorkerRef, expected: &str) {
+            let worker_ref = worker_runtime::identity::WorkerRef::try_from(worker).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let changed = self.inputs_changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    let count = self
+                        .inputs
+                        .lock()
+                        .expect("inputs lock")
+                        .iter()
+                        .filter(|(observed, text)| observed == &worker_ref && text == expected)
+                        .count();
+                    if count != 0 {
+                        assert_eq!(count, 1, "duplicate input for {worker:?}");
+                        return;
+                    }
+                    changed.await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("exact Job input did not reach Runtime for {worker:?}"));
+        }
+
         fn take_inputs(&self) -> Vec<(worker_runtime::identity::WorkerRef, String)> {
             std::mem::take(&mut *self.inputs.lock().expect("inputs lock"))
         }
@@ -55019,6 +55140,46 @@ mod tests {
             *backend.spawn_failure.lock().unwrap() = Some(message.into());
             backend
         }
+    }
+
+    #[tokio::test]
+    async fn deterministic_input_observation_waits_for_exact_worker_and_job_without_draining() {
+        let execution = DeterministicExecutionBackend::default();
+        let worker = RuntimeWorkerRef {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            worker_id: protocol::WorkerId::now_v7().to_string(),
+        };
+        let worker_ref = worker_runtime::identity::WorkerRef::try_from(&worker).unwrap();
+        let other = worker_runtime::identity::WorkerRef::new(protocol::WorkerId::now_v7());
+        let expected = "job=current;attempt=current;generation=current;input=digest";
+        execution.record_input(&other, expected);
+        execution.record_input(
+            &worker_ref,
+            "job=previous;attempt=previous;input=old-digest",
+        );
+        let waiting = execution.wait_for_input(&worker, expected);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        execution.inputs_changed.notify_waiters();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        execution.record_input(&worker_ref, expected);
+        waiting.await;
+        // Already-arrived input also satisfies a later observer. Neither observer
+        // may drain a different Worker, old attempt, or next generation.
+        execution.record_input(&worker_ref, "job=next;attempt=next;input=next-digest");
+        execution.wait_for_input(&worker, expected).await;
+        assert_eq!(
+            execution.take_inputs(),
+            vec![
+                (other, expected.into()),
+                (
+                    worker_ref.clone(),
+                    "job=previous;attempt=previous;input=old-digest".into(),
+                ),
+                (worker_ref.clone(), expected.into()),
+                (worker_ref, "job=next;attempt=next;input=next-digest".into()),
+            ]
+        );
     }
 
     impl worker_runtime::execution::WorkerExecutionBackend for DeterministicExecutionBackend {
@@ -55652,10 +55813,7 @@ mod tests {
                 .lock()
                 .expect("input request ids lock")
                 .push(input.submission_request_id.clone());
-            self.inputs
-                .lock()
-                .expect("inputs lock")
-                .push((worker_ref.clone(), input.content.clone()));
+            self.record_input(worker_ref, &input.content);
             let execution = self.contexts.lock().unwrap().get(worker_ref).cloned();
             let Some(execution) = execution else {
                 return worker_runtime::execution::WorkerExecutionResult::rejected(
@@ -57396,6 +57554,55 @@ mod tests {
             StatusCode::OK,
         )
         .await;
+        // Authentication alone must not disclose even a repository-free Workspace.
+        for resource in ["workspace", "repositories"] {
+            let denied = request_json_authenticated(
+                app.clone(),
+                "GET",
+                &format!("{scoped}/{resource}"),
+                None,
+                &foreign,
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert_eq!(denied["message"], "Workspace membership required");
+            assert!(denied.get("workspace_id").is_none());
+            assert!(denied.get("permissions").is_none());
+            assert!(denied.get("items").is_none());
+        }
+        let foreign_catalog = request_json_authenticated(
+            app.clone(),
+            "GET",
+            "/api/workspaces",
+            None,
+            &foreign,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(foreign_catalog, json!([]));
+        // Membership permits viewing, not owner-only repository or deletion actions.
+        let members = request_json_authenticated(
+            app.clone(),
+            "GET",
+            &format!("{scoped}/members"),
+            None,
+            &owner,
+            StatusCode::OK,
+        )
+        .await;
+        request_json_authenticated(
+            app.clone(),
+            "POST",
+            &format!("{scoped}/members"),
+            Some(json!({
+                "operation_key": "admit-empty-foreign",
+                "account_handle": "user-empty-foreign",
+                "expected_membership_change_key": members["membership_change_key"],
+            })),
+            &owner,
+            StatusCode::OK,
+        )
+        .await;
         let non_owner_workspace = request_json_authenticated(
             app.clone(),
             "GET",
@@ -57421,16 +57628,6 @@ mod tests {
             StatusCode::UNAUTHORIZED,
         )
         .await;
-        let foreign_catalog = request_json_authenticated(
-            app.clone(),
-            "GET",
-            "/api/workspaces",
-            None,
-            &foreign,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(foreign_catalog, json!([]));
         let deletion = request_json_authenticated(
             app.clone(),
             "GET",
@@ -64478,6 +64675,44 @@ mod tests {
 
     async fn test_api(workspace_root: impl Into<PathBuf>) -> WorkspaceApi {
         test_api_with_recording_backend(workspace_root).await.0
+    }
+
+    // These cleanup cases need actual execution-owner attachment observation and
+    // revocation, not the deterministic backend's intentionally unsupported path.
+    // Only model I/O is substituted; no test submits a model request.
+    async fn test_api_with_attachment_execution(
+        workspace_root: impl Into<PathBuf>,
+    ) -> WorkspaceApi {
+        #[derive(Clone)]
+        struct UnusedModel;
+        #[async_trait::async_trait]
+        impl agen::llm_client::LlmClient for UnusedModel {
+            fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+                Box::new(self.clone())
+            }
+            async fn stream(
+                &self,
+                _: agen::llm_client::Request,
+            ) -> std::result::Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError>
+            {
+                panic!("attachment cleanup fixture must not call a model")
+            }
+        }
+        let config = test_server_config(workspace_root);
+        let store =
+            Arc::new(SqliteWorkspaceStore::open_api_fixture(&config.database_path).unwrap());
+        seed_test_registered_workspace(store.as_ref(), &config)
+            .await
+            .unwrap();
+        WorkspaceApi::new_with_embedded_configurators(
+            config,
+            store,
+            HostExecutors::default(),
+            |factory| factory.with_spawn_model_client_factory(|| Box::new(UnusedModel)),
+            |_| {},
+        )
+        .await
+        .unwrap()
     }
 
     async fn test_api_with_remote_repository(workspace_root: impl Into<PathBuf>) -> WorkspaceApi {
@@ -73113,19 +73348,17 @@ mod tests {
         assert_eq!(rejected_input.state, InternalWorkerOperationState::Rejected);
         assert_eq!(rejected_input.disposition, WorkerInputDisposition::Rejected);
         assert!(rejected_input.runtime_run_id.is_none());
-        assert!(rejected_input.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == "embedded_worker_execution_rejected"
-                && diagnostic
-                    .message
-                    .contains("deterministic test backend has no live Worker")
-        }));
-        assert_eq!(
-            restored_execution.take_inputs(),
-            vec![(
-                observation.worker_ref.clone(),
-                "reject input without live Worker".to_string()
-            )]
+        assert!(
+            rejected_input.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "embedded_worker_execution_rejected"
+                    && diagnostic
+                        .message
+                        .contains("Worker has no current Active execution; restore explicitly")
+            }),
+            "input must be rejected before backend dispatch: {:?}",
+            rejected_input.diagnostics
         );
+        assert!(restored_execution.take_inputs().is_empty());
         assert!(
             restored
                 .runtime

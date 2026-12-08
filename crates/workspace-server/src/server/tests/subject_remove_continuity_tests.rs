@@ -671,12 +671,21 @@ async fn exercise_public_remove_succession(boundary: Boundary) {
                 &Value::Null,
             )
             .await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            let items = list["items"].as_array().unwrap();
             assert_eq!(
-                status,
-                StatusCode::NOT_FOUND,
-                "do not substitute an empty successful list for an uncommitted missing Runtime child: {list}"
+                items.len(),
+                2,
+                "retain the uncommitted child and live peer: {list}"
             );
-            assert!(list.get("items").is_none());
+            for (target, expected) in [(&child, "unavailable"), (&sibling, "idle")] {
+                let item = items
+                    .iter()
+                    .find(|item| item["subject"]["worker_id"] == target.worker_id)
+                    .unwrap();
+                assert_eq!(item["subject"]["runtime_id"], target.runtime_id);
+                assert_eq!(item["state"], expected, "{list}");
+            }
         }
     }
     let (status, denied) = remove_fixture_worker(&f, &parent, &sibling).await;

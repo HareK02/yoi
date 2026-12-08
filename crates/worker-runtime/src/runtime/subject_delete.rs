@@ -240,7 +240,9 @@ impl Runtime {
             state.persist_runtime_snapshot()?;
             // Worker -> Runtime -> retention -> Session is the canonical removal
             // lock order. The provider validates the receipt under its disk lock.
-            provider.purge_subject_job_removal(&removal)?;
+            provider.purge_subject_job_removal_with_cleanup(&removal, |path| {
+                self.remove_erased_directory(path)
+            })?;
             Ok(runtime_api::SubjectJobRemovalPurgeResponse {
                 workspace_id: removal.workspace_id,
                 worker_id: removal.worker_id,

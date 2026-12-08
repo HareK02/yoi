@@ -503,6 +503,7 @@ pub enum WorkerObservationPublication {
 #[derive(Clone)]
 pub struct WorkerExecutionContext {
     worker_ref: WorkerRef,
+    runtime_owner: Option<(WorkerLifecycleOperationId, std::sync::Weak<dyn Send + Sync>)>,
     restore_progress: Option<Arc<dyn Fn(WorkerLifecycleOperationId) + Send + Sync>>,
     restore_repair_authorizer:
         Option<Arc<dyn Fn(WorkerLifecycleOperationId) -> Result<(), RuntimeError> + Send + Sync>>,
@@ -524,6 +525,7 @@ impl WorkerExecutionContext {
     ) -> Self {
         Self {
             worker_ref,
+            runtime_owner: None,
             restore_progress: None,
             restore_repair_authorizer: None,
             observation_publisher,
@@ -541,6 +543,7 @@ impl WorkerExecutionContext {
     ) -> Self {
         Self {
             worker_ref,
+            runtime_owner: None,
             restore_progress: None,
             restore_repair_authorizer: None,
             observation_publisher,
@@ -557,6 +560,7 @@ impl WorkerExecutionContext {
     pub(crate) fn new(worker_ref: WorkerRef) -> Self {
         Self {
             worker_ref,
+            runtime_owner: None,
             restore_progress: None,
             restore_repair_authorizer: None,
         }
@@ -566,9 +570,33 @@ impl WorkerExecutionContext {
     pub(crate) fn candidate(worker_ref: WorkerRef) -> Self {
         Self {
             worker_ref,
+            runtime_owner: None,
             restore_progress: None,
             restore_repair_authorizer: None,
         }
+    }
+
+    pub(crate) fn with_runtime_owner(
+        mut self,
+        owner: WorkerLifecycleOperationId,
+        lifetime: std::sync::Weak<dyn Send + Sync>,
+    ) -> Self {
+        self.runtime_owner = Some((owner, lifetime));
+        self
+    }
+
+    pub(crate) fn runtime_owner(&self) -> Option<WorkerLifecycleOperationId> {
+        self.runtime_owner.as_ref().map(|(owner, _)| *owner)
+    }
+
+    pub(crate) fn belongs_to_runtime(&self, lifetime: &std::sync::Weak<dyn Send + Sync>) -> bool {
+        self.runtime_owner
+            .as_ref()
+            .is_some_and(|(_, current)| current.ptr_eq(lifetime))
+    }
+
+    pub(crate) fn runtime_lease(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.runtime_owner.as_ref()?.1.upgrade()
     }
 
     pub(crate) fn with_restore_repair_authorizer(
@@ -824,6 +852,17 @@ pub struct WorkerExecutionRestoreRequest {
     pub config_bundle: Option<ConfigBundle>,
 }
 
+/// Cold Runtime reconnects only a retained actual execution, never a new candidate.
+#[derive(Clone, Debug)]
+pub struct WorkerExecutionReconnectRequest {
+    pub(crate) runtime_lifetime: std::sync::Weak<dyn Send + Sync>,
+    pub worker_ref: WorkerRef,
+    pub request: crate::catalog::CreateWorkerRequest,
+    pub workspace_scope: Option<crate::runtime::RuntimeWorkspaceScope>,
+    pub workdir_attachments: Vec<crate::catalog::WorkingDirectoryAttachmentStatus>,
+    pub logical_workdir_attachments: Vec<crate::catalog::LogicalWorkdirAttachment>,
+}
+
 /// Identity for a Stop invocation owned only by the current Runtime lifetime.
 #[derive(Clone, Debug)]
 pub struct WorkerExecutionStopRequest {
@@ -1038,6 +1077,21 @@ pub enum RestoreRecoveryDisposition {
 /// never a capability or authorization token.
 pub trait WorkerExecutionBackend: Send + Sync + 'static {
     fn backend_id(&self) -> &str;
+
+    /// Install a destination while holding the exact retained execution's operation
+    /// lock. False means no retained execution (or unsupported), not a conflict.
+    /// The callback must not call the backend. A failed reconnect retains the live
+    /// Controller and binding; it is never candidate rollback or cleanup.
+    fn reconnect_worker(
+        &self,
+        _request: &WorkerExecutionReconnectRequest,
+        _install: &mut dyn FnMut(
+            WorkerLifecycleOperationId,
+            protocol::WorkerStateSnapshot,
+        ) -> Result<WorkerExecutionContext, String>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// Confirm actual absence under the backend Worker operation lock. Runtime has
     /// already durably fenced admission; unsupported or uncertain backends must fail.
@@ -1643,6 +1697,17 @@ impl WorkerExecutionBackendRef {
     ) -> Result<(), String> {
         self.backend
             .settle_reserved_workdir_change(worker_ref, request, applied)
+    }
+
+    pub(crate) fn reconnect_worker(
+        &self,
+        request: &WorkerExecutionReconnectRequest,
+        install: &mut dyn FnMut(
+            WorkerLifecycleOperationId,
+            protocol::WorkerStateSnapshot,
+        ) -> Result<WorkerExecutionContext, String>,
+    ) -> Result<bool, String> {
+        self.backend.reconnect_worker(request, install)
     }
 
     pub(crate) fn revoke_workdir_attachments(

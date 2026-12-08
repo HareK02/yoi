@@ -1380,6 +1380,9 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
             .source_removed
     );
     assert!(runtime.worker_detail(&worker.worker_ref).is_err());
+    // The original Stop/removal may reconcile factory-owned resources. Only
+    // calls after this completed-removal boundary would be duplicate cleanup.
+    let removal_cleanup_calls = cleanup_calls.load(Ordering::SeqCst);
     let receipt_path = options
         .root
         .join("retention/operations/ordinary-removal.json");
@@ -1474,7 +1477,7 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
             .is_err()
     );
     fs::write(&receipt_path, &receipt_bytes).unwrap();
-    let completed_cleanup_calls = cleanup_calls.load(Ordering::SeqCst);
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     cleanup_allowed.store(false, Ordering::SeqCst);
     assert!(
         runtime
@@ -1482,10 +1485,7 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
             .unwrap()
             .originals_absent
     );
-    assert_eq!(
-        cleanup_calls.load(Ordering::SeqCst),
-        completed_cleanup_calls
-    );
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     cleanup_allowed.store(true, Ordering::SeqCst);
     let confirmed = runtime
         .subject_delete_worker_scoped(&scope, deletion.clone())
@@ -1563,7 +1563,7 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
             .is_err()
     );
     fs::remove_file(duplicate_path).unwrap();
-    let completed_cleanup_calls = cleanup_calls.load(Ordering::SeqCst);
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     cleanup_allowed.store(false, Ordering::SeqCst);
     assert_eq!(
         reopened
@@ -1572,10 +1572,7 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
         confirmed,
         "completed original removal must not repeat Stop-owned cleanup"
     );
-    assert_eq!(
-        cleanup_calls.load(Ordering::SeqCst),
-        completed_cleanup_calls
-    );
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     cleanup_allowed.store(true, Ordering::SeqCst);
     let material = options
         .root
@@ -1596,7 +1593,7 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
         confirmed
     );
     assert_eq!(spawns.load(Ordering::SeqCst), 1);
-    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     assert!(cold.completed_stops.lock().unwrap().is_empty());
     assert!(cold.workers.lock().unwrap().is_empty());
     assert!(cold.pending_spawns.lock().unwrap().is_empty());

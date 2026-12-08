@@ -134,6 +134,27 @@ async fn authenticated_catalog_lifecycle_replay_cas_and_current_read_authority()
     let catalog = format!("{prefix}/plugins");
     let upload_path = format!("{prefix}/plugin-uploads");
     get(app.clone(), None, &catalog, StatusCode::UNAUTHORIZED).await;
+    let before = get(app.clone(), Some(&owner), &catalog, StatusCode::OK).await;
+    let denied = get(app.clone(), Some(&reader), &catalog, StatusCode::FORBIDDEN).await;
+    assert_eq!(denied["message"], "Workspace membership required");
+    assert!(denied.get("installations").is_none(), "{denied}");
+    let denied = request(
+        app.clone(),
+        Some(&reader),
+        "POST",
+        &upload_path,
+        package_bytes("0.1.0"),
+        true,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(denied["message"], "Workspace membership required");
+    assert!(denied.get("upload_id").is_none(), "{denied}");
+    assert_eq!(
+        get(app.clone(), Some(&owner), &catalog, StatusCode::OK).await,
+        before
+    );
+    seed_test_workspace_member(&api, "plugin-reader").await;
     get(app.clone(), Some(&reader), &catalog, StatusCode::OK).await;
     request(
         app.clone(),
@@ -145,6 +166,16 @@ async fn authenticated_catalog_lifecycle_replay_cas_and_current_read_authority()
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(
+        api.config_store
+            .with_conn(|conn| Ok(conn.query_row(
+                "SELECT count(*) FROM plugin_uploads",
+                [],
+                |row| row.get::<_, u64>(0)
+            )?))
+            .unwrap(),
+        0
+    );
     let upload = request(
         app.clone(),
         Some(&owner),
@@ -205,6 +236,10 @@ async fn authenticated_catalog_lifecycle_replay_cas_and_current_read_authority()
         StatusCode::NOT_FOUND,
     )
     .await;
+    assert_eq!(
+        get(app.clone(), Some(&reader), &detail_path, StatusCode::OK).await,
+        observed
+    );
     get(
         app.clone(),
         Some(&owner),
@@ -237,6 +272,19 @@ async fn authenticated_catalog_lifecycle_replay_cas_and_current_read_authority()
     );
     let removed = json(app.clone(), &owner, &format!("{detail_path}/uninstall"), serde_json::json!({"expected_last_operation":revoke["operation_id"],"operation_key":"remove"}), StatusCode::OK).await;
     assert_eq!(removed["installation"]["uninstalled"], true);
+    let current = get(app.clone(), Some(&reader), &catalog, StatusCode::OK).await;
+    json(
+        app.clone(),
+        &reader,
+        &catalog,
+        install.clone(),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        get(app.clone(), Some(&reader), &catalog, StatusCode::OK).await,
+        current
+    );
     // Historical receipts remain historical after catalog movement.
     assert_eq!(
         json(

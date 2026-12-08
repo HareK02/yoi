@@ -194,7 +194,7 @@ mod plugin_remote_controller_tests {
         let aggregate = f.runtime_root.join("workers").join(&worker.worker_id);
         let persisted: Value =
             serde_json::from_slice(&fs::read(aggregate.join("worker.json")).unwrap()).unwrap();
-        assert_eq!(persisted["execution_state"]["state"], "available");
+        assert_eq!(persisted["execution_state"]["state"], "runnable");
         assert_eq!(
             persisted["execution_state"]["execution"]["request"]["plugin_execution"],
             serde_json::to_value(runtime_api::PluginExecutionSnapshot {
@@ -325,6 +325,15 @@ mod plugin_remote_controller_tests {
         .expect("Remote Controller stop timed out")
         .unwrap()
         .unwrap();
+
+        let stopped_record: Value =
+            serde_json::from_slice(&fs::read(aggregate.join("worker.json")).unwrap()).unwrap();
+        assert_eq!(stopped_record["execution_state"]["state"], "stopped");
+        assert_eq!(
+            stopped_record["execution_state"]["execution"]["request"]["plugin_execution"],
+            persisted["execution_state"]["execution"]["request"]["plugin_execution"],
+            "Stop must retain the exact Plugin launch snapshot for recovery"
+        );
 
         // Reopen the Runtime's normal filesystem Session store, not a model-only
         // observation or an injected Session entry, after Controller shutdown.

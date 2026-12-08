@@ -4,6 +4,13 @@ import { afterEach, expect, test } from "vitest";
 import JournalPage from "./[subjectId]/journal/PageContent.svelte";
 import MemoryPage from "./[subjectId]/memories/[memoryId]/PageContent.svelte";
 
+import { parseJournalResponse } from "#lib/workspace/memory/journal-api.ts";
+import {
+  failedJob,
+  finalizingJob,
+  notRequiredJob,
+} from "../../../../../test/journal-recording-fixture.ts";
+
 afterEach(cleanup);
 const result = <T>(data: T | null, error: string | null = null) => ({
   data,
@@ -174,10 +181,14 @@ test("sessions display confirmed unreflected source state, not a fabricated reco
         items: [{
           journal: metadata,
           unreflected_sources: true,
+          input_handoff: null,
+          recording_job: null,
           original_source: source,
         }, {
           journal: { ...metadata, id: "journal-2", title: "別のSession" },
           unreflected_sources: false,
+          input_handoff: null,
+          recording_job: null,
           original_source: { state: "unavailable", history_href: null },
         }],
         next: "sessions-2",
@@ -205,7 +216,9 @@ test("deleted originals do not hide saved entry, correction links or titled immu
     screen.getByRole("link", { name: "復旧経路を先に確認する →" }).getAttribute(
       "href",
     ),
-  ).toBe("/w/workspace-1/subjektiv/subject-1/memories/memory-1?change_id=change-1");
+  ).toBe(
+    "/w/workspace-1/subjektiv/subject-1/memories/memory-1?change_id=change-1",
+  );
   expect(
     screen.getByRole("link", { name: "復旧経路を先に確認する →" }).getAttribute(
       "target",
@@ -319,4 +332,151 @@ test("Memory shows dated entry links separately from original sources and limits
     ),
   ).toContain("journal_source_offset=2");
   expect(screen.queryByText(/記録待ち/)).toBeNull();
+});
+
+function sessionsWithJob(job: unknown, unreflected = true) {
+  return {
+    ...base,
+    view: "sessions",
+    sessions: result(parseJournalResponse(
+      {
+        kind: "sessions",
+        value: {
+          items: [{
+            journal: metadata,
+            unreflected_sources: unreflected,
+            input_handoff: {
+              producer: "released",
+              status: "admitted",
+              cause: null,
+            },
+            recording_job: job,
+            original_source: { state: "unavailable", history_href: null },
+          }],
+          next: null,
+        },
+      },
+      "sessions",
+      "subject-1",
+    )),
+  };
+}
+
+test("accepted result and completed attempt do not hide a finalizing Job or unreflected sources", () => {
+  render(JournalPage, { data: sessionsWithJob(finalizingJob) } as never);
+  expect(screen.getByText("終了・資源解放処理中（未完了）")).not.toBeNull();
+  expect(screen.getByText("受理済み（Job完了とは別）")).not.toBeNull();
+  expect(screen.getByText("適用済み")).not.toBeNull();
+  expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
+    .toBeNull();
+  expect(screen.getByText("元WorkerはSubjectから解放済みです。")).not
+    .toBeNull();
+  expect(screen.queryByText("終了・資源解放済み")).toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
+test("failed Job and cleanup diagnoses remain visible without inferring removal of source or producer", () => {
+  render(JournalPage, { data: sessionsWithJob(failedJob) } as never);
+  expect(screen.getByText("Jobの失敗: 保存された失敗理由")).not.toBeNull();
+  expect(screen.getByText("終了処理の失敗: 保存された失敗理由")).not.toBeNull();
+  expect(screen.getByText("timeout")).not.toBeNull();
+  expect(screen.getByText("execution_unconfirmed")).not.toBeNull();
+  expect(screen.getByText("利用可能")).not.toBeNull();
+  expect(screen.getByText(/原資料は取得不能/)).not.toBeNull();
+  expect(screen.queryByText("元の会話は削除済み")).toBeNull();
+  expect(screen.queryByText("元Workerは削除済みです。")).toBeNull();
+  expect(screen.getByText("元WorkerはSubjectから解放済みです。")).not
+    .toBeNull();
+  expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
+    .toBeNull();
+});
+
+test("not_required and Job resource completion are not Journal recording success", () => {
+  render(JournalPage, { data: sessionsWithJob(notRequiredJob) } as never);
+  expect(screen.getByText("不要（記録成功を意味しません）")).not.toBeNull();
+  expect(screen.getByText("終了・資源解放済み")).not.toBeNull();
+  expect(screen.getByText("回収済み")).not.toBeNull();
+  expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
+    .toBeNull();
+  expect(screen.queryByText("適用済み")).toBeNull();
+  expect(screen.queryByText("保存された原資料に未反映は確認されていません。"))
+    .toBeNull();
+});
+
+test("no retained Job observation is not no history and does not replace unreflected state", () => {
+  render(JournalPage, { data: sessionsWithJob(null) } as never);
+  expect(
+    screen.getByText(
+      "保持済みJobの観測はありません。Journalの記録完了を示すものではありません。",
+    ),
+  ).not.toBeNull();
+  expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
+    .toBeNull();
+});
+
+test.each([
+  ["legacy_without_facts", "旧履歴のため失敗の詳細なし"],
+  ["unsupported", "失敗情報の形式に未対応"],
+  ["corrupt", "失敗情報が破損"],
+  ["not_visible", "失敗情報は閲覧不可"],
+])("%s failure facts are not fabricated", (state, label) => {
+  render(
+    JournalPage,
+    {
+      data: sessionsWithJob({
+        ...failedJob,
+        failure: { state, domain: null, reason: null, explanation: null },
+        cleanup_failure: null,
+      }),
+    } as never,
+  );
+  expect(screen.getByText(`Jobの失敗: ${label}`)).not.toBeNull();
+  expect(screen.queryByText("timeout")).toBeNull();
+});
+
+test("failure text is escaped, nullable observations stay unknown, and erased input is not source deletion", () => {
+  const data = sessionsWithJob({
+    ...failedJob,
+    state: "pending",
+    cleanup_state: null,
+    input_disposition: "erased",
+    failure: {
+      state: "known",
+      domain: "<b>domain</b>",
+      reason: "reason",
+      explanation: '<img src=x onerror="alert(1)">',
+    },
+    cleanup_failure: null,
+  }, false);
+  const { container } = render(JournalPage, { data } as never);
+  expect(screen.getByText("待機・実行中（未完了）")).not.toBeNull();
+  expect(screen.getByText("保存された状態なし")).not.toBeNull();
+  expect(screen.getByText("未確定")).not.toBeNull();
+  expect(screen.getByText("明示消去済み")).not.toBeNull();
+  expect(screen.getByText('<img src=x onerror="alert(1)">')).not.toBeNull();
+  expect(container.querySelector(".recording-job img")).toBeNull();
+  expect(screen.getByText("保存された原資料に未反映は確認されていません。")).not
+    .toBeNull();
+  expect(screen.queryByText("元の会話は削除済み")).toBeNull();
+});
+
+test("not_required can accompany failed execution even after cleanup completes", () => {
+  render(
+    JournalPage,
+    {
+      data: sessionsWithJob({
+        ...failedJob,
+        application: "not_required",
+        cleanup_state: "completed",
+        cleanup_failure: null,
+      }),
+    } as never,
+  );
+  expect(screen.getByText("不要（記録成功を意味しません）")).not.toBeNull();
+  expect(screen.getByText("失敗", { exact: true })).not.toBeNull();
+  expect(screen.getByText("完了", { exact: true })).not.toBeNull();
+  expect(screen.getByText("timeout", { exact: true })).not.toBeNull();
+  expect(screen.queryByText("終了・資源解放済み")).toBeNull();
+  expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
+    .toBeNull();
 });

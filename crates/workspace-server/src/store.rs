@@ -1920,6 +1920,13 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
     ) -> Result<BackendJobReservation>;
     fn get_backend_job(&self, workspace_id: &str, job_id: &str)
     -> Result<Option<BackendJobRecord>>;
+    /// Latest retained Journal Job and current attempt from one read snapshot.
+    /// Observation does not execute recovery or attest full Journal coverage.
+    fn latest_backend_journal_job(
+        &self,
+        workspace_id: &str,
+        journal_id: &str,
+    ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>>;
     /// Pending Jobs and terminal Jobs with unfinished Worker cleanup
     /// retain their resource. This is a query, not an independent lock ledger.
     fn find_active_backend_job_for_resource(
@@ -8200,6 +8207,45 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         job_id: &str,
     ) -> Result<Option<BackendJobRecord>> {
         self.with_conn(|conn| read_backend_job(conn, workspace_id, job_id))
+    }
+
+    fn latest_backend_journal_job(
+        &self,
+        workspace_id: &str,
+        journal_id: &str,
+    ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT job_id FROM backend_jobs WHERE workspace_id=?1 AND resource_key=?2
+                 AND json_extract(request_json,'$.grants.subjektiv_journal.journal_id')=?3
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                    params![
+                        workspace_id,
+                        crate::backend_job::journal_serialization_key(journal_id),
+                        journal_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let observed = id
+                .map(|id| {
+                    let job = read_backend_job(&tx, workspace_id, &id)?
+                        .ok_or_else(|| Error::Store("Observed Journal Job disappeared".into()))?;
+                    let current = read_backend_job_attempt(
+                        &tx,
+                        workspace_id,
+                        &id,
+                        &attempt_id(&id, job.current_attempt),
+                    )?
+                    .ok_or_else(|| Error::Store("Observed Journal attempt missing".into()))?;
+                    Ok::<_, Error>((job, current))
+                })
+                .transpose()?;
+            tx.commit()?;
+            Ok(observed)
+        })
     }
 
     fn find_active_backend_job_for_resource(

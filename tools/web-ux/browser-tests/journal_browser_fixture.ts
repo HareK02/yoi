@@ -1,3 +1,4 @@
+import { failedJob, finalizingJob, notRequiredJob } from "../../../web/workspace/test/journal-recording-fixture.ts";
 /** UI向けのHTTP代替データ。Journalの正本・認可・永続化の実装ではない。 */
 export const journalFixture = {
   workspaceId: "memory-review",
@@ -125,6 +126,7 @@ export async function journalBrowserFixture(
           journal: journal(id, subjectId),
           original_source: source(id),
           unreflected_sources: id === "journal-review",
+          recording_job: id === "journal-release" ? failedJob : id === "journal-review" ? finalizingJob : notRequiredJob,
           input_handoff: id === "journal-release"
             ? { producer: "removed", status: "pending", cause: "source_unavailable" }
             : id === "journal-review"

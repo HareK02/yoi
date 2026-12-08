@@ -505,6 +505,41 @@ async fn ticket_source_ref_reads_and_ready_publication_leave_sql_and_tokio_free(
                 false,
             )
             .unwrap();
+        // Membership and historical Ticket involvement do not grant execution.
+        // This placement fixture binds the narrow current account-issued grant;
+        // production MR admission still resolves and validates it normally.
+        use feature_permissions::{
+            NamespaceId, NamespacePermissions, PermissionAssignment, PermissionKey,
+            PermissionReference,
+        };
+        use server_api::authorization::{
+            CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+        };
+        fixture
+            .api
+            .config_store
+            .bind_core_worker_execution_grant(&CoreWorkerExecutionGrant {
+                grant_id: "ref-reader-grant".into(),
+                workspace_id: WORKSPACE.into(),
+                creation_operation_id: "ref-reader-create".into(),
+                runtime_id: worker.runtime_id.clone(),
+                worker_id: worker.worker_id.clone(),
+                profile: "builtin:coder".into(),
+                profile_digest: "placement-fixture-profile".into(),
+                assignment: PermissionAssignment {
+                    grants: vec![PermissionReference::Namespace(NamespacePermissions {
+                        namespace: NamespaceId::parse("merge_request").unwrap(),
+                        keys: vec![PermissionKey::parse("merge_request.open").unwrap()],
+                    })],
+                    ..Default::default()
+                },
+                reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
+                issuance_ceiling: None,
+                source: CoreWorkerGrantSource::Account {
+                    account_id: fixture.owner_account_id.clone(),
+                },
+            })
+            .unwrap();
         merge_request_store(&fixture.api, WORKSPACE)
             .unwrap()
             .open_merge_request(merge_request::OpenMergeRequest {

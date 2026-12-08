@@ -5009,27 +5009,51 @@ async fn explicitly_erased_subject_removal_purges_without_generating_or_archivin
 #[tokio::test]
 async fn erased_subject_removal_retries_interrupted_physical_erasure_under_the_permanent_fence() {
     let f = SubjectRemovalFixture::new().await;
-    // Fixture boundary: interrupt the real retention deletion after its durable fence,
-    // before physical removal. WorkerRemove below uses the real Backend/Runtime erase path.
-    f.store
-        .erase_journal_session(&f.host, "erase-interrupted")
-        .unwrap();
+    // Use the existing embedded adapter's real Runtime instance, not a bare
+    // retention fence: Runtime must prepare and save its own cleanup ownership.
+    let crate::observation::RuntimeObservationSource::Embedded(source) =
+        f.api.runtime.observation_source(&f.target).unwrap()
+    else {
+        panic!("expected the fixture's embedded Runtime");
+    };
+    let root = session_root(f.dir.path(), &f.target);
+    source.runtime.fail_next_physical_removal_for_test(&root);
+    let error = f
+        .api
+        .erase_subjektiv_journal_session(&f.attr.session_id, "erase-interrupted")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected physical directory removal failure"),
+        "{error}"
+    );
+    assert!(f.store.journal_session_erased(&f.host).unwrap());
     let retention = source_retention(f.dir.path());
     let session = f.attr.session_id.parse().unwrap();
+    assert!(matches!(
+        retention.ensure_live(session),
+        Err(session_store::StoreError::SessionErased(id)) if id == session
+    ));
+    let checkpoint = f
+        .api
+        .config
+        .embedded_runtime_store_root
+        .join("retention/parent-source-erases")
+        .join(&f.target.worker_id)
+        .join(format!("{session}.json"));
+    let ownership = std::fs::read(&checkpoint).expect("Runtime must save ownership before fencing");
+    let plan: serde_json::Value = serde_json::from_slice(&ownership).unwrap();
+    assert_eq!(plan["workspace_id"], TEST_WORKSPACE_ID);
+    assert_eq!(plan["worker_id"], f.target.worker_id);
+    assert_eq!(plan["session_id"], f.attr.session_id);
+    assert_eq!(plan["original_owned"], true);
     assert!(
-        retention
-            .delete(
-                session,
-                session_store::retention::SessionDeletionIntent::ErasePermanently,
-                || {
-                    Err::<(), _>(session_store::StoreError::Io(std::io::Error::other(
-                        "injected physical cleanup failure",
-                    )))
-                }
-            )
-            .is_err()
+        root.exists(),
+        "physical failure must leave original material to retry"
     );
-    assert!(session_root(f.dir.path(), &f.target).exists());
+    // WorkerRemove's real preflight resumes the saved erase intent. The one-shot
+    // physical fault is consumed; neither original bytes nor identity are restored.
     let response = f.remove();
     assert_eq!(
         response.status,
@@ -5037,6 +5061,12 @@ async fn erased_subject_removal_retries_interrupted_physical_erasure_under_the_p
         "{}",
         response.body
     );
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), ownership);
+    // The original domain erasure identity is replayable, not replaced by a new request.
+    f.store
+        .erase_journal_session(&f.host, "erase-interrupted")
+        .unwrap();
+    assert!(f.store.journal_session_erased(&f.host).unwrap());
     assert!(
         !session_root(f.dir.path(), &f.target)
             .parent()
@@ -6100,13 +6130,99 @@ mod immutable {
             .active_journal_generation(&host, &id)
             .unwrap()
             .unwrap();
+        // Join the old API's background owners before opening the same Runtime
+        // store again; dropping an API clone is not a completed cold shutdown.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            api.stop_backend_job_recovery(),
+        )
+        .await
+        .expect("old Job recovery did not quiesce before cold reopen");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            api.worker_projection.shutdown_async(),
+        )
+        .await
+        .expect("old Worker projection did not join before cold reopen");
+        // Projection shutdown drains DB work, not the embedded broker task that
+        // independently retains a Runtime clone and the filesystem owner lock.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            api.runtime_subscription_broker
+                .unregister_embedded_runtime_and_join_for_test(EMBEDDED_WORKER_RUNTIME_ID),
+        )
+        .await
+        .expect("old embedded Runtime subscription owner did not join");
         let root = session_root(dir.path(), &source);
+        let original_metadata =
+            std::fs::read(root.parent().unwrap().join("metadata.json")).unwrap();
+        eprintln!(
+            "cold-source-identity: runtime={} worker={} session={} segment={} store={}",
+            source.runtime_id,
+            source.worker_id,
+            session,
+            range.source.pointer.segment_id,
+            api.config.embedded_runtime_store_root.display()
+        );
+        // A stopped Worker is not a released Runtime store. Even after joining
+        // subscriptions, the live API/registry must still exclude a second owner.
+        let live_error = EmbeddedWorkerRuntime::new_fs_store_with_execution_backend(
+            api.config.workspace_id.clone(),
+            api.config.embedded_runtime_store_root.clone(),
+            execution.clone(),
+        )
+        .err()
+        .expect("live API must retain exclusive Runtime store ownership");
+        assert!(matches!(
+            live_error,
+            worker_runtime::error::RuntimeError::RuntimeStoreAlreadyOpen { path }
+                if path == api.config.embedded_runtime_store_root
+        ));
         let unavailable = dir.path().join("source-unavailable-during-job");
         std::fs::rename(&root, &unavailable).unwrap();
         let config = api.config.clone();
+        assert!(execution.take_inputs().is_empty());
+        assert!(
+            execution.contexts.lock().unwrap().is_empty(),
+            "real source Stop must release the old fake execution context"
+        );
         drop(api);
         drop(store);
         drop(job_store);
+        // A missing active manifest is aggregate corruption, not an empty or
+        // unmaterialized source. It must still fail before Job recovery starts.
+        let error = EmbeddedWorkerRuntime::new_fs_store_with_execution_backend(
+            config.workspace_id.clone(),
+            config.embedded_runtime_store_root.clone(),
+            execution.clone(),
+        )
+        .err()
+        .expect("missing active manifest must not be admitted as pending");
+        assert!(
+            error
+                .to_string()
+                .contains("primary Session manifest missing"),
+            "{error}"
+        );
+        assert!(
+            !root.exists(),
+            "failed admission must not recreate the source"
+        );
+        assert!(execution.take_inputs().is_empty());
+
+        // Keep the real manifest/active identity for cold Runtime admission, but
+        // leave every canonical source byte unavailable throughout Job recovery.
+        // No replacement manifest, empty log, or new source authorization is made.
+        std::fs::rename(&unavailable, &root).unwrap();
+        let segments = root.join("segments");
+        let manifest = std::fs::read(root.join("session.json")).unwrap();
+        std::fs::rename(&segments, &unavailable).unwrap();
+        let source_segment = range.source.pointer.segment_id;
+        let missing = WorkerSessionStore::open_read_only(&root)
+            .unwrap()
+            .read_all_read_only(session, source_segment)
+            .unwrap_err();
+        assert!(matches!(missing, session_store::StoreError::NotFound(id) if id == source_segment));
         // Gate background receipt reconciliation before startup can restore its owner.
         // The constructor still performs real recovery, including dispatch of the saved
         // reservation, while the original source remains unreadable.
@@ -6175,7 +6291,19 @@ mod immutable {
             Some(generation.clone()),
             "{before}"
         );
-        assert!(!root.exists());
+        assert!(!segments.exists());
+        assert_eq!(std::fs::read(root.join("session.json")).unwrap(), manifest);
+        assert_eq!(
+            std::fs::read(root.parent().unwrap().join("metadata.json")).unwrap(),
+            original_metadata
+        );
+        let missing = WorkerSessionStore::open_read_only(&root)
+            .unwrap()
+            .read_all_read_only(session, source_segment)
+            .unwrap_err();
+        assert!(matches!(missing, session_store::StoreError::NotFound(id) if id == source_segment));
+        let expected_input = f.request.worker_input(&dispatched.attempt_id).unwrap();
+        f.execution.wait_for_input(worker, &expected_input).await;
         let inputs = f.execution.take_inputs();
         assert_eq!(
             inputs.len(),
@@ -6183,8 +6311,27 @@ mod immutable {
             "one exact submission, including startup dispatch"
         );
         assert_eq!(
-            inputs[0].1,
-            f.request.worker_input(&dispatched.attempt_id).unwrap()
+            inputs[0].0,
+            worker_runtime::identity::WorkerRef::try_from(worker).unwrap()
+        );
+        assert_eq!(inputs[0].1, expected_input);
+        assert!(
+            subjektiv_journal::execute(
+                &f.api,
+                worker,
+                JournalJobRequest::ReadText {
+                    read: JournalTextRead {
+                        target: JournalTextTarget::Source {
+                            pointer: f.range.source.pointer.clone(),
+                        },
+                        offset: 0,
+                        limit: 16384,
+                        content_token: None,
+                    },
+                },
+            )
+            .is_err(),
+            "saved Job input does not authorize reading its original Session"
         );
 
         // Same callee as recover_backend_job_step, at an exact current owner cut.
@@ -6291,11 +6438,17 @@ mod immutable {
             "owner must not resubmit input"
         );
         assert!(
-            !root.exists(),
-            "completion must not reacquire the original source"
+            !segments.exists(),
+            "completion must not reacquire the original source bytes"
         );
+        assert_eq!(std::fs::read(root.join("session.json")).unwrap(), manifest);
+        let missing = WorkerSessionStore::open_read_only(&root)
+            .unwrap()
+            .read_all_read_only(f.session, source_segment)
+            .unwrap_err();
+        assert!(matches!(missing, session_store::StoreError::NotFound(id) if id == source_segment));
 
-        std::fs::rename(&unavailable, &root).unwrap();
+        std::fs::rename(&unavailable, &segments).unwrap();
         cleanup_gate.add_permits(1);
         wait_for_backend_job_worker_cleanup(
             &f.api,
@@ -6560,12 +6713,10 @@ mod immutable {
                 .request
                 .worker_input(&current.attempt.attempt_id)
                 .unwrap();
-            assert!(
-                f.execution
-                    .take_inputs()
-                    .iter()
-                    .any(|(_, text)| text == &encoded)
-            );
+            // The DB attempt may already be Dispatched while its callback is
+            // still arriving. Match this Worker and encoded Job/attempt, and do
+            // not drain a later generation's input as a side effect of observing.
+            f.execution.wait_for_input(worker, &encoded).await;
             // Host delivery is not a processing checkpoint.
             assert_eq!(
                 f.store.read_journal(&f.host, &f.id).unwrap().process_order,
@@ -6646,6 +6797,11 @@ mod immutable {
                 panic!("production drain stalled after {generations} generations at {}/{}, next capture={probe:?}", state.process_order, state.process_byte);
             });
         }
+        assert_eq!(
+            f.execution.take_inputs().len(),
+            generations,
+            "one exact Runtime input per observed generation; no duplicate or foreign inputs"
+        );
         assert!(generations > 3);
         assert!(
             split_tool > 1,
