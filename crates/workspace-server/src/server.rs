@@ -45393,10 +45393,10 @@ mod tests {
             .into_iter()
             .filter(|link| link.unlinked_at.is_none())
             .collect::<Vec<_>>();
-        assert!(
-            active_links.is_empty(),
-            "settled cleanup must detach the Worker"
-        );
+        assert_eq!(active_links.len(), 1);
+        assert_eq!(active_links[0].workdir_id, repository_link.workdir_id);
+        assert_eq!(active_links[0].alias, repository_link.alias);
+        assert_eq!(active_links[0].capabilities, repository_link.capabilities);
         assert!(
             api.store
                 .external_workdir_cleanup_intent(TEST_WORKSPACE_ID, &grant.grant_id)
