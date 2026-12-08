@@ -31559,7 +31559,7 @@ fn completed_external_workdir_response(
     operation: workdir::management_failure::WorkdirManagementOperation,
 ) -> ApiResult<Option<ExternalWorkdirGrantResponse>> {
     validate_workspace_scope(api, workspace)?;
-    let Some((creator, response)) = api
+    let Some((creator, mut response)) = api
         .store
         .completed_external_workdir_receipt(workspace, grant)?
     else {
@@ -31574,6 +31574,12 @@ fn completed_external_workdir_response(
             workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
         ));
     }
+    response.connection_observations = external_grant_failure::connection_observations_for(
+        api,
+        workspace,
+        grant,
+        response.generation,
+    );
     Ok(Some(response))
 }
 
@@ -31805,6 +31811,13 @@ async fn cleanup_external_workdir_attachments_with_lock(
                             .store
                             .external_workdir_cleanup_intent(&stage_api.config.workspace_id, grant)?
                             .and_then(|intent| intent.resource_target().map(|t| t.worker.clone())))
+                        .or(stage_api
+                            .store
+                            .external_workdir_legacy_completed(
+                                &stage_api.config.workspace_id,
+                                grant,
+                            )?
+                            .and_then(|legacy| legacy.resource_target().map(|t| t.worker.clone())))
                 } else {
                     None
                 }

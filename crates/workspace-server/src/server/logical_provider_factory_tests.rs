@@ -1311,6 +1311,10 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert!(owner.operation().release_confirmed);
         assert!(!owner.operation().runtime_dispatched);
         assert!(!owner.operation().failures().is_empty());
+        assert!(f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_some());
+        assert!(f.api.store.get_workdir_registry(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().is_some());
+        assert!(f.api.store.completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_none(),
+            "failed cleanup must retain its recoverable live registration, not manufacture completion history");
         assert!(f.api.store.list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().iter().all(|link| link.unlinked_at.is_some()));
         // Seed a known owner observation through its production writer. The
         // in-process provider fixture does not drive socket shutdown logging.

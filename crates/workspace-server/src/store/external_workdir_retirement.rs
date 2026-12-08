@@ -39,8 +39,9 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     storage_formats::verify_history(&tx, 151)?;
     tx.execute_batch(SCHEMA)?;
     // A legacy completed flag alone is not release evidence. The existing
-    // cleanup driver retires structured, settled owners after checking current
-    // references; pending/unknown and unproven legacy records stay recoverable.
+    // cleanup driver first reconciles legacy completed rows by current owner,
+    // session and Runtime observations, without dispatching a historical request.
+    // Pending/unknown and legacy rows without a recoverable owner stay intact.
     tx.execute(
         "INSERT INTO __yoi_schema_migrations(version,name) VALUES(152,?1)",
         [MIGRATION_NAME],

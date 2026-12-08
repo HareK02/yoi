@@ -2843,6 +2843,7 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<ExternalWorkdirGrantRecord>>;
+    fn is_retired_external_workdir(&self, workspace: &str, workdir: &str) -> Result<bool>;
     fn completed_external_workdir_receipt(
         &self,
         workspace: &str,
@@ -2864,6 +2865,17 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         grant_id: &str,
     ) -> Result<Option<crate::grant_cleanup_operation::LoadedCleanupOperation>>;
+    fn external_workdir_legacy_completed(
+        &self,
+        workspace: &str,
+        grant: &str,
+    ) -> Result<Option<crate::grant_cleanup_operation::LoadedLegacyCleanup>>;
+    fn begin_external_workdir_legacy_observation(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedLegacyCleanup,
+        request: &crate::grant_cleanup_operation::CleanupRequest,
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
     fn external_workdir_cleanup_intent(
         &self,
         workspace_id: &str,
@@ -11435,6 +11447,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn is_retired_external_workdir(&self, workspace: &str, workdir: &str) -> Result<bool> {
+        self.with_conn(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND workdir_id=?2)", params![workspace,workdir], |row| row.get(0))?))
+    }
     fn completed_external_workdir_receipt(
         &self,
         workspace: &str,
@@ -11476,6 +11491,25 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         grant_id: &str,
     ) -> Result<Option<crate::grant_cleanup_operation::LoadedCleanupOperation>> {
         self.with_conn(|conn| crate::grant_cleanup_operation::read(conn, workspace_id, grant_id))
+    }
+    fn external_workdir_legacy_completed(
+        &self,
+        workspace: &str,
+        grant: &str,
+    ) -> Result<Option<crate::grant_cleanup_operation::LoadedLegacyCleanup>> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::read_legacy_completed(conn, workspace, grant)
+        })
+    }
+    fn begin_external_workdir_legacy_observation(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedLegacyCleanup,
+        request: &crate::grant_cleanup_operation::CleanupRequest,
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::begin_legacy_observation(conn, expected, request, now)
+        })
     }
     fn external_workdir_cleanup_intent(
         &self,

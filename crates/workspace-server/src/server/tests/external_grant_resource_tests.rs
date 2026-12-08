@@ -1,5 +1,7 @@
 //! Resource-state recovery uses the real signed Runtime observation API.
 use super::*;
+#[path = "external_grant_legacy_tests.rs"]
+mod legacy_completed;
 use crate::grant_cleanup_operation::{CleanupAdmission, CleanupRequest, CleanupRuntimeTarget};
 
 #[tokio::test]

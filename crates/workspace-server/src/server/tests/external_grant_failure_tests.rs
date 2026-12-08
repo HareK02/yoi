@@ -135,6 +135,256 @@ async fn client(
     )
 }
 
+fn assert_registration_storage(
+    api: &WorkspaceApi,
+    grant: &ExternalWorkdirGrantResponse,
+    retired: bool,
+) {
+    api.config_store.with_conn(|conn| {
+        for (table, key, id, expected) in [
+            ("external_workdir_grants", "grant_id", &grant.grant_id, !retired),
+            ("workdir_registry", "workdir_id", &grant.working_directory_id, !retired),
+            ("external_workdir_cleanup_receipts", "grant_id", &grant.grant_id, retired),
+        ] {
+            let count: i64 = conn.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE workspace_id=?1 AND {key}=?2"),
+                rusqlite::params![TEST_WORKSPACE_ID, id], |row| row.get(0),
+            )?;
+            assert_eq!(count, i64::from(expected), "registration storage in {table}");
+        }
+        if retired {
+            for (table, key, id) in [
+                ("worker_workdir_links", "workdir_id", &grant.working_directory_id),
+                ("worker_workdir_attachment_reservations", "workdir_id", &grant.working_directory_id),
+                ("external_workdir_connection_observations", "grant_id", &grant.grant_id),
+            ] {
+                let count: i64 = conn.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE workspace_id=?1 AND {key}=?2"),
+                    rusqlite::params![TEST_WORKSPACE_ID, id], |row| row.get(0),
+                )?;
+                assert_eq!(count, 0, "retired registration resources in {table}");
+            }
+            let (response, document): (String, String) = conn.query_row(
+                "SELECT response_json,cleanup_document FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2 AND workdir_id=?3",
+                rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id, grant.working_directory_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["grant_id"], grant.grant_id);
+            assert_eq!(response["cleanup_state"], "completed");
+            assert_eq!(response["working_directory_id"], grant.working_directory_id);
+            assert!(serde_json::from_str::<Value>(&document).unwrap().is_object());
+        }
+        Ok(())
+    }).unwrap();
+}
+
+async fn assert_retired_reread(
+    api: &WorkspaceApi,
+    client: &ServerApiClient,
+    completed: &ExternalWorkdirGrantResponse,
+) {
+    assert_registration_storage(api, completed, true);
+    let before = external_workdir_cleanup_reconciliation_count(&completed.working_directory_id);
+    for revoke in [false, true] {
+        let response = if revoke {
+            client
+                .external_workdir_grant_revoke(TEST_WORKSPACE_ID.into(), completed.grant_id.clone())
+                .await
+                .unwrap()
+        } else {
+            client
+                .external_workdir_grant_get(TEST_WORKSPACE_ID.into(), completed.grant_id.clone())
+                .await
+                .unwrap()
+        };
+        assert_eq!(response.status, completed.status);
+        assert_eq!(response.cleanup_state, "completed");
+        assert_eq!(response.cleanup_failures, completed.cleanup_failures);
+        assert_eq!(
+            response.working_directory_id,
+            completed.working_directory_id
+        );
+        assert_registration_storage(api, &response, true);
+    }
+    assert_eq!(
+        external_workdir_cleanup_reconciliation_count(&completed.working_directory_id),
+        before,
+        "receipt reads and repeated revoke must not redispatch cleanup"
+    );
+}
+
+#[tokio::test]
+async fn retired_external_grant_late_connection_history_is_bound_to_provider_and_generation() {
+    use server_api::ExternalWorkdirConnectionClosedReason as Closed;
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let api = test_api(dir.path()).await;
+    let (client, _server, ..) = client(&api).await;
+    let grant = client
+        .external_workdir_grant_create(TEST_WORKSPACE_ID.into(), request())
+        .await
+        .unwrap();
+    let old = api
+        .store
+        .get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+        .unwrap()
+        .unwrap();
+    let now = Utc::now().to_rfc3339();
+    assert!(
+        api.store
+            .activate_external_workdir_grant(
+                TEST_WORKSPACE_ID,
+                &grant.grant_id,
+                &grant.provider_instance_id,
+                grant.generation,
+                &now
+            )
+            .unwrap()
+    );
+    assert!(
+        api.store
+            .update_external_workdir_grant_state(
+                TEST_WORKSPACE_ID,
+                &grant.grant_id,
+                &grant.provider_instance_id,
+                grant.generation,
+                "offline",
+                &now
+            )
+            .unwrap()
+    );
+    assert!(
+        api.store
+            .activate_external_workdir_grant(
+                TEST_WORKSPACE_ID,
+                &grant.grant_id,
+                &grant.provider_instance_id,
+                grant.generation + 1,
+                &now
+            )
+            .unwrap()
+    );
+    let current = api
+        .store
+        .get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id)
+        .unwrap()
+        .unwrap();
+    let completed = client
+        .external_workdir_grant_revoke(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(completed.generation, current.generation);
+    assert_retired_reread(&api, &client, &completed).await;
+    let history = || {
+        api.config_store.with_conn(|conn| {
+        let raw: String = conn.query_row(
+            "SELECT connection_history_json FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2",
+            rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id], |row| row.get(0))?;
+        Ok(serde_json::from_str::<Value>(&raw).unwrap())
+    }).unwrap()
+    };
+    let before = history();
+    // A socket completion arriving after retirement may append evidence only for
+    // the accepted final provider generation; it cannot revive the registration.
+    assert!(
+        api.store
+            .record_external_workdir_connection_observation(
+                &current,
+                current.generation,
+                Closed::RevokeAcknowledged,
+                None,
+                &now
+            )
+            .unwrap()
+    );
+    let accepted = history();
+    assert_eq!(
+        accepted.as_array().unwrap().len(),
+        before.as_array().unwrap().len() + 1
+    );
+    let last = accepted.as_array().unwrap().last().unwrap();
+    assert_eq!(last["grant_generation"], current.generation);
+    assert_eq!(last["connection_generation"], current.generation);
+    assert_eq!(
+        last["closed_reason"],
+        serde_json::to_value(Closed::RevokeAcknowledged).unwrap()
+    );
+    let mut wrong_provider = current.clone();
+    wrong_provider.provider_instance_id = "not-the-retired-provider".into();
+    let mut other_workspace = current.clone();
+    other_workspace.workspace_id = "another-workspace".into();
+    for (identity, generation) in [
+        (&old, old.generation),
+        (&wrong_provider, current.generation),
+        (&other_workspace, current.generation),
+        (&current, current.generation + 1),
+    ] {
+        assert!(
+            !api.store
+                .record_external_workdir_connection_observation(
+                    identity,
+                    generation,
+                    Closed::RevokeAcknowledged,
+                    None,
+                    &now
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            history(),
+            accepted,
+            "rejected identity must not change archived evidence"
+        );
+    }
+    assert_retired_reread(&api, &client, &completed).await;
+    let archived = api
+        .store
+        .external_workdir_connection_observations(TEST_WORKSPACE_ID, &grant.grant_id)
+        .unwrap();
+    assert_eq!(archived.len(), accepted.as_array().unwrap().len());
+    assert!(
+        archived.iter().any(|observation| {
+            observation.grant_generation == current.generation
+                && observation.connection_generation == current.generation
+                && observation.closed_reason == Closed::RevokeAcknowledged
+        }),
+        "owner query must include late archived evidence"
+    );
+    for revoke in [false, true] {
+        let response = if revoke {
+            client
+                .external_workdir_grant_revoke(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
+                .await
+                .unwrap()
+        } else {
+            client
+                .external_workdir_grant_get(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
+                .await
+                .unwrap()
+        };
+        assert_eq!(response.connection_observations.len(), archived.len());
+        assert!(
+            response.connection_observations.iter().any(|observation| {
+                observation.grant_generation == current.generation
+                    && observation.connection_generation == current.generation
+                    && observation.closed_reason == Some(Closed::RevokeAcknowledged)
+            }),
+            "creator GET and repeated revoke must expose late archived evidence"
+        );
+    }
+    assert_registration_storage(&api, &completed, true);
+    let (_, snapshot) = api
+        .store
+        .completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.connection_observations, completed.connection_observations,
+        "supplemental history must not rewrite the saved response snapshot"
+    );
+}
+
 fn request() -> ExternalWorkdirGrantCreateRequest {
     ExternalWorkdirGrantCreateRequest {
         provider_instance_id: "grant-failure-provider".into(),
@@ -709,6 +959,7 @@ async fn external_grant_session_reconnect_has_one_generation_and_preserves_attac
         .unwrap();
     assert_eq!(revoked.status, "revoked");
     assert_eq!(revoked.cleanup_state, "completed");
+    assert_retired_reread(api, &client, &revoked).await;
     assert!(
         api.external_workdir_providers
             .lock()
@@ -808,6 +1059,7 @@ async fn external_grant_session_grace_expiry_hides_pending_cleanup_then_releases
         .unwrap();
     assert_eq!(pending.status, "expired");
     assert_eq!(pending.cleanup_state, "pending");
+    assert_registration_storage(api, &pending, false);
     assert!(
         client
             .workspace_workdir_list(TEST_WORKSPACE_ID.into())
@@ -854,6 +1106,7 @@ async fn external_grant_session_grace_expiry_hides_pending_cleanup_then_releases
         .unwrap();
     assert_eq!(completed.status, "expired");
     assert_eq!(completed.cleanup_state, "completed");
+    assert_retired_reread(api, &client, &completed).await;
     assert!(
         api.store
             .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
@@ -955,7 +1208,20 @@ async fn external_grant_session_workspace_restart_preserves_deadlines_and_expire
         read(&offline.grant_id).reconnect_deadline_at.as_deref(),
         Some(preserved.as_str())
     );
-    assert_eq!(read(&elapsed.grant_id).status, "expired");
+    assert!(
+        reopened
+            .store
+            .get_external_workdir_grant(TEST_WORKSPACE_ID, &elapsed.grant_id)
+            .unwrap()
+            .is_none()
+    );
+    let (_, elapsed_receipt) = reopened
+        .store
+        .completed_external_workdir_receipt(TEST_WORKSPACE_ID, &elapsed.grant_id)
+        .unwrap()
+        .expect("elapsed grace retires during restart recovery");
+    assert_eq!(elapsed_receipt.status, "expired");
+    assert_registration_storage(&reopened, &elapsed_receipt, true);
     // A second recovery observation must not restart either offline clock.
     reopened
         .store
@@ -979,6 +1245,7 @@ async fn external_grant_session_workspace_restart_preserves_deadlines_and_expire
         .unwrap();
     assert_eq!(terminal.status, "expired");
     assert_eq!(terminal.cleanup_state, "completed");
+    assert_retired_reread(&reopened, &client, &terminal).await;
     assert!(
         client
             .workspace_workdir_list(TEST_WORKSPACE_ID.into())
@@ -1108,6 +1375,7 @@ async fn external_grant_failure_audit_does_not_block_fence_release_or_saved_caus
         .unwrap();
     assert_eq!(response.status, "revoked");
     assert_eq!(response.cleanup_state, "pending");
+    assert_registration_storage(api, &response, false);
     assert!(
         api.store
             .list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.working_directory_id)
@@ -1156,6 +1424,21 @@ async fn external_grant_failure_audit_does_not_block_fence_release_or_saved_caus
             .status,
         "revoked"
     );
+    cleanup_external_workdir_attachments(api, &grant.working_directory_id)
+        .await
+        .unwrap();
+    let recovered = client
+        .external_workdir_grant_get(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(recovered.cleanup_state, "completed");
+    for failure in &response.cleanup_failures {
+        assert!(
+            recovered.cleanup_failures.contains(failure),
+            "retirement must retain preceding failure evidence"
+        );
+    }
+    assert_retired_reread(api, &client, &recovered).await;
 }
 
 #[tokio::test]
@@ -1180,6 +1463,7 @@ async fn external_grant_failure_observation_write_does_not_turn_committed_revoke
         .unwrap();
     assert_eq!(response.status, "revoked");
     assert_eq!(response.cleanup_state, "pending");
+    assert_registration_storage(&api, &response, false);
     assert!(!response.cleanup_failures.is_empty());
     for failure in &response.cleanup_failures {
         let projected = failure
@@ -1338,6 +1622,7 @@ async fn external_grant_completed_cleanup_inspection_keeps_audit_without_repeati
         .await
         .unwrap();
     assert_eq!(first.cleanup_state, "completed");
+    assert_retired_reread(api, &client, &first).await;
     let owner = api
         .store
         .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
@@ -1897,6 +2182,7 @@ async fn external_grant_owned_unknown_survives_reopen_without_get_or_restart_red
                 .unwrap()
         };
         assert_eq!(response.cleanup_state, "pending");
+        assert_registration_storage(api, &response, false);
         assert!(response.cleanup_failures.len() >= 2);
         assert!(
             !serde_json::to_string(&response)
@@ -3454,6 +3740,7 @@ async fn external_grant_lost_runtime_response_settles_from_resources_without_rec
         .await
         .unwrap();
     assert_eq!(published.cleanup_state, "completed");
+    assert_retired_reread(api, &client, &published).await;
     assert!(!published.cleanup_failures.is_empty());
     let public = serde_json::to_string(&published).unwrap();
     assert!(!public.contains(&frozen.operation_id));

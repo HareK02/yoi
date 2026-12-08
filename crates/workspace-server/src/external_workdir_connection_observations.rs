@@ -64,7 +64,13 @@ pub(crate) fn read(
          FROM external_workdir_connection_observations o
          JOIN external_workdir_grants g ON g.workspace_id=o.workspace_id AND g.grant_id=o.grant_id
            AND g.provider_instance_id=o.provider_instance_id AND g.generation=o.grant_generation
-         WHERE g.workspace_id=?1 AND g.grant_id=?2 ORDER BY o.observation_id",
+         WHERE g.workspace_id=?1 AND g.grant_id=?2
+         UNION ALL
+         SELECT json_extract(j.value,'$.grant_generation'),json_extract(j.value,'$.connection_generation'),
+           json_extract(j.value,'$.closed_reason'),json_extract(j.value,'$.failures_json')
+         FROM external_workdir_cleanup_receipts r, json_each(r.connection_history_json) j
+         WHERE r.workspace_id=?1 AND r.grant_id=?2
+           AND json_extract(j.value,'$.grant_generation')=json_extract(r.cleanup_document,'$.request.grant_generation')",
     )?;
     let rows = statement.query_map(params![workspace, grant], |row| {
         Ok((
