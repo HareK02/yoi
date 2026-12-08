@@ -25,6 +25,7 @@ pub enum ReadSource {
         /// Worker-local attachment alias; optional only with one attachment.
         #[serde(default)]
         target_workdir: Option<String>,
+        /// Text file to read; directories are not supported.
         file_path: String,
     },
     BashOutput {
@@ -47,8 +48,10 @@ pub(crate) enum ReadParams {
         limit: Option<usize>,
     },
     Legacy {
+        /// Worker-local alias of the Workdir attachment to use.
         #[serde(default)]
         target_workdir: Option<String>,
+        /// Text file to read; directories are not supported.
         file_path: String,
         /// Zero-based line offset; omitted/null means zero.
         #[serde(default)]
@@ -237,14 +240,33 @@ pub fn routed_read_tool_with_output(
     read_definition(router, tracker, Some(output))
 }
 
+// Provider Tool contracts require an object root with discoverable properties.
+// Retain the derived closed alternatives as constraints; exposing their union
+// at the root does not relax mixed-selector rejection.
+fn input_schema() -> serde_json::Value {
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(ReadParams)).expect("Read schema serialization");
+    let mut properties = serde_json::Map::new();
+    for variant in schema["anyOf"].as_array().expect("Read input alternatives") {
+        properties.extend(
+            variant["properties"]
+                .as_object()
+                .expect("Read object alternative")
+                .clone(),
+        );
+    }
+    schema["type"] = serde_json::json!("object");
+    schema["properties"] = serde_json::Value::Object(properties);
+    schema
+}
+
 fn read_definition(
     router: Arc<WorkdirSessionRouter>,
     tracker: Tracker,
     output: Option<BashOutputView>,
 ) -> ToolDefinition {
     Arc::new(move || {
-        let schema = schemars::schema_for!(ReadParams);
-        let schema_value = serde_json::to_value(schema).unwrap_or(serde_json::json!({}));
+        let schema_value = input_schema();
         let meta = ToolMeta::new("Read")
             .description(DESCRIPTION)
             .input_schema(schema_value);
@@ -380,7 +402,7 @@ mod tests {
 
     #[test]
     fn read_schema_and_decoder_reject_mixed_and_malformed_sources() {
-        let schema = serde_json::to_value(schemars::schema_for!(ReadParams)).unwrap();
+        let schema = input_schema();
         let validator = jsonschema::validator_for(&schema).unwrap();
         let source =
             serde_json::json!({"kind":"bash_output","output_id":"retained","stream":"stdout"});

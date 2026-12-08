@@ -1,6 +1,7 @@
 //! Connection tests for the model-visible Tools installed by the Controller.
 //! Real Worker registration, Bash collection, retained views, alias routing and local
-//! filesystem policy stay connected. Only the unused model is substituted; a forwarding
+//! filesystem policy stay connected. Model transport is substituted; one case checks actual
+//! Engine requests with production provider serializers. A forwarding
 //! local-provider wrapper counts file operations without replacing their implementation.
 //! These are ordinary worker crate tests; each case owns its temporary files and commands.
 
@@ -25,7 +26,7 @@ impl LlmClient for UnusedModel {
 
     async fn stream(
         &self,
-        _: Request,
+        request: Request,
     ) -> Result<
         Pin<
             Box<
@@ -35,7 +36,59 @@ impl LlmClient for UnusedModel {
         >,
         ClientError,
     > {
-        panic!("registered Tool execution must not request model generation")
+        use agen::llm_client::event::{Event as ModelEvent, ResponseStatus, StatusEvent};
+        use agen::llm_client::scheme::{
+            Scheme, anthropic::AnthropicScheme, openai_chat::OpenAIScheme,
+            openai_responses::OpenAIResponsesScheme,
+        };
+        let anthropic = AnthropicScheme::new();
+        let chat = OpenAIScheme::new();
+        let responses = OpenAIResponsesScheme::new();
+        for body in [
+            anthropic.build_request_body("test", &request, &anthropic.default_capability()),
+            chat.build_request_body("test", &request, &chat.default_capability()),
+            responses.build_request_body("test", &request, &responses.default_capability()),
+        ] {
+            let tool = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "Read" || tool["function"]["name"] == "Read")
+                .unwrap();
+            let schema = [
+                &tool["input_schema"],
+                &tool["parameters"],
+                &tool["function"]["parameters"],
+            ]
+            .into_iter()
+            .find(|v| v.is_object())
+            .unwrap();
+            assert_eq!(schema["type"], "object", "{body}");
+            for property in ["source", "file_path", "target_workdir", "offset", "limit"] {
+                assert!(
+                    schema["properties"][property].is_object(),
+                    "missing {property}: {schema}"
+                );
+            }
+            let validator = jsonschema::validator_for(schema).unwrap();
+            assert!(validator.is_valid(&json!({"file_path":"a"})));
+            assert!(validator.is_valid(
+                &json!({"source":{"kind":"bash_output","output_id":"retained","stream":"stdout"}})
+            ));
+            assert!(!validator.is_valid(&json!({"source":{"kind":"bash_output","output_id":"retained","stream":"stdout"},"file_path":"a"})));
+        }
+        Ok(Box::pin(futures::stream::iter(
+            [
+                ModelEvent::text_block_start(0),
+                ModelEvent::text_delta(0, "schema-checked"),
+                ModelEvent::text_block_stop(0, None),
+                ModelEvent::Status(StatusEvent {
+                    status: ResponseStatus::Completed,
+                }),
+            ]
+            .into_iter()
+            .map(Ok),
+        )))
     }
 }
 
@@ -781,4 +834,24 @@ async fn disabled_bash_does_not_expose_inherited_output_through_file_read() {
     assert!(server.get_tool("Bash").is_none());
     assert_eq!(provider.file_operations.load(Ordering::SeqCst), 0);
     router.close_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn registered_read_schema_reaches_engine_and_provider_wire_as_an_object() {
+    let root = TempDir::new().unwrap();
+    let router = Arc::new(WorkdirSessionRouter::new());
+    let mut initialized = WorkerController::initialize(
+        worker_with_router(router, true, true).await,
+        root.path(),
+        None,
+    )
+    .await
+    .unwrap();
+    // Unlike direct Tool invocation, this exercises Engine request construction
+    // and all three production provider serializers in the checking model above.
+    initialized
+        .worker
+        .run_text("check the registered Tool request schema")
+        .await
+        .unwrap();
 }
