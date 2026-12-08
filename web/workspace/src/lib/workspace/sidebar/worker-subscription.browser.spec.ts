@@ -310,10 +310,156 @@ test("Unsupported Workdir failure preserves Worker updates and a separate stable
   await waitFor(() => expect(alerts()).toHaveLength(1));
   expect(alerts()[0]?.textContent).toContain("Worker Workdirs unavailable");
   expect(alerts()[0]?.textContent).toContain("supported failure response");
-  expect(alerts()[0]?.textContent).toContain("operation result has not been confirmed");
+  expect(alerts()[0]?.textContent).toContain(
+    "operation result has not been confirmed",
+  );
   expect(alerts()[0]?.textContent).not.toContain("Workdir lookup failed");
   expect(document.querySelector(".sidebar-nav-section")?.textContent).not
     .toContain(
       "Workdir lookup failed",
     );
+});
+
+test("late catalog GET cannot roll back the ordered sidebar observation", async () => {
+  const catalog = deferred<Response>();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) =>
+      String(input).endsWith("/workers")
+        ? catalog.promise.then((response) => response.clone())
+        : Promise.resolve(Response.json({
+          workspace_id: "workspace-a",
+          items: [],
+          diagnostics: [],
+        }))
+    ),
+  );
+  mount();
+  const states = vi.fn();
+  const unsubscribe = workspaceWorkersStore("workspace-a").subscribe(states);
+  const observed: SubscriptionWorker = {
+    ...worker("workspace-a", "race"),
+    lifecycle: "active",
+    state: "running",
+    worker_state: {
+      flow: { kind: "none" },
+      state_sequence: 2,
+      last_command_id: 0,
+      state: { kind: "busy", state: { kind: "run", state: "running" } },
+    },
+  };
+  latestListener("workspace-a").onFrame(
+    snapshot("workspace-a", "ordered", [observed]),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("img", { name: "Running" })).toBeTruthy()
+  );
+  catalog.resolve(Response.json({
+    workspace_id: "workspace-a",
+    limit: 100,
+    source: "catalog",
+    diagnostics: [],
+    items: [{
+      worker_id: observed.worker_id,
+      runtime_id: observed.runtime_id,
+      resource_key: observed.resource_key,
+      display_name: "Worker race",
+      profile: null,
+      availability: "observed",
+      lifecycle: "active",
+      state: "idle",
+      worker_state: {
+        flow: { kind: "none" },
+        state_sequence: 1,
+        last_command_id: 0,
+        state: { kind: "idle" },
+      },
+      retention_state: "normal",
+      workdir_attachments: [],
+      host_id: "fixture",
+      label: "race",
+      workspace: {
+        visibility: "workspace",
+        identity: "workspace-a",
+        workspace_id: "workspace-a",
+      },
+      implementation: { kind: "runtime", display_hint: "Runtime Worker" },
+    }],
+  }));
+  await waitFor(() =>
+    expect(states.mock.lastCall?.[0].catalogRefreshing).toBe(false)
+  );
+  expect(screen.getByRole("img", { name: "Running" })).toBeTruthy();
+  expect(states.mock.lastCall?.[0].workers[0].state).toBe("running");
+  unsubscribe();
+});
+
+function upsert(
+  subscriptionId: string,
+  observed: SubscriptionWorker,
+): SubscriptionFrame {
+  return {
+    protocol_version: 2,
+    frame: "event",
+    message: {
+      event: "event",
+      data: {
+        subscription_id: subscriptionId,
+        payload: { event: "worker_upserted", data: { worker: observed } },
+      },
+    },
+  };
+}
+
+test("unconfirmed identity never gets an Idle dot; ordered observations still reach Idle", async () => {
+  mount();
+  const states = vi.fn();
+  const unsubscribe = workspaceWorkersStore("workspace-a").subscribe(states);
+  const listener = latestListener("workspace-a");
+  const unknown: SubscriptionWorker = {
+    ...worker("workspace-a", "new"),
+    availability: "unavailable",
+    lifecycle: null,
+  };
+  listener.onFrame(snapshot("workspace-a", "first", [unknown]));
+  expect(await screen.findByText("Worker new")).toBeTruthy();
+  expect(states.mock.lastCall?.[0].workers[0].state).toBe("unknown");
+  expect(screen.queryByLabelText("Idle")).toBeNull();
+  expect(screen.queryByRole("img", { name: "Running" })).toBeNull();
+  const running: SubscriptionWorker = {
+    ...unknown,
+    availability: "observed",
+    lifecycle: "active",
+    state: "running",
+    worker_state: {
+      flow: { kind: "none" },
+      state_sequence: 1,
+      last_command_id: 0,
+      state: { kind: "busy", state: { kind: "run", state: "running" } },
+    },
+  };
+  listener.onFrame(upsert("first", running));
+  listener.onFrame(upsert("first", running));
+  await waitFor(() =>
+    expect(screen.getByRole("img", { name: "Running" })).toBeTruthy()
+  );
+  const idle: SubscriptionWorker = {
+    ...running,
+    state: "idle",
+    worker_state: {
+      flow: { kind: "none" },
+      state_sequence: 2,
+      last_command_id: 0,
+      state: { kind: "idle" },
+    },
+  };
+  listener.onFrame(upsert("first", idle));
+  await waitFor(() => expect(screen.getByLabelText("Idle")).toBeTruthy());
+  listener.onFrame(snapshot("workspace-a", "replacement", [running]));
+  listener.onFrame(upsert("first", idle));
+  await waitFor(() =>
+    expect(screen.getByRole("img", { name: "Running" })).toBeTruthy()
+  );
+  expect(states.mock.lastCall?.[0].workers[0].state).toBe("running");
+  unsubscribe();
 });

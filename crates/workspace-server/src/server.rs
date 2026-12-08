@@ -39810,42 +39810,8 @@ fn record_worker_summary(
                 .map(|commit| ((), commit))
         })
         .map_err(ApiError::from)?;
-    if let Ok(worker_id) =
-        protocol::subscription::SubscriptionWorkerId::new(worker.worker.worker_id.clone())
-    {
-        let state = match worker.state.as_str() {
-            "running" => protocol::subscription::SubscriptionWorkerState::Running,
-            "paused" => protocol::subscription::SubscriptionWorkerState::Paused,
-            "stopped" => protocol::subscription::SubscriptionWorkerState::Stopped,
-            _ => protocol::subscription::SubscriptionWorkerState::Idle,
-        };
-        let observation = protocol::subscription::SubscriptionWorker {
-            lifecycle: worker.lifecycle,
-            restore_observation_token: worker.restore_observation_token.clone(),
-            worker_id,
-            runtime_id: Some(worker.worker.runtime_id.clone()),
-            resource_key: None,
-            availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
-            worker_state: worker.worker_state.clone(),
-            state,
-            has_running_internal_workers: false,
-            workspace_id: worker.workspace.workspace_id.clone(),
-            display_name: Some(worker.display_name.clone()),
-            profile: worker.profile.clone(),
-            job: None,
-            workdir_attachments: Vec::new(),
-        };
-        api.worker_projection
-            .seed_observation(
-                worker.worker.runtime_id.as_str(),
-                &observation,
-                worker
-                    .last_seen_at
-                    .as_deref()
-                    .unwrap_or(record.updated_at.as_str()),
-            )
-            .map_err(ApiError::from)?;
-    }
+    // Creation/control replies establish durable identity, not a second current-state
+    // writer. Only the ordered Runtime subscription owns the list observation.
     Ok(api
         .store
         .get_worker_registry(&api.config.workspace_id, &worker_ref)?
@@ -74472,11 +74438,28 @@ mod tests {
             authorization: None,
             resolved_core_execution_grant: None,
         };
+        let mut observation_events = api
+            .worker_projection
+            .subscribe_ordered_async(10)
+            .await
+            .unwrap();
         let spawned =
             spawn_workspace_worker_as_owner(&api, EMBEDDED_WORKER_RUNTIME_ID, spawn_request)
                 .unwrap();
         assert_eq!(spawned.state, InternalWorkerOperationState::Accepted);
         let worker_id = spawned.worker.unwrap().worker.worker_id;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = observation_events.recv().await.unwrap();
+                if event.changes.iter().any(|change| matches!(change,
+                    crate::store::WorkerCatalogChange::Upsert(record)
+                        if record.registry.worker.runtime_id == EMBEDDED_WORKER_RUNTIME_ID
+                            && record.registry.worker.worker_id == worker_id
+                            && record.observation.as_ref().is_some_and(|observation|
+                                observation.availability == protocol::subscription::SubscriptionWorkerAvailability::Observed)
+                )) { break; }
+            }
+        }).await.expect("ordered Runtime observation must commit before projection assertions");
         let projections = api
             .store
             .worker_registry_projection_snapshot(TEST_WORKSPACE_ID, 10)
