@@ -139,7 +139,20 @@ async fn observe_resources(
     use protocol::control_failure::RuntimeControlCause;
     use runtime_api::WorkerWorkdirAttachmentsMatch as Match;
     let Some(target) = &owner.operation().request.target else {
-        return Ok(owner.clone());
+        // A persisted never-attached owner needs no Runtime observation. The
+        // Store rechecks that ownership and confirmed release under the CAS.
+        let expected = owner.clone();
+        return db(
+            api,
+            guard,
+            Reason::GrantCleanupPersistenceFailed,
+            move |api| {
+                Ok(api
+                    .store
+                    .settle_external_workdir_cleanup_resources(&expected, &[], &now())?)
+            },
+        )
+        .await;
     };
     close_workdir_sessions(
         api,
@@ -197,7 +210,8 @@ async fn observe_resources(
         .current_generation
         .filter(|g| !g.is_empty())
         .ok_or_else(|| unavailable(&target.worker, observed.cause))?;
-    if !owner.operation().runtime_dispatched
+    if !owner.operation().observation_only
+        && !owner.operation().runtime_dispatched
         && (Some(&generation) != target.expected_generation.as_ref()
             || attachments != target.logical_workdir_attachments)
     {
@@ -238,6 +252,133 @@ pub(super) async fn execute(
     }
 }
 
+async fn retire_completed(
+    api: &WorkspaceApi,
+    guard: &Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    grant: &ExternalWorkdirGrantRecord,
+    owner: &LoadedCleanupOperation,
+) -> ApiResult<()> {
+    let grant = grant.clone();
+    let owner = owner.clone();
+    db(
+        api,
+        guard,
+        Reason::GrantCleanupPersistenceFailed,
+        move |api| {
+            let response = external_workdir_grant_response(&api, &grant)?;
+            if !api
+                .store
+                .retire_external_workdir_registration(&owner, &response, &now())?
+            {
+                return Err(Error::WorkdirAttachmentConflict(
+                    "External cleanup retirement awaits attachment reservation release".into(),
+                )
+                .into());
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+async fn freeze_resource_target(
+    api: &WorkspaceApi,
+    guard: &Guard,
+    grant: &ExternalWorkdirGrantRecord,
+    target: Option<CleanupResourceTarget>,
+) -> ApiResult<Option<CleanupRuntimeTarget>> {
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let worker = target.worker.clone();
+    let workdir = grant.workdir_id.clone();
+    let attachments = db(api, guard, Reason::GrantCleanupQueryFailed, move |api| {
+        prepare_runtime_worker_workdir_attachments_excluding(&api, &worker, Some(&workdir))
+    })
+    .await?;
+    let stage = api.clone();
+    let worker = target.worker.clone();
+    let desired = attachments.clone();
+    let held = guard.clone();
+    let observed = api
+        .host_executors
+        .host()?
+        .run(move || {
+            let _held = held;
+            stage
+                .runtime
+                .observe_worker_workdir_attachments(&worker, desired)
+                .map_err(RuntimeRegistryError::into_error)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    let generation = observed.current_generation.filter(|g| !g.trim().is_empty());
+    if generation.is_none()
+        && observed.cause != Some(protocol::control_failure::RuntimeControlCause::WorkerMissing)
+    {
+        return Err(unavailable(&target.worker, observed.cause));
+    }
+    Ok(Some(CleanupRuntimeTarget {
+        worker: target.worker,
+        connection_id: target.connection_id,
+        alias: target.alias,
+        expected_generation: generation,
+        logical_workdir_attachments: attachments,
+    }))
+}
+
+async fn begin_legacy_observation(
+    api: &WorkspaceApi,
+    guard: &Guard,
+    grant: &ExternalWorkdirGrantRecord,
+    locked: Option<(&RuntimeWorkerRef, &Arc<tokio::sync::OwnedMutexGuard<()>>)>,
+) -> ApiResult<LoadedCleanupOperation> {
+    let workspace = grant.workspace_id.clone();
+    let id = grant.grant_id.clone();
+    let legacy = db(api, guard, Reason::GrantCleanupQueryFailed, move |api| {
+        api.store
+            .external_workdir_legacy_completed(&workspace, &id)?
+            .ok_or_else(|| {
+                Error::WorkdirAttachmentConflict("Legacy cleanup completion changed".into()).into()
+            })
+    })
+    .await?;
+    if !legacy.resource_snapshot_known() {
+        return Err(Error::RegistryInconsistency(
+            "Legacy completed External Workdir cleanup requires a recoverable resource owner; absence of old links is not release proof".into()).into());
+    }
+    if let Some(target) = legacy.resource_target() {
+        if locked.is_none_or(|(worker, _)| worker != &target.worker) {
+            return Err(Error::WorkdirAttachmentConflict(
+                "Legacy cleanup resource owner changed".into(),
+            )
+            .into());
+        }
+    }
+    let target =
+        freeze_resource_target(api, guard, grant, legacy.resource_target().cloned()).await?;
+    let request = CleanupRequest {
+        operation_id: Uuid::now_v7().to_string(),
+        workspace_id: grant.workspace_id.clone(),
+        grant_id: grant.grant_id.clone(),
+        provider_instance_id: grant.provider_instance_id.clone(),
+        grant_generation: grant.generation,
+        working_directory_id: grant.workdir_id.clone(),
+        target,
+    };
+    db(
+        api,
+        guard,
+        Reason::GrantCleanupPersistenceFailed,
+        move |api| {
+            Ok(api
+                .store
+                .begin_external_workdir_legacy_observation(&legacy, &request, &now())?)
+        },
+    )
+    .await
+}
+
 async fn execute_inner(
     api: &WorkspaceApi,
     workdir_id: &str,
@@ -248,56 +389,71 @@ async fn execute_inner(
     let guard = locked.map(|(_, guard)| guard.clone());
     let expected_target = expected_target.cloned();
     let workdir = workdir_id.to_string();
-    let (grant, target, state, owner, intent) =
-        db(api, &guard, Reason::GrantCleanupQueryFailed, move |api| {
-            let workdir = api
+    let loaded = db(api, &guard, Reason::GrantCleanupQueryFailed, move |api| {
+        let Some(workdir) = api
+            .store
+            .get_workdir_registry(&api.config.workspace_id, &workdir)?
+        else {
+            if api
                 .store
-                .get_workdir_registry(&api.config.workspace_id, &workdir)?
-                .ok_or_else(|| {
-                    Error::RegistryInconsistency("External Workdir disappeared".into())
-                })?;
-            let grant_id = workdir.source.external_grant_id().ok_or_else(|| {
-                Error::RegistryInconsistency("Workdir has no External grant".into())
-            })?;
-            let grant = api
-                .store
-                .get_external_workdir_grant(&api.config.workspace_id, grant_id)?
-                .ok_or_else(|| Error::RegistryInconsistency("External grant disappeared".into()))?;
-            if !matches!(grant.status.as_str(), "revoked" | "expired") {
-                return Err(Error::WorkdirAttachmentConflict(
-                    "External cleanup authority is not terminal".into(),
-                )
-                .into());
+                .is_retired_external_workdir(&api.config.workspace_id, &workdir)?
+            {
+                return Ok(None);
             }
-            let target = api
-                .store
-                .latest_workdir_worker_link(&grant.workspace_id, &grant.workdir_id)?;
-            let identity = |link: &WorkerWorkdirLinkRecord| {
-                (
-                    link.worker.clone(),
-                    link.connection_id.clone(),
-                    link.alias.clone(),
-                )
-            };
-            if target.as_ref().map(identity) != expected_target.as_ref().map(identity) {
-                return Err(Error::WorkdirAttachmentConflict(
-                    "External cleanup connection changed".into(),
-                )
-                .into());
-            }
-            let (state, _) = api
-                .store
-                .external_workdir_cleanup_observation(&grant.workspace_id, grant_id)?;
-            let owner = api
-                .store
-                .external_workdir_cleanup_operation(&grant.workspace_id, grant_id)?;
-            let intent = api
-                .store
-                .external_workdir_cleanup_intent(&grant.workspace_id, grant_id)?;
-            Ok((grant, target, state, owner, intent))
-        })
-        .await?;
-    if state == "completed" || (owner.is_none() && intent.is_none()) {
+            return Err(Error::RegistryInconsistency("External Workdir disappeared".into()).into());
+        };
+        let grant_id = workdir
+            .source
+            .external_grant_id()
+            .ok_or_else(|| Error::RegistryInconsistency("Workdir has no External grant".into()))?;
+        let grant = api
+            .store
+            .get_external_workdir_grant(&api.config.workspace_id, grant_id)?
+            .ok_or_else(|| Error::RegistryInconsistency("External grant disappeared".into()))?;
+        if !matches!(grant.status.as_str(), "revoked" | "expired") {
+            return Err(Error::WorkdirAttachmentConflict(
+                "External cleanup authority is not terminal".into(),
+            )
+            .into());
+        }
+        let target = api
+            .store
+            .latest_workdir_worker_link(&grant.workspace_id, &grant.workdir_id)?;
+        let identity = |link: &WorkerWorkdirLinkRecord| {
+            (
+                link.worker.clone(),
+                link.connection_id.clone(),
+                link.alias.clone(),
+            )
+        };
+        if target.as_ref().map(identity) != expected_target.as_ref().map(identity) {
+            return Err(Error::WorkdirAttachmentConflict(
+                "External cleanup connection changed".into(),
+            )
+            .into());
+        }
+        let (state, _) = api
+            .store
+            .external_workdir_cleanup_observation(&grant.workspace_id, grant_id)?;
+        let owner = api
+            .store
+            .external_workdir_cleanup_operation(&grant.workspace_id, grant_id)?;
+        let intent = api
+            .store
+            .external_workdir_cleanup_intent(&grant.workspace_id, grant_id)?;
+        Ok(Some((grant, target, state, owner, intent)))
+    })
+    .await?;
+    let Some((grant, target, state, mut owner, intent)) = loaded else {
+        return Ok(());
+    };
+    if state == "completed" {
+        if let Some(owner) = &owner {
+            return retire_completed(api, &guard, &grant, owner).await;
+        }
+        owner = Some(begin_legacy_observation(api, &guard, &grant, locked).await?);
+    }
+    if owner.is_none() && intent.is_none() {
         // A legacy row cannot acquire never-dispatched authority on inspection
         // or restart, even when the present attachment set happens to match.
         return Ok(());
@@ -350,54 +506,14 @@ async fn execute_inner(
                 alias: link.alias.clone(),
             })
         });
-        let frozen_target: ApiResult<_> = async {
-            let Some(link) = &resource_target else {
-                if !intent.resource_snapshot_known() {
-                    return Err(Error::RegistryInconsistency(
-                        "External cleanup resource owner is unknown".into(),
-                    )
-                    .into());
-                }
-                return Ok(None);
-            };
-            let worker = link.worker.clone();
-            let workdir = grant.workdir_id.clone();
-            let attachments = db(api, &guard, Reason::GrantCleanupQueryFailed, move |api| {
-                prepare_runtime_worker_workdir_attachments_excluding(&api, &worker, Some(&workdir))
-            })
-            .await?;
-            let stage = api.clone();
-            let worker = link.worker.clone();
-            let desired = attachments.clone();
-            let held = guard.clone();
-            let observed = api
-                .host_executors
-                .host()?
-                .run(move || {
-                    let _held = held;
-                    stage
-                        .runtime
-                        .observe_worker_workdir_attachments(&worker, desired)
-                        .map_err(RuntimeRegistryError::into_error)
-                        .map_err(ApiError::from)
-                })
-                .await?;
-            let generation = observed.current_generation.filter(|g| !g.trim().is_empty());
-            if generation.is_none()
-                && observed.cause
-                    != Some(protocol::control_failure::RuntimeControlCause::WorkerMissing)
-            {
-                return Err(unavailable(&link.worker, observed.cause));
-            }
-            Ok(Some(CleanupRuntimeTarget {
-                worker: link.worker.clone(),
-                connection_id: link.connection_id.clone(),
-                alias: link.alias.clone(),
-                expected_generation: generation,
-                logical_workdir_attachments: attachments,
-            }))
-        }
-        .await;
+        let frozen_target = if resource_target.is_none() && !intent.resource_snapshot_known() {
+            Err(
+                Error::RegistryInconsistency("External cleanup resource owner is unknown".into())
+                    .into(),
+            )
+        } else {
+            freeze_resource_target(api, &guard, &grant, resource_target).await
+        };
         let frozen_target = match frozen_target {
             Ok(target) => target,
             Err(error) => {
@@ -503,6 +619,8 @@ async fn execute_inner(
         if owner.operation().settled {
             // Current resources are absent. Do not manufacture a receipt or
             // send a historical attachment snapshot over newer connections.
+        } else if owner.operation().observation_only {
+            return Err(Error::WorkdirAttachmentConflict("Legacy completed cleanup resources are still present; only current-state observation may be retried".into()).into());
         } else if let Some(target) = owner.operation().request.target.clone() {
             let request = owner.operation().request.runtime_request().ok_or_else(|| {
                 Error::RegistryInconsistency("External cleanup request missing".into())
@@ -644,6 +762,7 @@ async fn execute_inner(
             .await?;
         }
         let grant_id = grant.grant_id.clone();
+        let grant = grant.clone();
         if let Err(error) = db(api, &guard, Reason::GrantAuditFailed, move |api| {
             Ok(api.store.record_external_workdir_audit(
                 &grant.workspace_id,
@@ -694,6 +813,6 @@ async fn execute_inner(
             }
             Err(error)
         }
-        None => Ok(()),
+        None => retire_completed(api, &guard, &grant, &owner).await,
     }
 }

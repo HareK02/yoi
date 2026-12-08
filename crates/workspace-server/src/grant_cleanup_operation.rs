@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use worker_runtime::{catalog::LogicalWorkdirAttachment, identity::RuntimeWorkerRef};
 
 use crate::{Error, Result, hosts::RuntimeOperationStatus};
+#[path = "grant_cleanup_legacy.rs"]
+mod legacy;
+pub use legacy::LoadedLegacyCleanup;
+pub(crate) use legacy::{begin_legacy_observation, read_legacy_completed};
 
 /// Locator captured from the attachment owner at the revocation fence. It is
 /// only a way to query resources after the link is removed, never release proof.
@@ -19,7 +23,7 @@ pub struct CleanupResourceTarget {
     pub alias: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CleanupResourceSnapshot {
     target: Option<CleanupResourceTarget>,
@@ -91,6 +95,12 @@ pub struct CleanupOperation {
     /// Present-state proof, not attribution of success to the saved request.
     #[serde(default)]
     pub resources_absent: bool,
+    /// Legacy completion reconciliation can observe/close the exact old source,
+    /// but can never dispatch a Runtime replacement or claim its receipt.
+    #[serde(default)]
+    pub observation_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_evidence: Option<String>,
     failures: Vec<String>,
 }
 
@@ -106,7 +116,7 @@ impl CleanupOperation {
 
 /// The exact committed preimage for CAS, not time ordering or retry permission.
 /// A caller cannot reconstruct it from displayed causes or cleanup state.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoadedCleanupOperation {
     operation: CleanupOperation,
     raw: String,
@@ -399,6 +409,7 @@ fn parse(raw: &str) -> Result<CleanupOperation> {
         return Err(conflict());
     };
     if !valid_request(&operation.request)
+        || (operation.observation_only && operation.runtime_dispatched)
         || (operation.runtime_status.is_some() && !operation.runtime_dispatched)
         || (operation.runtime_dispatched && !operation.release_confirmed)
         || (operation.runtime_dispatched && operation.request.target.is_none())
@@ -442,11 +453,29 @@ pub(crate) fn read(
     workspace: &str,
     grant: &str,
 ) -> Result<Option<LoadedCleanupOperation>> {
-    let raw: Option<String> = conn.query_row(
+    let live: Option<Option<String>> = conn.query_row(
         "SELECT cleanup_error FROM external_workdir_grants WHERE workspace_id=?1 AND grant_id=?2",
         params![workspace, grant],
         |row| row.get(0),
-    )?;
+    ).optional()?;
+    let Some(raw) = live else {
+        let raw: Option<String> = conn.query_row(
+            "SELECT cleanup_document FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2",
+            params![workspace, grant], |row| row.get(0),
+        ).optional()?;
+        return raw
+            .map(|raw| {
+                let operation = parse(&raw)?;
+                if !operation.settled
+                    || operation.request.workspace_id != workspace
+                    || operation.request.grant_id != grant
+                {
+                    return Err(conflict());
+                }
+                Ok(LoadedCleanupOperation { operation, raw })
+            })
+            .transpose();
+    };
     if has_intent(conn, workspace, grant)? {
         return Ok(None);
     }
@@ -657,6 +686,8 @@ pub(crate) fn begin(
         runtime_status: None,
         settled: false,
         resources_absent: false,
+        observation_only: false,
+        legacy_evidence: None,
         failures: retained_failures
             .into_iter()
             .chain(
@@ -798,7 +829,8 @@ pub(crate) fn mark_runtime_dispatched(
     expected: &LoadedCleanupOperation,
     now: &str,
 ) -> Result<LoadedCleanupOperation> {
-    if !expected.operation.release_confirmed
+    if expected.operation.observation_only
+        || !expected.operation.release_confirmed
         || expected.operation.runtime_dispatched
         || expected.operation.request.target.is_none()
     {
@@ -916,7 +948,8 @@ pub(crate) fn refresh_runtime_request(
     attachments: &[LogicalWorkdirAttachment],
     now: &str,
 ) -> Result<LoadedCleanupOperation> {
-    if expected.operation.runtime_dispatched
+    if expected.operation.observation_only
+        || expected.operation.runtime_dispatched
         || !expected.operation.release_confirmed
         || expected.operation.settled
         || generation.is_empty()

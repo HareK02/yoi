@@ -75,6 +75,11 @@ path = "tests/command_isolation.rs"
 required-features = ["e2e"]
 
 [[test]]
+name = "external_workdir_lifecycle"
+path = "tests/external_workdir_lifecycle.rs"
+required-features = ["e2e"]
+
+[[test]]
 name = "subject_restart"
 path = "tests/subject_restart.rs"
 required-features = ["e2e"]

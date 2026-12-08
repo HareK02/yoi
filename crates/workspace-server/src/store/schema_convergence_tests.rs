@@ -234,6 +234,10 @@ mod schema_convergence_contract {
                 version: 151,
                 name: ticket_worker_separation::MIGRATION_NAME.into(),
             });
+            expected.push(WorkspaceSchemaMigrationStep {
+                version: 152,
+                name: external_workdir_retirement::MIGRATION_NAME.into(),
+            });
             assert_eq!(plan.migrations, expected);
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");
             // Check this migration's row/table preservation at its own boundary;

@@ -415,6 +415,9 @@ fn reference_for(current: i64) -> Result<Connection> {
 }
 fn reference_shape(current: i64) -> Result<Shape> {
     let conn = reference_for(current)?;
+    if current < 152 {
+        conn.execute_batch("DROP TRIGGER external_workdir_retired_grant_identity; DROP TRIGGER external_workdir_retired_registry_identity; DROP TABLE external_workdir_cleanup_receipts;")?;
+    }
     if current < 150 {
         conn.execute_batch("DROP TABLE runtime_enrollments; DROP TABLE runtime_enrollment_clock;")?;
     }
