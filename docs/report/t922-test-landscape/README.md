@@ -6,6 +6,10 @@
 
 [BGの通常論理suite別集計](review-coverage-3308.md)と[141行の機械可読根拠表](inventory/review-coverage-3308.json)を追加した。shardを重複計上せず、全体見直し完了・部分・証拠未確認を分ける。この追補はテストの書き方の効率見直しに対するsource固定の証拠集計であり、以下の歴史的64セルや旧rootの成功数を現在の完了率へ換算しない。
 
+## BI取込候補の効率見直し追補（2026-12-08）
+
+[develop取込候補と検証未到達](develop-integration-bi.md)に、新候補の静的143対象（R5/P10/U128）、BH判断の再利用/差戻し、限定検証と未反映を記録した。[143行](inventory/review-coverage-bi.json)は未採用候補sourceの観測であり、3308の歴史snapshotや新sourceのテスト成功を置き換えない。
+
 ## event12の4領域返却と候補root（2026-11-29追補）
 
 **以下が今回の追加到達であり、下のb079表の「未確認」はこの範囲だけ更新する。** A–Dはb079既存raw/codeの有限診断、候補最終rootはacaf20aeb/tree1ab9f1daの別実行である。固定ID/チェック分母は変更せず、各報告の全表・全名は複写しない。target内の一次資料はローカル限定で、Git公開/別clone可読とは扱わない。

@@ -1,0 +1,1760 @@
+{
+  "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "at": "2026-12-08T20:53:45.333Z",
+  "source": "5e4b4510b88a1ee1e9c9eed7f16f112b12571c1c",
+  "tree": "f554ff5e6b1c4f74f61301529080e81398f8e38c",
+  "publication": "local unvalidated integration candidate; no push/MR/approval",
+  "baseline": {
+    "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+    "documentCommit": "8f923c0048decfa335be3b8774e149a2fd89244a",
+    "path": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+    "total": {
+      "N": 141,
+      "R": 7,
+      "P": 8,
+      "U": 126
+    }
+  },
+  "denominatorMethod": "Current Cargo metadata --no-deps, workspace roots excluding yoi-e2e, normal test targets with required features satisfied by unchanged default features; plus unchanged five normal non-Rust command identities. 3308 IDs all retained + two auto-discovered Workdir integration targets. Not a new rustc binary/list inventory.",
+  "total": {
+    "N": 143,
+    "R": 5,
+    "P": 10,
+    "U": 128
+  },
+  "counts": {
+    "Rust": {
+      "N": 138,
+      "R": 5,
+      "P": 9,
+      "U": 124
+    },
+    "DOC": {
+      "N": 1,
+      "R": 0,
+      "P": 0,
+      "U": 1
+    },
+    "Web": {
+      "N": 2,
+      "R": 0,
+      "P": 0,
+      "U": 2
+    },
+    "UX": {
+      "N": 1,
+      "R": 0,
+      "P": 0,
+      "U": 1
+    },
+    "TOOL": {
+      "N": 1,
+      "R": 0,
+      "P": 1,
+      "U": 0
+    }
+  },
+  "wholeDisposition": {
+    "noChangeNeeded": 3,
+    "fixRequiredRemaining": 2,
+    "adoptedFix": 0
+  },
+  "reused": [
+    {
+      "id": "yoi-plugin-runtime/executor[test]",
+      "files": [
+        {
+          "path": "crates/plugin-runtime/tests/executor.rs",
+          "sha256": "f447307a50e4e5655a49a963b9c0446515ed7c68774262e7f3e3782b8c210466"
+        },
+        {
+          "path": "crates/plugin-runtime/tests/guest/src/lib.rs",
+          "sha256": "779dd2964c2c369e15cf712b60a8499dd0814a690b4a6c8915920c3ca5c2702e"
+        },
+        {
+          "path": "crates/plugin-runtime/src/executor.rs",
+          "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe"
+        },
+        {
+          "path": "crates/plugin-runtime/src/sandbox.rs",
+          "sha256": "72be153f870a282c2c54d54c84da4f1988981e73b3535ecf6324ca2502862ab3"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "plugin runtime/guest/WIT/manifest/owner不変。server-apiの追加はWorkdir capacity/worker等で、plugin_host型の所有moduleは不変。Host/Store/grantの動的保証は新target実行なし。"
+    },
+    {
+      "id": "yoi-plugin-runtime/ticket_component[test]",
+      "files": [
+        {
+          "path": "crates/plugin-runtime/tests/ticket_component.rs",
+          "sha256": "13c860ed75b64ef048e789cf17a255195306e4291c3c9ffdb8b5bc171e62afd9"
+        },
+        {
+          "path": "crates/plugin-runtime/tests/ticket-guest/src/lib.rs",
+          "sha256": "bef38f827ce1a6c13fd2f2daf43d0ff7839fe6457fd012d74123c0f84bd2c5d8"
+        },
+        {
+          "path": "crates/plugin-runtime/src/executor.rs",
+          "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe"
+        },
+        {
+          "path": "crates/plugin-runtime/src/executor/ticket.rs",
+          "sha256": "f2776726e1f4a96f1a74cebef2ae769953a739c6eabfecbbc304035d730d6e7e"
+        },
+        {
+          "path": "crates/plugin-runtime/src/owner.rs",
+          "sha256": "fedd290c90b50a60c47c1e26a91341be3ecd5a082ba94e7f12899cc56de8db1c"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "plugin runtime/guest/WIT/manifest/owner不変。server-apiの追加はWorkdir capacity/worker等で、plugin_host型の所有moduleは不変。Host/Store/grantの動的保証は新target実行なし。"
+    },
+    {
+      "id": "yoi-plugin-pdk/template[test]",
+      "files": [
+        {
+          "path": "crates/plugin-pdk/tests/template.rs",
+          "sha256": "e839697eafcbcc8f2d3ddbf3bcb935889594dd251959d22365028d0136cb25c4"
+        },
+        {
+          "path": "resources/plugin/templates/rust-component-tool/src/lib.rs",
+          "sha256": "c035d9c694d90f3c4cd65bf2902d731154707f4256508cf441f313ba257f54ad"
+        },
+        {
+          "path": "resources/plugin/templates/rust-component-https/src/lib.rs",
+          "sha256": "d8cd219cd7726c4f30cb07d80b8f4909a4098150594cda609b565c770c0d3480"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "PDK/両template/WIT/Cargo lock不変、Rust-to-Componentの書き方判断を維持。"
+    },
+    {
+      "id": "workspace-drive/storage[test]",
+      "files": [
+        {
+          "path": "crates/workspace-drive/tests/storage.rs",
+          "sha256": "cd471ca3cda4f340974e3436efd720ab7f67cbb3ad70f9decb10dc0218cf0677"
+        },
+        {
+          "path": "crates/workspace-drive/src/lib.rs",
+          "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5"
+        },
+        {
+          "path": "crates/workspace-drive/src/blob.rs",
+          "sha256": "9e79f5da36e437d2361cf43db53ab7ce344298e0185f6be646a97d78ee744e1d"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "Drive/FeatureStorage sourceとmanifest/lock不変、SQLite/blob/lease接続の静的判断を維持。"
+    },
+    {
+      "id": "workspace-drive/catalog_authority[test]",
+      "files": [
+        {
+          "path": "crates/workspace-drive/tests/catalog_authority.rs",
+          "sha256": "987e95d8b012c12b804af3f4393a299ab3aeee89fed124f1b2ea727fb17e4f8c"
+        },
+        {
+          "path": "crates/workspace-drive/src/lib.rs",
+          "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "Drive/FeatureStorage sourceとmanifest/lock不変、SQLite/blob/lease接続の静的判断を維持。"
+    }
+  ],
+  "invalidated": [
+    "ticket/migration[test]",
+    "ticket/posts[test]"
+  ],
+  "added": [
+    {
+      "id": "workdir/filesystem_capacity[test]",
+      "target": "crates/workdir/tests/filesystem_capacity.rs",
+      "kind": [
+        "test"
+      ],
+      "requiredFeatures": []
+    },
+    {
+      "id": "workdir/remote_capacity[test]",
+      "target": "crates/workdir/tests/remote_capacity.rs",
+      "kind": [
+        "test"
+      ],
+      "requiredFeatures": []
+    }
+  ],
+  "unverified": "Current Rust registered-name counts are intentionally null; compile-only timeout reached only three test artifacts. Old 8564 names/412 partitions/root success not transferred.",
+  "rows": [
+    {
+      "id": "yoi-workspace-server/yoi_workspace_server[lib]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2338,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/worker_runtime[lib]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 893,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/worker[lib]",
+      "domain": "Rust",
+      "target": "crates/worker/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1593,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/worker-runtime[bin]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/worker_runtime_bin.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 27,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/yoi-runtime[bin]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/main.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 27,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi/yoi[bin]",
+      "domain": "Rust",
+      "target": "crates/yoi/src/main.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 149,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/standalone[lib]",
+      "domain": "Rust",
+      "target": "crates/standalone/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 202,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/host[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/host.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/subjektiv[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/subjektiv.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/selected_subscription[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/selected_subscription.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/jobs[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/jobs.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/compact_events_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/compact_events_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 34,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/controller_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/controller_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 63,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-workspace-server/yoi-server[bin]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/src/main.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tui/tui[lib]",
+      "domain": "Rust",
+      "target": "crates/tui/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 365,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/session_metrics_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/session_metrics_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/feature_invocation_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/feature_invocation_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/failure_results[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/failure_results.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/system_prompt_template_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/system_prompt_template_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/restore_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/restore_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-runtime/service_component[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/service_component.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-runtime/executor[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/executor.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 24,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "yoi-plugin-runtime/ticket_component[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/ticket_component.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "yoi-plugin-runtime/yoi_plugin_runtime[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 27,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "client/client[lib]",
+      "domain": "Rust",
+      "target": "crates/client/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 58,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/server_api[lib]",
+      "domain": "Rust",
+      "target": "crates/server-api/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 172,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/internal_subworker_restore_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/internal_subworker_restore_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/tools[lib]",
+      "domain": "Rust",
+      "target": "crates/tools/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 125,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/workdir[lib]",
+      "domain": "Rust",
+      "target": "crates/workdir/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 190,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/worker_create_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/worker_create_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "manifest/manifest[lib]",
+      "domain": "Rust",
+      "target": "crates/manifest/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 253,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/worker_events_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/worker_events_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi/yoi[lib]",
+      "domain": "Rust",
+      "target": "crates/yoi/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 49,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "subjektiv/subjektiv[lib]",
+      "domain": "Rust",
+      "target": "crates/subjektiv/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 185,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/integration[test]",
+      "domain": "Rust",
+      "target": "crates/tools/tests/integration.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 44,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/runtime_api[lib]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 20,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/merge_request_lifecycle_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/merge_request_lifecycle_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/runtime_enrollment_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/runtime_enrollment_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_http[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_http.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/subject_delete_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/subject_delete_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/agen[lib]",
+      "domain": "Rust",
+      "target": "crates/agen/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 228,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/remote_denial_reasons[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_denial_reasons.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/remote_close[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_close.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/edge_cases[test]",
+      "domain": "Rust",
+      "target": "crates/tools/tests/edge_cases.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "client/backend_workspace[test]",
+      "domain": "Rust",
+      "target": "crates/client/tests/backend_workspace.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/list_pagination[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/list_pagination.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/error_schema_identity[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/error_schema_identity.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/ticket_subject_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/ticket_subject_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/denial_reasons[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/denial_reasons.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/command_denial_diagnostics[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/command_denial_diagnostics.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/session_store[lib]",
+      "domain": "Rust",
+      "target": "crates/session-store/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 247,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-source/config_source[lib]",
+      "domain": "Rust",
+      "target": "crates/config-source/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 60,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/parallel_execution_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/parallel_execution_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 48,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_contract[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 17,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/http_adapters[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/http_adapters.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/ticket[lib]",
+      "domain": "Rust",
+      "target": "crates/ticket/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 124,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/transport_retry_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/transport_retry_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_storage[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_storage.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/error_hooks[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/error_hooks.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/lifecycle_contract[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/lifecycle_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "protocol/protocol[lib]",
+      "domain": "Rust",
+      "target": "crates/protocol/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 110,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/binary_responses[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/binary_responses.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/session_test[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/session_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 11,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "mcp/stdio_lifecycle[test]",
+      "domain": "Rust",
+      "target": "crates/mcp/tests/stdio_lifecycle.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/fs_store_test[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/fs_store_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "mcp/mcp[lib]",
+      "domain": "Rust",
+      "target": "crates/mcp/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/posts[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/posts.rs",
+      "status": "P",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "BH全体Rを再利用しない。migration世代/fixtureとpostsの履歴破損入力、共有Ticket schemaが変更。旧局所判断は残すが現sourceの全体再レビューは未完。"
+    },
+    {
+      "id": "workdir/fs_denial_origins[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/fs_denial_origins.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 7,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-metrics/session_metrics[lib]",
+      "domain": "Rust",
+      "target": "crates/session-metrics/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/failure_diagnostics[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/failure_diagnostics.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "plugin-plan/plugin_plan[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-plan/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "merge-request/store[test]",
+      "domain": "Rust",
+      "target": "crates/merge-request/tests/store.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 56,
+      "currentRegisteredNames": null,
+      "reason": "14/56caseとfixtureの部分読取。store本体の残りとmigrations/ownership/publication/helper全体の効率要否は未確定。20反復の機械的削減は不採用。"
+    },
+    {
+      "id": "job/contract[test]",
+      "domain": "Rust",
+      "target": "crates/job/tests/contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 11,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/template[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/template.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "ticket/case[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/case.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 19,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/capture_contract[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/capture_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/response_completion_compatibility_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/response_completion_compatibility_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/api_macros[lib]",
+      "domain": "Rust",
+      "target": "crates/api-macros/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "fs-operation/fs_operation[lib]",
+      "domain": "Rust",
+      "target": "crates/fs-operation/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 59,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/migration[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/migration.rs",
+      "status": "P",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "BH全体Rを再利用しない。migration世代/fixtureとpostsの履歴破損入力、共有Ticket schemaが変更。旧局所判断は残すが現sourceの全体再レビューは未完。"
+    },
+    {
+      "id": "agen/engine_state_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/engine_state_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 28,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/workspace_drive[lib]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 53,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/image_recovery_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/image_recovery_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 18,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/callback_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/callback_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/annotated_history_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/annotated_history_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/reasoning_round_trip_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/reasoning_round_trip_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "merge-request/merge_request[lib]",
+      "domain": "Rust",
+      "target": "crates/merge-request/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/engine_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/engine_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/storage[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/tests/storage.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "merge-request/evidence[test]",
+      "domain": "Rust",
+      "target": "crates/merge-request/tests/evidence.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/openapi[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/openapi.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/catalog_authority[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/tests/catalog_authority.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "feature-permissions/wire_contract[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/wire_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-storage/feature_storage[lib]",
+      "domain": "Rust",
+      "target": "crates/feature-storage/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 60,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "flow/flow[lib]",
+      "domain": "Rust",
+      "target": "crates/flow/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 25,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-source-wasm/config_source_wasm[cdylib+rlib]",
+      "domain": "Rust",
+      "target": "crates/config-source-wasm/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/tool_macro_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/tool_macro_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/error_metadata[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/error_metadata.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/resolution[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/resolution.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 19,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/compile_fail[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/compile_fail.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/compile_fail[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/compile_fail.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-adapters/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/content-history-adapters/tests/contracts.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 12,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/anthropic_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/anthropic_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/gemini_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/gemini_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/ollama_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/ollama_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/openai_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/openai_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-store/transactions[test]",
+      "domain": "Rust",
+      "target": "crates/content-history-store/tests/transactions.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "error-contract/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/error-contract/tests/contracts.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 32,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-analytics/session_analytics[lib]",
+      "domain": "Rust",
+      "target": "crates/session-analytics/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 12,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/service_contract_architecture_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/service_contract_architecture_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "subjektiv-api/subjektiv_api[lib]",
+      "domain": "Rust",
+      "target": "crates/subjektiv-api/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen-macros/agen_macros[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/agen-macros/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-schema-derive/config_schema_derive[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/config-schema-derive/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/generated_contract[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/generated_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-workspace-server/server_config_cli[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/tests/server_config_cli.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/content-history/tests/contracts.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "memory/memory[lib]",
+      "domain": "Rust",
+      "target": "crates/memory/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "fs-operation/list_pagination[test]",
+      "domain": "Rust",
+      "target": "crates/fs-operation/tests/list_pagination.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "secrets/secrets[lib]",
+      "domain": "Rust",
+      "target": "crates/secrets/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/yoi_plugin_pdk[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "builtin-source/catalog[test]",
+      "domain": "Rust",
+      "target": "crates/builtin-source/tests/catalog.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/wit_bindgen_probe[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/wit_bindgen_probe.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/ticket_bindgen_probe[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/ticket_bindgen_probe.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "builtin-source/builtin_source[lib]",
+      "domain": "Rust",
+      "target": "crates/builtin-source/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "lint-common/lint_common[lib]",
+      "domain": "Rust",
+      "target": "crates/lint-common/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/renamed_dependency[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/renamed_dependency.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "project-record/project_record[lib]",
+      "domain": "Rust",
+      "target": "crates/project-record/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/service_bindings[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/service_bindings.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/expansion[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/expansion.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-adapters/content_history_adapters[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history-adapters/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-store/content_history_store[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history-store/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/feature_permissions[lib]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history/content_history[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "error-contract/error_contract[lib]",
+      "domain": "Rust",
+      "target": "crates/error-contract/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "job/job[lib]",
+      "domain": "Rust",
+      "target": "crates/job/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros-impl/api_macros_impl[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/api-macros-impl/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "rust/doctests",
+      "domain": "DOC",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web/unit",
+      "domain": "Web",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web/component",
+      "domain": "Web",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web-ux/unit",
+      "domain": "UX",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/unit",
+      "domain": "TOOL",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/filesystem_capacity[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/filesystem_capacity.rs",
+      "status": "U",
+      "previousStatus": null,
+      "previousEvidence": null,
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "新しい通常宣言target。static metadataで存在を確認、実binary/登録名/効率意味レビューは未確認。"
+    },
+    {
+      "id": "workdir/remote_capacity[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_capacity.rs",
+      "status": "U",
+      "previousStatus": null,
+      "previousEvidence": null,
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "新しい通常宣言target。static metadataで存在を確認、実binary/登録名/効率意味レビューは未確認。"
+    }
+  ]
+}
