@@ -462,6 +462,9 @@ fn run(
             inner,
             worker_operations,
             restore_continuations,
+            // This transient continuation only restores; it never erases Sessions.
+            #[cfg(all(feature = "fs-store", any(test, feature = "test-support")))]
+            physical_removal_fault: Arc::default(),
         };
         let step = runtime.continue_restore_operation(&worker_ref, operation);
         // No lifecycle lock or strong Runtime/registry reference survives waiting.

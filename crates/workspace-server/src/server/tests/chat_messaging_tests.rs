@@ -888,7 +888,9 @@ async fn messaging_latest_history_then_older_pages_and_live_catchup_share_saved_
         wire.command(
             "older",
             MessagingCommand::History {
-                selector: selector(&f, &c, concurrent.message.sequence),
+                // Older-history queries have no after bound; the live subscription
+                // keeps its separate catch-up cursor while history uses zero.
+                selector: selector(&f, &c, 0),
                 query: server_api::ChatMessagePageQuery {
                     after_sequence: None,
                     before_sequence: Some(restored[0].sequence),

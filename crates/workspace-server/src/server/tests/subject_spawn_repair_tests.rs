@@ -199,7 +199,15 @@ async fn exercise_absent_completion(revoke_before_repair: bool) {
             .store
             .get_worker_registry(TEST_WORKSPACE_ID, &child)
             .unwrap()
-            .is_none()
+            .is_some(),
+        "Runtime startup registration precedes the held creation ACK"
+    );
+    let pending = creation(&f.connected.api.config_store, &child);
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["allocation"], issued["creation_operation_id"]);
+    assert_ne!(
+        pending[0]["state"], "created",
+        "Backend completion is still held"
     );
     assert!(receipts(&f.connected.api.config_store, &child).is_empty());
     let released = f

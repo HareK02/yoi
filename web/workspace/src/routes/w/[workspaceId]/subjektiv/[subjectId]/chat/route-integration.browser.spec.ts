@@ -46,6 +46,7 @@ beforeEach(() => {
   messaging.request.mockImplementation(async command => {
     const conversation = { id: 'conversation', subject_id: 'subject-a', participant_account_id: authUser.account_id, last_user_message_id: null };
     if (command.kind === 'open') return { kind: 'opened', conversation };
+    if (command.kind === 'history') return { kind: 'history', page: { conversation, messages: [], has_more: false } };
     if (command.kind === 'subscribe') return { kind: 'subscribed', subscription_id: 'sub', selector: command.selector, page: { conversation, messages: [], has_more: false } };
     throw new Error('unexpected messaging command');
   });
@@ -91,7 +92,12 @@ test("canonical chat keeps Subject controls collapsed and independent from the c
   expect(disclosure.contains(conversation)).toBe(false);
   expect(body.contains(conversation)).toBe(false);
   expect(calls).toContain("GET /api/w/w/subjektiv/subjects/subject-a/body");
-  expect(messaging.request.mock.calls.map(([command]) => command.kind)).toEqual(['open', 'subscribe']);
+  expect(messaging.request.mock.calls.map(([command]) => command.kind)).toEqual(['open', 'history', 'subscribe']);
+  expect(messaging.request).toHaveBeenCalledWith({
+    kind: 'history',
+    selector: { subject_id: 'subject-a', conversation_id: 'conversation', after_sequence: 0 },
+    query: { after_sequence: null, before_sequence: Number.MAX_SAFE_INTEGER, limit: 100 },
+  });
   expect(calls.some((call) => call.includes('/chat/conversations'))).toBe(false);
   expect(calls.some((call) => /\/body\/(start|stop)/.test(call))).toBe(false);
 });

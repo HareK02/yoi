@@ -1,4 +1,4 @@
-//! Real filesystem failures and reopened durable fences for the additional purge.
+//! Physical-removal I/O faults and reopened durable fences for the additional purge.
 //! Uses the same production stores/router fixture as the copy-erasure suite.
 use super::*;
 
@@ -14,17 +14,33 @@ fn subject_job_removal_purge_partial_physical_failure_keeps_fence_and_retry_eras
         .temp
         .path()
         .join("archives/workers/canonical-archive/session");
-    let parked = f.temp.path().join("interrupted-session-fixture");
-    std::fs::rename(&session_root, &parked).unwrap();
-    std::fs::write(&session_root, b"deterministic directory removal failure").unwrap();
+    // Keep the canonical identity/layout valid through the entire preflight.
+    // Fail only the actual physical Session removal, after diagnostics cleanup
+    // and the durable Session fence, on this Runtime instance only.
+    let original = tree(&session_root);
     assert!(
-        f.runtime
-            .purge_subject_job_removal_scoped(&f.scope, request.clone())
-            .is_err()
+        !original.is_empty(),
+        "the fault must target real original material"
     );
+    f.runtime.fail_next_physical_removal_for_test(&session_root);
+    let error = f
+        .runtime
+        .purge_subject_job_removal_scoped(&f.scope, request.clone())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected physical directory removal failure"),
+        "{error}"
+    );
+    assert!(
+        session_root.is_dir(),
+        "physical failure must leave payload for retry"
+    );
+    assert_eq!(tree(&session_root), original);
     assert!(matches!(
         runtime_session_retention(f.temp.path()).ensure_live(f.session),
-        Err(session_store::StoreError::SessionErased(_))
+        Err(session_store::StoreError::SessionErased(id)) if id == f.session
     ));
     assert!(
         !f.temp
@@ -33,8 +49,6 @@ fn subject_job_removal_purge_partial_physical_failure_keeps_fence_and_retry_eras
             .exists()
     );
     assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
-    std::fs::remove_file(&session_root).unwrap();
-    std::fs::rename(parked, &session_root).unwrap();
     let Fixture {
         temp,
         runtime,
@@ -52,14 +66,63 @@ fn subject_job_removal_purge_partial_physical_failure_keeps_fence_and_retry_eras
     .unwrap();
     runtime.bind_runtime_identity("runtime-test").unwrap();
     runtime
+        .purge_subject_job_removal_scoped(&scope, request.clone())
+        .unwrap();
+    runtime
         .purge_subject_job_removal_scoped(&scope, request)
         .unwrap();
     assert!(!session_root.exists());
     assert!(matches!(
         runtime_session_retention(temp.path()).lock_live(session),
-        Err(session_store::StoreError::SessionErased(_))
+        Err(session_store::StoreError::SessionErased(id)) if id == session
     ));
     assert_eq!(std::fs::read(receipt_path).unwrap(), receipt);
+}
+
+#[test]
+fn subject_job_removal_purge_invalid_layout_is_rejected_before_session_fence() {
+    let f = Fixture::new();
+    let mut request = f.removal_purge_request(SessionDisposition::Archive);
+    request.removal.diagnostics_disposition = runtime_api::DiagnosticsDisposition::Retain;
+    f.complete_removal(&request);
+    let receipt = std::fs::read(f.receipt_path()).unwrap();
+    let session_root = f
+        .temp
+        .path()
+        .join("archives/workers/canonical-archive/session");
+    let parked = f.temp.path().join("invalid-layout-original");
+    let original = tree(&session_root);
+    std::fs::rename(&session_root, &parked).unwrap();
+    std::fs::write(&session_root, b"invalid preflight layout").unwrap();
+    let error = f
+        .runtime
+        .purge_subject_job_removal_scoped(&f.scope, request)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            crate::error::RuntimeError::StoreCorrupt { operation, path, message }
+                if *operation == "inventory external Feature Sessions"
+                    && path == &session_root
+                    && message == "external source is not a real directory"
+        ),
+        "{error}"
+    );
+    runtime_session_retention(f.temp.path())
+        .ensure_live(f.session)
+        .expect("invalid layout must not admit a permanent Session fence");
+    assert_eq!(std::fs::read(f.receipt_path()).unwrap(), receipt);
+    assert_eq!(tree(&parked), original);
+    assert_eq!(
+        std::fs::read(&session_root).unwrap(),
+        b"invalid preflight layout"
+    );
+    assert!(
+        f.temp
+            .path()
+            .join("archives/diagnostics/remove-source")
+            .is_dir()
+    );
 }
 
 #[test]

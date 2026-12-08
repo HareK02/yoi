@@ -683,10 +683,31 @@ fn rule_targets(
     root: &Path,
     rule: &crate::WorkdirToolScopeRule,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    use fs_operation::FsAccessPolicy;
-
     let logical = root.join(rule.target.as_str());
-    let resolved = access.resolve_access_path(&logical)?;
+    // Overlap is a conservative observation, not file-access authorization. Do
+    // not use the no-symlink access projection here: aliases must conflict even
+    // when subsequent reads/writes through them are forbidden. Anchor metadata
+    // resolution to the retained root, not a possibly replaced root pathname.
+    let observation = if access.reject_symlinks {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let pinned = access
+                .pinned_root
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("provider comparison root is unavailable"))?;
+            PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+                .join(rule.target.as_str())
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "descriptor-rooted comparison is unavailable on this platform",
+        ));
+    } else {
+        logical.clone()
+    };
+    let resolved = fs_operation::resolve_access_path(&observation)?;
     Ok((logical, resolved))
 }
 
@@ -2699,6 +2720,90 @@ mod tests {
     use manifest::{Permission, ScopeConfig, ScopeRule};
     use std::fs;
     use tempfile::TempDir;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pinned_overlap_observes_aliases_without_authorizing_symlink_access_or_rebinding_root()
+    {
+        let parent = TempDir::new().unwrap();
+        let root = parent.path().join("root");
+        fs::create_dir_all(root.join("child")).unwrap();
+        fs::write(root.join("child/input"), b"original").unwrap();
+        std::os::unix::fs::symlink("child", root.join("alias")).unwrap();
+        let session = LocalWorkdirSession::external_with_capabilities_pinned(
+            Workdir::new("pinned-comparison"),
+            crate::ExternalWorkdirRoot::pin(&root).unwrap(),
+            BoundedReadLimits::EXTERNAL_DEFAULT,
+            WorkdirSessionCapabilities::READ_WRITE,
+        )
+        .unwrap();
+        // Replacing the pathname must not redirect either observation or access.
+        let moved = parent.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        std::os::unix::fs::symlink("other", root.join("alias")).unwrap();
+        let rule = |path: &str| crate::WorkdirToolScopeRule {
+            target: WorkdirPath::new(path).unwrap(),
+            permission: WorkdirToolScopePermission::Write,
+            recursive: true,
+            symlink_policy: SymlinkPolicy::Resolved,
+        };
+        for (left, right, expected) in [
+            ("alias", "child", true),
+            ("alias/new", "child", true),
+            ("alias", "other", false),
+        ] {
+            assert_eq!(
+                session
+                    .scope_rules_overlap(WorkdirScopeOverlapRequest {
+                        left: rule(left),
+                        right: rule(right),
+                    })
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            WorkdirSession::read(
+                &session,
+                ReadRequest {
+                    path: WorkdirPath::new("alias/input").unwrap(),
+                    offset: 0,
+                    limit: 10,
+                    max_bytes: 1024,
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            WorkdirSession::write(
+                &session,
+                WriteRequest {
+                    path: WorkdirPath::new("alias/new").unwrap(),
+                    content: b"forbidden".to_vec(),
+                    expected_hash: None,
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(!moved.join("child/new").exists());
+        assert!(!root.join("other/new").exists());
+        let result = WorkdirSession::read(
+            &session,
+            ReadRequest {
+                path: WorkdirPath::new("child/input").unwrap(),
+                offset: 0,
+                limit: 10,
+                max_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.bytes, b"original");
+    }
 
     #[test]
     fn checkout_permission_mapping_distinguishes_provider_policy_from_os_without_reclassifying() {

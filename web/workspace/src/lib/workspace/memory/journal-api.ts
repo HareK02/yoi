@@ -43,6 +43,36 @@ export type InputHandoffObservation = {
     | "storage_unavailable"
     | null;
 };
+// Read-only observation of the latest retained Job, not Journal-wide completion.
+export type RecordingJobFailure = {
+  state:
+    | "known"
+    | "legacy_without_facts"
+    | "unsupported"
+    | "corrupt"
+    | "not_visible";
+  domain: string | null;
+  reason: string | null;
+  explanation: string | null;
+};
+export type RecordingJobObservation = {
+  job_id: string;
+  state: "pending" | "finalizing" | "completed" | "failed";
+  attempt_id: string;
+  attempt: number;
+  attempt_state:
+    | "reserved"
+    | "dispatching"
+    | "dispatched"
+    | "completed"
+    | "failed";
+  result_accepted: boolean;
+  application: "applied" | "not_required" | null;
+  cleanup_state: "pending" | "executing" | "completed" | "failed" | null;
+  input_disposition: "available" | "reclaimed" | "erased";
+  failure: RecordingJobFailure | null;
+  cleanup_failure: RecordingJobFailure | null;
+};
 export type JournalPage<T> = { items: T[]; next: string | null };
 export type TextPage = {
   text: string;
@@ -82,6 +112,7 @@ export type JournalResponses = {
       journal: JournalMetadata;
       unreflected_sources: boolean;
       input_handoff: InputHandoffObservation | null;
+      recording_job: RecordingJobObservation | null;
       original_source: SourceStatus;
     }
   >;
@@ -261,6 +292,64 @@ function inputHandoff(value: unknown): InputHandoffObservation | null {
     cause,
   };
 }
+// Unlike optional legacy fields, each nullable Job observation must be explicit.
+function jobNullable<T>(value: unknown, parse: (v: unknown) => T): T | null {
+  return value === null ? null : parse(value);
+}
+function recordingFailure(value: unknown): RecordingJobFailure {
+  const v = object(value);
+  return {
+    state: choice(v.state, [
+      "known",
+      "legacy_without_facts",
+      "unsupported",
+      "corrupt",
+      "not_visible",
+    ]),
+    domain: jobNullable(v.domain, text),
+    reason: jobNullable(v.reason, text),
+    explanation: jobNullable(v.explanation, text),
+  };
+}
+function jobId(value: unknown): string {
+  const parsed = id(value);
+  if (!parsed.trim() || /[\u0000-\u001f\u007f]/.test(parsed)) {
+    throw new Error("Invalid recording Job identity");
+  }
+  return parsed;
+}
+function recordingJob(value: unknown): RecordingJobObservation {
+  const v = object(value);
+  return {
+    job_id: jobId(v.job_id),
+    state: choice(v.state, ["pending", "finalizing", "completed", "failed"]),
+    attempt_id: jobId(v.attempt_id),
+    attempt: number(v.attempt),
+    attempt_state: choice(v.attempt_state, [
+      "reserved",
+      "dispatching",
+      "dispatched",
+      "completed",
+      "failed",
+    ]),
+    result_accepted: boolean(v.result_accepted),
+    application: jobNullable(
+      v.application,
+      (s) => choice(s, ["applied", "not_required"]),
+    ),
+    cleanup_state: jobNullable(
+      v.cleanup_state,
+      (s) => choice(s, ["pending", "executing", "completed", "failed"]),
+    ),
+    input_disposition: choice(v.input_disposition, [
+      "available",
+      "reclaimed",
+      "erased",
+    ]),
+    failure: jobNullable(v.failure, recordingFailure),
+    cleanup_failure: jobNullable(v.cleanup_failure, recordingFailure),
+  };
+}
 function page<T>(value: unknown, parse: (v: unknown) => T): JournalPage<T> {
   const v = object(value);
   return { items: array(v.items, parse), next: nullable(v.next, text) };
@@ -322,6 +411,7 @@ export function parseJournalResponse<K extends keyof JournalResponses>(
           journal,
           unreflected_sources: boolean(i.unreflected_sources),
           input_handoff: inputHandoff(i.input_handoff),
+          recording_job: jobNullable(i.recording_job, recordingJob),
           original_source: sourceStatus(i.original_source),
         };
       });

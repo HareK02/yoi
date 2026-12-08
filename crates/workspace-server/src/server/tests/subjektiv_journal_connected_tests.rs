@@ -1867,8 +1867,14 @@ async fn connected_restore_fixture_with_source(
             )
             .is_err()
         );
-        runtime["schema_version"] = json!(20);
-        record["schema_version"] = json!(20);
+        runtime["schema_version"] = json!(21);
+        record["schema_version"] = json!(21);
+        // Schema 21 predates cancellation receipts. Never discard real evidence
+        // when constructing a historical fixture from this never-started Worker.
+        assert_eq!(
+            record.as_object_mut().unwrap().remove("cancel_results"),
+            Some(json!({}))
+        );
         write(&root.join("runtime.json"), &runtime);
         write(&aggregate.join("worker.json"), &record);
         write(&aggregate.join("metadata.json"), &old_metadata);
@@ -1899,9 +1905,11 @@ async fn connected_restore_fixture_with_source(
         let read = |path: &std::path::Path| -> Value {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
         };
-        assert_eq!(read(&root.join("runtime.json"))["schema_version"], 21);
+        // Reopen converts supported schema 21 through the current Runtime schema.
+        // This already Feature-initialized request must remain frozen.
+        assert_eq!(read(&root.join("runtime.json"))["schema_version"], 23);
         let record = read(&aggregate.join("worker.json"));
-        assert_eq!(record["schema_version"], 21);
+        assert_eq!(record["schema_version"], 23);
         assert_eq!(record["execution_state"]["execution"]["request"], request);
         assert_eq!(
             read(&aggregate.join("metadata.json")),

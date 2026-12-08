@@ -6,6 +6,15 @@ use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use workdir::*;
 
+mod immediate;
+
+#[derive(Debug)]
+enum OutputMode {
+    Delayed,
+    Hung,
+    Immediate(Arc<immediate::Pages>),
+}
+
 #[derive(Debug)]
 struct Provider {
     local: LocalWorkdirSession,
@@ -14,7 +23,7 @@ struct Provider {
     starts: AtomicUsize,
     reads: AtomicUsize,
     cancels: AtomicUsize,
-    hang_reads: bool,
+    output: OutputMode,
     hold_start: std::sync::atomic::AtomicBool,
     entered_start: tokio::sync::Notify,
     release_start: tokio::sync::Notify,
@@ -63,10 +72,21 @@ impl WorkdirSession for Provider {
     async fn command_status(&self, _: CommandHandle) -> Result<CommandStatus, WorkdirError> {
         Ok(CommandStatus::Running)
     }
-    async fn command_output(&self, _: CommandOutputRequest) -> Result<CommandOutput, WorkdirError> {
+    async fn command_output(
+        &self,
+        request: CommandOutputRequest,
+    ) -> Result<CommandOutput, WorkdirError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        if self.hang_reads {
-            return std::future::pending().await;
+        match &self.output {
+            OutputMode::Hung => return std::future::pending().await,
+            OutputMode::Immediate(pages) => {
+                let page = pages.read(request, self.cancels.load(Ordering::SeqCst) != 0);
+                if page.terminal.is_some() {
+                    self.terminal_observed.notify_one();
+                }
+                return Ok(page);
+            }
+            OutputMode::Delayed => {}
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         if tokio::time::Instant::now() >= self.ends_at {
@@ -101,6 +121,20 @@ impl WorkdirSession for Provider {
 }
 
 fn fixture(duration: u64, hang_reads: bool) -> (tempfile::TempDir, Arc<Provider>, BashTool) {
+    fixture_with_output(
+        duration,
+        if hang_reads {
+            OutputMode::Hung
+        } else {
+            OutputMode::Delayed
+        },
+    )
+}
+
+fn fixture_with_output(
+    duration: u64,
+    output: OutputMode,
+) -> (tempfile::TempDir, Arc<Provider>, BashTool) {
     let dir = tempfile::tempdir().unwrap();
     let provider = Arc::new(Provider {
         local: LocalWorkdirSession::new(
@@ -112,7 +146,7 @@ fn fixture(duration: u64, hang_reads: bool) -> (tempfile::TempDir, Arc<Provider>
         starts: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
         cancels: AtomicUsize::new(0),
-        hang_reads,
+        output,
         hold_start: std::sync::atomic::AtomicBool::new(false),
         entered_start: tokio::sync::Notify::new(),
         release_start: tokio::sync::Notify::new(),

@@ -111,8 +111,8 @@ impl<A: CurrentManagementOwner> WorkerManagementContinuityService
 
 fn management_error(error: Error) -> worker::WorkspaceClientError {
     match error {
-        Error::WorkspacePermissionDenied(_) => {
-            worker::WorkspaceClientError::AuthorizationRejected { status: 403 }
+        error @ Error::WorkspacePermissionDenied(_) => {
+            subject_authorization::bound_authorization_error(error.into())
         }
         error => worker::WorkspaceClientError::Request(error.to_string()),
     }

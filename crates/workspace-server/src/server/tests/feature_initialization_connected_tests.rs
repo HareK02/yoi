@@ -41,9 +41,33 @@ impl LlmClient for PendingModel {
         self.entered
             .try_send(request)
             .expect("bounded model observation");
-        // Keep this genuine Job attempt live until the test owns its Stop. A final
-        // prose response would not be a Job result and could start unrelated cleanup.
-        Ok(Box::pin(futures::stream::pending()))
+        use agen::llm_client::event::{
+            BlockDelta, BlockMetadata, BlockStart, BlockStop, BlockType, DeltaContent, Event,
+        };
+        use futures::StreamExt as _;
+        // Surface non-final AI activity before Stop so empty-turn cancellation
+        // cannot roll back the very input whose retained supply we exercise.
+        // Keep the stream open: prose is not a Job result or cleanup authority.
+        let output = [
+            Ok(Event::BlockStart(BlockStart {
+                index: 0,
+                block_type: BlockType::Text,
+                metadata: BlockMetadata::Text,
+            })),
+            Ok(Event::BlockDelta(BlockDelta {
+                index: 0,
+                delta: DeltaContent::Text("Inspecting the immutable batch.".into()),
+            })),
+            Ok(Event::BlockStop(BlockStop {
+                index: 0,
+                block_type: BlockType::Text,
+                stop_reason: None,
+                reasoning: None,
+            })),
+        ];
+        Ok(Box::pin(
+            futures::stream::iter(output).chain(futures::stream::pending()),
+        ))
     }
 }
 
@@ -242,12 +266,12 @@ impl RuntimeRestoreCandidate for ObservedCandidate {
             .lock()
             .unwrap()
             .push(controller.controller_task.abort_handle());
-        self.probe.restored.fetch_add(1, AtomicOrdering::SeqCst);
         self.probe
             .restored_handles
             .lock()
             .unwrap()
             .push(controller.handle.clone());
+        self.probe.restored.fetch_add(1, AtomicOrdering::SeqCst);
         Ok(controller)
     }
 
@@ -531,6 +555,135 @@ impl ConnectedJob {
             .collect()
     }
 
+    fn supply_checks(&self) -> Vec<StatusCode> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.ends_with("/authorization/bound-check"))
+            .map(|(_, status)| *status)
+            .collect()
+    }
+
+    fn metadata(&self, worker: &RuntimeWorkerRef) -> session_store::WorkerMetadata {
+        use session_store::WorkerMetadataStore as _;
+        let aggregate = self
+            .api
+            .config
+            .embedded_runtime_store_root
+            .join("workers")
+            .join(&worker.worker_id);
+        let name = format!("worker-runtime-{}", worker.worker_id);
+        session_store::WorkerAggregateStore::open_read_only(aggregate, &name)
+            .unwrap()
+            .read_by_name(&name)
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn restore_locally(&self, worker: &RuntimeWorkerRef, expected: &str) {
+        let before = self.metadata(worker);
+        assert!(before.active.is_some());
+        assert!(before.resolved_manifest_snapshot.is_some());
+        self.requests.lock().unwrap().clear();
+        let restored = self.restore(worker).await.unwrap();
+        assert_eq!(
+            restored.state,
+            server_api::WorkerRestoreState::Accepted,
+            "{restored:?}"
+        );
+        assert_eq!(
+            restored.worker.as_ref().map(|summary| &summary.worker),
+            Some(worker)
+        );
+        assert!(
+            self.requests.lock().unwrap().is_empty(),
+            "local Restore must not fetch Host data or authorization"
+        );
+        let after = self.metadata(worker);
+        assert_eq!(
+            after.active, before.active,
+            "Restore must keep the same Session/Segment"
+        );
+        assert_eq!(
+            after.resolved_manifest_snapshot,
+            before.resolved_manifest_snapshot
+        );
+        assert!(
+            after.subjektiv_session_attribution.is_none(),
+            "a restored Job is not a Subject body"
+        );
+        assert_eq!(self.probe.restored.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(self.calls.load(AtomicOrdering::SeqCst), 1);
+        let retained = self.probe.restored_handles.lock().unwrap();
+        assert!(
+            retained
+                .last()
+                .unwrap()
+                .committed_entries()
+                .iter()
+                .any(|entry| {
+                    matches!(
+                        entry,
+                        session_store::LogEntry::AnnotatedUserInput { segments, .. }
+                            if protocol::Segment::flatten_to_text(segments).contains(expected)
+                    )
+                }),
+            "Restore must retain the actual frozen input, not merely its provenance"
+        );
+    }
+
+    async fn submit_restored(
+        &self,
+        worker: &RuntimeWorkerRef,
+        content: String,
+    ) -> (
+        worker::WorkerHandle,
+        tokio::sync::broadcast::Receiver<protocol::Event>,
+        String,
+    ) {
+        let handle = self
+            .probe
+            .restored_handles
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let events = handle.subscribe();
+        let request_id = Uuid::now_v7().to_string();
+        let request = WorkerInputRequest {
+            source: None,
+            kind: WorkerInputKind::User,
+            content,
+            submission_request_id: Some(request_id.clone()),
+            segments: None,
+        };
+        let runtime = self.api.runtime.clone();
+        let worker = worker.clone();
+        let expected_worker = worker.clone();
+        let result = bounded(tokio::task::spawn_blocking(move || {
+            runtime.send_input(&worker, request)
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        // Durable Submit acceptance is not permission to supply retained input to a model.
+        assert_eq!(
+            result.state,
+            InternalWorkerOperationState::Accepted,
+            "{result:?}"
+        );
+        assert_eq!(
+            result.disposition,
+            WorkerInputDisposition::Accepted,
+            "{result:?}"
+        );
+        assert_eq!(result.worker, expected_worker);
+        assert_eq!(result.runtime_run_id.as_deref(), Some(request_id.as_str()));
+        (handle, events, request_id)
+    }
+
     async fn stop(&self, worker: &RuntimeWorkerRef) {
         let runtime = self.api.runtime.clone();
         let worker = worker.clone();
@@ -578,6 +731,7 @@ impl ConnectedJob {
             .unwrap();
         let dispatch = self.dispatch(request);
         let created = self.allocated().await;
+        let mut events = created.handle.subscribe();
         self.probe.release.notify_one();
         let reservation = bounded(dispatch).await.unwrap().unwrap();
         assert_eq!(
@@ -597,6 +751,17 @@ impl ConnectedJob {
             "real frozen input must reach the model"
         );
         assert_eq!(self.calls.load(AtomicOrdering::SeqCst), 1);
+        bounded(async {
+            loop {
+                if matches!(
+                    events.recv().await.expect("initial Job working-event stream"),
+                    protocol::Event::TextDone { text } if text == "Inspecting the immutable batch."
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
         // Quiesce only future producer recovery/cleanup. Stop and Restore below
         // remain real; no fake terminal record or fake Runtime response is installed.
         bounded(self.api.stop_backend_job_recovery()).await;
@@ -630,10 +795,22 @@ impl ConnectedJob {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn new_job_and_same_id_restore_recheck_current_host_at_protected_dispatch() {
+async fn new_job_and_same_session_restore_bind_locally_then_authorize_model_supply() {
     let mut fixture = ConnectedJob::new().await;
     let (created, reservation) = fixture.running().await;
     assert!(fixture.connection_checks().is_empty());
+    assert!(!fixture.supply_checks().is_empty());
+    assert!(
+        fixture
+            .supply_checks()
+            .iter()
+            .all(|status| *status == StatusCode::OK)
+    );
+    let expected = reservation
+        .job
+        .request
+        .worker_input(&reservation.attempt.attempt_id)
+        .unwrap();
     assert!(
         subjektiv_job::active_grant(&fixture.api, TEST_WORKSPACE_ID, &created.worker)
             .unwrap()
@@ -646,51 +823,33 @@ async fn new_job_and_same_id_restore_recheck_current_host_at_protected_dispatch(
             .unwrap()
             .is_some()
     );
-    fixture.requests.lock().unwrap().clear();
-    let restored = fixture.restore(&created.worker).await.unwrap();
-    assert_eq!(
-        restored.state,
-        server_api::WorkerRestoreState::Accepted,
-        "{restored:?}"
-    );
-    assert!(
-        fixture.connection_checks().is_empty(),
-        "saved-state reconstruction must not fetch Host state"
-    );
-    assert_eq!(fixture.probe.restored.load(AtomicOrdering::SeqCst), 1);
-    let runtime = fixture.api.runtime.clone();
-    let worker = created.worker.clone();
-    let accepted = bounded(tokio::task::spawn_blocking(move || {
-        runtime.send_input(
-            &worker,
-            WorkerInputRequest {
-                source: None,
-                kind: WorkerInputKind::UserIfIdle,
-                content: "Continue the retained Job input".into(),
-                submission_request_id: Some("allowed-restored-job".into()),
-                segments: None,
-            },
-        )
-    }))
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(accepted.disposition, WorkerInputDisposition::Accepted);
-    bounded(fixture.models.recv())
+    fixture.restore_locally(&created.worker, &expected).await;
+    let continuation = "Continue the same immutable Job input.";
+    let (_handle, _events, _request_id) = fixture
+        .submit_restored(&created.worker, continuation.into())
+        .await;
+    let model = bounded(fixture.models.recv())
         .await
-        .expect("current Host permits retained Job input");
+        .expect("authorized restored model request");
+    let text: Vec<_> = model
+        .items
+        .iter()
+        .filter_map(agen::llm_client::types::Item::as_text)
+        .collect();
+    assert!(
+        text.iter().any(|text| text.contains(&expected)),
+        "same Session must retain the frozen input"
+    );
+    assert!(text.iter().any(|text| text.contains(continuation)));
     assert_eq!(fixture.calls.load(AtomicOrdering::SeqCst), 2);
+    assert!(fixture.connection_checks().is_empty());
+    assert!(!fixture.supply_checks().is_empty());
     assert!(
         fixture
-            .requests
-            .lock()
-            .unwrap()
+            .supply_checks()
             .iter()
-            .any(
-                |(path, status)| path.ends_with("/authorization/bound-check")
-                    && *status == StatusCode::OK
-            ),
-        "protected dispatch must contact the real signed Host"
+            .all(|status| *status == StatusCode::OK),
+        "the signed current-policy boundary must authorize the real model dispatch"
     );
     let saved = fixture
         .api
@@ -703,11 +862,13 @@ async fn new_job_and_same_id_restore_recheck_current_host_at_protected_dispatch(
         .unwrap()
         .unwrap();
     assert_eq!(saved.worker, Some(created.worker));
+    assert_eq!(saved.input_digest, reservation.attempt.input_digest);
+    assert_eq!(saved.runtime_run_id, reservation.attempt.runtime_run_id);
     fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn restored_job_rejects_revoked_policy_or_terminal_attempt_before_model_dispatch() {
+async fn restored_job_with_revoked_policy_or_terminal_attempt_refuses_model_supply() {
     for terminal_attempt in [false, true] {
         let mut fixture = ConnectedJob::new().await;
         let (created, reservation) = fixture.running().await;
@@ -715,7 +876,7 @@ async fn restored_job_rejects_revoked_policy_or_terminal_attempt_before_model_di
         if terminal_attempt {
             // Revoke the original live attempt using its production transition.
             // Recovery has quiesced, so retained stopped catalog data stays available
-            // to exercise initialization refusal rather than merely missing Worker.
+            // to exercise operation-time refusal rather than merely missing Worker.
             fixture
                 .api
                 .finish_backend_job_attempt(
@@ -723,7 +884,7 @@ async fn restored_job_rejects_revoked_policy_or_terminal_attempt_before_model_di
                     &reservation.attempt.attempt_id,
                     BackendJobAttemptState::Failed,
                     "connected_test_cancelled",
-                    "Restore must not resurrect a terminal Job",
+                    "Local Restore must not authorize a terminal Job's input supply",
                 )
                 .unwrap();
             assert!(
@@ -744,72 +905,88 @@ async fn restored_job_rejects_revoked_policy_or_terminal_attempt_before_model_di
                 "a frozen grant is not current operation permission"
             );
         }
-        fixture.requests.lock().unwrap().clear();
-        let restored = fixture.restore(&created.worker).await.unwrap();
-        assert_eq!(
-            restored.state,
-            server_api::WorkerRestoreState::Accepted,
-            "{restored:?}"
-        );
-        assert!(
-            fixture.connection_checks().is_empty(),
-            "restore only reconstructs saved local state"
-        );
-        assert_eq!(fixture.probe.restored.load(AtomicOrdering::SeqCst), 1);
-        let handle = fixture
-            .probe
-            .restored_handles
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .clone();
-        let mut events = handle.subscribe();
-        let runtime = fixture.api.runtime.clone();
-        let worker = created.worker.clone();
-        let submission = "denied-restored-job";
-        let accepted = bounded(tokio::task::spawn_blocking(move || {
-            runtime.send_input(
-                &worker,
-                WorkerInputRequest {
-                    source: None,
-                    kind: WorkerInputKind::UserIfIdle,
-                    content: "Continue the retained Job input".into(),
-                    submission_request_id: Some(submission.into()),
-                    segments: None,
-                },
+        let expected = reservation
+            .job
+            .request
+            .worker_input(&reservation.attempt.attempt_id)
+            .unwrap();
+        fixture.restore_locally(&created.worker, &expected).await;
+        let (handle, mut events, request_id) = fixture
+            .submit_restored(
+                &created.worker,
+                "Continue the same immutable Job input.".into(),
             )
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(accepted.disposition, WorkerInputDisposition::Accepted);
-        // Runtime acceptance is not protected supply. Wait for this submission's
-        // terminal state rather than assuming no model call from a short delay.
+            .await;
+        // Wait for the submitted run's completion before reading its canonical
+        // failure. RunErrored is on the log lane, not handle.subscribe().
         bounded(async {
             loop {
-                if let protocol::Event::WorkerState { snapshot } = events.recv().await.unwrap()
-                    && snapshot.state == protocol::WorkerState::Idle
-                    && snapshot.last_finished_submission_request_id.as_deref() == Some(submission)
+                match events
+                    .recv()
+                    .await
+                    .expect("restored Controller event stream")
                 {
-                    break;
+                    protocol::Event::SubmissionRejected { message, .. } => {
+                        panic!("input did not complete through protected dispatch: {message}");
+                    }
+                    protocol::Event::WorkerState { snapshot }
+                        if snapshot.state == protocol::WorkerState::Idle
+                            && snapshot.last_finished_submission_request_id.as_deref()
+                                == Some(request_id.as_str()) =>
+                    {
+                        break;
+                    }
+                    _ => {}
                 }
             }
         })
         .await;
         assert!(
-            fixture
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(
-                    |(path, status)| path.ends_with("/authorization/bound-check")
-                        && *status == StatusCode::FORBIDDEN
-                ),
-            "current signed Host must reject protected input before model dispatch"
+            handle.committed_entries().iter().any(|entry| matches!(
+                entry,
+                session_store::LogEntry::RunErrored { message, .. }
+                    if message.contains("protected Job input supply rejected")
+                        && message.contains("memory.consolidation.supply")
+            )),
+            "submitted run must retain its protected-input refusal"
         );
+        assert!(
+            fixture.supply_checks().contains(&StatusCode::FORBIDDEN),
+            "the signed current-attempt/policy endpoint must refuse protected supply"
+        );
+        assert!(
+            fixture
+                .supply_checks()
+                .iter()
+                .all(|status| *status == StatusCode::FORBIDDEN)
+        );
+        assert!(fixture.connection_checks().is_empty());
         assert_eq!(fixture.calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(matches!(
+            fixture.models.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let saved = fixture
+            .api
+            .store
+            .get_backend_job_attempt(
+                TEST_WORKSPACE_ID,
+                &reservation.attempt.job_id,
+                &reservation.attempt.attempt_id,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.state,
+            if terminal_attempt {
+                BackendJobAttemptState::Failed
+            } else {
+                BackendJobAttemptState::Dispatched
+            }
+        );
+        assert_eq!(saved.worker.as_ref(), Some(&created.worker));
+        assert_eq!(saved.input_digest, reservation.attempt.input_digest);
+        assert_eq!(saved.runtime_run_id, reservation.attempt.runtime_run_id);
         fixture.close().await;
     }
 }
