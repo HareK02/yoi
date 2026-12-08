@@ -45393,16 +45393,9 @@ mod tests {
             .into_iter()
             .filter(|link| link.unlinked_at.is_none())
             .collect::<Vec<_>>();
-        // The CLI pump is real, but this test's execution backend has no live
-        // route observer. Provider acknowledgement cannot certify Worker detach.
-        assert_eq!(revoked.cleanup_state, "pending");
-        assert!(!revoked.cleanup_failures.is_empty());
-        assert_eq!(active_links, links);
         assert!(
-            api.store
-                .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
-                .unwrap()
-                .is_none()
+            active_links.is_empty(),
+            "settled cleanup must detach the Worker"
         );
         assert!(
             api.store

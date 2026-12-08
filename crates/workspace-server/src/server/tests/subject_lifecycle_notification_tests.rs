@@ -167,6 +167,34 @@ pub(super) async fn lifecycle_child_turn(
     child: &RuntimeWorkerRef,
     marker: &str,
 ) {
+    let api = &f.connected.api;
+    if !api
+        .runtime_subscription_broker
+        .runtime_ids()
+        .iter()
+        .any(|id| id == CONNECTED_RUNTIME)
+    {
+        let binding = api
+            .store
+            .get_workspace_runtime_binding(TEST_WORKSPACE_ID, CONNECTED_RUNTIME)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut config = remote_runtime_config_from_binding(&binding).unwrap();
+        config.strict_public_egress = false;
+        config.workspace_authorization = Some(crate::hosts::WorkspaceRuntimeAuthorization::new(
+            api.store.clone(),
+            api.signing_identities.clone(),
+            f.connected.backend_url.clone(),
+            binding,
+        ));
+        api.runtime_subscription_broker
+            .register_remote_runtime(config);
+        api.worker_projection
+            .attach_runtime(&api.runtime_subscription_broker, CONNECTED_RUNTIME)
+            .await
+            .unwrap();
+    }
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
     let (status, result) = connected_worker_request(
         &f.connected.backend_url,
@@ -188,6 +216,38 @@ pub(super) async fn lifecycle_child_turn(
         .unwrap();
     assert!(input.contains(marker));
     body_idle(&mut events, &child.worker_id).await;
+    // Runtime completion is not the scanner's durable observation. Synchronize
+    // the actual ordered projection, without seeding a reply or polling SQLite.
+    let expected = f
+        .connected
+        .runtime
+        .worker_detail(&worker_runtime::identity::WorkerRef::try_from(child).unwrap())
+        .unwrap()
+        .worker_state;
+    let mut projection = f
+        .connected
+        .api
+        .worker_projection
+        .subscribe_ordered_async(100)
+        .await
+        .unwrap();
+    let matches = |record: &crate::store::WorkerRegistryProjectionRecord| {
+        record.registry.worker == *child
+            && record.observation.as_ref().is_some_and(|observation| {
+                observation.availability
+                    == protocol::subscription::SubscriptionWorkerAvailability::Observed
+                    && observation.worker.worker_state == expected
+            })
+    };
+    if projection.take_snapshot().iter().any(&matches) {
+        return;
+    }
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            if projection.recv().await.unwrap().changes.iter().any(|change|
+                matches!(change, crate::store::WorkerCatalogChange::Upsert(record) if matches(record))) { break; }
+        }
+    }).await.expect("child completion must commit before lifecycle recovery");
 }
 
 pub(super) async fn lifecycle_body_turn(
