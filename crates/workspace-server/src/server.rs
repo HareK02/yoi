@@ -62047,7 +62047,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_target_edits_do_not_expand_bound_grants_and_mismatch_fails_closed() {
+    async fn active_target_edits_preserve_independent_connections_without_expanding_grants() {
         let fixture = manual_worker_assignment_fixture().await;
         let _ = scoped_set_ticket_assignment(
             State(fixture.api.clone()),
@@ -62126,14 +62126,24 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(
+        assert_eq!(
             effective_worker_workdir_capabilities(
                 &fixture.api,
                 &fixture.worker,
                 &docs,
                 docs_link.capabilities
             )
-            .is_err()
+            .unwrap(),
+            workdir::WorkdirSessionCapabilities::READ_ONLY
+        );
+        assert_eq!(
+            fixture
+                .api
+                .store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
+                .unwrap(),
+            links,
+            "Ticket targets do not revoke or expand independent connection grants"
         );
     }
 
