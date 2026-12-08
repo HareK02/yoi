@@ -16876,6 +16876,7 @@ mod tests {
     }
 
     include!("store/external_workdir_owner_tests.rs");
+    include!("store/external_workdir_retirement_tests.rs");
 
     // Store component coverage: real schema, grant fencing, link lifetimes and
     // transactions. SQL only seeds identity and injects competing writes/faults;

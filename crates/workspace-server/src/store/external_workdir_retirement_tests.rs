@@ -455,10 +455,10 @@ mod external_workdir_retirement_contract {
             .collect::<rusqlite::Result<Vec<_>>>().unwrap()
     }
 
-    fn retained_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    fn retained_fixture(version: i64) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("retained-external-cleanup.db");
-        prepare_retained_schema(&path, 151);
+        prepare_retained_schema(&path, version);
         let conn = Connection::open(&path).unwrap();
         configure_sqlite(&conn).unwrap();
         let tx = conn.unchecked_transaction().unwrap();
@@ -515,7 +515,7 @@ mod external_workdir_retirement_contract {
         tx.execute_batch("INSERT INTO worker_workdir_links(workspace_id,runtime_id,worker_id,workdir_id,alias,capabilities,linked_at,unlinked_at,connection_id)
             VALUES('cleanup-ws','runtime-a','00000000-0000-7000-8000-000000000001','external-known','external','read_write','2','3','historical-connection');").unwrap();
         tx.commit().unwrap();
-        storage_formats::verify_history(&conn, 151).unwrap();
+        storage_formats::verify_history(&conn, version).unwrap();
         drop(conn);
         (dir, path)
     }
@@ -537,9 +537,14 @@ mod external_workdir_retirement_contract {
     }
 
     #[test]
-    fn retained_151_completed_candidates_migrate_without_deletion_then_reconcile_and_retire_durably()
-     {
-        let (_dir, path) = retained_fixture();
+    fn retained_completed_candidates_migrate_without_deletion_then_reconcile_and_retire_durably() {
+        for version in [150, 151] {
+            reconcile_retained_candidates(version);
+        }
+    }
+
+    fn reconcile_retained_candidates(version: i64) {
+        let (_dir, path) = retained_fixture(version);
         let conn = Connection::open(&path).unwrap();
         let before = grant_evidence(&conn);
         drop(conn);
@@ -636,7 +641,7 @@ mod external_workdir_retirement_contract {
 
     #[test]
     fn unknown_legacy_owner_keeps_diagnostics_and_refuses_observation_admission() {
-        let (_dir, path) = retained_fixture();
+        let (_dir, path) = retained_fixture(151);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         let before = store.with_conn(|conn| Ok(grant_evidence(conn))).unwrap();
         let expected = store
@@ -697,7 +702,7 @@ mod external_workdir_retirement_contract {
 
     #[test]
     fn retirement_schema_migration_failure_preserves_151_values_and_rolls_back_ddl() {
-        let (_dir, path) = retained_fixture();
+        let (_dir, path) = retained_fixture(151);
         let conn = Connection::open(&path).unwrap();
         configure_sqlite(&conn).unwrap();
         let before = grant_evidence(&conn);

@@ -1096,9 +1096,8 @@ async fn external_grant_session_grace_expiry_hides_pending_cleanup_then_releases
         api.store
             .latest_workdir_worker_link(TEST_WORKSPACE_ID, &grant.working_directory_id)
             .unwrap()
-            .unwrap()
-            .unlinked_at
-            .is_some()
+            .is_none(),
+        "retirement removes the released link rather than retaining it"
     );
     let completed = client
         .external_workdir_grant_get(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
@@ -1622,7 +1621,15 @@ async fn external_grant_completed_cleanup_inspection_keeps_audit_without_repeati
         .await
         .unwrap();
     assert_eq!(first.cleanup_state, "completed");
-    assert_retired_reread(api, &client, &first).await;
+    // Audit failure retains the completed live owner and its diagnostic. A
+    // subsequent explicit continuation retires it without repeating release.
+    assert_registration_storage(api, &first, false);
+    let recovered = client
+        .external_workdir_grant_revoke(TEST_WORKSPACE_ID.into(), grant.grant_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(recovered.cleanup_failures, first.cleanup_failures);
+    assert_retired_reread(api, &client, &recovered).await;
     let owner = api
         .store
         .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)

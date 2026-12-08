@@ -1359,7 +1359,7 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert!(serde_json::from_str::<Value>(&document).unwrap().is_object());
         let history: Value = serde_json::from_str(&history).unwrap();
         let history = history.as_array().unwrap();
-        assert_eq!(history.len(), connection_history.len());
+        assert!(history.len() >= connection_history.len(), "late provider shutdown diagnostics may append but never discard history");
         for observation in &connection_history {
             assert!(history.iter().any(|saved| {
                 saved["grant_generation"] == observation.grant_generation
