@@ -4324,7 +4324,7 @@ impl Drop for ConnectedRuntimeServer {
 }
 
 #[tokio::test]
-async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subject_assignment() {
+async fn delegated_subject_child_with_operation_key_cannot_report_parent_subject_handling() {
     let f = Fixture::new().await;
     let grandchild_policy = seed_owner_launch_policy(
         &f.api,
@@ -4342,7 +4342,7 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         key_assignment(&[
             "worker.create",
             "worker.launch.ticket-grandchild",
-            "ticket.assignment.assign",
+            "ticket.assignment.update",
         ]),
     )
     .await;
@@ -4353,7 +4353,7 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         key_assignment(&[
             "worker.create",
             "worker.launch.ticket-parent",
-            "ticket.assignment.assign",
+            "ticket.assignment.update",
         ]),
     )
     .await;
@@ -4368,8 +4368,8 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         created["runtime_id"].as_str().unwrap(),
         created["worker_id"].as_str().unwrap(),
     );
-    // The child's ordinary redelegation remains valid: body ownership is a
-    // Ticket-initiation condition, not a blanket ban on general Worker creation.
+    // Ordinary redelegation remains valid. A handling self-report additionally
+    // requires the assigned Subject's current body; the child's key is not that identity.
     let (status, ordinary) = f
         .spawn(
             &child,
@@ -4384,19 +4384,51 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
         .unwrap();
     assign_test_orchestrator(&f.api, &ticket.id);
     let spawns = f.runtime.spawn_requests().len();
+    let before = f
+        .api
+        .store
+        .get_current_ticket_role_assignment(
+            TEST_WORKSPACE_ID,
+            &ticket.id,
+            TicketAssignmentRole::Orchestrator,
+        )
+        .unwrap()
+        .unwrap();
+    let tracking_before = f
+        .api
+        .store
+        .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id, &before.assignment_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        subject_authorization::authorize_scope(
+            &f.api,
+            &child,
+            &server_api::authorization::OperationAuthorizationRequest {
+                operation: "ticket.assignment.update".into(),
+                resource: PermissionResource::Ticket {
+                    workspace_id: TEST_WORKSPACE_ID.into(),
+                    ticket_id: ticket.id.clone()
+                },
+            }
+        )
+        .unwrap()
+        .is_some(),
+        "operation key alone cannot replace current-body ownership"
+    );
     let request = json!({
-        "operation_id":"child-ticket-start-without-assignment", "expected_assignment_id":null,
-        "principal":{"kind":"worker", "runtime_id":ordinary["runtime_id"], "worker_id":ordinary["worker_id"]},
-        "workdir_bindings":[],
+        "operation_key":"child-ticket-start-without-assignment", "assignment_id":before.assignment_id,
+        "expected_last_event_id":tracking_before.last_event_id,
+        "tracking":{"status":"done","waiting_reason":null,"progress":"forged parent handling","next_action":null,"result":"not authorized"},
     });
     let (status, denied) = response(
         &f.api,
         runtime_source_request(
             &f.identity,
             Some(&child.worker_id),
-            "PUT",
+            "POST",
             &format!(
-                "/api/w/{TEST_WORKSPACE_ID}/tickets/{}/assignments/worker",
+                "/workspaces/{TEST_WORKSPACE_ID}/tickets/{}/assignment-tracking",
                 ticket.id
             ),
             serde_json::to_vec(&request).unwrap(),
@@ -4405,8 +4437,30 @@ async fn delegated_subject_child_cannot_assign_existing_worker_by_omitting_subje
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(
-        denied["yoi_failure"]["category"], "authorization",
+        f.api
+            .store
+            .get_current_ticket_role_assignment(
+                TEST_WORKSPACE_ID,
+                &ticket.id,
+                TicketAssignmentRole::Orchestrator,
+            )
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert_eq!(denied["error"], "Forbidden", "{denied}");
+    assert_eq!(
+        denied["message"],
+        "Workspace permission denied: Assignment self-report requires current Subject body ownership",
         "{denied}"
+    );
+    assert_eq!(
+        f.api
+            .store
+            .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id, &before.assignment_id,)
+            .unwrap()
+            .unwrap(),
+        tracking_before
     );
     assert_eq!(f.runtime.spawn_requests().len(), spawns);
     assert!(

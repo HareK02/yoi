@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn runtime_and_account_assign_retries_return_saved_result_after_clear_and_coder_start() {
+async fn runtime_and_account_subject_assign_replay_after_clear_and_retained_worker_addition() {
     for runtime_source in [true, false] {
         let directory = tempfile::tempdir().unwrap();
         let (api, _, identity, source, ticket) = tracking_fixture(directory.path()).await;
@@ -63,31 +63,22 @@ async fn runtime_and_account_assign_retries_return_saved_result_after_clear_and_
         )
         .await
         .unwrap();
-        let worker_path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/worker");
-        let worker_input = serde_json::to_vec(&serde_json::json!({
-            "operation_id":"start-coder", "principal":{"kind":"worker", "runtime_id":candidate.runtime_id, "worker_id":candidate.worker_id}
+        let related_path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/related-workers");
+        let related_input = serde_json::to_vec(&serde_json::json!({
+            "operation_key":"retain-coder", "runtime_id":candidate.runtime_id, "worker_id":candidate.worker_id
         })).unwrap();
-        tracking_response(
+        let added = tracking_response(
             app.clone(),
-            Request::builder()
-                .method("PUT")
-                .uri(&worker_path)
-                .header(CONTENT_TYPE, "application/json")
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::from(worker_input))
-                .unwrap(),
+            Request::builder().method("POST").uri(&related_path)
+                .header(CONTENT_TYPE,"application/json")
+                .header("authorization",format!("Bearer {token}"))
+                .body(Body::from(related_input)).unwrap(),
             StatusCode::OK,
-        )
-        .await;
-        let active = api
-            .store
-            .get_active_ticket_role_assignment(
-                TEST_WORKSPACE_ID,
-                &ticket,
-                TicketAssignmentRole::Worker,
-            )
-            .unwrap()
-            .unwrap();
+        ).await;
+        let involvement = browser_ticket_detail(&api, &ticket).unwrap().0.related_workers.items;
+        assert_eq!(involvement.len(), 1);
+        assert_eq!(involvement[0].record.record_id, added["record_id"]);
+        assert!(api.store.get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket).unwrap().is_none());
         let retained = api
             .store
             .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, assignment)
@@ -104,6 +95,7 @@ async fn runtime_and_account_assign_retries_return_saved_result_after_clear_and_
                 "typed_ticket_assignment_tracking_history",
                 "typed_ticket_assignment_tracking_operations",
                 "ticket_assignment_work_releases",
+                "typed_ticket_related_workers",
             ]
             .map(|table| {
                 conn.query_row(
@@ -143,17 +135,8 @@ async fn runtime_and_account_assign_retries_return_saved_result_after_clear_and_
                 .unwrap(),
             retained
         );
-        assert_eq!(
-            api.store
-                .get_active_ticket_role_assignment(
-                    TEST_WORKSPACE_ID,
-                    &ticket,
-                    TicketAssignmentRole::Worker
-                )
-                .unwrap()
-                .unwrap(),
-            active
-        );
+        assert_eq!(browser_ticket_detail(&api, &ticket).unwrap().0.related_workers.items, involvement);
+        assert!(api.store.get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket).unwrap().is_none());
         assert_eq!(
             api.store
                 .get_current_ticket_role_assignment(

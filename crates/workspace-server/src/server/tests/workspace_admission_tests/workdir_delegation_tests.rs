@@ -113,8 +113,10 @@ async fn assert_revoked(response: Response) {
     let status = response.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    // The current grant-lineage contract reports revoked grants as InvalidInput.
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // The live operation fence classifies grant revocation as a permission denial.
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "Forbidden");
+    assert!(!body["operation_ref"].as_str().unwrap().is_empty());
     assert!(
         body["message"]
             .as_str()

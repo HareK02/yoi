@@ -804,6 +804,41 @@ async fn ordinary_spawn_preserves_explicit_flow_and_profile_without_ticket_or_wo
     }
 }
 impl LaunchFixture {
+    async fn relate(&self, ticket: &str, worker: &Value, key: &str) -> (StatusCode, Value) {
+        let response = build_router(self.api.clone()).oneshot(Request::builder().method("POST")
+            .uri(format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/related-workers"))
+            .header("authorization",format!("Bearer {}",self.owner_token)).header("content-type","application/json")
+            .body(Body::from(json!({"operation_key":key,"runtime_id":self.runtime_id,"worker_id":worker["worker_id"]}).to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn assert_unassigned_involvement(&self, ticket: &str, worker: &Value) {
+        let detail = browser_ticket_detail(&self.api, ticket).unwrap().0;
+        assert!(
+            detail
+                .related_workers
+                .items
+                .iter()
+                .any(|record| record.record.runtime_id == self.runtime_id
+                    && record.record.worker_id == worker["worker_id"].as_str().unwrap())
+        );
+        assert!(detail.assignments.is_empty());
+        assert!(detail.assignment_tracking.is_empty());
+        let identity =
+            RuntimeWorkerRef::new(&self.runtime_id, worker["worker_id"].as_str().unwrap());
+        assert!(
+            self.api
+                .store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &identity)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(detail.state.as_str(), "open");
+    }
+
+    // Retained old receipts still have a read-only reconciliation test below.
     async fn assign(&self, ticket: &str, worker: &Value, key: &str) -> (StatusCode, Value) {
         let response = build_router(self.api.clone()).oneshot(Request::builder().method("PUT")
             .uri(format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/worker"))
@@ -819,7 +854,7 @@ impl LaunchFixture {
     }
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn existing_idle_worker_assignment_is_separate_and_replays_without_restart_or_submit() {
+async fn retained_involvement_replays_after_reopen_without_restart_submit_or_assignment() {
     for remote in [false, true] {
         let mut f = LaunchFixture::new(remote).await;
         let ticket = f.ticket();
@@ -830,7 +865,7 @@ async fn existing_idle_worker_assignment_is_separate_and_replays_without_restart
         assert_eq!(status, StatusCode::OK, "{worker}");
         let id = worker["worker_id"].as_str().unwrap();
         assert!(f.backend.submits_for(id).is_empty());
-        let (status, assigned) = f.assign(&ticket, &worker, "assign-existing").await;
+        let (status, assigned) = f.relate(&ticket, &worker, "relate-existing").await;
         assert_eq!(status, StatusCode::OK, "{assigned}");
         if remote {
             // Reconstruct Backend state over reopened SQLite while the external
@@ -851,10 +886,10 @@ async fn existing_idle_worker_assignment_is_separate_and_replays_without_restart
             reopened.runtime = runtime;
             f.api = reopened;
         }
-        let (status, replay) = f.assign(&ticket, &worker, "assign-existing").await;
+        let (status, replay) = f.relate(&ticket, &worker, "relate-existing").await;
         assert_eq!(status, StatusCode::OK, "{replay}");
         assert_eq!(assigned, replay);
-        f.assert_assigned(&ticket, "assign-existing", &worker);
+        f.assert_unassigned_involvement(&ticket, &worker);
         assert_eq!(
             f.backend.creates_for(id).len(),
             1,
@@ -884,12 +919,28 @@ async fn existing_idle_worker_assignment_is_separate_and_replays_without_restart
             segments
         );
         let other = f.ticket();
-        let (status, _) = f.assign(&other, &worker, "double-assign").await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, other_record) = f.relate(&other, &worker, "relate-second-ticket").await;
+        assert_eq!(status, StatusCode::OK, "{other_record}");
+        f.assert_unassigned_involvement(&other, &worker);
+        let mut second_create = f.payload("", "second-identity", "builtin:companion", false);
+        second_create["initial_submit"] = json!([]);
+        let (status, second) = f.post(TEST_WORKSPACE_ID, second_create).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        let (status, collision) = f.relate(&ticket, &second, "relate-existing").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{collision}");
+        assert!(
+            f.backend
+                .submits_for(second["worker_id"].as_str().unwrap())
+                .is_empty()
+        );
+        assert_eq!(
+            f.relate(&ticket, &worker, "relate-existing").await.1,
+            assigned
+        );
     }
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn creation_success_assignment_failure_preserves_worker_and_no_initial_ticket_effect() {
+async fn creation_success_involvement_failure_preserves_worker_and_closed_case() {
     let f = LaunchFixture::new(false).await;
     let ticket = f.ticket();
     f.case_action(
@@ -903,8 +954,14 @@ async fn creation_success_assignment_failure_preserves_worker_and_no_initial_tic
     create["initial_submit"] = json!([]);
     let (status, worker) = f.post(TEST_WORKSPACE_ID, create).await;
     assert_eq!(status, StatusCode::OK, "{worker}");
-    let (status, error) = f.assign(&ticket, &worker, "failed-claim").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let mut invalid = worker.clone();
+    invalid["worker_id"] = json!("unrecorded-worker");
+    let (status, error) = f.relate(&ticket, &invalid, "failed-involvement").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    let detail = browser_ticket_detail(&f.api, &ticket).unwrap().0;
+    assert!(detail.related_workers.items.is_empty());
+    assert!(detail.assignments.is_empty());
+    assert_eq!(detail.state.as_str(), "closed");
     let id = worker["worker_id"].as_str().unwrap();
     assert_eq!(f.backend.creates_for(id).len(), 1);
     assert!(f.backend.submits_for(id).is_empty());
@@ -925,33 +982,50 @@ async fn creation_success_assignment_failure_preserves_worker_and_no_initial_tic
     );
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn assignment_failure_keeps_same_worker_and_exact_receipt_instead_of_spawn_compensation() {
+async fn involvement_transaction_failure_rolls_back_and_exact_retry_never_compensates_creation() {
     let f = LaunchFixture::new(false).await;
     let ticket = f.ticket();
-    let mut create = f.payload("", "claim-fault-worker", "builtin:companion", false);
+    let mut create = f.payload("", "participation-fault-worker", "builtin:companion", false);
     create["initial_submit"] = json!([]);
-    let (_, worker) = f.post(TEST_WORKSPACE_ID, create).await;
-    rusqlite::Connection::open(&f.api.config.database_path).unwrap().execute_batch("CREATE TRIGGER fail_claim BEFORE INSERT ON ticket_current_worker_assignments WHEN NEW.role='worker' BEGIN SELECT RAISE(ABORT,'injected claim failure'); END;").unwrap();
-    let (status, _) = f.assign(&ticket, &worker, "failed-persist").await;
+    let (status, worker) = f.post(TEST_WORKSPACE_ID, create).await;
+    assert_eq!(status, StatusCode::OK, "{worker}");
+    let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_involvement BEFORE INSERT ON typed_ticket_related_workers BEGIN SELECT RAISE(ABORT,'injected participation failure'); END;").unwrap();
+    let before = browser_ticket_detail(&f.api, &ticket).unwrap().0;
+    let (status, _) = f.relate(&ticket, &worker, "failed-persist").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    let op = f
-        .api
-        .store
-        .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "failed-persist")
-        .unwrap()
-        .unwrap();
-    assert_eq!(op.claim_state, "failed");
+    let after = browser_ticket_detail(&f.api, &ticket).unwrap().0;
+    assert_eq!(after.related_workers.items, before.related_workers.items);
+    assert_eq!(after.assignments, before.assignments);
+    assert_eq!(after.assignment_tracking, before.assignment_tracking);
+    assert_eq!(after.body, before.body);
     let id = worker["worker_id"].as_str().unwrap();
     assert_eq!(f.backend.creates_for(id).len(), 1);
     assert!(f.backend.submits_for(id).is_empty());
-    assert!(
+    assert_eq!(
         f.api
             .runtime
             .worker(&RuntimeWorkerRef::new(&f.runtime_id, id))
-            .is_ok()
+            .unwrap()
+            .state,
+        "idle"
     );
-    let (status, _) = f.assign(&ticket, &worker, "failed-persist").await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    conn.execute_batch("DROP TRIGGER fail_involvement").unwrap();
+    let (status, saved) = f.relate(&ticket, &worker, "failed-persist").await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        f.relate(&ticket, &worker, "failed-persist").await,
+        (StatusCode::OK, saved)
+    );
+    let after = browser_ticket_detail(&f.api, &ticket).unwrap().0;
+    assert_eq!(
+        after.related_workers.items.len(),
+        1,
+        "rollback left no duplicate or failed receipt"
+    );
+    f.assert_unassigned_involvement(&ticket, &worker);
+    assert_eq!(f.backend.creates_for(id).len(), 1);
+    assert!(f.backend.submits_for(id).is_empty());
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_claim_receipt_is_retained_and_never_reinterpreted_as_a_fresh_assignment() {
@@ -1343,15 +1417,16 @@ async fn mr_open_retains_source_before_first_review_and_observed_result() {
 // Real Runtime creation and SQLite finalization fail independently; only Stop is
 // injected. Reconciliation must retain the create reservation while absence is unknown.
 
-// The execution boundary is deterministic; both Backend adapters, Runtime detail
-// refresh/publication, HTTP conversion (remote), and assignment persistence are real.
+// Participation does not consume Runtime observations or manufacture an Idle
+// reservation. Live resource admission is separately tested through the actual
+// Controller/router reservation and exact connection generation boundary.
 #[tokio::test(flavor = "multi_thread")]
-async fn assignment_rejects_live_running_and_unavailable_despite_catalog_idle() {
+async fn retained_involvement_preserves_live_running_and_unavailable_observations() {
     for remote in [false, true] {
         for unavailable in [false, true] {
             let f = LaunchFixture::new(remote).await;
             let ticket = f.ticket();
-            let mut create = f.payload("", "live-assignment", "builtin:companion", false);
+            let mut create = f.payload("", "live-participation", "builtin:companion", false);
             create["initial_submit"] = json!([]);
             let (status, worker) = f.post(TEST_WORKSPACE_ID, create).await;
             assert_eq!(status, StatusCode::OK, "{worker}");
@@ -1366,19 +1441,23 @@ async fn assignment_rejects_live_running_and_unavailable_despite_catalog_idle() 
                 .lock()
                 .unwrap()
                 .push_back(if unavailable { None } else { Some(running) });
-            let (status, error) = f.assign(&ticket, &worker, "reject-live").await;
+            let (status, added) = f.relate(&ticket, &worker, "retain-live").await;
+            assert_eq!(status, StatusCode::OK, "{added}");
             assert_eq!(
-                status,
-                StatusCode::CONFLICT,
-                "remote={remote} unavailable={unavailable}: {error}"
+                f.backend.snapshot_script.lock().unwrap().len(),
+                1,
+                "metadata must not probe or reserve execution"
             );
+            let observed = f
+                .api
+                .runtime
+                .worker(&RuntimeWorkerRef::new(&f.runtime_id, id))
+                .unwrap();
             assert!(
-                f.api
-                    .store
-                    .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
-                    .unwrap()
-                    .is_none()
+                !observed.is_current_idle(),
+                "retained metadata is not a live Idle proof: {observed:?}"
             );
+            f.assert_unassigned_involvement(&ticket, &worker);
             assert!(f.backend.submits_for(id).is_empty());
             assert_eq!(f.backend.creates_for(id).len(), 1);
         }
@@ -1386,47 +1465,42 @@ async fn assignment_rejects_live_running_and_unavailable_despite_catalog_idle() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn assignment_rechecks_live_state_after_initial_idle_before_unchanged_commit() {
+async fn prior_idle_observation_and_participation_do_not_replace_latest_live_state() {
     for remote in [false, true] {
         let f = LaunchFixture::new(remote).await;
         let ticket = f.ticket();
-        let mut create = f.payload("", "assignment-race", "builtin:companion", false);
+        let mut create = f.payload("", "observation-race", "builtin:companion", false);
         create["initial_submit"] = json!([]);
         let (status, worker) = f.post(TEST_WORKSPACE_ID, create).await;
         assert_eq!(status, StatusCode::OK, "{worker}");
+        let id = worker["worker_id"].as_str().unwrap();
+        let identity = RuntimeWorkerRef::new(&f.runtime_id, id);
+        assert!(f.api.runtime.worker(&identity).unwrap().is_current_idle());
         let mut running = protocol::WorkerStateSnapshot::initial();
         running.state_sequence = 1;
         running.state = protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
             protocol::WorkerRunState::Running,
         ));
-        *f.backend.snapshot_script.lock().unwrap() = [
-            Some(protocol::WorkerStateSnapshot::initial()),
-            Some(running),
-        ]
-        .into();
-        let (status, error) = f.assign(&ticket, &worker, "changed-before-commit").await;
-        assert_eq!(status, StatusCode::CONFLICT, "remote={remote}: {error}");
-        assert!(f.backend.snapshot_script.lock().unwrap().is_empty());
-        assert!(
-            f.api
-                .store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
-                .unwrap()
-                .is_none()
-        );
-        let claim = f
-            .api
-            .store
-            .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "changed-before-commit")
+        f.backend
+            .snapshot_script
+            .lock()
             .unwrap()
-            .unwrap();
-        assert_eq!(claim.claim_state, "failed");
-        assert!(claim.assignment_id.is_none());
+            .push_back(Some(running));
+        let (status, added) = f.relate(&ticket, &worker, "observe-before-commit").await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        let latest = f.api.runtime.worker(&identity).unwrap();
         assert!(
-            f.backend
-                .submits_for(worker["worker_id"].as_str().unwrap())
-                .is_empty()
+            !latest.is_current_idle(),
+            "old Idle plus metadata cannot authorize a live effect"
         );
+        assert!(f.backend.snapshot_script.lock().unwrap().is_empty());
+        assert_eq!(
+            f.relate(&ticket, &worker, "observe-before-commit").await,
+            (StatusCode::OK, added)
+        );
+        f.assert_unassigned_involvement(&ticket, &worker);
+        assert!(f.backend.submits_for(id).is_empty());
+        assert_eq!(f.backend.creates_for(id).len(), 1);
     }
 }
 
