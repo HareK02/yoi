@@ -1,5 +1,5 @@
 //! Model-facing Inspect/Invoke integration through real WIP Client/Host, management Feature,
-//! WorkspaceAttachedWorkdirSession, checkout/config projections and an isolated LocalWorkdirSession.
+//! Local sessions wrapped in production authorized_workdir, checkout/config projections.
 //! Only WorkspaceClient transport/Backend ledger is substituted; Backend persistence/authorization
 //! is not reimplemented or certified here. Selected Entries come from published return declarations,
 //! not result field names or path concatenation. This module belongs to the WIP binding test scope.
@@ -14,12 +14,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use tempfile::TempDir;
 use workdir::{LocalWorkdirSession, WorkdirSessionCapabilities, WorkdirSessionHandle};
 
+#[path = "counted_session.rs"]
+mod counted_session;
+
 #[derive(Debug)]
 struct ContentClient {
     catalog: Arc<CatalogClient>,
-    session: WorkdirSessionHandle,
     reference_unavailable: AtomicBool,
     content_denied: AtomicBool,
+    content_read_checks: AtomicUsize,
     content_reads: AtomicUsize,
 }
 impl WorkspaceClient for ContentClient {
@@ -50,63 +53,28 @@ impl WorkspaceClient for ContentClient {
                 body: "denied".into(),
             });
         }
-        if request.path.ends_with("/workdir-session/operations") {
-            self.catalog
-                .state
-                .lock()
-                .unwrap()
-                .requests
-                .push(request.clone());
-            if self.content_denied.load(Ordering::SeqCst) {
-                return Ok(WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: 403,
-                    body: serde_json::to_string(
-                        &workdir::http::WorkdirTransportError::from_workdir_error(
-                            &workdir::WorkdirError::Denied("fixture".into()),
-                        ),
-                    )
-                    .unwrap(),
-                });
-            }
-            #[derive(serde::Deserialize)]
-            struct SessionRequest {
-                target_workdir: String,
-                operation: workdir::http::WorkdirSessionOperation,
-            }
-            let operation: SessionRequest =
+        assert!(
+            !request.path.ends_with("/workdir-session/operations"),
+            "Worker tests must not implement execution transport"
+        );
+        if request.path.ends_with("/authorization/check") {
+            let auth: server_api::authorization::OperationAuthorizationRequest =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert_eq!(operation.target_workdir, "checkout");
-            // The synchronous WorkspaceClient boundary runs the actual async local provider on an
-            // isolated thread/runtime, without nesting block_on in the model's runtime thread.
             if matches!(
-                &operation.operation,
-                workdir::http::WorkdirSessionOperation::CheckoutExecute(workdir::CheckoutRequest {
-                    operation: workdir::CheckoutOperation::Read { .. }
-                        | workdir::CheckoutOperation::ReadBytes { .. },
-                    ..
-                })
+                auth.operation.as_str(),
+                "filesystem.read" | "filesystem.write"
             ) {
-                self.content_reads.fetch_add(1, Ordering::SeqCst);
+                if auth.operation == "filesystem.read" {
+                    self.content_read_checks.fetch_add(1, Ordering::SeqCst);
+                }
+                if self.content_denied.load(Ordering::SeqCst) {
+                    return Ok(WorkspaceResponse {
+                        content_type: None,
+                        status: 403,
+                        body: "denied".into(),
+                    });
+                }
             }
-            let session = self.session.clone();
-            let result = std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(workdir::dispatch_workdir_session_operation(
-                        session.as_ref(),
-                        operation.operation,
-                    ))
-            })
-            .join()
-            .unwrap()
-            .unwrap();
-            return Ok(reply(&workdir::http::WorkdirSessionOperationResponse {
-                result,
-                audit_failures: vec![],
-            }));
         }
         if request.path.contains("/workspace-config/") {
             self.catalog
@@ -198,6 +166,183 @@ fn reply(value: &impl serde::Serialize) -> WorkspaceResponse {
     }
 }
 
+#[derive(Debug)]
+struct LocalOpener {
+    root: std::path::PathBuf,
+    client: Arc<ContentClient>,
+}
+impl workdir::WorkdirAttachmentSessionOpener for LocalOpener {
+    fn open(
+        &self,
+        request: workdir::WorkdirAttachmentSessionRequest,
+    ) -> Result<WorkdirSessionHandle, workdir::WorkdirError> {
+        let connection_id = request
+            .expected_connection_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                workdir::WorkdirError::InvalidArgument("missing attachment connection".into())
+            })?;
+        if request.environment.is_none()
+            || !self
+                .client
+                .catalog
+                .state
+                .lock()
+                .unwrap()
+                .attachments
+                .iter()
+                .any(|raw| {
+                    raw["alias"] == request.alias.as_str()
+                        && raw["working_directory_id"] == request.working_directory_id
+                        && raw["connection_id"] == connection_id
+                })
+        {
+            return Err(workdir::WorkdirError::Unavailable(
+                "attachment fixture changed".into(),
+            ));
+        }
+        let session = Arc::new(LocalWorkdirSession::materialized_bound(
+            workdir::Workdir::new(request.working_directory_id.clone()),
+            self.root.clone(),
+            self.root.clone(),
+            manifest::SharedScope::new(manifest::Scope::writable(&self.root).unwrap()),
+            request
+                .capabilities
+                .intersection(WorkdirSessionCapabilities::READ_ONLY),
+        ));
+        Ok(Arc::new(connected_session::Session {
+            inner: Arc::new(counted_session::CountedSession {
+                inner: crate::authorized_workdir::authorized_workdir_session(
+                    session,
+                    self.client.clone(),
+                    request.working_directory_id,
+                ),
+                client: self.client.clone(),
+            }),
+            connection_id,
+        }))
+    }
+}
+
+// A test Host binds an exact Backend lifetime around the real authorized Local provider.
+// This wrapper adds identity only: it does not implement a Workspace execution transport.
+mod connected_session {
+    use async_trait::async_trait;
+    use workdir::*;
+
+    #[derive(Debug)]
+    pub(super) struct Session {
+        pub(super) inner: WorkdirSessionHandle,
+        pub(super) connection_id: String,
+    }
+
+    #[async_trait]
+    impl WorkdirSession for Session {
+        fn workdir(&self) -> &Workdir {
+            self.inner.workdir()
+        }
+        fn capabilities(&self) -> WorkdirSessionCapabilities {
+            self.inner.capabilities()
+        }
+        fn environment(&self) -> WorkdirSessionEnvironment {
+            self.inner.environment()
+        }
+        fn attachment_connection_id(&self) -> Option<&str> {
+            Some(&self.connection_id)
+        }
+        async fn authorize_scope_path(
+            &self,
+            request: WorkdirScopeAuthorizationRequest,
+        ) -> Result<(), WorkdirError> {
+            self.inner.authorize_scope_path(request).await
+        }
+        async fn scope_rules_overlap(
+            &self,
+            request: WorkdirScopeOverlapRequest,
+        ) -> Result<bool, WorkdirError> {
+            self.inner.scope_rules_overlap(request).await
+        }
+        async fn checkout_search(
+            &self,
+            request: CheckoutSearchRequest,
+        ) -> Result<CheckoutSearchResult, WorkdirError> {
+            self.inner.checkout_search(request).await
+        }
+        async fn checkout_observe(
+            &self,
+            path: WorkdirPath,
+        ) -> Result<CheckoutObservation, WorkdirError> {
+            self.inner.checkout_observe(path).await
+        }
+        async fn checkout_execute(
+            &self,
+            request: CheckoutRequest,
+        ) -> Result<CheckoutResult, WorkdirError> {
+            self.inner.checkout_execute(request).await
+        }
+        async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
+            self.inner.stat(request).await
+        }
+        async fn read(&self, request: ReadRequest) -> Result<ReadResult, WorkdirError> {
+            self.inner.read(request).await
+        }
+        async fn read_bytes(
+            &self,
+            request: ReadBytesRequest,
+        ) -> Result<ReadBytesResult, WorkdirError> {
+            self.inner.read_bytes(request).await
+        }
+        async fn write(&self, request: WriteRequest) -> Result<WriteResult, WorkdirError> {
+            self.inner.write(request).await
+        }
+        async fn edit(&self, request: EditRequest) -> Result<EditResult, WorkdirError> {
+            self.inner.edit(request).await
+        }
+        async fn list(&self, request: ListRequest) -> Result<ListResult, WorkdirError> {
+            self.inner.list(request).await
+        }
+        async fn glob(&self, request: GlobRequest) -> Result<GlobResult, WorkdirError> {
+            self.inner.glob(request).await
+        }
+        async fn grep(&self, request: GrepRequest) -> Result<GrepResult, WorkdirError> {
+            self.inner.grep(request).await
+        }
+        async fn start_command(
+            &self,
+            request: CommandRequest,
+        ) -> Result<CommandHandle, WorkdirError> {
+            self.inner.start_command(request).await
+        }
+        async fn command_status(
+            &self,
+            handle: CommandHandle,
+        ) -> Result<CommandStatus, WorkdirError> {
+            self.inner.command_status(handle).await
+        }
+        async fn command_output(
+            &self,
+            request: CommandOutputRequest,
+        ) -> Result<CommandOutput, WorkdirError> {
+            self.inner.command_output(request).await
+        }
+        async fn cancel_command(&self, handle: CommandHandle) -> Result<(), WorkdirError> {
+            self.inner.cancel_command(handle).await
+        }
+        fn subscribe_command_events(
+            &self,
+        ) -> Option<tokio::sync::broadcast::Receiver<CommandEvent>> {
+            self.inner.subscribe_command_events()
+        }
+        fn command_snapshot(&self) -> Vec<CommandSnapshot> {
+            self.inner.command_snapshot()
+        }
+        async fn close(&self) -> Result<(), WorkdirError> {
+            self.inner.close().await
+        }
+    }
+}
+
 struct Fixture {
     _directory: TempDir,
     client: Arc<ContentClient>,
@@ -213,17 +358,17 @@ impl Fixture {
         std::fs::write(directory.path().join("sample.txt"), "isolated content\n").unwrap();
         let client = Arc::new(ContentClient {
             catalog: Arc::new(CatalogClient::default()),
-            session: Arc::new(LocalWorkdirSession::materialized(
-                directory.path().into(),
-                directory.path().into(),
-                manifest::SharedScope::new(manifest::Scope::writable(directory.path()).unwrap()),
-                WorkdirSessionCapabilities::READ_ONLY,
-            )),
             reference_unavailable: AtomicBool::new(false),
             content_denied: AtomicBool::new(false),
+            content_read_checks: AtomicUsize::new(0),
             content_reads: AtomicUsize::new(0),
         });
-        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let router = Arc::new(workdir::WorkdirSessionRouter::new().with_attachment_opener(
+            Arc::new(LocalOpener {
+                root: directory.path().into(),
+                client: client.clone(),
+            }),
+        ));
         let feature = ManageWorkdirFeature::with_child_lifecycle(
             client.clone(),
             router.clone(),
@@ -423,7 +568,7 @@ async fn model_repository_create_attach_selected_entries_read_and_detach_preserv
     assert_eq!(reused_entries, entries);
     assert_eq!(f.client.catalog.state.lock().unwrap().attachments.len(), 1);
     assert_eq!(
-        f.writes("workdir-session/operations"),
+        f.client.content_read_checks.load(Ordering::SeqCst),
         0,
         "returning Entries must not observe content eagerly"
     );
@@ -586,9 +731,9 @@ async fn model_alias_reuse_rejects_old_attachment_and_content_observations() {
         new_entries.contains(&checkout),
         "coordinate reuse is not observation reuse"
     );
-    let before = f.client.content_reads.load(Ordering::SeqCst);
+    let before = f.client.content_read_checks.load(Ordering::SeqCst);
     assert!(f.execute("Invoke", old_read).await.is_err());
-    assert_eq!(f.client.content_reads.load(Ordering::SeqCst), before);
+    assert_eq!(f.client.content_read_checks.load(Ordering::SeqCst), before);
     assert!(f.execute("Invoke", old_detach).await.is_err());
     assert_eq!(f.client.catalog.state.lock().unwrap().attachments.len(), 1);
     assert!(
@@ -604,7 +749,12 @@ async fn model_alias_reuse_rejects_old_attachment_and_content_observations() {
     f.execute("Inspect", json!({"path":files[0], "refresh":true}))
         .await
         .unwrap();
+    let fresh_before = f.client.content_reads.load(Ordering::SeqCst);
     let (read, _) = f.invoke(&files[0], "read", json!({})).await;
+    assert_eq!(
+        f.client.content_reads.load(Ordering::SeqCst),
+        fresh_before + 1
+    );
     assert!(
         read["content"]
             .as_str()

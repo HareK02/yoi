@@ -24,6 +24,12 @@ import {
   parseJournalResponse,
 } from "../src/lib/workspace/memory/journal-api.ts";
 
+import {
+  failedJob,
+  finalizingJob,
+  notRequiredJob,
+} from "../test/journal-recording-fixture.ts";
+
 // transport/parserの局所契約。認可と保存接続はRustの実router/store試験が所有する。
 const selector = {
   memory_id: "memory",
@@ -55,7 +61,11 @@ const journal = {
   updated_at: entry.updated_at,
 };
 const original = { state: "missing", history_href: null };
-function sessionsResponse(input_handoff: unknown, unreflected_sources = false) {
+function sessionsResponse(
+  input_handoff: unknown,
+  unreflected_sources = false,
+  recording_job: unknown = null,
+) {
   return {
     kind: "sessions",
     value: {
@@ -64,6 +74,7 @@ function sessionsResponse(input_handoff: unknown, unreflected_sources = false) {
         unreflected_sources,
         original_source: original,
         input_handoff,
+        recording_job,
       }],
       next: null,
     },
@@ -328,4 +339,144 @@ Deno.test("Journal links retain exact selected entry and bounded URL offsets", (
     offsetParam(new URLSearchParams({ offset: "27" }), "offset"),
     27,
   );
+});
+
+Deno.test("latest retained Job preserves accepted result, finalization and application independently", () => {
+  for (const job of [null, finalizingJob, failedJob, notRequiredJob]) {
+    for (const unreflected of [false, true]) {
+      const parsed = parseJournalResponse(
+        sessionsResponse(null, unreflected, job),
+        "sessions",
+        "subject",
+      ).items[0];
+      assertEquals(parsed.recording_job, job);
+      assertEquals(parsed.unreflected_sources, unreflected);
+      assertEquals(parsed.journal.process_byte, journal.process_byte);
+      assertEquals(parsed.original_source, original);
+    }
+  }
+});
+
+Deno.test("Job parser accepts every public state without inferring lifecycle transitions", () => {
+  const variants = {
+    state: ["pending", "finalizing", "completed", "failed"],
+    attempt_state: [
+      "reserved",
+      "dispatching",
+      "dispatched",
+      "completed",
+      "failed",
+    ],
+    application: [null, "applied", "not_required"],
+    cleanup_state: [null, "pending", "executing", "completed", "failed"],
+    input_disposition: ["available", "reclaimed", "erased"],
+    result_accepted: [false, true],
+  };
+  for (const [key, values] of Object.entries(variants)) {
+    for (const value of values) {
+      const job = { ...finalizingJob, [key]: value };
+      assertEquals(
+        parseJournalResponse(sessionsResponse(null, true, job), "sessions")
+          .items[0].recording_job,
+        job,
+      );
+    }
+  }
+  for (
+    const state of [
+      "known",
+      "legacy_without_facts",
+      "unsupported",
+      "corrupt",
+      "not_visible",
+    ]
+  ) {
+    for (const key of ["failure", "cleanup_failure"]) {
+      const job = {
+        ...failedJob,
+        [key]: { state, domain: null, reason: null, explanation: null },
+      };
+      assertEquals(
+        parseJournalResponse(sessionsResponse(null, true, job), "sessions")
+          .items[0].recording_job,
+        job,
+      );
+    }
+  }
+});
+
+Deno.test("Job parser requires explicit nullable fields, typed enums and bounded identities", () => {
+  const parse = (job: unknown) =>
+    parseJournalResponse(sessionsResponse(null, true, job), "sessions");
+  for (const key of Object.keys(finalizingJob)) {
+    const job: Record<string, unknown> = { ...finalizingJob };
+    delete job[key];
+    assertThrows(() => parse(job));
+  }
+  const missing = sessionsResponse(null);
+  delete (missing.value.items[0] as Partial<typeof missing.value.items[0]>)
+    .recording_job;
+  assertThrows(() => parseJournalResponse(missing, "sessions"));
+  for (
+    const job of [
+      {},
+      [],
+      false,
+      "failed",
+      { ...finalizingJob, state: "success" },
+      { ...finalizingJob, attempt_state: "running" },
+      { ...finalizingJob, result_accepted: "true" },
+      { ...finalizingJob, application: "success" },
+      { ...finalizingJob, cleanup_state: "done" },
+      { ...finalizingJob, input_disposition: "removed" },
+      { ...finalizingJob, job_id: "" },
+      { ...finalizingJob, attempt_id: "\nunsafe" },
+      { ...finalizingJob, job_id: "x".repeat(513) },
+      ...[-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"].map(
+        (attempt) => ({ ...finalizingJob, attempt }),
+      ),
+    ]
+  ) assertThrows(() => parse(job));
+  for (const key of ["failure", "cleanup_failure"]) {
+    for (
+      const failure of [
+        {},
+        [],
+        "timeout",
+        { ...failedJob.failure, state: "missing" },
+        { ...failedJob.failure, domain: 1 },
+        { ...failedJob.failure, reason: false },
+        { ...failedJob.failure, explanation: {} },
+        { ...failedJob.failure, explanation: "x".repeat(16385) },
+      ]
+    ) assertThrows(() => parse({ ...failedJob, [key]: failure }));
+    for (const field of ["state", "domain", "reason", "explanation"]) {
+      const failure: Record<string, unknown> = { ...failedJob.failure };
+      delete failure[field];
+      assertThrows(() => parse({ ...failedJob, [key]: failure }));
+    }
+  }
+});
+
+Deno.test("sessions transport exposes failed Job while source and checkpoint remain independent, read-only facts", async () => {
+  const requests: unknown[] = [];
+  const fetcher = ((_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)));
+    return Promise.resolve(
+      Response.json(
+        sessionsResponse(
+          { producer: "released", status: "admitted", cause: null },
+          true,
+          failedJob,
+        ),
+      ),
+    );
+  }) as typeof fetch;
+  const request = { action: "sessions" as const, after: null, limit: 20 };
+  const result = await loadJournal(fetcher, "workspace", "subject", request);
+  assertEquals(result.error, null);
+  assertEquals(result.data?.items[0].recording_job, failedJob);
+  assertEquals(result.data?.items[0].original_source, original);
+  assertEquals(result.data?.items[0].unreflected_sources, true);
+  assertEquals(requests, [request]);
 });

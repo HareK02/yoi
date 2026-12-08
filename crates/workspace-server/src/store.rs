@@ -138,7 +138,7 @@ const OLDEST_SCHEMA_VERSION: i64 = 146;
 mod backend_job_recording_input;
 pub use backend_job_recording_input::{
     BackendJobRecordingInput, BackendJobRecordingOutcome, BackendJobRecordingScope,
-    MAX_RECORDING_CHUNKS, MAX_RECORDING_INPUT_BYTES,
+    MAX_RECORDING_CHUNK_BYTES, MAX_RECORDING_CHUNKS, MAX_RECORDING_INPUT_BYTES,
 };
 #[path = "backend_job_current.rs"]
 mod backend_job_current;
@@ -182,13 +182,15 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 150;
+const LATEST_SCHEMA_VERSION: i64 = 151;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
 pub(crate) mod external_workdir_owner;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
+#[path = "store/managed_workdirs.rs"]
+pub(crate) mod managed_workdirs;
 #[path = "store/memory_retirement.rs"]
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
@@ -197,6 +199,8 @@ mod objective_retirement;
 mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
+#[path = "store/ticket_worker_separation.rs"]
+mod ticket_worker_separation;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
 #[path = "store/core_worker_launch.rs"]
 mod core_worker_launch;
@@ -422,6 +426,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 150,
         name: runtime_enrollment_store::MIGRATION_NAME,
         apply: runtime_enrollment_store::migrate,
+    },
+    Migration {
+        version: 151,
+        name: ticket_worker_separation::MIGRATION_NAME,
+        apply: ticket_worker_separation::migrate,
     },
 ];
 
@@ -1911,6 +1920,13 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
     ) -> Result<BackendJobReservation>;
     fn get_backend_job(&self, workspace_id: &str, job_id: &str)
     -> Result<Option<BackendJobRecord>>;
+    /// Latest retained Journal Job and current attempt from one read snapshot.
+    /// Observation does not execute recovery or attest full Journal coverage.
+    fn latest_backend_journal_job(
+        &self,
+        workspace_id: &str,
+        journal_id: &str,
+    ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>>;
     /// Pending Jobs and terminal Jobs with unfinished Worker cleanup
     /// retain their resource. This is a query, not an independent lock ledger.
     fn find_active_backend_job_for_resource(
@@ -2962,6 +2978,20 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         created_at: &str,
     ) -> Result<()>;
 
+    /// Snapshot admission before opening providers or dispatching Restore/restart.
+    /// Callers retain Worker/Workdir use guards through activation and dispatch.
+    fn require_worker_workdir_binding_admission(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+        planned_workdir_ids: &[&str],
+    ) -> Result<()>;
+    /// Fenced binding reader; inspection/history readers remain unfenced.
+    fn list_worker_workdir_links_for_binding(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirLinkRecord>>;
     fn reserve_worker_workdir_attachment(
         &self,
         workspace_id: &str,
@@ -8179,6 +8209,45 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         self.with_conn(|conn| read_backend_job(conn, workspace_id, job_id))
     }
 
+    fn latest_backend_journal_job(
+        &self,
+        workspace_id: &str,
+        journal_id: &str,
+    ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT job_id FROM backend_jobs WHERE workspace_id=?1 AND resource_key=?2
+                 AND json_extract(request_json,'$.grants.subjektiv_journal.journal_id')=?3
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                    params![
+                        workspace_id,
+                        crate::backend_job::journal_serialization_key(journal_id),
+                        journal_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let observed = id
+                .map(|id| {
+                    let job = read_backend_job(&tx, workspace_id, &id)?
+                        .ok_or_else(|| Error::Store("Observed Journal Job disappeared".into()))?;
+                    let current = read_backend_job_attempt(
+                        &tx,
+                        workspace_id,
+                        &id,
+                        &attempt_id(&id, job.current_attempt),
+                    )?
+                    .ok_or_else(|| Error::Store("Observed Journal attempt missing".into()))?;
+                    Ok::<_, Error>((job, current))
+                })
+                .transpose()?;
+            tx.commit()?;
+            Ok(observed)
+        })
+    }
+
     fn find_active_backend_job_for_resource(
         &self,
         workspace_id: &str,
@@ -9489,6 +9558,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
     ) -> Result<WorkerRegistryProjectionCommit> {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(worker), &[], None,
+            )?;
             tx.execute(
                 r#"UPDATE worker_workdir_links
                    SET unlinked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -11094,6 +11166,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                workspace_id,
+                None,
+                &[workdir_id],
+                None,
+            )?;
             let blocked: bool = tx.query_row(
                 r#"SELECT EXISTS(
                     SELECT 1 FROM worker_workdir_links
@@ -11797,6 +11876,32 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn require_worker_workdir_binding_admission(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+        planned_workdir_ids: &[&str],
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            managed_workdirs::require_worker_workdir_binding_admission_on(
+                conn,
+                workspace_id,
+                worker,
+                planned_workdir_ids,
+            )
+        })
+    }
+
+    fn list_worker_workdir_links_for_binding(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirLinkRecord>> {
+        self.with_conn(|conn| {
+            managed_workdirs::list_worker_workdir_links_for_binding_on(conn, workspace_id, worker)
+        })
+    }
+
     fn reserve_worker_workdir_attachment(
         &self,
         workspace_id: &str,
@@ -11808,6 +11913,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, None, &[workdir_id], None,
             )?;
             let registered: bool = tx.query_row(
                 r#"SELECT EXISTS(
@@ -11876,11 +11984,33 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         reservation_id: &str,
     ) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute(
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let owns_reservation: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations
+                 WHERE workspace_id=?1 AND workdir_id=?2 AND reservation_id=?3)",
+                params![workspace_id, workdir_id, reservation_id],
+                |row| row.get(0),
+            )?;
+            if !owns_reservation {
+                tx.commit()?;
+                return Ok(());
+            }
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                workspace_id,
+                None,
+                &[workdir_id],
+                None,
+            )?;
+            tx.execute(
                 r#"DELETE FROM worker_workdir_attachment_reservations
                    WHERE workspace_id = ?1 AND workdir_id = ?2 AND reservation_id = ?3"#,
                 params![workspace_id, workdir_id, reservation_id],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -11907,6 +12037,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                &record.workspace_id,
+                Some(&record.worker),
+                &[record.workdir_id.as_str()],
+                None,
             )?;
             let owns_reservation: bool = tx.query_row(
                 r#"SELECT EXISTS(
@@ -11983,6 +12120,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                &record.workspace_id,
+                Some(&record.worker),
+                &[record.workdir_id.as_str()],
+                None,
             )?;
             let terminal: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM external_workdir_grants WHERE workspace_id=?1 AND workdir_id=?2 AND status IN ('revoked','expired'))",
@@ -12127,6 +12271,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let planned_workdir_ids = active_links
+                .iter()
+                .map(|link| link.workdir_id.as_str())
+                .collect::<Vec<_>>();
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(worker), &planned_workdir_ids, None,
+            )?;
             let mut stmt = tx.prepare(
                 r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id
                    FROM worker_workdir_links
@@ -12214,6 +12365,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx, workspace_id, Some(worker), &[], None,
+            )?;
             let active = tx
                 .query_row(
                     r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id
@@ -12268,6 +12422,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                workspace_id,
+                Some(worker),
+                &[],
+                None,
+            )?;
             let active = tx
                 .query_row(
                     r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities,
@@ -12318,8 +12479,19 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
 
     fn restore_worker_workdir_connection(&self, record: &WorkerWorkdirLinkRecord) -> Result<()> {
         self.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            managed_workdirs::require_managed_workdir_admission_on(
+                &tx,
+                &record.workspace_id,
+                Some(&record.worker),
+                &[record.workdir_id.as_str()],
+                None,
+            )?;
             // Compensation reactivates only the same lifetime, never an intervening attach.
-            let changed = conn.execute(
+            let changed = tx.execute(
                 r#"UPDATE worker_workdir_links SET unlinked_at = NULL
                    WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3
                      AND workdir_id = ?4 AND alias = ?5 AND connection_id = ?6
@@ -12342,6 +12514,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     "Workdir attachment connection changed during compensation".to_string(),
                 ));
             }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -15108,14 +15281,26 @@ fn external_workdir_reconnect_deadline(now: &str) -> Result<String> {
 }
 
 fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
-    create_workspace_schema_prefix(conn, include_str!("latest_schema.sql"), true)?;
-    create_workspace_schema_extensions(conn)?;
+    create_workspace_schema_for_ticket(conn, true)
+}
+
+fn create_workspace_schema_for_ticket(conn: &Connection, current_ticket: bool) -> Result<()> {
+    create_workspace_schema_prefix(
+        conn,
+        include_str!("latest_schema.sql"),
+        true,
+        current_ticket,
+    )?;
+    create_workspace_schema_extensions(conn, current_ticket)?;
+    if current_ticket {
+        managed_workdirs::migrate_managed_workdir_operations(conn)?;
+    }
     conn.execute_batch(objective_retirement::SCHEMA)?;
     conn.execute_batch(external_workdir_owner::SCHEMA)?;
     Ok(())
 }
 
-fn create_workspace_schema_extensions(conn: &Connection) -> Result<()> {
+fn create_workspace_schema_extensions(conn: &Connection, current_ticket: bool) -> Result<()> {
     conn.execute_batch(content_history_store::SCHEMA)?;
     conn.execute_batch(crate::config_adoption::SCHEMA)?;
     conn.execute_batch(crate::subject_policy::SCHEMA)?;
@@ -15138,21 +15323,23 @@ fn create_workspace_schema_extensions(conn: &Connection) -> Result<()> {
     install_external_workdir_session_columns(conn)?;
     conn.execute_batch(include_str!("passkey_addition_code_schema.sql"))?;
     conn.execute_batch(include_str!("workspace_members_schema.sql"))?;
-    ticket::verify_sqlite_ticket_schema(conn).map_err(|error| {
-        Error::Store(format!("fresh Ticket schema verification failed: {error}"))
-    })?;
+    ticket_worker_separation::verify_ticket_boundary(conn, current_ticket)?;
     Ok(())
 }
 
-// Historical builders must retain Ticket16 and its old Plan table. Do not
-// redirect this prefix to the evolving fresh baseline.
+// Historical builders explicitly retain Ticket17. Do not redirect their
+// component boundary to the evolving fresh baseline.
 
 fn create_workspace_schema_prefix(
     conn: &Connection,
     schema_sql: &str,
     current_jobs: bool,
+    current_ticket: bool,
 ) -> Result<()> {
     create_workspace_schema_structure(conn, schema_sql, current_jobs)?;
+    if !current_ticket {
+        conn.execute_batch(ticket_worker_separation::legacy_worker_veto_schema()?)?;
+    }
     assignment_delivery::install(conn)?;
     assignment_delivery::install_post_inputs(conn)?;
     notification_routing::install(conn)?;
@@ -15160,13 +15347,9 @@ fn create_workspace_schema_prefix(
     notification_routing::install_business_events(conn)?;
     notification_routing::upgrade_result_reports(conn)?;
     subject_deletion_store::install_notification_erasure(conn, current_jobs)?;
-    subject_assignment_migration::install(conn)?;
+    subject_assignment_migration::install(conn, current_ticket)?;
     notification_routing::install_subject_recipients(conn)?;
-    ticket::verify_sqlite_ticket_schema(conn).map_err(|error| {
-        Error::Store(format!(
-            "Workspace Ticket schema boundary verification failed: {error}"
-        ))
-    })
+    ticket_worker_separation::verify_ticket_boundary(conn, current_ticket)
 }
 
 // Fresh composition uses the posts contract. Retained fixtures pass frozen host
@@ -15343,8 +15526,6 @@ fn verify_workspace_resource_constraints(conn: &Connection) -> Result<()> {
             ("trigger", "ticket_active_worker_role_update"),
             ("trigger", "ticket_active_worker_principal_insert"),
             ("trigger", "ticket_active_worker_principal_update"),
-            ("trigger", "ticket_unfinished_work_blocks_worker_delete"),
-            ("trigger", "ticket_unfinished_work_blocks_worker_move"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
@@ -18090,6 +18271,7 @@ mod tests {
                 (148, schema_convergence::MIGRATION_NAME),
                 (149, external_workdir_owner::MIGRATION_NAME),
                 (150, runtime_enrollment_store::MIGRATION_NAME),
+                (151, ticket_worker_separation::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18463,16 +18645,29 @@ mod tests {
         }
         let conn = Connection::open(path).unwrap();
         configure_sqlite(&conn).unwrap();
-        ticket::migrate_sqlite_ticket_schema(&conn).unwrap();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
+                &tx,
+                ticket::HistoricalTicketSchemaTarget::PlanRetired17,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
         merge_request::migrate(&conn).unwrap();
         // Freeze the supported management generation without retaining its
         // retired upgrade. Unchanged components share production composition.
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
             .unwrap();
         let tx = conn.unchecked_transaction().unwrap();
-        create_workspace_schema_prefix(&tx, include_str!("fixtures/retained_server146.sql"), true)
-            .unwrap();
-        create_workspace_schema_extensions(&tx).unwrap();
+        create_workspace_schema_prefix(
+            &tx,
+            include_str!("fixtures/retained_server146.sql"),
+            true,
+            false,
+        )
+        .unwrap();
+        create_workspace_schema_extensions(&tx, false).unwrap();
         tx.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(146,?1,'retained-baseline-time')", [SCHEMA_BASELINE_NAME]).unwrap();
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
@@ -18485,6 +18680,9 @@ mod tests {
         }
         if version >= 149 {
             external_workdir_owner::migrate(&conn).unwrap();
+        }
+        if version >= 150 {
+            runtime_enrollment_store::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }
@@ -21201,11 +21399,46 @@ mod tests {
             .unwrap();
         assert_eq!(events[0].previous_assignment_id.as_deref(), Some("a1"));
         assert_eq!(events[0].action, "reassigned");
+        let before_removal = backend.show(first.id.clone().into()).unwrap();
+        let related = backend
+            .related_workers(
+                first.id.clone().into(),
+                ticket::TicketRelatedWorkersQuery::default(),
+            )
+            .unwrap();
+        assert_eq!(related.items.len(), 2);
+        assert!(
+            !store
+                .delete_worker_registry("w", &assignment.worker)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
         assert!(
             store
-                .delete_worker_registry("w", &assignment.worker)
-                .is_err()
+                .get_worker_registry("w", &assignment.worker)
+                .unwrap()
+                .is_none()
         );
+        assert_eq!(
+            store
+                .list_ticket_worker_assignment_events("w", &first.id, 10)
+                .unwrap(),
+            events
+        );
+        assert_eq!(
+            backend
+                .related_workers(
+                    first.id.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap(),
+            related
+        );
+        let after_removal = backend.show(first.id.clone().into()).unwrap();
+        assert_eq!(after_removal.document, before_removal.document);
+        assert_eq!(after_removal.meta, before_removal.meta);
+        assert_eq!(after_removal.events, before_removal.events);
     }
 
     #[tokio::test]
@@ -21705,12 +21938,50 @@ INSERT INTO worker_registry (
                 .unwrap(),
             Some(coder.clone())
         );
+        let related = backend
+            .related_workers(
+                ticket.meta.id.clone().into(),
+                ticket::TicketRelatedWorkersQuery::default(),
+            )
+            .unwrap();
+        assert_eq!(related.items.len(), 1);
+        assert!(
+            !store
+                .delete_worker_registry("workspace-role", &worker.worker)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
         assert!(
             store
-                .delete_worker_registry("workspace-role", &worker.worker)
-                .is_err(),
-            "active role assignment must prevent Worker removal"
+                .get_worker_registry("workspace-role", &worker.worker)
+                .unwrap()
+                .is_none()
         );
+        assert_eq!(
+            store
+                .get_current_ticket_role_assignment(
+                    "workspace-role",
+                    &ticket.meta.id,
+                    TicketAssignmentRole::Worker
+                )
+                .unwrap(),
+            Some(coder.clone())
+        );
+        assert_eq!(
+            backend
+                .related_workers(
+                    ticket.meta.id.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap(),
+            related
+        );
+        let after_removal =
+            ticket::TicketBackend::show(&backend, ticket.meta.id.clone().into()).unwrap();
+        assert_eq!(after_removal.document, ticket.document);
+        assert_eq!(after_removal.meta, ticket.meta);
+        assert_eq!(after_removal.events, ticket.events);
         assert!(
             store
                 .cancel_current_ticket_worker_assignment(
@@ -21766,12 +22037,14 @@ INSERT INTO worker_registry (
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            !store
-                .delete_worker_registry("workspace-role", &worker.worker)
-                .unwrap()
-                .changes
-                .is_empty()
+        assert_eq!(
+            backend
+                .related_workers(
+                    ticket.meta.id.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap(),
+            related
         );
         let removed_worker_assignment = TicketRoleAssignmentRecord {
             assignment_id: "contributor-removed-worker".to_string(),
@@ -21894,8 +22167,6 @@ INSERT INTO ticket_worker_assignments (
 );
 DELETE FROM worker_registry
 WHERE workspace_id = 'workspace-a' AND worker_id = '00000000-0000-7000-8000-000000000001';
-DELETE FROM typed_tickets
-WHERE workspace_id = 'workspace-a' AND ticket_id = 'ticket-a';
 INSERT INTO workspaces (workspace_id, owner_account_id, display_name, state, created_at, updated_at)
 VALUES ('workspace-b', 'owner-account', 'B', 'active', '2026-01-01', '2026-01-01');
 INSERT INTO workspace_signing_identities (
@@ -21934,6 +22205,12 @@ INSERT INTO worker_registry (
                     |row| row.get(0),
                 )?;
                 assert_eq!(retained, 1);
+                let retained_ticket: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM typed_tickets WHERE workspace_id = 'workspace-a' AND ticket_id = 'ticket-a' AND workflow_state = 'open'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(retained_ticket, 1);
                 let ticket_tombstones: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM ticket_assignment_ticket_tombstones WHERE workspace_id = 'workspace-a' AND ticket_id = 'ticket-a'",
                     [],
@@ -21944,11 +22221,57 @@ INSERT INTO worker_registry (
                     [],
                     |row| row.get(0),
                 )?;
-                assert_eq!(ticket_tombstones, 1);
+                assert_eq!(ticket_tombstones, 0);
                 assert_eq!(worker_tombstones, 1);
                 Ok(())
             })
             .unwrap();
+        let removed_worker =
+            RuntimeWorkerRef::new("runtime-a", "00000000-0000-7000-8000-000000000001");
+        assert!(
+            reopened
+                .get_worker_registry("workspace-a", &removed_worker)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get_worker_registry(
+                    "workspace-b",
+                    &RuntimeWorkerRef::new("runtime-b", &removed_worker.worker_id)
+                )
+                .unwrap()
+                .is_some()
+        );
+        let backend = ticket::SqliteTicketBackend::open_verified(&path, "workspace-a").unwrap();
+        let retained_ticket = ticket::TicketBackend::show(&backend, "ticket-a".into()).unwrap();
+        assert_eq!(
+            retained_ticket.meta.workflow_state,
+            ticket::TicketState::Open
+        );
+        assert_eq!(retained_ticket.events.len(), 1);
+        assert_eq!(
+            backend
+                .related_workers(
+                    "ticket-a".into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap()
+                .items,
+            vec![ticket::TicketRelatedWorkerRecord {
+                workspace_id: "workspace-a".into(),
+                ticket_id: "ticket-a".into(),
+                record_id: "legacy-assignment:assignment-a".into(),
+                runtime_id: removed_worker.runtime_id,
+                worker_id: removed_worker.worker_id,
+                actor: "tester".into(),
+                at: "2026-01-01".into(),
+                provenance: ticket::TicketRelatedWorkerProvenance::LegacyAssignment {
+                    assignment_id: "assignment-a".into(),
+                    role: "worker".into(),
+                },
+            }]
+        );
     }
 
     #[tokio::test]

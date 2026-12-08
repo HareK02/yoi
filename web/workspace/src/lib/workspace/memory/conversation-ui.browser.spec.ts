@@ -29,6 +29,7 @@ function message(n: number, text = `reply ${n}`, own = false): ChatMessage {
     id: `m${n}`,
     conversation_id: "c",
     sequence: n,
+    created_at: "2026-11-01T05:30:00.000Z",
     text,
     sender: own ? { kind: "user", account_id: "a" } : { kind: "subject", subject_id: "s" },
     operation_id: `op${n}`,
@@ -215,4 +216,24 @@ test("draft storage isolates all identity boundaries and rejects corrupt data wi
   sessionStorage.setItem(key, "{bad");
   expect(() => readConversationDraft(sessionStorage, key)).toThrow();
   expect(sessionStorage.getItem(key)).toBe("{bad");
+});
+
+test('older-page insertion keeps the visible saved bubble anchored even when a new live message is appended', async () => {
+  vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1000);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(200);
+  const ui = render(ConversationHistory, { ...props, messages: [message(3), message(4)], hasOlder: true });
+  const scroll = ui.getByRole('region', { name: 'Conversation history' });
+  await waitFor(() => expect(scroll.scrollTop).toBe(1000));
+  scroll.scrollTop = 10;
+  await fireEvent.scroll(scroll);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function(this: HTMLElement) {
+    const index = [...ui.container.querySelectorAll('[data-message-id]')].indexOf(this);
+    const top = index < 0 ? 0 : index * 100 - scroll.scrollTop;
+    return { top, bottom: top + 100 } as DOMRect;
+  });
+  await ui.rerender({ messages: [message(1), message(2), message(3), message(4), message(5)], hasOlder: false });
+  await waitFor(() => expect(scroll.scrollTop).toBe(210));
+  expect(ui.container.querySelector('[data-message-id="m3"]')!.getBoundingClientRect().top).toBe(-10);
+  expect(ui.queryByRole('button', { name: 'Load older messages' })).toBeNull();
+  expect(ui.getByRole('button', { name: 'Jump to latest' })).toBeDefined();
 });

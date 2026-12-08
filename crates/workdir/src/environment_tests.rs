@@ -92,6 +92,8 @@ async fn remote_environment_matches_scoped_readonly_operations_without_rebasing_
             OpenWorkdirSessionRequest {
                 session_id: WorkdirSessionId::new("environment-session").unwrap(),
                 owner_worker_id: None,
+                prepared_binding: None,
+                source_policy: None,
             },
         )
         .await

@@ -86,14 +86,15 @@ export function fixtureDetail(key = "T-101") {
       complete_for_integration: false,
       missing: [],
     },
-    current_worker: key === "T-101"
-      ? {
-        assignment_id: "a-1",
-        runtime_id: "internal-runtime",
-        worker_id: "internal-worker",
+    related_workers: {
+      workspace_id: "team", ticket_id: ticket.id, next_cursor: null,
+      items: key === "T-101" ? [{
+        workspace_id: "team", ticket_id: ticket.id, record_id: "record-1",
+        runtime_id: "internal-runtime", worker_id: "internal-worker",
+        actor: "Mika", at: updated(1), provenance: { kind: "added" as const, operation_key: "add-1" },
         worker_resource_key: "W-7",
-      }
-      : null,
+      }] : [],
+    },
     action_eligibility: {
       blockers: [],
       can_assign_orchestrator: false,

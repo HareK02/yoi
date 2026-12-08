@@ -1,5 +1,8 @@
 #![doc = include_str!("../README.md")]
 mod worker_create_error;
+pub use runtime_api::{
+    WorkerCancelOutcome, WorkerCancelRequest, WorkerCancelResult, WorkerCancelStage,
+};
 pub use worker_create_error::WorkerCreateApiError;
 
 use std::collections::BTreeMap;
@@ -33,8 +36,11 @@ pub mod subject_policy;
 pub use subject_policy::*;
 
 mod drive;
+mod workdir_capacity;
 mod workdir_error;
+pub use workdir_capacity::WorkingDirectoryFilesystemCapacityResponse;
 pub mod workdir_management_error;
+pub mod worker_workdirs;
 pub use workdir_error::{WorkdirHttpApiError, WorkdirHttpBoundary};
 pub use workdir_management_error::WorkdirManagementApiError;
 mod drive_error;
@@ -109,6 +115,9 @@ pub type ServerApiClientError = client_support::ClientError<ServerApiError>;
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryApiError {
+    /// Closed Host proof diagnostics; no proof, raw claims or store causes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
     #[serde(skip)]
     repository: Option<repository_failure::RepositoryFailureDetails>,
     #[serde(skip)]
@@ -210,6 +219,7 @@ impl RepositoryApiError {
             error: error.into(),
             message: message.into(),
             diagnostics,
+            authorization: None,
             repository: None,
             repository_problem: None,
             failure: None,
@@ -329,10 +339,15 @@ impl api_macros::HttpRequestError for RepositoryApiError {
 #[serde(deny_unknown_fields)]
 pub struct WorkdirOperationApiError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_authorization: Option<workdir::authorization::HostAuthorizationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<workdir::http::WorkdirTransportErrorCode>,
     pub message: String,
+    /// Safe diagnostic correlation only; never an authority or retry key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<workdir::diagnostic::OperationRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<Diagnostic>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -361,14 +376,18 @@ pub struct WorkdirOperationLogContext {
     pub worker_id_hash: Option<String>,
     pub workdir_id_hash: Option<String>,
     pub attachment_alias_hash: String,
+    pub connection_id_hash: Option<String>,
+    pub operation_ref: Option<workdir::diagnostic::OperationRef>,
 }
 
 impl WorkdirOperationApiError {
     pub fn api(error: RepositoryApiError) -> Self {
         Self {
+            host_authorization: error.authorization,
             error: Some(error.error),
             code: None,
             message: error.message,
+            operation_ref: None,
             diagnostics: Some(error.diagnostics),
             audit_failures: Vec::new(),
             status: error.status,
@@ -382,9 +401,11 @@ impl WorkdirOperationApiError {
     pub fn provider(error: workdir::http::WorkdirTransportError) -> Self {
         let status = error.code.http_status();
         Self {
+            host_authorization: error.host_authorization,
             error: None,
             code: Some(error.code),
             message: error.message,
+            operation_ref: error.operation_ref,
             diagnostics: None,
             audit_failures: Vec::new(),
             status,
@@ -523,6 +544,7 @@ impl_openapi_schema!(
     WorkingDirectoryCreateRequest,
     WorkingDirectoryListResponse,
     WorkingDirectoryDetailResponse,
+    WorkingDirectoryFilesystemCapacityResponse,
     WorkingDirectoryCreateResponse,
     CurrentWorkerWorkdirCatalogQuery,
     CurrentWorkerWorkdirCatalogResponse,
@@ -696,6 +718,10 @@ impl_openapi_schema!(
     TicketParentResponse,
     TicketChildrenQuery,
     TicketChildrenResponse,
+    TicketRelatedWorkerAddRequest,
+    TicketRelatedWorkerResponse,
+    TicketRelatedWorkersQuery,
+    TicketRelatedWorkersResponse,
     WorkspaceTicketTagList,
     WorkspaceTicketTag,
     RuntimeManagementApiError,
@@ -2177,6 +2203,39 @@ pub trait ServerApi {
         #[path] runtime_id: String,
         #[path] worker_id: String,
     ) -> Result<WorkerControlDetails, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/inspect",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_inspect(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::ManagedWorkerWorkdirInspectRequest,
+    ) -> Result<worker_workdirs::ManagedWorkerWorkdirInspection, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/change",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_change(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::ManagedWorkerWorkdirMutationRequest,
+    ) -> Result<worker_workdirs::ManagedWorkerWorkdirOperation, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/status",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_status(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::ManagedWorkerWorkdirStatusRequest,
+    ) -> Result<worker_workdirs::ManagedWorkerWorkdirStatusResponse, RepositoryApiError>;
     #[get(
         "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/permissions/{permission}",
         status = 204,
@@ -2229,8 +2288,23 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[body] request: RuntimeWorkerLifecycleRequest,
-    ) -> Result<RuntimeWorkerLifecycleResult, RepositoryApiError>;
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/cancel/outcome",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_control_cancel_outcome(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] runtime_id: String,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
+
     #[post(
         "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/stop",
         status = 200,
@@ -3084,8 +3158,8 @@ pub trait ServerApi {
         #[extension] context: ServerRequestContext,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[body] request: RuntimeWorkerLifecycleRequest,
-    ) -> Result<RuntimeWorkerLifecycleResult, RepositoryApiError>;
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
 
     #[post(
         "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel",
@@ -3100,8 +3174,24 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[body] request: RuntimeWorkerLifecycleRequest,
-    ) -> Result<RuntimeWorkerLifecycleResult, RepositoryApiError>;
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
+
+    #[post(
+        "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel/outcome",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        bearer_auth = true,
+        browser_auth = true, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_worker_cancel_outcome(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] runtime_id: String,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RepositoryApiError>;
 
     #[get(
         "/api/w/{workspace_id}/repositories",
@@ -3826,6 +3916,23 @@ pub trait ServerApi {
         #[path] working_directory_id: String,
     ) -> Result<WorkingDirectoryDetailResponse, WorkdirManagementApiError>;
 
+    #[get(
+        "/api/w/{workspace_id}/working-directories/{working_directory_id}/filesystem-capacity",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503],
+        additional_error_content_types = ["application/problem+json"],
+        client_error_hook = true,
+        bearer_auth = true,
+        browser_auth = true
+    )]
+    async fn workspace_workdir_filesystem_capacity(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+        #[path] working_directory_id: String,
+    ) -> Result<WorkingDirectoryFilesystemCapacityResponse, WorkdirHttpApiError>;
+
     #[delete(
         "/api/w/{workspace_id}/working-directories/{working_directory_id}",
         status = 200,
@@ -4318,6 +4425,24 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketShowRequest,
     ) -> Result<TicketDetail, RepositoryApiError>;
+
+    #[post("/api/w/{workspace_id}/tickets/{id}/related-workers/query", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_related_workers_query(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketRelatedWorkersQuery,
+    ) -> Result<TicketRelatedWorkersResponse, RepositoryApiError>;
+
+    #[post("/api/w/{workspace_id}/tickets/{id}/related-workers", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_related_worker_add(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketRelatedWorkerAddRequest,
+    ) -> Result<TicketRelatedWorkerResponse, RepositoryApiError>;
 
     #[get("/api/w/{workspace_id}/tickets/{id}/assignments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_assignment_list(
@@ -4958,18 +5083,11 @@ pub struct PasskeyRegistrationCompleteRequest {
     pub credential: RegisterPublicKeyCredential,
 }
 
-/// Normal discoverable login omits the handle: the authenticator selects a credential.
-/// An explicit handle selects legacy identified-account login, for non-resident keys or
-/// keys registered with an old random WebAuthn user handle. This never adds a key or
-/// falls back to another identity. Authenticate first, then enroll an RK from Account.
-/// Existing challenge states are short-lived and are not migrated to the new ceremony.
+/// The authenticator selects a credential without a preselected account.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct PasskeyLoginOptionsRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
-    pub handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typescript", ts(optional = nullable))]
     pub browser_origin: Option<String>,
@@ -8342,6 +8460,7 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
     pub workspace_id: String,
     pub alias: String,
     pub working_directory_id: String,
+    pub connection_id: String,
     pub capabilities: workdir::WorkdirSessionCapabilities,
     /// Present for attachment responses, absent after detach.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -8355,7 +8474,10 @@ pub struct CurrentWorkerWorkdirAttachmentResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CurrentWorkerWorkdirOperationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<workdir::diagnostic::OperationRef>,
     pub target_workdir: String,
+    pub expected_connection_id: String,
     pub operation: workdir::http::WorkdirSessionOperation,
 }
 
@@ -8863,7 +8985,6 @@ pub struct TicketQueryItem {
     pub evidence: TicketEvidenceSummary,
     pub merge_requests: Vec<TicketMergeRequestSummary>,
     pub merge_request: Option<TicketMergeRequestSummary>,
-    pub current_worker: Option<TicketAssignmentSummary>,
     /// Last closure/correction key, retained across reopening for ABA-safe CAS.
     pub closure_operation_key: Option<String>,
     #[cfg_attr(feature = "typescript", ts(type = "TicketClosureJudgment | null"))]
@@ -8963,7 +9084,8 @@ pub struct TicketDetail {
         ts(type = "Array<TicketAssignmentTrackingProjection>")
     )]
     pub assignment_tracking: Vec<ticket::TicketAssignmentTrackingProjection>,
-    pub current_worker: Option<TicketAssignmentSummary>,
+    #[cfg_attr(feature = "typescript", ts(type = "TicketRelatedWorkersResponse"))]
+    pub related_workers: TicketRelatedWorkersResponse,
     pub assignment_diagnostics: Vec<String>,
     pub action_eligibility: TicketActionEligibility,
     pub merge_requests: Vec<TicketMergeRequestSummary>,
@@ -9181,6 +9303,25 @@ transparent_ticket_dto!(TicketParentRequest, ticket::TicketParentSetRequest);
 transparent_ticket_dto!(TicketParentResponse, ticket::TicketParentLink);
 transparent_ticket_dto!(TicketChildrenQuery, ticket::TicketChildrenRequest);
 transparent_ticket_dto!(TicketChildrenResponse, ticket::TicketChildrenPage);
+transparent_ticket_dto!(
+    TicketRelatedWorkerAddRequest,
+    ticket::TicketRelatedWorkerAddRequest
+);
+/// Historical identity metadata, not a Runtime availability observation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct TicketRelatedWorkerResponse {
+    #[serde(flatten)]
+    pub record: ticket::TicketRelatedWorkerRecord,
+    pub worker_resource_key: Option<String>,
+}
+transparent_ticket_dto!(TicketRelatedWorkersQuery, ticket::TicketRelatedWorkersQuery);
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+pub struct TicketRelatedWorkersResponse {
+    pub workspace_id: String,
+    pub ticket_id: String,
+    pub items: Vec<TicketRelatedWorkerResponse>,
+    pub next_cursor: Option<String>,
+}
 transparent_ticket_dto!(WorkspaceTicketTagList, Vec<ticket::WorkspaceTag>);
 transparent_ticket_dto!(WorkspaceTicketTag, ticket::WorkspaceTag);
 transparent_ticket_dto!(TicketRecordRef, ticket::TicketRef);
@@ -9223,10 +9364,8 @@ pub struct TicketRelationSearchRequest {
     pub kind: Option<ticket::TicketRelationKind>,
 }
 
-/// Selected existing live Workdir attachment, including its current connection
-/// identity. The Workspace authority validates the selection against live
-/// attachments; callers must select them explicitly, and use an empty list
-/// only when the Worker has no live Workdirs.
+/// Exact attachment selection retained for replay of accepted legacy Worker claims.
+/// New connection intents use the managed Worker Workdir operations, not Ticket assignment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
@@ -9240,7 +9379,8 @@ pub struct TicketWorkerAttachmentBinding {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct SetTicketRoleAssignmentRequest {
-    /// Observed delegation required for Orchestrator Ticket starts; manual starts omit it.
+    /// Observed delegation for replay of accepted legacy Worker starts.
+    /// New Subject delegations omit it; new Worker claims are retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestrator_assignment_id: Option<String>,
 
@@ -11659,7 +11799,10 @@ pub struct CreateWorkspaceWorkerRequest {
     /// Explicit product Feature connections. Backend validation turns these into
     /// trusted host attachments; Runtime and Profile inputs cannot self-attest them.
     pub feature_connections: WorkspaceWorkerFeatureConnectionsRequest,
-    /// Backend idempotency key used only for authenticated Worker-owned spawn/control.
+    /// Caller-chosen idempotency key for ordinary Worker creation.
+    /// Account-origin creation requires it; Worker-origin creation binds it through
+    /// the authenticated worker-control reservation. Exact retries retain the same
+    /// key and full input.
     #[serde(default)]
     pub control_operation_id: Option<String>,
     /// Omission selects the shared Worker default; Host authenticates the issuer separately.
@@ -13237,9 +13380,16 @@ mod tests {
         ] {
             let schema = serde_json::to_value(schema).unwrap();
             let properties = schema["properties"].as_object().unwrap();
-            assert!(properties.contains_key("current_worker"));
+            assert!(!properties.contains_key("current_worker"));
             assert!(!properties.contains_key("current_coder"));
         }
+        let detail = serde_json::to_value(schemars::schema_for!(TicketDetail)).unwrap();
+        assert!(
+            detail["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("related_workers")
+        );
     }
 
     #[test]
@@ -14585,15 +14735,15 @@ mod tests {
             workspace_id: "workspace".to_string(),
             alias: "checkout".to_string(),
             working_directory_id: "workdir".to_string(),
+            connection_id: "detached-connection".to_string(),
             capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
             environment: None,
             attached: false,
             already_attached: false,
         };
         let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["already_attached"], false);
-        assert!(value.get("connection_id").is_none());
+        assert_eq!(value["connection_id"], "detached-connection");
         assert_eq!(
             serde_json::from_value::<CurrentWorkerWorkdirAttachmentResponse>(value).unwrap(),
             response
@@ -16008,11 +16158,15 @@ mod openapi_artifact_tests {
             "worker_control_authorize",
             "worker_control_details",
             "worker_control_cancel",
+            "worker_control_cancel_outcome",
             "worker_control_input",
             "worker_control_list",
             "worker_control_restore",
             "worker_control_spawn",
             "worker_control_stop",
+            "worker_workdir_inspect",
+            "worker_workdir_change",
+            "worker_workdir_status",
             "worker_observation_capture",
             "worker_observation_sessions",
             "subjektiv_stage_candidate",
@@ -16401,6 +16555,8 @@ mod workdir_error_diagnostic_tests {
     #[test]
     fn workdir_internal_diagnostics_never_enter_public_error_body_or_schema() {
         let mut error = WorkdirOperationApiError::provider(workdir::http::WorkdirTransportError {
+            host_authorization: None,
+            operation_ref: None,
             failure_reason: None,
             code: workdir::http::WorkdirTransportErrorCode::Denied,
             message: "Workdir operation was denied".to_string(),

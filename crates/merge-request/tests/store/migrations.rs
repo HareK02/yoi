@@ -45,12 +45,7 @@ fn rows(c: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
 fn reopen(dir: &tempfile::TempDir) -> MergeRequestStore {
     MergeRequestStore::open(
         dir.path().join("db"),
-        Arc::new(Assignments(Arc::new(Mutex::new(CurrentAssignment {
-            assignment_id: "A".into(),
-            ticket_id: "T".into(),
-            runtime_id: "runtime".into(),
-            worker_id: "coder".into(),
-        })))),
+        Arc::new(AllowOpen),
         Arc::new(Repositories),
     )
     .unwrap()
@@ -138,7 +133,7 @@ fn history_only_upgrade_rolls_back_retries_and_preserves_receipt_and_legacy_data
     let (dir, store) = fixture();
     open(&store);
     let review = approve(&store, "source", "approved");
-    let completion = integration::completion(&review);
+    let completion = integration::completion(&store, &review);
     let merged = store.complete(completion.clone()).unwrap();
     let c = Connection::open(dir.path().join("db")).unwrap();
     freeze_supported_schema(&c, 16);

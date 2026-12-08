@@ -35,6 +35,14 @@ export type DriveHttpFailureDetails = { classification: DriveFailureClassificati
 
 export type DriveHttpOperation = "request" | "root" | "capabilities" | "metadata" | "list" | "search" | "read_text" | "read_chunk" | "download" | "mutate" | "upload" | "request_status" | "grant_create" | "grant_revoke" | "grant_list";
 
+export type HostAuthorizationClassification = "denied" | "unavailable" | "transport" | "invalid_response" | "outcome_unknown" | "rejected" | "request_failed";
+
+export type HostAuthorizationFailure = { classification: HostAuthorizationClassification; reason: HostAuthorizationReason; request_ref?: WorkdirOperationRef | null; verification: HostAuthorizationVerification; };
+
+export type HostAuthorizationReason = "invalid" | "invalid_format" | "invalid_encoding" | "malformed_claims" | "invalid_runtime_public_key" | "invalid_signature" | "issuer_mismatch" | "audience_mismatch" | "workspace_mismatch" | "worker_mismatch" | "permission_mismatch" | "method_mismatch" | "path_mismatch" | "body_digest_mismatch" | "issued_in_future" | "expired" | "backend_audience_unavailable" | "runtime_trust_authority_unavailable" | "runtime_trust_missing_or_revoked" | "replay_authority_unavailable" | "replay" | "verification_time_out_of_range" | "worker_catalog_authority_unavailable" | "worker_reservation_authority_unavailable" | "worker_catalog_membership" | "worker_singleton_authority_unavailable" | "worker_singleton_authority_denied" | "db_capacity_exceeded" | "db_executor_unavailable" | "db_operation_outcome_unknown" | "database_authority_unavailable" | "host_authorization_denied" | "host_authorization_unavailable" | "host_authorization_transport" | "host_authorization_response_invalid" | "host_authorization_outcome_unknown" | "host_authorization_rejected" | "host_authorization_request_failed";
+
+export type HostAuthorizationVerification = "unverified" | "signature_verified" | "request_verified";
+
 export type RepositoryAccessDetails = { operation: RepositoryAccessOperation; reason: RepositoryAccessReason; };
 
 export type RepositoryAccessOperation = "project_access" | "create_credential" | "rotate_credential" | "delete_credential" | "put_host_trust" | "delete_host_trust" | "default_ssh_binding" | "lease_ssh_access";
@@ -49,17 +57,19 @@ export type RepositoryFailureReason = "registration_intent_conflict" | "unknown_
 
 export type WorkdirDenialReason = "scope_resolution_unavailable" | "scope_comparison_unavailable" | "scoped_capability_denied" | "logical_scope_exceeded" | "invalid_scoped_path" | "child_write_lease_conflict" | "empty_scope" | "parent_capability_denied" | "command_requires_writable_scope" | "parent_scope_exceeded" | "cwd_outside_readable_scope" | "read_only_session" | "external_root_symlink" | "external_root_changed" | "external_root_moved" | "external_scope_symlink" | "attachment_scope_exceeded" | "delegated_scope_exceeded" | "checkout_output_root_exceeded" | "provider_root_exceeded" | "provider_symlink_denied" | "checkout_target_denied" | "checkout_create_parent_denied" | "checkout_search_path_denied" | "checkout_enumeration_denied" | "path_out_of_scope" | "symlink_target_out_of_scope" | "path_read_only" | "os_permission_denied" | "unclassified_permission_denied";
 
-export type WorkdirFailureDetails = { classification: WorkdirTransportErrorCode; denial_reason?: WorkdirDenialReason | null; failure_reason?: WorkdirFailureReason | null; operation: WorkdirFailureOperation; };
+export type WorkdirFailureDetails = { classification: WorkdirTransportErrorCode; denial_reason?: WorkdirDenialReason | null; failure_reason?: WorkdirFailureReason | null; host_authorization?: HostAuthorizationFailure | null; operation: WorkdirFailureOperation; operation_ref?: WorkdirOperationRef | null; };
 
-export type WorkdirFailureOperation = "session_open" | "session_close" | "attachment_projection" | "authorize_scope" | "scope_rules_overlap" | "checkout_search" | "checkout_observe" | "checkout_execute" | "stat" | "read" | "read_bytes" | "write" | "edit" | "list" | "glob" | "grep" | "command_start" | "command_status" | "command_output" | "command_cancel";
+export type WorkdirFailureOperation = "session_open" | "session_close" | "attachment_projection" | "authorize_scope" | "scope_rules_overlap" | "checkout_search" | "checkout_observe" | "checkout_execute" | "filesystem_capacity" | "checked_filesystem_capacity" | "stat" | "read" | "read_bytes" | "write" | "edit" | "list" | "glob" | "grep" | "command_start" | "command_status" | "command_output" | "command_cancel";
 
-export type WorkdirFailureReason = "session_closed" | "provider_unavailable" | "provider_grant_expired" | "provider_admission_closed" | "provider_dispatch_rejected" | "provider_response_lost" | "provider_operation_timeout" | "command_terminal_missing" | "audit_store_unavailable" | "http_timeout" | "http_connect" | "http_transfer" | "http_response_invalid" | "http_response_too_large" | "operation_result_mismatch" | "read_limit_exceeded" | "session_identity_mismatch" | "session_open_task_failed" | "session_open_failed" | "authorization_missing" | "authorization_stale" | "authorization_unavailable" | "signing_identity_unavailable" | "authorization_sign_failed" | "runtime_stopped" | "runtime_state_unavailable" | "runtime_backend_unavailable" | "runtime_owner_mismatch" | "runtime_invalid_request" | "working_directory_not_found" | "working_directory_not_active" | "working_directory_record_invalid" | "working_directory_access_unavailable" | "session_registry_unavailable" | "attachment_projection_unavailable";
+export type WorkdirFailureReason = "host_authorization_denied" | "host_authorization_unavailable" | "host_authorization_transport" | "host_authorization_response_invalid" | "host_authorization_outcome_unknown" | "host_authorization_rejected" | "host_authorization_request_failed" | "session_closed" | "attachment_revoked" | "attachment_admission_closed" | "provider_unavailable" | "provider_busy" | "provider_lock_poisoned" | "provider_capacity_reached" | "provider_io_failed" | "provider_io_timeout" | "provider_grant_expired" | "provider_admission_closed" | "provider_dispatch_rejected" | "provider_response_lost" | "provider_operation_timeout" | "command_terminal_missing" | "audit_store_unavailable" | "http_timeout" | "http_connect" | "http_transfer" | "http_response_invalid" | "http_response_too_large" | "operation_result_mismatch" | "read_limit_exceeded" | "session_identity_mismatch" | "session_open_task_failed" | "session_open_failed" | "authorization_missing" | "authorization_stale" | "authorization_unavailable" | "signing_identity_unavailable" | "authorization_sign_failed" | "runtime_stopped" | "runtime_state_unavailable" | "runtime_backend_unavailable" | "runtime_owner_mismatch" | "runtime_invalid_request" | "working_directory_not_found" | "working_directory_not_active" | "working_directory_record_invalid" | "working_directory_access_unavailable" | "session_registry_unavailable" | "attachment_projection_unavailable";
 
 export type WorkdirManagementFailure = { operation: WorkdirManagementOperation; reason: WorkdirManagementReason; };
 
 export type WorkdirManagementOperation = "create" | "list" | "detail" | "cleanup" | "repository_access" | "repository_ref" | "attach" | "detach" | "grant_create" | "grant_inspect" | "grant_revoke" | "grant_connect" | "grant_cleanup";
 
 export type WorkdirManagementReason = "embedded_worker_workdir_unsupported" | "external_workdir_legacy_permissions" | "workdir_attachment_registry_not_found" | "workdir_attachment_not_available" | "workdir_attachment_grant_bound_required" | "workdir_external_grant_unavailable" | "external_workdir_grant_state_outcome_unknown" | "external_workdir_grant_not_found" | "external_workdir_grant_creator_required" | "external_workdir_grant_display_name_invalid" | "external_workdir_grant_ttl_invalid" | "external_workdir_grant_provider_identity_invalid" | "external_workdir_grant_revoked" | "external_workdir_grant_expired" | "external_workdir_grant_activation_failed" | "external_workdir_connection_state_failed" | "external_workdir_connection_transport_failed" | "external_workdir_connection_protocol_failed" | "external_workdir_connection_persistence_failed" | "external_workdir_connection_query_failed" | "external_workdir_grant_audit_failed" | "external_workdir_grant_cleanup_persistence_failed" | "external_workdir_grant_cleanup_query_failed" | "external_workdir_grant_attachment_release_failed" | "external_workdir_grant_cleanup_outcome_unknown" | "workdir_attachment_conflict" | "workdir_attachment_persistence_failed" | "workdir_attachment_state_outcome_unknown" | "workdir_attachment_projection_failed" | "workdir_attachment_runtime_result_unavailable" | "workdir_occupied" | "working_directory_not_found" | "working_directory_not_active" | "working_directory_create_failed" | "working_directory_exists" | "working_directory_git_failed" | "working_directory_git_unavailable" | "working_directory_id_invalid" | "working_directory_list_failed" | "working_directory_materializer_unsupported" | "working_directory_record_invalid" | "working_directory_record_serialize_failed" | "working_directory_record_write_failed" | "working_directory_relative_cwd_escape_rejected" | "working_directory_relative_cwd_invalid" | "working_directory_relative_cwd_unavailable" | "working_directory_non_utf8_path" | "working_directory_root_unavailable" | "working_directory_remote_repository_access_invalid" | "working_directory_remote_repository_access_required" | "working_directory_remote_repository_host_trust_mismatch" | "working_directory_repository_access_binding_mismatch" | "working_directory_repository_access_expired" | "working_directory_repository_access_not_applicable" | "working_directory_repository_access_setup_failed" | "working_directory_repository_access_unavailable" | "working_directory_repository_agent_failed" | "working_directory_repository_agent_unavailable" | "working_directory_repository_limit_exceeded" | "working_directory_repository_materialization_authority_invalid" | "working_directory_repository_materialization_authority_required" | "working_directory_repository_plain_http_unsupported" | "working_directory_repository_provider_unsupported" | "working_directory_repository_selector_invalid" | "working_directory_repository_selector_unresolved" | "working_directory_repository_source_invalid" | "working_directory_repository_timeout" | "working_directory_repository_clone_failed" | "working_directory_repository_checkout_failed" | "working_directory_repository_policy_failed" | "working_directory_repository_access_denied" | "working_directory_repository_host_trust_failed" | "working_directory_repository_authentication_failed" | "working_directory_repository_connection_failed" | "working_directory_repository_not_found" | "repository_ref_not_found" | "repository_ref_provider_timeout" | "repository_ref_provider_unavailable" | "repository_ref_provider_auth_failed" | "repository_ref_response_invalid" | "repository_ref_selector_invalid" | "working_directory_cleanup_mount_present" | "working_directory_cleanup_mount_check_unavailable" | "working_directory_cleanup_permission_denied" | "working_directory_cleanup_resource_busy" | "working_directory_cleanup_storage_unavailable" | "working_directory_cleanup_ownership_unknown" | "working_directory_cleanup_changes_present" | "working_directory_cleanup_changes_unknown";
+
+export type WorkdirOperationRef = string & { readonly "__yoiStringLength": "36..36"; readonly "__yoiStringPattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"; };
 
 export type WorkdirTransportErrorCode = "not_found" | "conflict" | "outcome_unknown" | "not_dispatched" | "unsupported" | "invalid_request" | "denied" | "out_of_scope" | "symlink_out_of_scope" | "broken_symlink" | "symlink_target_is_directory" | "read_only" | "is_directory" | "symlink_directory_not_traversed" | "unknown_command" | "unavailable" | "io" | "transport" | "internal";
 
@@ -570,8 +580,22 @@ export const DOMAIN_FAILURE_CONTRACTS = {
         null
       ],
       "failure_reason": [
+        "host_authorization_denied",
+        "host_authorization_unavailable",
+        "host_authorization_transport",
+        "host_authorization_response_invalid",
+        "host_authorization_outcome_unknown",
+        "host_authorization_rejected",
+        "host_authorization_request_failed",
         "session_closed",
+        "attachment_revoked",
+        "attachment_admission_closed",
         "provider_unavailable",
+        "provider_busy",
+        "provider_lock_poisoned",
+        "provider_capacity_reached",
+        "provider_io_failed",
+        "provider_io_timeout",
         "provider_grant_expired",
         "provider_admission_closed",
         "provider_dispatch_rejected",
@@ -607,6 +631,88 @@ export const DOMAIN_FAILURE_CONTRACTS = {
         "attachment_projection_unavailable",
         null
       ],
+      "host_authorization": {
+        "any_of": [
+          {
+            "fields": {
+              "classification": [
+                "denied",
+                "unavailable",
+                "transport",
+                "invalid_response",
+                "outcome_unknown",
+                "rejected",
+                "request_failed"
+              ],
+              "reason": [
+                "invalid",
+                "invalid_format",
+                "invalid_encoding",
+                "malformed_claims",
+                "invalid_runtime_public_key",
+                "invalid_signature",
+                "issuer_mismatch",
+                "audience_mismatch",
+                "workspace_mismatch",
+                "worker_mismatch",
+                "permission_mismatch",
+                "method_mismatch",
+                "path_mismatch",
+                "body_digest_mismatch",
+                "issued_in_future",
+                "expired",
+                "backend_audience_unavailable",
+                "runtime_trust_authority_unavailable",
+                "runtime_trust_missing_or_revoked",
+                "replay_authority_unavailable",
+                "replay",
+                "verification_time_out_of_range",
+                "worker_catalog_authority_unavailable",
+                "worker_reservation_authority_unavailable",
+                "worker_catalog_membership",
+                "worker_singleton_authority_unavailable",
+                "worker_singleton_authority_denied",
+                "db_capacity_exceeded",
+                "db_executor_unavailable",
+                "db_operation_outcome_unknown",
+                "database_authority_unavailable",
+                "host_authorization_denied",
+                "host_authorization_unavailable",
+                "host_authorization_transport",
+                "host_authorization_response_invalid",
+                "host_authorization_outcome_unknown",
+                "host_authorization_rejected",
+                "host_authorization_request_failed"
+              ],
+              "request_ref": {
+                "any_of": [
+                  {
+                    "max_length": 36,
+                    "min_length": 36,
+                    "string_pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                  },
+                  [
+                    null
+                  ]
+                ]
+              },
+              "verification": [
+                "unverified",
+                "signature_verified",
+                "request_verified"
+              ]
+            },
+            "required": [
+              "classification",
+              "reason",
+              "verification"
+            ]
+          },
+          [
+            null
+          ]
+        ]
+      },
       "operation": [
         "session_open",
         "session_close",
@@ -616,6 +722,8 @@ export const DOMAIN_FAILURE_CONTRACTS = {
         "checkout_search",
         "checkout_observe",
         "checkout_execute",
+        "filesystem_capacity",
+        "checked_filesystem_capacity",
         "stat",
         "read",
         "read_bytes",
@@ -628,7 +736,19 @@ export const DOMAIN_FAILURE_CONTRACTS = {
         "command_status",
         "command_output",
         "command_cancel"
-      ]
+      ],
+      "operation_ref": {
+        "any_of": [
+          {
+            "max_length": 36,
+            "min_length": 36,
+            "string_pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          [
+            null
+          ]
+        ]
+      }
     },
     "reason_fields": [
       "failure_reason",
@@ -636,7 +756,9 @@ export const DOMAIN_FAILURE_CONTRACTS = {
       "classification"
     ],
     "reasons": [
+      "attachment_admission_closed",
       "attachment_projection_unavailable",
+      "attachment_revoked",
       "attachment_scope_exceeded",
       "audit_store_unavailable",
       "authorization_missing",
@@ -661,6 +783,13 @@ export const DOMAIN_FAILURE_CONTRACTS = {
       "external_root_moved",
       "external_root_symlink",
       "external_scope_symlink",
+      "host_authorization_denied",
+      "host_authorization_outcome_unknown",
+      "host_authorization_rejected",
+      "host_authorization_request_failed",
+      "host_authorization_response_invalid",
+      "host_authorization_transport",
+      "host_authorization_unavailable",
       "http_connect",
       "http_response_invalid",
       "http_response_too_large",
@@ -683,8 +812,13 @@ export const DOMAIN_FAILURE_CONTRACTS = {
       "path_out_of_scope",
       "path_read_only",
       "provider_admission_closed",
+      "provider_busy",
+      "provider_capacity_reached",
       "provider_dispatch_rejected",
       "provider_grant_expired",
+      "provider_io_failed",
+      "provider_io_timeout",
+      "provider_lock_poisoned",
       "provider_operation_timeout",
       "provider_response_lost",
       "provider_root_exceeded",

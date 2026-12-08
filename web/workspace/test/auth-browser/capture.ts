@@ -30,11 +30,7 @@ const fill = (selector: string, value: string): Interaction => ({
 const id = 'label:has-text("ID (handle)") input';
 const loginButton = 'button:text-is("Log in with passkey")';
 const login = [click(loginButton)];
-const legacyLogin = [
-  click('summary:text-is("Use an older key with account ID")'),
-  fill(id, "alice"),
-  click('button:text-is("Log in with older key")'),
-];
+
 const register = [
   fill(id, "alice"),
   fill('label:has-text("Display name") input', "Alice"),
@@ -63,7 +59,7 @@ const routes: RouteScenario[] = [
   route("login", "/login?fixture=anonymous", `${loginButton}:enabled`, [
     {
       id: "initial",
-      label: "ID-free primary login; explicit older-key disclosure",
+      label: "ID-free passkey login",
       fullPage: true,
     },
     {
@@ -72,19 +68,10 @@ const routes: RouteScenario[] = [
       fullPage: true,
       interaction: [{ action: "press", selector: loginButton, key: "Tab" }, {
         action: "press",
-        selector: 'summary:text-is("Use an older key with account ID")',
+        selector: 'a:text-is("Create a new account")',
         key: "Shift+Tab",
       }],
       ready: ready('button:text-is("Log in with passkey"):focus-visible'),
-    },
-    {
-      id: "legacy-expanded",
-      label: "Explicit old-key compatibility and safe migration guidance",
-      fullPage: true,
-      interaction: [
-        click('summary:text-is("Use an older key with account ID")'),
-      ],
-      ready: ready(`${id}:visible`),
     },
   ]),
   route(
@@ -281,23 +268,6 @@ const routes: RouteScenario[] = [
         }],
       );
     })
-  ),
-  ...["pending", "cancel", "unsupported", "error", "expired"].map((state) =>
-    route(
-      `legacy-login-${state}`,
-      `/login?fixture=login-${state}`,
-      `${loginButton}:enabled`,
-      [{
-        id: "result",
-        label:
-          `Explicit compatibility ${state}; not confirmed login or enrollment`,
-        fullPage: true,
-        interaction: legacyLogin,
-        ready: ready(
-          state === "pending" ? '[role="status"]' : '[role="alert"]',
-        ),
-      }],
-    )
   ),
   route(
     "activation-entry",

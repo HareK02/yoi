@@ -804,6 +804,7 @@ pub fn canonical_worker_operation(operation: &str) -> Option<&'static str> {
         "worker.restore" => Some("worker.restore"),
         "worker.remove" => Some("worker.remove"),
         "worker.observe" => Some("worker.observe"),
+        "worker.workdir_connections" => Some("worker.workdir_connections"),
         _ => None,
     }
 }
@@ -1213,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_operation_scopes_accept_only_seven_exact_current_operations() {
+    fn worker_operation_scopes_accept_only_exact_current_operations() {
         let resource = PermissionResource::WorkerOperation {
             workspace_id: "ws".into(),
         };
@@ -1225,6 +1226,7 @@ mod tests {
             "worker.restore",
             "worker.remove",
             "worker.observe",
+            "worker.workdir_connections",
         ] {
             assert_eq!(canonical_worker_operation(operation), Some(operation));
             let permission = ScopedPermission {

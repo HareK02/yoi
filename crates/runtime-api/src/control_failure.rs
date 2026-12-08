@@ -16,6 +16,14 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             | C::UnsupportedOperation => S::BadRequest,
             C::AuthorizationFailed | C::WorkspaceBindingMismatch => S::Forbidden,
             C::CreateRequestConflict
+            | C::CancelObservationStale
+            | C::CancelRequestConflict
+            | C::CancelResultCapacity
+            | C::CommandSubjectReleaseReserved
+            | C::CommandIdExhausted
+            | C::CommandInvalidState
+            | C::CommandIdStale
+            | C::CommandConflict
             | C::RestoreObservationStale
             | C::RestoreObservationConflict
             | C::RestoreAdmissionBusy
@@ -24,9 +32,11 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             | C::StopAdmissionBusy
             | C::StopRequestInterrupted
             | C::ExecutionRejected => S::Conflict,
-            C::RuntimeStopped | C::ExecutionUnavailable | C::ConfigurationUnavailable => {
-                S::Unavailable
-            }
+            C::RuntimeStopped
+            | C::ExecutionUnavailable
+            | C::ConfigurationUnavailable
+            | C::CommandControllerClosed
+            | C::CommandSendFailed => S::Unavailable,
             C::ExecutionFailed
             | C::PersistenceFailed
             | C::StopTerminatedPersistenceFailed
@@ -41,7 +51,7 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             | C::RecordingSourceUnavailable
             | C::RecordingOwnershipUnknown
             | C::RecordingExecutionUnconfirmed => S::Unavailable,
-            C::TimedOut => S::GatewayTimeout,
+            C::TimedOut | C::CommandAcknowledgementTimedOut => S::GatewayTimeout,
             C::WorkingDirectoryFailed
             | C::ConnectionFailed
             | C::ResponseTooLarge
@@ -178,6 +188,26 @@ mod tests {
             ));
         }
     }
+    #[test]
+    fn cancellation_preflight_and_command_causes_have_owner_selected_statuses() {
+        use RuntimeControlCause as C;
+        for (cause, status) in [
+            (C::CancelObservationStale, 409),
+            (C::CancelRequestConflict, 409),
+            (C::CancelResultCapacity, 409),
+            (C::CommandControllerClosed, 503),
+            (C::CommandSubjectReleaseReserved, 409),
+            (C::CommandIdExhausted, 409),
+            (C::CommandInvalidState, 409),
+            (C::CommandIdStale, 409),
+            (C::CommandConflict, 409),
+            (C::CommandAcknowledgementTimedOut, 504),
+            (C::CommandSendFailed, 503),
+        ] {
+            assert_eq!(control_problem(cause).unwrap().status, status);
+        }
+    }
+
     #[test]
     fn command_http_failure_retains_unknown_delivery_and_rejection_distinctly() {
         use protocol::{WorkerCommandKind as K, WorkerCommandResult as R};

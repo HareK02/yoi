@@ -50,6 +50,16 @@ creator identities remain explicitly nullable, not inferred from later editors.
 The retained base SQL and frozen fixture schemas remain unchanged; fresh creation
 composes the ordered post migration.
 
+## Related Workers
+
+[`TicketRelatedWorkerRecord`] is append-only participation evidence, not responsibility
+or execution authority. It retains stable Runtime/Worker identifiers without a registry
+foreign key or live lookup. The Host authenticates and authorizes the Ticket before
+calling storage, including on exact replay. Original Worker assignment identities and
+roles migrate as legacy provenance, preserving actor/time; pending and failed assignment
+operations are not success evidence. The original assignment-history reader remains
+available for consumers that need only the source history.
+
 ## Subject responsibility schema
 
 Component migration 14 owns the Subject principal CHECKs and assignment/current,
@@ -61,7 +71,7 @@ verify the owning schema and never install a host-dependent fixture or fallback.
 
 Retained host startup migrations must instead call
 `migrate_historical_sqlite_ticket_schema_in_transaction(&Connection, HistoricalTicketSchemaTarget)`
-with the explicit `Cases10`, `Tracking11`, `Posts12`, or `Content13` boundary. This
+with an explicit supported historical boundary. This
 bounded API shares the latest composer's migration engine; it cannot select arbitrary
 versions or downgrade a current store. If the applied version is already newer, it
 verifies that actual contract without replaying old steps or relabelling receipts.

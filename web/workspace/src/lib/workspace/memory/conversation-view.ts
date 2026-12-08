@@ -11,6 +11,7 @@ export type ConversationMessageView = {
   text: string;
   own: boolean;
   author: string;
+  createdAt?: string | null;
   local?: boolean;
   delivery?: { operationId: string; state: ConversationOutgoing["state"] };
 };
@@ -24,6 +25,7 @@ export function conversationMessageView(
   return {
     id: message.id,
     text: message.text,
+    createdAt: message.created_at,
     own,
     author: own ? "You" : message.sender.kind === "subject" ? subjectName : "Participant",
   };

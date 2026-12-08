@@ -12,6 +12,8 @@
 //! verification follows Runtime's current Workspace trust. Past connection tests are not reused
 //! as authentication state.
 
+mod filesystem_capacity;
+
 use crate::Error;
 use crate::resource_broker::BackendResourceBroker;
 #[cfg(test)]
@@ -98,26 +100,31 @@ fn session_recording_capture_transport_budget() -> Result<usize, RuntimeDiagnost
     // endpoint's availability enum. Measure that wrapper from the actual wire
     // DTO rather than reserving an arbitrary number of bytes. The generated
     // Axum/reqwest contract serializes this DTO directly, with no other envelope.
-    let slice = session_store::capture::RecordingCaptureSlice {
-        capture: session_store::capture::CaptureDto {
-            version: 1,
-            session_id: String::new(),
-            segment_id: String::new(),
-            view_entry_count: 0,
-            entries: Vec::new(),
-        },
-        next: None,
-    };
-    let encode_error = |_| {
+    let encode_error = || {
         diagnostic(
             "recording_capture_transport_budget_failed",
             HostDiagnosticSeverity::Error,
             "could not measure recording capture response envelope",
         )
     };
-    let slice_bytes = serde_json::to_vec(&slice).map_err(encode_error)?.len();
+    let slice = session_store::capture::RecordingCaptureSlice {
+        capture: session_store::capture::SessionCapture::from_entries(
+            "envelope".to_owned(),
+            "envelope".to_owned(),
+            0,
+            Vec::new(),
+            Default::default(),
+        )
+        .map_err(|_| encode_error())?,
+        next: None,
+    };
+    let slice_bytes = serde_json::to_vec(&slice)
+        .map_err(|_| encode_error())?
+        .len();
     let response = runtime_api::SessionRecordingCaptureAvailability::Captured { slice };
-    let response_bytes = serde_json::to_vec(&response).map_err(encode_error)?.len();
+    let response_bytes = serde_json::to_vec(&response)
+        .map_err(|_| encode_error())?
+        .len();
     Ok(MAX_REMOTE_RUNTIME_RESPONSE_BYTES - (response_bytes - slice_bytes))
 }
 
@@ -596,6 +603,39 @@ pub struct RuntimeOperationResponse {
     pub diagnostics: Vec<RuntimeDiagnostic>,
 }
 
+/// Exact live-route observation, not a source-opening capability.
+#[derive(Clone)]
+pub struct RuntimeWorkerRouteObservation {
+    pub observation: Option<runtime_api::WorkerWorkdirRouteObservation>,
+    pub cause: Option<RuntimeControlCause>,
+}
+
+fn route_reservation_response(
+    worker_id: &str,
+    expected: &runtime_api::WorkerWorkdirRouteReservationRequest,
+    reserved: runtime_api::WorkerWorkdirRouteReserved,
+) -> RuntimeOperationResponse {
+    if reserved.worker_ref.worker_id.to_string() != worker_id || reserved.reservation != *expected {
+        return RuntimeAttachmentOperationResponse::failure(Some(
+            RuntimeControlCause::InvalidResponse,
+        ))
+        .response;
+    }
+    RuntimeOperationResponse {
+        status: match reserved.outcome {
+            runtime_api::WorkerWorkdirRouteReservationOutcome::Reserved => {
+                RuntimeOperationStatus::Accepted
+            }
+            runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected => {
+                RuntimeOperationStatus::Rejected
+            }
+        },
+        cause: None,
+        worker: None,
+        diagnostics: Vec::new(),
+    }
+}
+
 impl RuntimeAttachmentOperationResponse {
     fn failure(cause: Option<RuntimeControlCause>) -> Self {
         let explanation = cause
@@ -635,6 +675,25 @@ impl RuntimeAttachmentOperationResponse {
             },
             receipt: Some(receipt),
         }
+    }
+}
+
+fn workdir_change_settled_response(
+    worker_id: &str,
+    request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    settled: runtime_api::WorkerWorkdirChangeSettled,
+) -> RuntimeOperationResponse {
+    if settled.worker_ref.worker_id.to_string() != worker_id || settled.request != *request {
+        return RuntimeAttachmentOperationResponse::failure(Some(
+            RuntimeControlCause::InvalidResponse,
+        ))
+        .response;
+    }
+    RuntimeOperationResponse {
+        status: RuntimeOperationStatus::Accepted,
+        cause: None,
+        worker: None,
+        diagnostics: Vec::new(),
     }
 }
 
@@ -680,16 +739,17 @@ impl RuntimeOperationResponse {
         // as rejected. This allowlist is attachment-specific, not a category or
         // retry-hint classifier. In particular, failed response observation and
         // post-rename uncertainty never prove that replacement did not execute.
+        // PersistenceFailed and canonical aggregate validation (InvalidRequest)
+        // can follow live route publication. Neither proves a pre-effect failure;
+        // public request validation belongs before the parent is accepted.
         let status = match cause {
             Some(
                 C::WorkerMissing
                 | C::InvalidWorkerIdentifier
-                | C::InvalidRequest
                 | C::RuntimeStopped
                 | C::WorkspaceBindingMismatch
                 | C::AuthorizationFailed
                 | C::UnsupportedOperation
-                | C::PersistenceFailed
                 | C::RequestEncodingFailed
                 | C::ClientSetupFailed
                 | C::ConfigurationUnavailable,
@@ -1429,12 +1489,49 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         }
     }
 
+    fn observe_worker_workdir_route(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> RuntimeWorkerRouteObservation {
+        RuntimeWorkerRouteObservation {
+            observation: None,
+            cause: Some(RuntimeControlCause::UnsupportedOperation),
+        }
+    }
+
+    fn reserve_worker_workdir_change(
+        &self,
+        _worker_id: &str,
+        _reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> RuntimeOperationResponse {
+        RuntimeAttachmentOperationResponse::failure(Some(RuntimeControlCause::UnsupportedOperation))
+            .response
+    }
+
     fn apply_worker_workdir_attachments_operation(
         &self,
         _worker_id: &str,
         _request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
     ) -> RuntimeAttachmentOperationResponse {
         RuntimeAttachmentOperationResponse::failure(Some(RuntimeControlCause::UnsupportedOperation))
+    }
+
+    fn apply_reserved_worker_workdir_change(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> RuntimeAttachmentOperationResponse {
+        RuntimeAttachmentOperationResponse::failure(Some(RuntimeControlCause::UnsupportedOperation))
+    }
+
+    fn settle_reserved_worker_workdir_change(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> RuntimeOperationResponse {
+        RuntimeAttachmentOperationResponse::failure(Some(RuntimeControlCause::UnsupportedOperation))
+            .response
     }
 
     fn observe_worker_workdir_attachments_operation(
@@ -1513,6 +1610,24 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         }
     }
 
+    fn filesystem_capacity<'a>(
+        &'a self,
+        _working_directory_id: &'a str,
+        _request: workdir::FilesystemCapacityRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<workdir::FilesystemCapacityResult, WorkdirError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async {
+            Err(WorkdirError::UnsupportedOperation(
+                "filesystem capacity".into(),
+            ))
+        })
+    }
+
     fn open_workdir_session<'a>(
         &'a self,
         _working_directory_id: &'a str,
@@ -1534,6 +1649,30 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         _owner: workdir::http::RemoteWorkdirSessionOwner,
     ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
         self.open_workdir_session(workdir_id, owner_worker_id)
+    }
+
+    fn open_profile_workdir_session<'a>(
+        &'a self,
+        _id: &'a str,
+        _owner: workdir::http::RemoteWorkdirSessionOwner,
+        _policy: workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(WorkdirError::Unavailable(
+                "provider has no current Profile source factory".into(),
+            ))
+        })
+    }
+
+    fn open_prepared_workdir_session<'a>(
+        &'a self,
+        _binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(WorkdirError::Unavailable(
+                "Runtime has no prepared source factory".into(),
+            ))
+        })
     }
 
     fn cleanup_working_directory(
@@ -1671,6 +1810,34 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
                 ),
             )],
         }
+    }
+
+    fn cancel_worker_operation(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let mut result = diagnostic(
+            "unsupported_operation",
+            HostDiagnosticSeverity::Error,
+            RuntimeControlCause::UnsupportedOperation.explanation(),
+        );
+        result.control = Some(RuntimeControlCause::UnsupportedOperation);
+        Err(result)
+    }
+
+    fn worker_cancel_outcome(
+        &self,
+        _worker_id: &str,
+        _request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let mut result = diagnostic(
+            "unsupported_operation",
+            HostDiagnosticSeverity::Error,
+            RuntimeControlCause::UnsupportedOperation.explanation(),
+        );
+        result.control = Some(RuntimeControlCause::UnsupportedOperation);
+        Err(result)
     }
 
     fn cancel_worker(
@@ -2380,6 +2547,30 @@ impl RuntimeRegistry {
             .observe_worker_workdir_attachments(&worker.worker_id, attachments))
     }
 
+    pub fn observe_worker_workdir_route(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> Result<RuntimeWorkerRouteObservation, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .observe_worker_workdir_route(&worker.worker_id, request))
+    }
+
+    pub fn reserve_worker_workdir_change(
+        &self,
+        worker: &RuntimeWorkerRef,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<RuntimeOperationResponse, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .reserve_worker_workdir_change(&worker.worker_id, reservation))
+    }
+
     pub fn apply_worker_workdir_attachments_operation(
         &self,
         worker: &RuntimeWorkerRef,
@@ -2390,6 +2581,30 @@ impl RuntimeRegistry {
         Ok(self
             .runtime(&worker.runtime_id)?
             .apply_worker_workdir_attachments_operation(&worker.worker_id, request))
+    }
+
+    pub fn apply_reserved_worker_workdir_change(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<RuntimeAttachmentOperationResponse, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .apply_reserved_worker_workdir_change(&worker.worker_id, request))
+    }
+
+    pub fn settle_reserved_worker_workdir_change(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<RuntimeOperationResponse, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .settle_reserved_worker_workdir_change(&worker.worker_id, request))
     }
 
     pub fn observe_worker_workdir_attachments_operation(
@@ -2593,6 +2808,25 @@ impl RuntimeRegistry {
         Ok(runtime.working_directory(working_directory_id))
     }
 
+    pub async fn filesystem_capacity(
+        &self,
+        runtime_id: &str,
+        working_directory_id: &str,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> Result<workdir::FilesystemCapacityResult, WorkdirError> {
+        validate_backend_identifier("runtime_id", runtime_id)
+            .map_err(|_| WorkdirError::InvalidArgument("invalid Runtime identity".into()))?;
+        validate_backend_identifier("working_directory_id", working_directory_id)
+            .map_err(|_| WorkdirError::InvalidArgument("invalid Workdir identity".into()))?;
+        let runtime = self.runtime(runtime_id).map_err(|_| {
+            WorkdirError::Unavailable("Runtime unavailable".into())
+                .with_failure_reason(workdir::WorkdirFailureReason::ProviderUnavailable)
+        })?;
+        runtime
+            .filesystem_capacity(working_directory_id, request)
+            .await
+    }
+
     pub async fn open_workdir_session(
         &self,
         runtime_id: &str,
@@ -2629,6 +2863,38 @@ impl RuntimeRegistry {
             .await
             .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
                 runtime_id: runtime_id.into(),
+                transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
+            })
+    }
+
+    pub async fn open_profile_workdir_session(
+        &self,
+        runtime_id: &str,
+        id: &str,
+        owner: workdir::http::RemoteWorkdirSessionOwner,
+        policy: workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<WorkdirSessionHandle, RuntimeRegistryError> {
+        self.runtime(runtime_id)?
+            .open_profile_workdir_session(id, owner, policy)
+            .await
+            .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
+                runtime_id: runtime_id.to_owned(),
+                transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
+            })
+    }
+
+    pub async fn open_prepared_workdir_session(
+        &self,
+        provider_runtime_id: &str,
+        binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<WorkdirSessionHandle, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", provider_runtime_id)?;
+        validate_backend_identifier("working_directory_id", &binding.working_directory_id)?;
+        self.runtime(provider_runtime_id)?
+            .open_prepared_workdir_session(binding)
+            .await
+            .map_err(|error| RuntimeRegistryError::WorkdirSessionOpenFailed {
+                runtime_id: provider_runtime_id.into(),
                 transport: workdir::http::WorkdirTransportError::from_workdir_error(&error),
             })
     }
@@ -2900,6 +3166,29 @@ impl RuntimeRegistry {
             .worker(worker_id)
             .into_worker(runtime_id, worker_id)?;
         Ok(runtime.cancel_worker(worker_id, request))
+    }
+
+    pub fn cancel_worker_operation(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: runtime_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        let runtime = self.runtime(&worker.runtime_id)?;
+        let result = if lookup_only {
+            runtime.worker_cancel_outcome(&worker.worker_id, request)
+        } else {
+            runtime.cancel_worker_operation(&worker.worker_id, request)
+        };
+        result.map_err(|diagnostic| RuntimeRegistryError::RuntimeControlFailed {
+            runtime_id: worker.runtime_id.clone(),
+            cause: diagnostic
+                .control
+                .unwrap_or(RuntimeControlCause::ResultUnavailable),
+            diagnostics: vec![diagnostic],
+        })
     }
 
     pub fn delete_worker(
@@ -3914,6 +4203,54 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         }
     }
 
+    fn observe_worker_workdir_route(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> RuntimeWorkerRouteObservation {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeWorkerRouteObservation {
+                observation: None,
+                cause: Some(RuntimeControlCause::InvalidWorkerIdentifier),
+            };
+        };
+        match self.runtime.observe_worker_workdir_route_scoped(
+            &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+            &worker_ref,
+            &request.alias,
+        ) {
+            Ok(observation) => RuntimeWorkerRouteObservation {
+                observation: Some(observation),
+                cause: None,
+            },
+            Err(error) => RuntimeWorkerRouteObservation {
+                observation: None,
+                cause: Some(error.control_cause()),
+            },
+        }
+    }
+
+    fn reserve_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> RuntimeOperationResponse {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeAttachmentOperationResponse::failure(Some(
+                RuntimeControlCause::InvalidWorkerIdentifier,
+            ))
+            .response;
+        };
+        match self.runtime.reserve_source_bound_workdir_change_scoped(
+            &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+            &worker_ref,
+            reservation.clone(),
+        ) {
+            Ok(reserved) => route_reservation_response(worker_id, &reservation, reserved),
+            Err(_) => RuntimeAttachmentOperationResponse::failure(None).response,
+        }
+    }
+
     fn apply_worker_workdir_attachments_operation(
         &self,
         worker_id: &str,
@@ -3935,6 +4272,60 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                 RuntimeAttachmentOperationResponse::received(worker_id, &request, receipt)
             }
             Err(error) => RuntimeAttachmentOperationResponse::failure(Some(error.control_cause())),
+        }
+    }
+
+    fn apply_reserved_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> RuntimeAttachmentOperationResponse {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeAttachmentOperationResponse::failure(Some(
+                RuntimeControlCause::InvalidWorkerIdentifier,
+            ));
+        };
+        match self.runtime.apply_reserved_worker_workdir_change_scoped(
+            &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+            &worker_ref,
+            request.clone(),
+        ) {
+            Ok(receipt) => {
+                RuntimeAttachmentOperationResponse::received(worker_id, &request, receipt)
+            }
+            Err(error) => RuntimeAttachmentOperationResponse::failure(Some(error.control_cause())),
+        }
+    }
+
+    fn settle_reserved_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> RuntimeOperationResponse {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeAttachmentOperationResponse::failure(Some(
+                RuntimeControlCause::InvalidWorkerIdentifier,
+            ))
+            .response;
+        };
+        match self.runtime.settle_worker_workdir_change_scoped(
+            &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+            &worker_ref,
+            request.clone(),
+        ) {
+            Ok(()) => workdir_change_settled_response(
+                worker_id,
+                &request,
+                runtime_api::WorkerWorkdirChangeSettled {
+                    worker_ref: runtime_api::WorkerRef {
+                        worker_id: worker_ref.worker_id,
+                    },
+                    request: request.clone(),
+                },
+            ),
+            Err(error) => {
+                RuntimeAttachmentOperationResponse::failure(Some(error.control_cause())).response
+            }
         }
     }
 
@@ -3964,6 +4355,28 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                 cause: Some(error.control_cause()),
             },
         }
+    }
+
+    fn filesystem_capacity<'a>(
+        &'a self,
+        id: &'a str,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<workdir::FilesystemCapacityResult, WorkdirError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.runtime
+                .working_directory_filesystem_capacity_scoped(
+                    &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+                    id,
+                    request,
+                )
+                .await
+        })
     }
 
     fn create_working_directory(
@@ -4327,6 +4740,44 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                 embedded_runtime_diagnostic(&error),
             ),
         }
+    }
+
+    fn cancel_worker_operation(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_ref = self.worker_ref(worker_id).ok_or_else(|| {
+            let mut result = diagnostic(
+                "invalid_worker_identifier",
+                HostDiagnosticSeverity::Warning,
+                RuntimeControlCause::InvalidWorkerIdentifier.explanation(),
+            );
+            result.control = Some(RuntimeControlCause::InvalidWorkerIdentifier);
+            result
+        })?;
+        self.runtime
+            .cancel_worker_operation(&worker_ref, request)
+            .map_err(|error| embedded_runtime_diagnostic(&error))
+    }
+
+    fn worker_cancel_outcome(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_ref = self.worker_ref(worker_id).ok_or_else(|| {
+            let mut result = diagnostic(
+                "invalid_worker_identifier",
+                HostDiagnosticSeverity::Warning,
+                RuntimeControlCause::InvalidWorkerIdentifier.explanation(),
+            );
+            result.control = Some(RuntimeControlCause::InvalidWorkerIdentifier);
+            result
+        })?;
+        self.runtime
+            .worker_cancel_outcome(&worker_ref, request)
+            .map_err(|error| embedded_runtime_diagnostic(&error))
     }
 
     fn cancel_worker(
@@ -5596,7 +6047,8 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
         return SSH_HOST_KEY_PROBE_OPERATION;
     }
     if path.starts_with("/v1/workdir-sessions")
-        || (path.starts_with("/v1/working-directories/") && path.ends_with("/sessions"))
+        || (path.starts_with("/v1/working-directories/")
+            && (path.ends_with("/sessions") || path.ends_with("/filesystem-capacity")))
     {
         return "workdirs:operate";
     }
@@ -5616,6 +6068,14 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
         || path.contains("/workdir-attachments")
     {
         return "workers:input";
+    }
+    if path.starts_with("/v1/workers/") && method == "POST" {
+        if path.ends_with("/cancel/operations") {
+            return "workers:stop";
+        }
+        if path.ends_with("/cancel/outcome") {
+            return "workers:read";
+        }
     }
     if path.ends_with("/stop")
         || path.ends_with("/stop/admit")
@@ -5815,7 +6275,7 @@ impl RemoteWorkerRuntime {
         working_directory_id: &str,
         owner_worker_id: Option<&str>,
     ) -> Result<RemoteWorkdirSession, WorkdirError> {
-        self.open_owned_session(working_directory_id, owner_worker_id, None)
+        self.open_owned_session(working_directory_id, owner_worker_id, None, None, None)
             .await
     }
 
@@ -5824,6 +6284,8 @@ impl RemoteWorkerRuntime {
         working_directory_id: &str,
         owner_worker_id: Option<&str>,
         owner: Option<workdir::http::RemoteWorkdirSessionOwner>,
+        prepared_binding: Option<workdir::http::PreparedWorkdirSessionBinding>,
+        source_policy: Option<workdir::http::ProviderWorkdirSourcePolicy>,
     ) -> Result<RemoteWorkdirSession, WorkdirError> {
         let base_url = Url::parse(&self.base_url)
             .map_err(|error| WorkdirError::InvalidArgument(error.to_string()))?;
@@ -5841,6 +6303,8 @@ impl RemoteWorkerRuntime {
                 workdir_id,
                 OpenWorkdirSessionRequest {
                     owner_worker_id: owner_worker_id.map(str::to_string),
+                    prepared_binding,
+                    source_policy,
                     ..Default::default()
                 },
                 self.request_timeout,
@@ -6951,6 +7415,51 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         }
     }
 
+    fn observe_worker_workdir_route(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> RuntimeWorkerRouteObservation {
+        let expected = request.clone();
+        let id = worker_id.to_owned();
+        match self.run_runtime_api_observed(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.observe_worker_workdir_route(id, request).await },
+        ) {
+            Ok(Ok(observation))
+                if observation.worker_ref.worker_id.to_string() == worker_id
+                    && observation.alias == expected.alias
+                    && !observation.runtime_owner.trim().is_empty() =>
+            {
+                RuntimeWorkerRouteObservation {
+                    observation: Some(observation),
+                    cause: None,
+                }
+            }
+            _ => RuntimeWorkerRouteObservation {
+                observation: None,
+                cause: None,
+            },
+        }
+    }
+
+    fn reserve_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> RuntimeOperationResponse {
+        let expected = reservation.clone();
+        let id = worker_id.to_owned();
+        match self.run_runtime_api_observed(self.request_timeout, MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.reserve_worker_workdir_change(id, reservation).await }) {
+            Ok(Ok(reserved)) => route_reservation_response(worker_id, &expected, reserved),
+            // A public error can follow a durable admission write. Only the
+            // completed typed Rejected response above proves no pending route.
+            _ => RuntimeAttachmentOperationResponse::failure(None).response,
+        }
+    }
+
     fn apply_worker_workdir_attachments_operation(
         &self,
         worker_id: &str,
@@ -6979,6 +7488,72 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Err(_) => RuntimeAttachmentOperationResponse::failure(Some(
                 RuntimeControlCause::ClientSetupFailed,
             )),
+        }
+    }
+
+    fn apply_reserved_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> RuntimeAttachmentOperationResponse {
+        let expected = request.clone();
+        let id = worker_id.to_string();
+        match self.run_runtime_api_observed(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move {
+                client
+                    .apply_reserved_worker_workdir_change(id, request)
+                    .await
+            },
+        ) {
+            Ok(Ok(receipt)) => {
+                RuntimeAttachmentOperationResponse::received(worker_id, &expected, receipt)
+            }
+            Ok(Err(error)) => RuntimeAttachmentOperationResponse::failure(match error {
+                runtime_api::client_support::ClientError::Public { error, .. } => {
+                    error.control_cause()
+                }
+                _ => None,
+            }),
+            Err(_) => RuntimeAttachmentOperationResponse::failure(Some(
+                RuntimeControlCause::ClientSetupFailed,
+            )),
+        }
+    }
+
+    fn settle_reserved_worker_workdir_change(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> RuntimeOperationResponse {
+        let expected = request.clone();
+        let id = worker_id.to_string();
+        match self.run_runtime_api_observed(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move {
+                client
+                    .settle_reserved_worker_workdir_change(id, request)
+                    .await
+            },
+        ) {
+            Ok(Ok(settled)) => workdir_change_settled_response(worker_id, &expected, settled),
+            Ok(Err(error)) => {
+                RuntimeAttachmentOperationResponse::failure(match error {
+                    runtime_api::client_support::ClientError::Public { error, .. } => {
+                        error.control_cause()
+                    }
+                    _ => None,
+                })
+                .response
+            }
+            Err(_) => {
+                RuntimeAttachmentOperationResponse::failure(Some(
+                    RuntimeControlCause::ClientSetupFailed,
+                ))
+                .response
+            }
         }
     }
 
@@ -7121,6 +7696,20 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         }
     }
 
+    fn filesystem_capacity<'a>(
+        &'a self,
+        id: &'a str,
+        request: workdir::FilesystemCapacityRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<workdir::FilesystemCapacityResult, WorkdirError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(filesystem_capacity::remote(self, id, request))
+    }
+
     fn open_workdir_session<'a>(
         &'a self,
         working_directory_id: &'a str,
@@ -7147,8 +7736,53 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
         Box::pin(async move {
             Ok(Arc::new(
-                self.open_owned_session(workdir_id, owner_worker_id, Some(owner))
+                self.open_owned_session(workdir_id, owner_worker_id, Some(owner), None, None)
                     .await?,
+            ) as WorkdirSessionHandle)
+        })
+    }
+
+    fn open_profile_workdir_session<'a>(
+        &'a self,
+        id: &'a str,
+        owner: workdir::http::RemoteWorkdirSessionOwner,
+        policy: workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async move {
+            let owner_worker_id =
+                (owner.worker_runtime_id == self.runtime_id).then_some(owner.worker_id.as_str());
+            Ok(Arc::new(
+                self.open_owned_session(
+                    id,
+                    owner_worker_id,
+                    Some(owner.clone()),
+                    None,
+                    Some(policy),
+                )
+                .await?,
+            ) as WorkdirSessionHandle)
+        })
+    }
+
+    fn open_prepared_workdir_session<'a>(
+        &'a self,
+        binding: workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkdirSessionHandle, WorkdirError>> + Send + 'a>> {
+        Box::pin(async move {
+            let owner = workdir::http::RemoteWorkdirSessionOwner {
+                worker_runtime_id: binding.worker_runtime_id.clone(),
+                worker_id: binding.worker_id.clone(),
+                attachment_connection_id: binding.connection_id.clone(),
+            };
+            Ok(Arc::new(
+                self.open_owned_session(
+                    &binding.working_directory_id,
+                    Some(&binding.worker_id),
+                    Some(owner),
+                    Some(binding.clone()),
+                    Some(binding.source_policy.clone()),
+                )
+                .await?,
             ) as WorkdirSessionHandle)
         })
     }
@@ -7427,6 +8061,32 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Ok(response) => self.lifecycle_result_from_response(worker_id, response),
             Err(diagnostic) => remote_lifecycle_rejected(&self.runtime_id, worker_id, diagnostic),
         }
+    }
+
+    fn cancel_worker_operation(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_id = worker_id.to_owned();
+        self.run_runtime_api(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.cancel_worker_operation(worker_id, request).await },
+        )
+    }
+
+    fn worker_cancel_outcome(
+        &self,
+        worker_id: &str,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, RuntimeDiagnostic> {
+        let worker_id = worker_id.to_owned();
+        self.run_runtime_api(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move { client.worker_cancel_outcome(worker_id, request).await },
+        )
     }
 
     fn cancel_worker(
@@ -8451,6 +9111,13 @@ fn sanitize_embedded_execution_detail(summary: &str, message: &str) -> String {
 
 fn embedded_runtime_diagnostic(error: &EmbeddedRuntimeError) -> RuntimeDiagnostic {
     let mut projection = match error {
+        EmbeddedRuntimeError::CancelObservationStale { .. }
+        | EmbeddedRuntimeError::CancelRequestConflict { .. }
+        | EmbeddedRuntimeError::CancelResultCapacity { .. } => diagnostic(
+            error.control_cause().reason(),
+            HostDiagnosticSeverity::Warning,
+            error.control_cause().explanation(),
+        ),
         EmbeddedRuntimeError::WorkdirAttachmentsRequestConflict { .. } => diagnostic(
             "attachment_request_conflict",
             HostDiagnosticSeverity::Warning,
@@ -11977,12 +12644,22 @@ mod tests {
             ),
             "workers:read"
         );
-        for suffix in ["stop", "stop/admit", "stop/outcome"] {
+        for suffix in [
+            "stop",
+            "stop/admit",
+            "stop/outcome",
+            "cancel",
+            "cancel/operations",
+        ] {
             assert_eq!(
                 workspace_runtime_operation("POST", &format!("/v1/workers/{worker_id}/{suffix}")),
                 "workers:stop"
             );
         }
+        assert_eq!(
+            workspace_runtime_operation("POST", &format!("/v1/workers/{worker_id}/cancel/outcome")),
+            "workers:read"
+        );
         assert_eq!(
             workspace_runtime_operation("POST", "/v1/session-public/material/retention/erase"),
             "workers:delete"
@@ -13008,13 +13685,17 @@ mod tests {
     fn recording_capture_transport_budget_measures_availability_wrapper_not_job_input() {
         let budget = session_recording_capture_transport_budget().unwrap();
         let slice = session_store::capture::RecordingCaptureSlice {
-            capture: session_store::capture::CaptureDto {
-                version: 1,
-                session_id: "日本語\\\"\n".repeat(10000),
-                segment_id: "segment".into(),
-                view_entry_count: u64::MAX,
-                entries: Vec::new(),
-            },
+            capture: session_store::capture::SessionCapture::from_entries(
+                "日本語\\\"".repeat(10000),
+                "segment".to_owned(),
+                u64::MAX,
+                Vec::new(),
+                session_store::capture::CaptureLimits {
+                    max_identity_bytes: 1024 * 1024,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
             next: Some(session_store::capture::RecordingPosition {
                 canonical_order: u64::MAX,
                 byte_offset: u64::MAX,
@@ -13361,7 +14042,11 @@ mod tests {
             ),
             (
                 RuntimeControlCause::PersistenceFailed,
-                RuntimeOperationStatus::Rejected,
+                RuntimeOperationStatus::Unknown,
+            ),
+            (
+                RuntimeControlCause::InvalidRequest,
+                RuntimeOperationStatus::Unknown,
             ),
             (
                 RuntimeControlCause::WorkerMissing,
@@ -13551,6 +14236,52 @@ mod tests {
             assert_eq!(result.cause, Some(RuntimeControlCause::InvalidResponse));
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn remote_reserved_workdir_change_uses_distinct_routes_and_checks_exact_settlement() {
+        let worker_id = "00000000-0000-7000-8000-000000000001";
+        let request = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "reserved-change".into(),
+            expected_generation: "before".into(),
+            logical_workdir_attachments: Vec::new(),
+        };
+        let receipt = json!({"worker_ref":{"worker_id":worker_id}, "request":request, "resulting_generation":"after"});
+        let settlement = json!({"worker_ref":{"worker_id":worker_id}, "request":request});
+        let mut foreign = settlement.clone();
+        foreign["request"]["request_id"] = json!("foreign-change");
+        let apply_path = format!("/v1/workers/{worker_id}/workdir-attachments/changes/apply");
+        let settle_path = format!("/v1/workers/{worker_id}/workdir-attachments/changes/settle");
+        let (base_url, server) = serve_mock_http(vec![
+            mock_response("POST", &apply_path, true, 200, receipt.to_string()),
+            mock_response("POST", &settle_path, true, 200, settlement.to_string()),
+            mock_response("POST", &settle_path, true, 200, foreign.to_string()),
+        ]);
+        let runtime = remote_prompt_projection_fixture(base_url);
+        assert!(
+            runtime
+                .apply_reserved_worker_workdir_change(worker_id, request.clone())
+                .receipt
+                .is_some()
+        );
+        assert_eq!(
+            runtime
+                .settle_reserved_worker_workdir_change(worker_id, request.clone())
+                .status,
+            RuntimeOperationStatus::Accepted
+        );
+        let invalid = runtime.settle_reserved_worker_workdir_change(worker_id, request);
+        assert_eq!(invalid.status, RuntimeOperationStatus::Unknown);
+        assert_eq!(invalid.cause, Some(RuntimeControlCause::InvalidResponse));
+        server.join().unwrap();
+        assert_eq!(
+            workspace_runtime_operation("POST", &apply_path),
+            "workers:input"
+        );
+        assert_eq!(
+            workspace_runtime_operation("POST", &settle_path),
+            "workers:input"
+        );
     }
 
     #[test]

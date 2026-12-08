@@ -9,12 +9,13 @@ use async_trait::async_trait;
 use server_api::authorization::PermissionResource;
 use tokio::sync::{OnceCell, broadcast};
 use workdir::{
-    CheckoutObservation, CheckoutOperation, CheckoutRequest, CheckoutResult,
-    CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult, CommandEvent,
-    CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest, CommandSnapshot,
-    CommandStatus, EditRequest, EditResult, GlobRequest, GlobResult, GrepRequest, GrepResult,
-    ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult,
-    StatRequest, StatResult, Workdir, WorkdirError, WorkdirPath, WorkdirScopeAuthorizationRequest,
+    CheckedFilesystemCapacityRequest, CheckoutObservation, CheckoutOperation, CheckoutRequest,
+    CheckoutResult, CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult,
+    CommandEvent, CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest,
+    CommandSnapshot, CommandStatus, EditRequest, EditResult, FilesystemCapacityRequest,
+    FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest,
+    ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest,
+    StatResult, Workdir, WorkdirError, WorkdirPath, WorkdirScopeAuthorizationRequest,
     WorkdirScopeOverlapRequest, WorkdirSession, WorkdirSessionCapabilities, WorkdirSessionHandle,
     WorkdirToolBroker, WorkdirToolScope, WorkdirToolScopePermission, WorkdirToolScopeRule,
     WriteRequest, WriteResult,
@@ -243,7 +244,24 @@ impl AuthorizedWorkdirSession {
 }
 
 fn authorization_error(error: crate::WorkspaceClientError) -> WorkdirError {
-    WorkdirError::Denied(format!("Workdir Host authorization failed: {error}").into())
+    use crate::WorkspaceClientError as E;
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+    let diagnostic = match error {
+        E::AuthorizationFailed(diagnostic) => diagnostic,
+        E::AuthorizationRejected { .. } => F::local(C::Rejected, R::Rejected),
+        E::Unavailable(_) => F::local(C::Unavailable, R::HostUnavailable),
+        E::InvalidPath(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
+        E::Request(_) => F::local(C::RequestFailed, R::RequestFailed),
+    };
+    tracing::warn!(event = "workdir_host_authorization_failed",
+        operation_ref = ?workdir::diagnostic::current(), correlation = ?workdir::diagnostic::correlation(),
+        request_ref = ?diagnostic.request_ref, reason = diagnostic.reason.as_str(),
+        verification = diagnostic.verification.as_str(), classification = ?diagnostic.classification,
+        "Host authorization was not established; provider not dispatched");
+    diagnostic.into_workdir_error()
 }
 
 fn relative_path(root: &WorkdirPath, path: &WorkdirPath) -> Result<WorkdirPath, WorkdirError> {
@@ -264,6 +282,10 @@ fn relative_path(root: &WorkdirPath, path: &WorkdirPath) -> Result<WorkdirPath, 
 impl WorkdirSession for AuthorizedWorkdirSession {
     fn workdir(&self) -> &Workdir {
         self.session.workdir()
+    }
+
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.session.attachment_connection_id()
     }
 
     fn capabilities(&self) -> WorkdirSessionCapabilities {
@@ -331,6 +353,27 @@ impl WorkdirSession for AuthorizedWorkdirSession {
             | CheckoutOperation::Create { .. } => WRITE,
         })?;
         self.session.checkout_execute(request).await
+    }
+
+    async fn filesystem_capacity(
+        &self,
+        request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        self.checked_filesystem_capacity(CheckedFilesystemCapacityRequest::new(request))
+            .await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        mut request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        if let Some(rule) = self.authorized_scope(READ, &request.request.path, false)? {
+            // The provider checks the live Host ceiling against the same pinned
+            // directory it measures. A separate scope precheck cannot authorize
+            // an unscoped measurement after a symlink replacement.
+            request.scope_layers.push(vec![rule]);
+        }
+        self.session.checked_filesystem_capacity(request).await
     }
 
     async fn stat(&self, mut request: StatRequest) -> Result<StatResult, WorkdirError> {
@@ -503,6 +546,8 @@ mod tests {
     //! Only the Host authorization transport/policy is replaced; these are not E2E tests.
 
     mod environment;
+    mod failures;
+    mod filesystem_capacity;
     mod subworker;
 
     use super::*;
@@ -584,8 +629,11 @@ mod tests {
                     }));
                 }
             }
-            Err(WorkspaceClientError::Request(
-                "denied by current grant".into(),
+            Err(WorkspaceClientError::AuthorizationFailed(
+                workdir::authorization::HostAuthorizationFailure::local(
+                    workdir::authorization::HostAuthorizationClassification::Denied,
+                    workdir::authorization::HostAuthorizationReason::HostDenied,
+                ),
             ))
         }
     }
@@ -698,7 +746,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(denied, WorkdirError::Denied(_)));
+        assert!(matches!(
+            denied.classification_source(),
+            WorkdirError::Denied(_)
+        ));
         assert!(!root.path().join("outside").exists());
         client.revoked.store(true, Ordering::SeqCst);
         let denied = session
@@ -709,7 +760,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(matches!(denied, WorkdirError::Denied(_)));
+        assert!(matches!(
+            denied.classification_source(),
+            WorkdirError::Denied(_)
+        ));
         assert_eq!(
             std::fs::read(root.path().join("allowed.txt")).unwrap(),
             b"allowed"
@@ -735,7 +789,7 @@ mod tests {
         client.revoked.store(true, Ordering::SeqCst);
         assert!(matches!(
             session.read(read("note")).await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert_eq!(client.requests.lock().unwrap().len(), 2);
         session.close().await.unwrap();
@@ -751,7 +805,7 @@ mod tests {
         request.cwd = WorkdirPath::new("src").unwrap();
         assert!(matches!(
             session.start_command(request).await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert!(!root.path().join("src/escaped").exists());
         assert_eq!(
@@ -773,7 +827,7 @@ mod tests {
         client.revoked.store(true, Ordering::SeqCst);
         assert!(matches!(
             session.start_command(command("printf bad > escaped")).await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert!(!root.path().join("escaped").exists());
         assert!(matches!(
@@ -785,7 +839,7 @@ mod tests {
                     wait: false,
                 })
                 .await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert!(session.command_snapshot().is_empty());
         let checks_before_cleanup = client.requests.lock().unwrap().len();
@@ -859,7 +913,7 @@ mod tests {
                     expected_hash: None,
                 })
                 .await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert!(!root.path().join("absolute").exists());
         assert!(client.requests.lock().unwrap().is_empty());
@@ -877,7 +931,7 @@ mod tests {
         let session = session(&root, client);
         assert!(matches!(
             session.checkout_observe(WorkdirPath::root()).await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert!(matches!(
             session
@@ -890,7 +944,7 @@ mod tests {
                     },
                 })
                 .await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         assert!(matches!(
             session
@@ -903,7 +957,7 @@ mod tests {
                     },
                 })
                 .await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if matches!(error.classification_source(), WorkdirError::Denied(_))
         ));
         let rule = WorkdirToolScopeRule {
             target: WorkdirPath::root(),
@@ -1137,7 +1191,7 @@ mod tests {
                     expected_hash: None,
                 })
                 .await,
-            Err(WorkdirError::Denied(_))
+            Err(error) if error.failure_reason() == Some(workdir::WorkdirFailureReason::HostAuthorizationUnavailable)
         ));
         assert!(!root.path().join("denied").exists());
         session.close().await.unwrap();

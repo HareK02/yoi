@@ -487,6 +487,15 @@ pub struct WorkerWorkdirAttachmentsRequest {
     pub logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
 }
 
+/// Confirmation of one exact live reservation settlement, not a new attachment
+/// receipt or proof of the Backend's canonical link commit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirChangeSettled {
+    pub worker_ref: WorkerRef,
+    pub request: WorkerWorkdirAttachmentsOperationRequest,
+}
+
 /// Exact-request observation, not an acknowledgement or permission to resend.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -517,6 +526,49 @@ pub struct WorkerWorkdirAttachmentsOperationRequest {
     pub request_id: String,
     pub expected_generation: String,
     pub logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
+}
+
+/// Host-authorized exact plan. Policy, cwd and provider handles are never wire
+/// input. Retain the entire DTO on retry, including the Controller owner.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteReservationRequest {
+    pub request: WorkerWorkdirAttachmentsOperationRequest,
+    pub alias: workdir::WorkdirAttachmentAlias,
+    pub expected_route_generation: Option<u64>,
+    pub expected_runtime_owner: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteObservationRequest {
+    pub alias: workdir::WorkdirAttachmentAlias,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteObservation {
+    pub worker_ref: WorkerRef,
+    pub alias: workdir::WorkdirAttachmentAlias,
+    pub route_generation: Option<u64>,
+    pub runtime_owner: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteReserved {
+    pub worker_ref: WorkerRef,
+    pub reservation: WorkerWorkdirRouteReservationRequest,
+    pub outcome: WorkerWorkdirRouteReservationOutcome,
+}
+
+/// A rejection is returned only for a known pre-apply result with no pending
+/// admission left behind. Transport/commit uncertainty is an API error instead.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerWorkdirRouteReservationOutcome {
+    Reserved,
+    Rejected,
 }
 
 /// Immutable historical receipt, not a claim about the current attachment set.
@@ -832,6 +884,260 @@ pub struct WorkerLifecycleRequest {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_intent: Option<WorkerStopIntent>,
+}
+
+/// A fenced cancellation request. Exact replay never dispatches another command.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(try_from = "WorkerCancelRequestWire")]
+pub struct WorkerCancelRequest {
+    pub request_id: String,
+    pub expected_observation_token: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkerCancelRequestWire {
+    request_id: String,
+    expected_observation_token: String,
+    reason: Option<String>,
+}
+
+impl api_macros::openapi::OpenApiSchema for WorkerCancelRequest {}
+
+impl WorkerCancelRequest {
+    /// Shared input contract for direct Runtime callers and the HTTP boundary.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let identity = |value: &str| {
+            !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        };
+        if !identity(&self.request_id)
+            || !identity(&self.expected_observation_token)
+            || self
+                .reason
+                .as_ref()
+                .is_some_and(|reason| reason.len() > 512 || reason.chars().any(char::is_control))
+        {
+            return Err("Invalid bounded Cancel request");
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<WorkerCancelRequestWire> for WorkerCancelRequest {
+    type Error = &'static str;
+    fn try_from(wire: WorkerCancelRequestWire) -> Result<Self, Self::Error> {
+        let request = Self {
+            request_id: wire.request_id,
+            expected_observation_token: wire.expected_observation_token,
+            reason: wire.reason,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerCancelStage {
+    Admission,
+    ExecutionLookup,
+    ControllerAdmission,
+    CommandObservation,
+}
+
+/// Cancellation admission evidence, never execution termination or cleanup proof.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    try_from = "WorkerCancelOutcomeWire"
+)]
+pub enum WorkerCancelOutcome {
+    NotFound,
+    /// No command was sent because the observed Worker was already stopped.
+    AlreadyStopped,
+    Unconfirmed {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Rejected {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Accepted {
+        command: Option<protocol::WorkerCommandResult>,
+    },
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum WorkerCancelOutcomeWire {
+    NotFound,
+    AlreadyStopped,
+    Unconfirmed {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Rejected {
+        cause: control_failure::RuntimeControlCause,
+        stage: WorkerCancelStage,
+        command: Option<protocol::WorkerCommandResult>,
+    },
+    Accepted {
+        // Required on the wire; stopped no-command results have their own state.
+        command: protocol::WorkerCommandResult,
+    },
+}
+
+impl TryFrom<WorkerCancelOutcomeWire> for WorkerCancelOutcome {
+    type Error = &'static str;
+    fn try_from(wire: WorkerCancelOutcomeWire) -> Result<Self, Self::Error> {
+        let outcome = match wire {
+            WorkerCancelOutcomeWire::NotFound => Self::NotFound,
+            WorkerCancelOutcomeWire::AlreadyStopped => Self::AlreadyStopped,
+            WorkerCancelOutcomeWire::Unconfirmed {
+                cause,
+                stage,
+                command,
+            } => Self::Unconfirmed {
+                cause,
+                stage,
+                command,
+            },
+            WorkerCancelOutcomeWire::Rejected {
+                cause,
+                stage,
+                command,
+            } => Self::Rejected {
+                cause,
+                stage,
+                command,
+            },
+            WorkerCancelOutcomeWire::Accepted { command } => Self::Accepted {
+                command: Some(command),
+            },
+        };
+        outcome.validate()?;
+        Ok(outcome)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(try_from = "WorkerCancelResultWire")]
+pub struct WorkerCancelResult {
+    pub request_id: String,
+    pub replayed: bool,
+    pub outcome: WorkerCancelOutcome,
+    /// Final recording failed after observing this outcome. It is not a saved receipt;
+    /// lookup may still return the earlier durable unknown, and must not redispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_failure: Option<control_failure::RuntimeControlCause>,
+}
+
+impl api_macros::openapi::OpenApiSchema for WorkerCancelResult {}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkerCancelResultWire {
+    request_id: String,
+    replayed: bool,
+    outcome: WorkerCancelOutcome,
+    recording_failure: Option<control_failure::RuntimeControlCause>,
+}
+
+impl WorkerCancelOutcome {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::Accepted { command } = self {
+            if !matches!(command, Some(protocol::WorkerCommandResult::Acknowledged { acknowledgement })
+                if acknowledgement.command == protocol::WorkerCommandKind::Cancel
+                    && acknowledgement.disposition == protocol::WorkerCommandDisposition::Accepted)
+            {
+                return Err("Accepted Cancel requires matching Controller admission evidence");
+            }
+        }
+        if let Self::Rejected { command, .. } | Self::Unconfirmed { command, .. } = self {
+            if matches!(command, Some(protocol::WorkerCommandResult::Acknowledged { acknowledgement })
+                if acknowledgement.command == protocol::WorkerCommandKind::Cancel
+                    && acknowledgement.disposition == protocol::WorkerCommandDisposition::Accepted)
+            {
+                return Err("Matching Cancel admission evidence must be represented as Accepted");
+            }
+        }
+        use protocol::{WorkerCommandKind as K, WorkerCommandResult as R};
+        let command = match self {
+            Self::Rejected { command, .. }
+            | Self::Unconfirmed { command, .. }
+            | Self::Accepted { command } => command,
+            Self::NotFound | Self::AlreadyStopped => return Ok(()),
+        };
+        if matches!(self, Self::Rejected { .. })
+            && command.as_ref().is_some_and(|command| match command {
+                R::Acknowledged { acknowledgement } => acknowledgement.command != K::Cancel,
+                R::NotDelivered { command, .. } | R::Unconfirmed { command, .. } => {
+                    *command != K::Cancel
+                }
+            })
+        {
+            return Err("Unrelated command evidence cannot establish Cancel rejection");
+        }
+        if let Self::Rejected { cause, command, .. } = self {
+            if error_contract::FailureCause::identity(cause).category
+                == error_contract::Category::Unknown
+                || matches!(
+                    command,
+                    Some(protocol::WorkerCommandResult::Unconfirmed { .. })
+                )
+            {
+                return Err("Unconfirmed Cancel evidence cannot establish rejection");
+            }
+        }
+        if let Self::Unconfirmed {
+            command: Some(protocol::WorkerCommandResult::Acknowledged { acknowledgement }),
+            ..
+        } = self
+        {
+            if acknowledgement.command == protocol::WorkerCommandKind::Cancel {
+                return Err(
+                    "Matching Cancel acknowledgement must retain its known admission result",
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WorkerCancelResult {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.request_id.trim().is_empty()
+            || self.request_id.len() > 512
+            || self.request_id.chars().any(char::is_control)
+            || (self.replayed && matches!(self.outcome, WorkerCancelOutcome::NotFound))
+            || (self.recording_failure.is_some()
+                && (self.replayed || matches!(self.outcome, WorkerCancelOutcome::NotFound)))
+        {
+            return Err("Invalid Cancel result identity or replay");
+        }
+        self.outcome.validate()
+    }
+}
+
+impl TryFrom<WorkerCancelResultWire> for WorkerCancelResult {
+    type Error = &'static str;
+    fn try_from(wire: WorkerCancelResultWire) -> Result<Self, Self::Error> {
+        let result = Self {
+            request_id: wire.request_id,
+            replayed: wire.replayed,
+            outcome: wire.outcome,
+            recording_failure: wire.recording_failure,
+        };
+        result.validate()?;
+        Ok(result)
+    }
 }
 
 /// Fences a normal Worker stop to the observed lifecycle, not a Subject ledger.
@@ -1811,6 +2117,21 @@ pub trait RuntimeApi {
         #[body] request: WorkerLifecycleRequest,
     ) -> Result<WorkerStopOutcome, RuntimeApiError>;
 
+    #[post("/v1/workers/{worker_id}/cancel/operations", status = 200, error_status = 400, additional_error_statuses = [409])]
+    async fn cancel_worker_operation(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RuntimeApiError>;
+
+    /// Exact retained-result lookup; never dispatches cancellation.
+    #[post("/v1/workers/{worker_id}/cancel/outcome", status = 200, error_status = 400, additional_error_statuses = [409])]
+    async fn worker_cancel_outcome(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerCancelRequest,
+    ) -> Result<WorkerCancelResult, RuntimeApiError>;
+
     #[post("/v1/workers/{worker_id}/cancel", status = 200, error_status = 400)]
     async fn cancel_worker(
         &self,
@@ -1881,6 +2202,64 @@ pub trait RuntimeApi {
         #[path] worker_id: String,
         #[body] request: WorkerWorkdirAttachmentsOperationRequest,
     ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError>;
+
+    /// Observe the live route and Controller incarnation without opening a source.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/observe-route",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn observe_worker_workdir_route(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirRouteObservationRequest,
+    ) -> Result<WorkerWorkdirRouteObservation, RuntimeApiError>;
+
+    /// The authenticated Host authorizes Worker control and desired ID/cap ceilings.
+    /// Resolve from live Worker policy, never from a generic provider root session.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/reserve",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn reserve_worker_workdir_change(
+        &self,
+        #[path] worker_id: String,
+        #[body] reservation: WorkerWorkdirRouteReservationRequest,
+    ) -> Result<WorkerWorkdirRouteReserved, RuntimeApiError>;
+
+    /// Apply only an exact live Controller reservation. No projection-only fallback.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/apply",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn apply_reserved_worker_workdir_change(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError>;
+
+    /// The authenticated Host settles after its canonical commit or known rejection.
+    /// This does not apply a route, commit a link, or accept an unknown result.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/settle",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [409],
+        client_error_hook = true
+    )]
+    async fn settle_reserved_worker_workdir_change(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<WorkerWorkdirChangeSettled, RuntimeApiError>;
 
     /// Observe the same full operation and Worker identity without admitting work.
     #[post(
@@ -1980,6 +2359,8 @@ pub const RUNTIME_ROUTE_SSH_PROBE: &str = "/v1/repositories/ssh/probe";
 pub const RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE: &str = "/v1/repository-refs/observe";
 pub const RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH: &str =
     "/v1/repository-publications/publish";
+pub const RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY: &str =
+    "/v1/working-directories/{working_directory_id}/filesystem-capacity";
 pub const RUNTIME_ROUTE_WORKDIR_SESSIONS: &str =
     "/v1/working-directories/{working_directory_id}/sessions";
 pub const RUNTIME_ROUTE_WORKDIR_SESSION_OPERATIONS: &str =
@@ -2049,6 +2430,11 @@ pub const REMAINING_RUNTIME_ROUTES: &[RemainingRuntimeRoute] = &[
     },
     RemainingRuntimeRoute {
         method: "POST",
+        path: RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY,
+        reason: "Read-only provider capacity transport",
+    },
+    RemainingRuntimeRoute {
+        method: "POST",
         path: RUNTIME_ROUTE_WORKDIR_SESSIONS,
         reason: "Workdir session transport",
     },
@@ -2102,6 +2488,104 @@ pub const REMAINING_RUNTIME_ROUTES: &[RemainingRuntimeRoute] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_wire_contract_requires_identity_and_preserves_unknown_admission_evidence() {
+        for invalid in [
+            serde_json::json!({"reason":"legacy"}),
+            serde_json::json!({"request_id":"cancel-a"}),
+            serde_json::json!({"request_id":"cancel-a", "expected_observation_token":"observed", "stop_intent":null}),
+        ] {
+            assert!(serde_json::from_value::<WorkerCancelRequest>(invalid).is_err());
+        }
+        let request = serde_json::json!({"request_id":"cancel-a", "expected_observation_token":"observed", "reason":null});
+        assert_eq!(
+            serde_json::to_value(
+                serde_json::from_value::<WorkerCancelRequest>(request.clone()).unwrap()
+            )
+            .unwrap(),
+            request
+        );
+        let value = serde_json::json!({
+            "request_id":"cancel-a", "replayed":true,
+            "outcome":{"state":"unconfirmed", "cause":"result_unavailable", "stage":"command_observation",
+                "command":{"kind":"unconfirmed", "command":"cancel", "command_id":7,
+                    "delivery":"enqueued", "reason":"timed_out"}}
+        });
+        let result: WorkerCancelResult = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), value);
+        for extra in ["execution_ended", "cleanup_complete"] {
+            let mut invalid = value["outcome"].clone();
+            invalid[extra] = serde_json::json!(true);
+            assert!(serde_json::from_value::<WorkerCancelOutcome>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn cancel_wire_validation_bounds_controls_and_admission_invariants() {
+        for field in ["request_id", "expected_observation_token", "reason"] {
+            let mut value = serde_json::json!({
+                "request_id":"cancel-a", "expected_observation_token":"observed", "reason":null
+            });
+            value[field] = "x".repeat(512).into();
+            assert!(serde_json::from_value::<WorkerCancelRequest>(value.clone()).is_ok());
+            for invalid in [
+                "x".repeat(513),
+                "line\ncontrol".into(),
+                "nul\0control".into(),
+                "unicode\u{85}control".into(),
+            ] {
+                value[field] = invalid.into();
+                assert!(serde_json::from_value::<WorkerCancelRequest>(value.clone()).is_err());
+            }
+        }
+        for outcome in [
+            serde_json::json!({"state":"already_stopped"}),
+            serde_json::json!({"state":"accepted", "command": {
+                "kind":"acknowledged", "acknowledgement": {
+                    "command_id":7, "command":"cancel", "disposition":"accepted",
+                    "state":protocol::WorkerStateSnapshot::initial()
+                }
+            }}),
+        ] {
+            let value =
+                serde_json::json!({"request_id":"cancel-a", "replayed":true, "outcome":outcome});
+            let decoded: WorkerCancelResult = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
+        for outcome in [
+            serde_json::json!({"state":"rejected", "cause":"result_unavailable", "stage":"admission", "command":null}),
+            serde_json::json!({"state":"rejected", "cause":"execution_rejected", "stage":"command_observation", "command": {
+                "kind":"unconfirmed", "command":"cancel", "command_id":null, "delivery":"unknown", "reason":"timed_out"
+            }}),
+            serde_json::json!({"state":"unconfirmed", "cause":"result_unavailable", "stage":"command_observation", "command": {
+                "kind":"acknowledged", "acknowledgement": {
+                    "command_id":7, "command":"cancel", "disposition":"invalid_state",
+                    "state":protocol::WorkerStateSnapshot::initial()
+                }
+            }}),
+            serde_json::json!({"state":"not_found"}),
+            serde_json::json!({"state":"accepted", "command":null}),
+            serde_json::json!({"state":"accepted", "command": {
+                "kind":"acknowledged", "acknowledgement": {
+                    "command_id":7, "command":"compact", "disposition":"accepted",
+                    "state":protocol::WorkerStateSnapshot::initial()
+                }
+            }}),
+        ] {
+            assert!(
+                serde_json::from_value::<WorkerCancelResult>(serde_json::json!({
+                    "request_id":"cancel-a", "replayed":true, "outcome":outcome
+                }))
+                .is_err()
+            );
+        }
+        // These reexports must remain usable by server-api's derived schemas.
+        let _ = schemars::schema_for!(WorkerCancelRequest);
+        let _ = schemars::schema_for!(WorkerCancelStage);
+        let _ = schemars::schema_for!(WorkerCancelOutcome);
+        let _ = schemars::schema_for!(WorkerCancelResult);
+    }
 
     #[test]
     fn trusted_notify_source_round_trips_and_omitted_source_defaults_to_none() {
@@ -2609,6 +3093,30 @@ mod tests {
         ) -> Result<WorkerStopOutcome, RuntimeApiError> {
             Err(test_error(501))
         }
+        async fn cancel_worker_operation(
+            &self,
+            _worker_id: String,
+            request: WorkerCancelRequest,
+        ) -> Result<WorkerCancelResult, RuntimeApiError> {
+            Ok(WorkerCancelResult {
+                request_id: request.request_id,
+                recording_failure: None,
+                replayed: false,
+                outcome: WorkerCancelOutcome::AlreadyStopped,
+            })
+        }
+        async fn worker_cancel_outcome(
+            &self,
+            _worker_id: String,
+            request: WorkerCancelRequest,
+        ) -> Result<WorkerCancelResult, RuntimeApiError> {
+            Ok(WorkerCancelResult {
+                request_id: request.request_id,
+                recording_failure: None,
+                replayed: false,
+                outcome: WorkerCancelOutcome::NotFound,
+            })
+        }
         async fn cancel_worker(
             &self,
             _worker_id: String,
@@ -2671,6 +3179,57 @@ mod tests {
                 resulting_generation: "fixture-generation-after".into(),
             })
         }
+        async fn observe_worker_workdir_route(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirRouteObservationRequest,
+        ) -> Result<WorkerWorkdirRouteObservation, RuntimeApiError> {
+            Ok(WorkerWorkdirRouteObservation {
+                worker_ref: WorkerRef {
+                    worker_id: worker_id.parse().unwrap(),
+                },
+                alias: request.alias,
+                route_generation: Some(7),
+                runtime_owner: "controller-owner".into(),
+            })
+        }
+
+        async fn reserve_worker_workdir_change(
+            &self,
+            worker_id: String,
+            reservation: WorkerWorkdirRouteReservationRequest,
+        ) -> Result<WorkerWorkdirRouteReserved, RuntimeApiError> {
+            Ok(WorkerWorkdirRouteReserved {
+                worker_ref: WorkerRef {
+                    worker_id: worker_id.parse().unwrap(),
+                },
+                reservation,
+                outcome: WorkerWorkdirRouteReservationOutcome::Reserved,
+            })
+        }
+
+        async fn apply_reserved_worker_workdir_change(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirAttachmentsOperationRequest,
+        ) -> Result<WorkerWorkdirAttachmentsOperationReceipt, RuntimeApiError> {
+            self.apply_worker_workdir_attachments_operation(worker_id, request)
+                .await
+        }
+
+        async fn settle_reserved_worker_workdir_change(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirAttachmentsOperationRequest,
+        ) -> Result<WorkerWorkdirChangeSettled, RuntimeApiError> {
+            Ok(WorkerWorkdirChangeSettled {
+                worker_ref: WorkerRef {
+                    worker_id: WorkerId::parse(&worker_id).unwrap(),
+                },
+                request,
+            })
+        }
+
         async fn observe_worker_workdir_attachments_operation(
             &self,
             worker_id: String,
@@ -2731,13 +3290,14 @@ mod tests {
             assert_eq!(request.max_entries, 3);
             assert_eq!(request.max_serialized_bytes, 128 * 1024);
             Ok(session_store::capture::RecordingCaptureSlice {
-                capture: session_store::capture::CaptureDto {
-                    version: 1,
-                    session_id: request.session_id.to_string(),
-                    segment_id: request.active_segment_id.unwrap().to_string(),
-                    view_entry_count: 11,
-                    entries: Vec::new(),
-                },
+                capture: session_store::capture::SessionCapture::from_entries(
+                    request.session_id.to_string(),
+                    request.active_segment_id.unwrap().to_string(),
+                    11,
+                    Vec::new(),
+                    Default::default(),
+                )
+                .unwrap(),
                 next: None,
             })
         }
@@ -2886,11 +3446,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            captured.capture.session_id,
+            captured.capture.session_id(),
             release_capture.session_id.to_string()
         );
         assert_eq!(
-            captured.capture.segment_id,
+            captured.capture.segment_id(),
             release_capture.active_segment_id.unwrap().to_string()
         );
         assert!(captured.next.is_none());
@@ -2903,6 +3463,27 @@ mod tests {
         assert!(serde_json::from_value::<SubjectReleaseSessionCaptureRequest>(wire).is_err());
         let summary = client.runtime_summary().await.unwrap();
         assert_eq!(summary.runtime.display_name.as_deref(), Some("round-trip"));
+        // Generated client/router transport only. Durable operation semantics are
+        // covered by worker-runtime's production Runtime + FsRuntimeStore tests.
+        let cancel = WorkerCancelRequest {
+            request_id: "explicit-cancel-roundtrip".into(),
+            expected_observation_token: "observed".into(),
+            reason: Some("stop this run".into()),
+        };
+        let result = client
+            .cancel_worker_operation("stopped-worker".into(), cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.request_id, cancel.request_id);
+        assert_eq!(result.outcome, WorkerCancelOutcome::AlreadyStopped);
+        assert!(!result.replayed);
+        let missing = client
+            .worker_cancel_outcome("other-worker".into(), cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(missing.request_id, cancel.request_id);
+        assert_eq!(missing.outcome, WorkerCancelOutcome::NotFound);
+        assert!(!missing.replayed);
         let workers = client
             .list_workers(WorkerListQuery {
                 status: Some(WorkerStatusFilter::Stopped),
@@ -3009,6 +3590,42 @@ mod tests {
             .unwrap();
         assert_eq!(applied.request, operation);
         assert_eq!(applied.worker_ref.worker_id.to_string(), worker_id);
+        let route = client
+            .observe_worker_workdir_route(
+                worker_id.clone(),
+                WorkerWorkdirRouteObservationRequest {
+                    alias: workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let reservation = WorkerWorkdirRouteReservationRequest {
+            request: operation.clone(),
+            alias: route.alias.clone(),
+            expected_route_generation: route.route_generation,
+            expected_runtime_owner: route.runtime_owner.clone(),
+        };
+        let admitted = client
+            .reserve_worker_workdir_change(worker_id.clone(), reservation.clone())
+            .await
+            .unwrap();
+        assert_eq!(admitted.reservation, reservation);
+        assert_eq!(
+            admitted.outcome,
+            WorkerWorkdirRouteReservationOutcome::Reserved
+        );
+        assert_eq!(admitted.worker_ref.worker_id.to_string(), worker_id);
+        let reserved_applied = client
+            .apply_reserved_worker_workdir_change(worker_id.clone(), operation.clone())
+            .await
+            .unwrap();
+        assert_eq!(reserved_applied, applied);
+        let settled = client
+            .settle_reserved_worker_workdir_change(worker_id.clone(), operation.clone())
+            .await
+            .unwrap();
+        assert_eq!(settled.worker_ref.worker_id.to_string(), worker_id);
+        assert_eq!(settled.request, operation);
         let observed = client
             .observe_worker_workdir_attachments_operation(worker_id, operation.clone())
             .await

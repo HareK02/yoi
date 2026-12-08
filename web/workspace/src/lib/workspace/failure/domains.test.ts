@@ -25,6 +25,9 @@ function sample(contract: DomainFieldContract): FieldValue {
     return contract.any_of.map(sample).find((value) => value === null) ??
       sample(contract.any_of[0]);
   }
+  if ("string_pattern" in contract) {
+    return "0197a949-4b6b-7f2a-9d9a-1f87e3a4c5b6";
+  }
   const object = contract as {
     fields: Readonly<Record<string, DomainFieldContract>>;
   };
@@ -127,6 +130,32 @@ Deno.test("workdir preserves absent legacy reasons and classification independen
     "known",
   );
   equal(decode({ ...failure, reason: "read_only_session" }).kind, "invalid");
+});
+
+Deno.test("workdir local busy diagnostics preserve safe operation references but reject raw identifiers", () => {
+  const failure = fixture("workdir");
+  failure.details.operation = "read";
+  failure.details.classification = "unavailable";
+  failure.details.failure_reason = "provider_busy";
+  failure.details.denial_reason = null;
+  failure.details.operation_ref = "0197a949-4b6b-7f2a-9d9a-1f87e3a4c5b6";
+  failure.reason = "provider_busy";
+  failure.category = "dependency" as typeof failure.category;
+  equal(decode(failure).kind, "known");
+  for (
+    const operation_ref of [
+      "/private/host/token=secret",
+      "0197a949-4b6b-4f2a-9d9a-1f87e3a4c5b6",
+      "0197A949-4B6B-7F2A-9D9A-1F87E3A4C5B6",
+      "0197a949-4b6b-7f2a-0d9a-1f87e3a4c5b6",
+    ]
+  ) {
+    equal(
+      decode({ ...failure, details: { ...failure.details, operation_ref } })
+        .kind,
+      "invalid",
+    );
+  }
 });
 
 Deno.test("domain and details identity cannot be substituted by a known sibling or prototype key", () => {

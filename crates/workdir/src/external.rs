@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::http::{WorkdirSessionOperation, WorkdirSessionOperationResult, WorkdirTransportError};
 use crate::{BoundedReadLimits, WorkdirId, WorkdirPath, WorkdirSessionCapabilities};
 
-pub const EXTERNAL_WORKDIR_PROVIDER_PROTOCOL_VERSION: u16 = 3;
+/// Capacity and provider-side checked-scope capacity requests require v5.
+/// Reject v4 at version admission rather than dispatching an unknown operation.
+pub const EXTERNAL_WORKDIR_PROVIDER_PROTOCOL_VERSION: u16 = 5;
 /// A disconnected sharing process cannot extend this window by retrying.
 /// Two minutes permits recovery beyond the provider's lost-heartbeat detection
 /// and repeated short reconnect backoffs, without retaining unavailable shares
@@ -224,6 +226,24 @@ fn validate_external_operation(operation: &WorkdirSessionOperation) -> Result<()
                     }
                 }
         }
+        WorkdirSessionOperation::FilesystemCapacity(request) => is_root_relative(&request.path),
+        WorkdirSessionOperation::CheckedFilesystemCapacity(request) => {
+            request.validate().is_ok()
+                && is_root_relative(&request.request.path)
+                && request.scope_layers.len() <= MAX_EXTERNAL_SCOPE_RULES
+                && request
+                    .scope_layers
+                    .iter()
+                    .flatten()
+                    .take(MAX_EXTERNAL_SCOPE_RULES + 1)
+                    .count()
+                    <= MAX_EXTERNAL_SCOPE_RULES
+                && request
+                    .scope_layers
+                    .iter()
+                    .flatten()
+                    .all(|rule| is_root_relative(&rule.target))
+        }
         WorkdirSessionOperation::Stat(request) => is_root_relative(&request.path),
         WorkdirSessionOperation::Read(request) => {
             is_root_relative(&request.path)
@@ -413,6 +433,10 @@ fn validate_external_result(result: &WorkdirSessionOperationResult) -> Result<()
                     }
                 }
         }
+        WorkdirSessionOperationResult::FilesystemCapacity(result)
+        | WorkdirSessionOperationResult::CheckedFilesystemCapacity(result) => {
+            is_root_relative(&result.path) && result.validate().is_ok()
+        }
         WorkdirSessionOperationResult::Stat(result) => is_root_relative(&result.path),
         WorkdirSessionOperationResult::Read(result) => {
             is_root_relative(&result.path)
@@ -531,6 +555,10 @@ impl<'de> Deserialize<'de> for ExternalWorkdirOperationResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalWorkdirOperationError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_authorization: Option<crate::authorization::HostAuthorizationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_ref: Option<crate::diagnostic::OperationRef>,
     code: crate::http::WorkdirTransportErrorCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     denial_reason: Option<crate::WorkdirDenialReason>,
@@ -543,6 +571,8 @@ impl ExternalWorkdirOperationError {
     /// text never crosses the External Workdir trust boundary.
     pub fn from_transport_error(error: WorkdirTransportError) -> Self {
         Self {
+            host_authorization: error.host_authorization,
+            operation_ref: error.operation_ref,
             code: error.code,
             denial_reason: error.denial_reason,
             failure_reason: error.failure_reason,
@@ -551,6 +581,8 @@ impl ExternalWorkdirOperationError {
 
     pub fn into_transport_error(self) -> WorkdirTransportError {
         WorkdirTransportError {
+            host_authorization: self.host_authorization,
+            operation_ref: self.operation_ref,
             failure_reason: self.failure_reason,
             code: self.code,
             denial_reason: self.denial_reason,
@@ -592,6 +624,9 @@ pub enum ExternalWorkdirServerMessage {
         generation: u64,
         operation_id: ExternalWorkdirOperationId,
         operation: ExternalWorkdirOperation,
+        /// Backend-authenticated attachment policy, applied inside the provider's
+        /// pinned root for this operation without replacing its grant/command owner.
+        source_policy: Option<crate::http::ProviderWorkdirSourcePolicy>,
     },
     Cancel {
         generation: u64,
@@ -725,6 +760,7 @@ mod tests {
             ExternalWorkdirServerFrame::current(ExternalWorkdirServerMessage::Operation {
                 generation: 7,
                 operation_id: ExternalWorkdirOperationId::new("operation-1").unwrap(),
+                source_policy: None,
                 operation: WorkdirSessionOperation::Read(ReadRequest {
                     path: WorkdirPath::new("sessions/events.jsonl").unwrap(),
                     offset: 0,
@@ -807,6 +843,8 @@ mod tests {
         ] {
             let external =
                 ExternalWorkdirOperationError::from_transport_error(WorkdirTransportError {
+                    host_authorization: None,
+                    operation_ref: None,
                     failure_reason: None,
                     code: Code::Denied,
                     message: "/home/operator/private provider-secret".repeat(4096),
@@ -834,6 +872,8 @@ mod tests {
     #[test]
     fn provider_failures_are_closed_and_drop_provider_authored_diagnostics() {
         let error = ExternalWorkdirOperationError::from_transport_error(WorkdirTransportError {
+            host_authorization: None,
+            operation_ref: None,
             failure_reason: None,
             code: crate::http::WorkdirTransportErrorCode::Internal,
             denial_reason: None,
@@ -884,6 +924,147 @@ mod tests {
             "max_response_bytes": 2048
         }"#;
         assert!(serde_json::from_str::<BoundedReadLimits>(invalid_limits).is_err());
+    }
+
+    #[test]
+    fn capacity_v5_admits_current_frames_and_rejects_v4_before_operation_dispatch() {
+        let registration =
+            ExternalWorkdirProviderFrame::current(ExternalWorkdirProviderMessage::Register {
+                registration: ExternalWorkdirProviderRegistration {
+                    provider_instance_id: ExternalProviderInstanceId::new("capacity-provider")
+                        .unwrap(),
+                    grant_id: ExternalWorkdirGrantId::new("capacity-grant").unwrap(),
+                    workdir_id: Workdir::new("capacity-workdir").id().clone(),
+                    generation: 1,
+                    capabilities: WorkdirSessionCapabilities::READ_ONLY,
+                    read_limits: BoundedReadLimits::EXTERNAL_DEFAULT,
+                },
+            });
+        let mut wire = serde_json::to_value(&registration).unwrap();
+        assert_eq!(wire["version"], 5);
+        assert_eq!(
+            serde_json::from_value::<ExternalWorkdirProviderFrame>(wire.clone()).unwrap(),
+            registration
+        );
+        wire["version"] = serde_json::json!(4);
+        let error = serde_json::from_value::<ExternalWorkdirProviderFrame>(wire).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported External Workdir provider protocol version 4")
+        );
+
+        for operation in [
+            WorkdirSessionOperation::FilesystemCapacity(crate::FilesystemCapacityRequest {
+                path: WorkdirPath::root(),
+            }),
+            WorkdirSessionOperation::CheckedFilesystemCapacity(
+                crate::CheckedFilesystemCapacityRequest::new(crate::FilesystemCapacityRequest {
+                    path: WorkdirPath::root(),
+                }),
+            ),
+        ] {
+            let frame =
+                ExternalWorkdirServerFrame::current(ExternalWorkdirServerMessage::Operation {
+                    generation: 1,
+                    operation_id: ExternalWorkdirOperationId::new("capacity-operation").unwrap(),
+                    source_policy: None,
+                    operation: ExternalWorkdirOperation::try_from(operation).unwrap(),
+                });
+            let mut wire = serde_json::to_value(&frame).unwrap();
+            assert_eq!(wire["version"], 5);
+            assert_eq!(
+                serde_json::from_value::<ExternalWorkdirServerFrame>(wire.clone()).unwrap(),
+                frame
+            );
+            wire["version"] = serde_json::json!(4);
+            assert!(serde_json::from_value::<ExternalWorkdirServerFrame>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn capacity_results_reject_unsafe_observation_times_before_external_encoding() {
+        let invalid = crate::FilesystemCapacityResult {
+            path: WorkdirPath::root(),
+            observed_at_epoch_millis: 9_007_199_254_740_992,
+            total_bytes: 0.into(),
+            free_bytes: 0.into(),
+            available_bytes: 0.into(),
+            inodes: None,
+        };
+        for result in [
+            WorkdirSessionOperationResult::FilesystemCapacity(invalid.clone()),
+            WorkdirSessionOperationResult::CheckedFilesystemCapacity(invalid),
+        ] {
+            assert!(ExternalWorkdirOperationResult::try_from(result).is_err());
+        }
+    }
+
+    #[test]
+    fn filesystem_capacity_wire_preserves_checked_scope_layers() {
+        let rule = serde_json::json!({
+            "target": "src", "permission": "read", "recursive": true,
+            "symlink_policy": "resolved"
+        });
+        for wire in [
+            serde_json::json!({
+                "operation": "filesystem_capacity", "request": {"path": "src"}
+            }),
+            serde_json::json!({
+                "operation": "checked_filesystem_capacity",
+                "request": {"request": {"path": "src"}, "scope_layers": []}
+            }),
+            serde_json::json!({
+                "operation": "checked_filesystem_capacity",
+                "request": {"request": {"path": "src"}, "scope_layers": [[rule.clone()], [rule]]}
+            }),
+        ] {
+            let decoded: ExternalWorkdirOperation = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn filesystem_capacity_wire_rejects_unsafe_paths_and_unbounded_checked_scopes() {
+        for path in [
+            "/home/operator/private",
+            "../escape",
+            &"x".repeat(MAX_EXTERNAL_PATH_BYTES + 1),
+        ] {
+            for wire in [
+                serde_json::json!({
+                    "operation": "filesystem_capacity", "request": {"path": path}
+                }),
+                serde_json::json!({
+                    "operation": "checked_filesystem_capacity",
+                    "request": {"request": {"path": path}, "scope_layers": []}
+                }),
+                serde_json::json!({
+                    "operation": "checked_filesystem_capacity",
+                    "request": {"request": {"path": "src"}, "scope_layers": [[{
+                        "target": path, "permission": "read", "recursive": true
+                    }]]}
+                }),
+            ] {
+                assert!(serde_json::from_value::<ExternalWorkdirOperation>(wire).is_err());
+            }
+        }
+        let rule = serde_json::json!({
+            "target": "src", "permission": "read", "recursive": true
+        });
+        for layers in [
+            serde_json::json!([[]]),
+            serde_json::json!(vec![vec![rule.clone()]; 17]),
+            serde_json::json!(vec![Vec::<Value>::new(); MAX_EXTERNAL_SCOPE_RULES + 1]),
+            serde_json::json!([vec![rule.clone(); MAX_EXTERNAL_SCOPE_RULES + 1]]),
+            serde_json::json!([vec![rule.clone(); MAX_EXTERNAL_SCOPE_RULES], [rule]]),
+        ] {
+            let wire = serde_json::json!({
+                "operation": "checked_filesystem_capacity",
+                "request": {"request": {"path": "src"}, "scope_layers": layers}
+            });
+            assert!(serde_json::from_value::<ExternalWorkdirOperation>(wire).is_err());
+        }
     }
 
     #[test]
@@ -1068,21 +1249,22 @@ mod tests {
 
     #[test]
     fn protocol_rejects_unknown_nested_fields_and_unbounded_requests() {
-        let unknown = r#"{
-            "version": 3,
+        let unknown = serde_json::json!({
+            "version": EXTERNAL_WORKDIR_PROVIDER_PROTOCOL_VERSION,
             "message": {
                 "kind": "heartbeat",
                 "generation": 1,
                 "sequence": 1,
                 "credential": "must-not-be-ignored"
             }
-        }"#;
-        assert!(serde_json::from_str::<ExternalWorkdirServerFrame>(unknown).is_err());
+        });
+        assert!(serde_json::from_value::<ExternalWorkdirServerFrame>(unknown).is_err());
 
         let mut nested = serde_json::to_value(ExternalWorkdirServerFrame::current(
             ExternalWorkdirServerMessage::Operation {
                 generation: 1,
                 operation_id: ExternalWorkdirOperationId::new("operation-1").unwrap(),
+                source_policy: None,
                 operation: WorkdirSessionOperation::Read(ReadRequest {
                     path: WorkdirPath::new("events.jsonl").unwrap(),
                     offset: 0,

@@ -315,10 +315,9 @@ async fn subject_successor_cancels_active_child_and_removes_only_after_stopped_w
         .unwrap()
         .unwrap();
     assert!(input.contains("ACTIVE_CANCEL_TARGET"));
-    assert_eq!(
-        control_details(&f, &successor, child).await["state"],
-        "running"
-    );
+    let running = control_details(&f, &successor, child).await;
+    assert_eq!(running["state"], "running");
+    let cancel_observation = running["restore_observation_token"].as_str().unwrap();
 
     for source in [&parent, &other_worker] {
         let (cancel_status, _) = connected_worker_request(
@@ -327,7 +326,7 @@ async fn subject_successor_cancels_active_child_and_removes_only_after_stopped_w
             source,
             "POST",
             &format!("{child_path}/cancel"),
-            &json!({"reason":"denied active cancel"}),
+            &json!({"request_id":Uuid::now_v7().to_string(),"expected_observation_token":cancel_observation,"reason":"denied active cancel"}),
         )
         .await;
         let (remove_status, _) = remove_fixture_worker(&f, source, child).await;
@@ -357,7 +356,7 @@ async fn subject_successor_cancels_active_child_and_removes_only_after_stopped_w
         &successor,
         "POST",
         &format!("{child_path}/cancel"),
-        &json!({"reason":"policy-denied active cancel"}),
+        &json!({"request_id":Uuid::now_v7().to_string(),"expected_observation_token":cancel_observation,"reason":"policy-denied active cancel"}),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -388,11 +387,11 @@ async fn subject_successor_cancels_active_child_and_removes_only_after_stopped_w
         &successor,
         "POST",
         &format!("{child_path}/cancel"),
-        &json!({"reason":"cancel disposable gated run"}),
+        &json!({"request_id":Uuid::now_v7().to_string(),"expected_observation_token":cancel_observation,"reason":"cancel disposable gated run"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
-    assert_eq!(cancelled["state"], "accepted");
+    assert_eq!(cancelled["outcome"]["state"], "accepted");
     body_idle(&mut events, &child.worker_id).await;
     let activity = committed_activity(&f, child).await;
     let runtime_api::RunTerminalAvailability::Page { page } = activity.run else {

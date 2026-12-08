@@ -421,11 +421,19 @@ async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
             .store
             .get_worker_registry(TEST_WORKSPACE_ID, &child)
             .unwrap()
-            .is_none(),
-        "Backend completion must still be held"
+            .is_some(),
+        "startup registry observation does not establish Backend completion"
     );
     let issued = execution(&f, &child);
     assert!(!issued.is_null());
+    let pending = spawn_repair::creation(&f.connected.api.config_store, &child);
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["allocation"], issued["creation_operation_id"]);
+    assert_ne!(
+        pending[0]["state"], "created",
+        "Backend completion must still be held"
+    );
+    assert!(spawn_repair::receipts(&f.connected.api.config_store, &child).is_empty());
     let next = succeed_parent(&f, &subject, &parent).await;
     assert!(
         !spawn_task.is_finished(),
@@ -510,7 +518,7 @@ async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
     );
     assert_eq!(f.worker_count(), 3);
     eprintln!(
-        "MANAGEMENT_BOUNDARY_FACTS real child Runtime ACK held before registry/control completion; normal release/P2/start replay overlapped; original admitted spawn completed once to current P2; oldP fresh retry=401; immutable issuance/execution and reply projection preserved"
+        "MANAGEMENT_BOUNDARY_FACTS real child Runtime ACK held after startup registry observation and before creation/control completion; normal release/P2/start replay overlapped; original admitted spawn completed once to current P2; oldP fresh retry=401; immutable issuance/execution and reply projection preserved"
     );
     let current = f.read(&subject).await;
     stop_management_body(&f, &subject, current).await;

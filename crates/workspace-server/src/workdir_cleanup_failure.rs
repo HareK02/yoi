@@ -45,21 +45,27 @@ impl WorkdirCleanupFailure {
                 .map(|error| {
                     let transport = WorkdirTransportError::from_workdir_error(error);
                     WorkdirFailureDetails {
+                        host_authorization: None,
                         operation: WorkdirFailureOperation::SessionClose,
                         classification: transport.code,
                         denial_reason: transport.denial_reason,
                         failure_reason: transport.failure_reason,
+                        operation_ref: transport.operation_ref,
                     }
                 })
                 .collect(),
             Self::RegistryUnavailable => vec![WorkdirFailureDetails {
+                host_authorization: None,
+                operation_ref: None,
                 operation: WorkdirFailureOperation::SessionClose,
                 classification: WorkdirTransportErrorCode::Internal,
                 denial_reason: None,
                 failure_reason: Some(WorkdirFailureReason::SessionRegistryUnavailable),
             }],
             Self::AttachmentProjection(_) => vec![WorkdirFailureDetails {
+                host_authorization: None,
                 operation: WorkdirFailureOperation::AttachmentProjection,
+                operation_ref: None,
                 classification: WorkdirTransportErrorCode::Internal,
                 denial_reason: None,
                 failure_reason: Some(WorkdirFailureReason::AttachmentProjectionUnavailable),

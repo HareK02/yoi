@@ -156,7 +156,9 @@ fn valid_reference(value: &Option<String>) -> bool {
     value.as_deref().is_none_or(valid_chat_identifier)
 }
 pub fn valid_chat_query(query: &ChatMessagePageQuery) -> bool {
-    query.after_sequence.is_none_or(|n| n <= CHAT_MAX_COUNTER)
+    !(query.after_sequence.is_some() && query.before_sequence.is_some())
+        && query.after_sequence.is_none_or(|n| n <= CHAT_MAX_COUNTER)
+        && query.before_sequence.is_none_or(|n| n <= CHAT_MAX_COUNTER)
         && query
             .limit
             .is_none_or(|n| (1..=CHAT_MAX_PAGE_LIMIT).contains(&n))
@@ -279,6 +281,17 @@ mod tests {
     }
 
     #[test]
+    fn history_accepts_an_exclusive_older_cursor_but_rejects_both_directions() {
+        let wire = json!({"request_id":"history","command":{"kind":"history","selector":{"subject_id":"subject","conversation_id":"conversation","after_sequence":0},"query":{"before_sequence":CHAT_MAX_COUNTER,"limit":100}}});
+        let request: MessagingRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(request.validate());
+        let mut invalid = wire;
+        invalid["command"]["query"]["after_sequence"] = json!(0);
+        let request: MessagingRequest = serde_json::from_value(invalid).unwrap();
+        assert!(!request.validate());
+    }
+
+    #[test]
     fn messaging_and_storage_share_byte_limits_without_loosening_http_admission() {
         let mut request = MessagingRequest {
             request_id: "r".into(),
@@ -317,20 +330,26 @@ mod tests {
 
     #[test]
     fn nullable_saved_message_fields_are_required_and_schema_preserves_null() {
-        let wire = json!({"id":"m","conversation_id":"c","sequence":7,"sender":{"kind":"subject","subject_id":"s"},"text":"public","reply_to":null,"work_ref":null,"operation_id":"op","last_user_message_id":null});
+        let wire = json!({"id":"m","created_at":null,"conversation_id":"c","sequence":7,"sender":{"kind":"subject","subject_id":"s"},"text":"public","reply_to":null,"work_ref":null,"operation_id":"op","last_user_message_id":null});
         let message: ChatMessage = serde_json::from_value(wire.clone()).unwrap();
         assert!(valid_chat_message(&message));
         assert_eq!(serde_json::to_value(message).unwrap(), wire);
-        for key in ["reply_to", "work_ref", "last_user_message_id"] {
+        let schema = serde_json::to_value(schemars::schema_for!(ChatMessage)).unwrap();
+        for key in ["created_at", "reply_to", "work_ref", "last_user_message_id"] {
             let mut missing = wire.clone();
             missing.as_object_mut().unwrap().remove(key);
             assert!(serde_json::from_value::<ChatMessage>(missing).is_err());
+            assert_eq!(schema["properties"][key]["type"], json!(["string", "null"]));
+            assert!(schema["required"].as_array().unwrap().contains(&json!(key)));
         }
-        let schema = serde_json::to_value(schemars::schema_for!(ChatMessage)).unwrap();
-        assert_eq!(
-            schema["properties"]["reply_to"]["type"],
-            json!(["string", "null"])
-        );
+        let mut timestamped = wire.clone();
+        timestamped["created_at"] = json!("2023-07-01T02:18:24.251Z");
+        let message: ChatMessage = serde_json::from_value(timestamped.clone()).unwrap();
+        assert!(valid_chat_message(&message));
+        assert_eq!(serde_json::to_value(message).unwrap(), timestamped);
+        let mut invalid = wire;
+        invalid["created_at"] = json!(1_688_177_904_251_u64);
+        assert!(serde_json::from_value::<ChatMessage>(invalid).is_err());
     }
 }
 

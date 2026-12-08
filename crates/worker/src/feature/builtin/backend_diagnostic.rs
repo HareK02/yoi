@@ -110,7 +110,8 @@ impl Diagnostic {
                 WorkspaceClientError::Unavailable(_) => Reason::TransportUnavailable,
                 WorkspaceClientError::InvalidPath(_) => Reason::InvalidPath,
                 WorkspaceClientError::Request(_) => Reason::Communication,
-                WorkspaceClientError::AuthorizationRejected { .. } => Reason::BackendRejected,
+                WorkspaceClientError::AuthorizationRejected { .. }
+                | WorkspaceClientError::AuthorizationFailed(_) => Reason::BackendRejected,
             },
             None,
         );

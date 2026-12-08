@@ -448,6 +448,22 @@ fn validate_ticket_browser_operations(
     let operations = [
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/related-workers/query",
+            method: "post",
+            operation_id: "ticket_related_workers_query",
+            request: Some("TicketRelatedWorkersQuery"),
+            successes: &[("200", "TicketRelatedWorkersResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/related-workers",
+            method: "post",
+            operation_id: "ticket_related_worker_add",
+            request: Some("TicketRelatedWorkerAddRequest"),
+            successes: &[("200", "TicketRelatedWorkerResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/tickets/{id}/link-summary",
             method: "get",
             operation_id: "ticket_link_summary_get",
@@ -866,6 +882,14 @@ fn validate_workdir_operations(
 ) -> Result<BTreeSet<String>, GenerationError> {
     let operations = [
         OperationContract {
+            error: "WorkdirOperationApiError",
+            path: "/api/w/{workspace_id}/working-directories/{working_directory_id}/filesystem-capacity",
+            method: "get",
+            operation_id: "workspace_workdir_filesystem_capacity",
+            request: None,
+            successes: &[("200", "WorkingDirectoryFilesystemCapacityResponse")],
+        },
+        OperationContract {
             error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/runtimes/{runtime_id}/working-directories",
             method: "get",
@@ -1237,15 +1261,22 @@ fn validate_runtime_operations(
             "/api/runtimes/{runtime_id}/workers/{worker_id}/cancel",
             "post",
             "runtime_worker_cancel_alias",
-            Some("RuntimeWorkerLifecycleRequest"),
-            &[("200", "RuntimeWorkerLifecycleResult")],
+            Some("WorkerCancelRequest"),
+            &[("200", "WorkerCancelResult")],
         ),
         runtime_operation(
             "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel",
             "post",
             "runtime_worker_cancel",
-            Some("RuntimeWorkerLifecycleRequest"),
-            &[("200", "RuntimeWorkerLifecycleResult")],
+            Some("WorkerCancelRequest"),
+            &[("200", "WorkerCancelResult")],
+        ),
+        runtime_operation(
+            "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel/outcome",
+            "post",
+            "runtime_worker_cancel_outcome",
+            Some("WorkerCancelRequest"),
+            &[("200", "WorkerCancelResult")],
         ),
     ];
     validate_runtime_operation_contracts(paths, &operations)

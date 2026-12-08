@@ -164,6 +164,15 @@ impl WorkingDirectory {
     }
 }
 
+/// A read-only existing materialization observation. Only cleanup admission is
+/// retained; Repository credentials, command environments and ordinary session
+/// resources are never activated.
+#[derive(Debug)]
+pub struct WorkingDirectoryObservation {
+    pub(crate) root: PathBuf,
+    pub(crate) lease: Arc<dyn WorkdirSessionResource>,
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkingDirectoryBinding {
     pub working_directory: WorkingDirectory,
@@ -249,6 +258,61 @@ impl WorkingDirectoryBinding {
     }
 }
 
+impl WorkingDirectoryBinding {
+    pub(crate) fn operation_resources(&self) -> Arc<dyn workdir::WorkdirOperationResources> {
+        Arc::new(WorkingDirectoryOperationResources {
+            occupancy: self.occupancy.clone(),
+            id: self.occupancy_id.clone(),
+            generation: self.generation.clone(),
+            root: self.root.clone(),
+        })
+    }
+
+    // Credential authority remains session-scoped and is revoked by provider close.
+    // The passive operation factory must not retain a second credential owner.
+    pub(crate) fn retained_session_resources(&self) -> Vec<Arc<dyn WorkdirSessionResource>> {
+        self.session_resources.clone()
+    }
+}
+
+#[derive(Debug)]
+struct WorkingDirectoryOperationResources {
+    occupancy: occupancy::Occupancy,
+    id: String,
+    generation: occupancy::Generation,
+    root: PathBuf,
+}
+
+impl workdir::WorkdirOperationResources for WorkingDirectoryOperationResources {
+    fn acquire(&self) -> Result<Vec<Arc<dyn WorkdirSessionResource>>, workdir::WorkdirError> {
+        let lease = self
+            .occupancy
+            .acquire_session_use(&self.id, &self.generation)
+            .map_err(|error| match error.reason {
+                Some(WorkdirManagementReason::NotFound) => stale_operation_binding(),
+                Some(WorkdirManagementReason::CleanupResourceBusy) => {
+                    workdir::WorkdirError::Conflict("Workdir removal is in progress".into())
+                }
+                _ => workdir::WorkdirError::Unavailable(
+                    "Workdir operation resources could not be acquired".into(),
+                ),
+            })?;
+        if !workdir_root_is_available(&self.root) {
+            return Err(stale_operation_binding());
+        }
+        Ok(vec![Arc::new(lease)])
+    }
+
+    fn checkout_lock(&self) -> Arc<std::sync::Mutex<()>> {
+        self.generation.checkout_lock()
+    }
+}
+
+fn stale_operation_binding() -> workdir::WorkdirError {
+    workdir::WorkdirError::NotFound(PathBuf::from("."))
+        .with_failure_reason(workdir::WorkdirFailureReason::WorkingDirectoryNotFound)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkingDirectoryDiagnostic {
     pub reason: Option<WorkdirManagementReason>,
@@ -277,6 +341,38 @@ impl WorkingDirectoryDiagnostic {
             code: reason.as_str().into(),
             message: message.into(),
         }
+    }
+}
+
+pub(crate) fn workdir_observation_error(
+    error: WorkingDirectoryDiagnostic,
+) -> workdir::WorkdirError {
+    use workdir::{WorkdirError as E, WorkdirFailureReason as R};
+    match error.reason {
+        Some(WorkdirManagementReason::NotFound) => {
+            E::NotFound(PathBuf::new()).with_failure_reason(R::WorkingDirectoryNotFound)
+        }
+        Some(WorkdirManagementReason::NotActive) => {
+            E::Unavailable("Workdir materialization is not active".into())
+                .with_failure_reason(R::WorkingDirectoryNotActive)
+        }
+        Some(WorkdirManagementReason::RecordInvalid) => {
+            E::Unavailable("Workdir materialization record is invalid".into())
+                .with_failure_reason(R::WorkingDirectoryRecordInvalid)
+        }
+        Some(WorkdirManagementReason::RepositoryAccessUnavailable) => {
+            E::Unavailable("Workdir access is unavailable".into())
+                .with_failure_reason(R::WorkingDirectoryAccessUnavailable)
+        }
+        Some(WorkdirManagementReason::CleanupResourceBusy) => {
+            E::Conflict("Workdir removal or creation is active".into())
+        }
+        Some(WorkdirManagementReason::IdInvalid) => {
+            E::InvalidArgument("Workdir identity is invalid".into())
+                .with_failure_reason(R::RuntimeInvalidRequest)
+        }
+        _ => E::Unavailable("Workdir observation could not be opened".into())
+            .with_failure_reason(R::SessionOpenFailed),
     }
 }
 
@@ -327,6 +423,15 @@ pub trait WorkingDirectoryMaterializer: Send + Sync + 'static {
         relative_cwd: Option<&str>,
     ) -> Result<WorkingDirectoryBinding, WorkingDirectoryDiagnostic>;
 
+    fn bind_working_directory_for_observation(
+        &self,
+        _working_directory_id: &str,
+    ) -> Result<WorkingDirectoryObservation, workdir::WorkdirError> {
+        Err(workdir::WorkdirError::UnsupportedOperation(
+            "read-only Workdir observation".into(),
+        ))
+    }
+
     /// Read-only bind validation: do not consume Repository credentials or open
     /// session resources during restore preflight. Providers must opt in with
     /// current usable-checkout validation to support non-active attachments.
@@ -363,7 +468,11 @@ pub trait WorkingDirectoryMaterializer: Send + Sync + 'static {
 }
 
 fn binding_paths_are_available(binding: &WorkingDirectoryBinding) -> bool {
-    let Ok(root) = binding.root.canonicalize() else {
+    workdir_root_is_available(binding.root())
+}
+
+fn workdir_root_is_available(path: &Path) -> bool {
+    let Ok(root) = path.canonicalize() else {
         return false;
     };
     if !root.is_dir() {
@@ -803,6 +912,14 @@ impl RuntimeGitMaterializer {
         &self,
         working_directory_id: &str,
     ) -> Result<WorkingDirectoryBinding, WorkingDirectoryDiagnostic> {
+        self.read_binding_record_inner(working_directory_id, true)
+    }
+
+    fn read_binding_record_inner(
+        &self,
+        working_directory_id: &str,
+        normalize: bool,
+    ) -> Result<WorkingDirectoryBinding, WorkingDirectoryDiagnostic> {
         let working_directory_root = self.working_directory_root(working_directory_id);
         let path = working_directory_root.join(MATERIALIZATION_RECORD);
         let raw = fs::read(&path).map_err(|_| {
@@ -838,7 +955,7 @@ impl RuntimeGitMaterializer {
                 "materialization evidence is invalid",
             )
         })?;
-        if canonical != raw {
+        if normalize && canonical != raw {
             let temporary = path.with_extension(format!("migration-{}.tmp", uuid::Uuid::now_v7()));
             let result = (|| -> std::io::Result<()> {
                 let mut file = fs::OpenOptions::new()
@@ -1385,6 +1502,40 @@ impl WorkingDirectoryMaterializer for RuntimeGitMaterializer {
         let _use_lease = self.occupancy.acquire_use(working_directory_id)?;
         let binding = self.checked_binding(working_directory_id, relative_cwd)?;
         self.bind_repository_access(working_directory_id, binding)
+    }
+
+    fn bind_working_directory_for_observation(
+        &self,
+        id: &str,
+    ) -> Result<WorkingDirectoryObservation, workdir::WorkdirError> {
+        let observe = || -> Result<WorkingDirectoryObservation, WorkingDirectoryDiagnostic> {
+            validate_working_directory_id(id)?;
+            let lease = self.occupancy.acquire_use(id)?;
+            // No canonical-record rewrite, Git invocation, SSH access rebinding,
+            // saved session resources or attachment activation for an observation.
+            let binding = self.read_binding_record_inner(id, false)?;
+            cleanup::validate_binding(self, id, &binding)?;
+            if !matches!(
+                binding.working_directory.status,
+                WorkingDirectoryStatusKind::Active | WorkingDirectoryStatusKind::CleanupPending
+            ) {
+                return Err(WorkingDirectoryDiagnostic::new(
+                    WorkdirManagementReason::NotActive,
+                    "Workdir materialization is not available for observation",
+                ));
+            }
+            if !binding_paths_are_available(&binding) {
+                return Err(WorkingDirectoryDiagnostic::new(
+                    WorkdirManagementReason::NotFound,
+                    "Workdir materialization is unavailable",
+                ));
+            }
+            Ok(WorkingDirectoryObservation {
+                root: binding.root,
+                lease: Arc::new(lease),
+            })
+        };
+        observe().map_err(workdir_observation_error)
     }
 
     fn preflight_bind_working_directory(
@@ -3911,8 +4062,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bound_ssh_workdir_uses_attachment_scoped_agent_and_cleans_it_up() {
+    #[tokio::test]
+    async fn bound_ssh_workdir_uses_attachment_scoped_agent_and_cleans_it_up() {
         crate::restore_test_environment::require_restore_test_environment();
         let repo = create_clean_repo();
         // ssh-agent and the broker receive relative socket paths in this owned
@@ -4163,7 +4314,26 @@ mod tests {
             1,
             "live Workdir session must retain its Runtime-internal agent"
         );
+        let session_root = binding.root().canonicalize().unwrap();
+        let session = workdir::LocalWorkdirSession::materialized_bound_with_environment(
+            workdir::Workdir::new(&id),
+            session_root.clone(),
+            binding.cwd().canonicalize().unwrap(),
+            manifest::SharedScope::new(manifest::Scope::writable(&session_root).unwrap()),
+            workdir::WorkdirSessionCapabilities::ALL,
+            binding.command_environment(),
+            binding.retained_session_resources(),
+        )
+        .with_operation_resources(binding.operation_resources())
+        .unwrap();
         drop(binding);
+        assert!(
+            ssh_command.exists(),
+            "the open session owns credential authority"
+        );
+        workdir::WorkdirSession::close(&session).await.unwrap();
+        // The closed handle and passive factory remain alive, but neither may
+        // retain the revoked broker/agent resource.
         assert!(!ssh_command.exists());
         assert_eq!(
             fs::read_dir(runtime_path.join(".repository-agents"))

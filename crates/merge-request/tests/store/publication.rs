@@ -39,17 +39,7 @@ fn prepare_independent_mr(
     connection.execute("INSERT INTO typed_tickets SELECT workspace_id,?1,workflow_state,workflow_state_explicit,updated_at,title,body FROM typed_tickets WHERE ticket_id='T'", [ticket]).unwrap();
     connection.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,kind,body,event_ref) VALUES('W',?1,-1,'comment','Requirements',?2)", [ticket, &format!("{ticket}:-1")]).unwrap();
     connection.execute("INSERT INTO ticket_current_worker_assignments SELECT workspace_id,?1,assignment_id,runtime_id,worker_id,updated_at FROM ticket_current_worker_assignments WHERE ticket_id='T'", [ticket]).unwrap();
-    let store = MergeRequestStore::open(
-        path,
-        Arc::new(Assignments(Arc::new(Mutex::new(CurrentAssignment {
-            assignment_id: "A".into(),
-            ticket_id: ticket.into(),
-            runtime_id: "runtime".into(),
-            worker_id: "coder".into(),
-        })))),
-        Arc::new(Repositories),
-    )
-    .unwrap();
+    let store = MergeRequestStore::open(path, Arc::new(AllowOpen), Arc::new(Repositories)).unwrap();
     store
         .open_merge_request(OpenMergeRequest {
             merge_request_id: mr.into(),

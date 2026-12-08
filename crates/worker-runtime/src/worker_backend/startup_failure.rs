@@ -32,6 +32,50 @@ impl From<RuntimeRestoreCleanupFailure> for protocol::startup_failure::StartupCl
 }
 
 impl RuntimeRestoreFailure {
+    pub(super) fn factory(
+        stage: RuntimeRestoreStage,
+        reason: protocol::startup_failure::RuntimeStartupReason,
+        diagnostic: impl ToString,
+    ) -> Self {
+        let cause = protocol::startup_failure::RuntimeStartupCause {
+            stage: stage.into(),
+            reason,
+        };
+        let mut failure = Self::unproven(stage, cause.public_explanation());
+        failure.primary = worker::startup_failure::runtime_startup_attachment(cause)
+            .expect("fixed factory cause fits the startup budget");
+        // Retain legacy source material privately; publication uses only the selected enums.
+        failure.legacy_diagnostic = Some(diagnostic.to_string());
+        failure
+    }
+
+    pub(super) fn from_workdir(
+        operation: workdir::failure::WorkdirFailureOperation,
+        error: workdir::WorkdirError,
+    ) -> Self {
+        use error_contract::{FailureFacts, InternalTransfer, project_failure};
+        use workdir::failure::{WorkdirFailure, WorkdirFailureVisibility};
+        let source = WorkdirFailure::new(operation, error);
+        let facts = FailureFacts::new(source).expect("owner-selected Workdir cause is valid");
+        let projected = project_failure::<InternalTransfer, _>(
+            &facts,
+            &WorkdirFailureVisibility {
+                can_view_cause: true,
+            },
+        )
+        .expect("fixed Workdir startup projection fits the error-contract budget");
+        let primary =
+            protocol::startup_failure::StartupFailureAttachment::from_projected(&projected)
+                .expect("projected Workdir cause fits the startup budget");
+        let mut failure = Self::unproven(
+            RuntimeRestoreStage::Binding,
+            "Worker Workdir binding failed",
+        )
+        .with_startup_failure(primary);
+        failure.source = Some(Arc::new(facts));
+        failure
+    }
+
     pub(super) fn from_bootstrap(stage: RuntimeRestoreStage, error: WorkerBootstrapError) -> Self {
         let mut failure = match &error {
             WorkerBootstrapError::Worker(source) => Self::from_worker_ref(stage, source),

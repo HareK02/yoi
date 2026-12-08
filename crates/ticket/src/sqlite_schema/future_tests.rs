@@ -57,13 +57,19 @@ pub(super) fn collect_extension_diagnostics(
 fn preimage(connection: &Connection, version: i64) {
     connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     match version {
-        15 => connection
-            .execute_batch(include_str!("../../tests/fixtures/schema15.sql"))
-            .unwrap(),
+        17 => {
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            migrate_historical_sqlite_ticket_schema_in_transaction(
+                connection,
+                HistoricalTicketSchemaTarget::PlanRetired17,
+            )
+            .unwrap();
+            connection.execute_batch("COMMIT").unwrap();
+        }
         16 => connection
             .execute_batch(include_str!("../../tests/fixtures/schema16.sql"))
             .unwrap(),
-        17 => migrate_sqlite_ticket_schema(connection).unwrap(),
+        18 => migrate_sqlite_ticket_schema(connection).unwrap(),
         _ => unreachable!(),
     }
     connection.execute_batch(
@@ -99,7 +105,7 @@ fn schema(connection: &Connection) -> Vec<(String, String, String)> {
 }
 
 fn extend(connection: &Connection) -> Result<()> {
-    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::TestNext18)
+    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::TestNext19)
 }
 
 fn assert_projection(connection: &Connection) {
@@ -130,12 +136,12 @@ fn assert_projection(connection: &Connection) {
             "{sql}: {error}"
         );
     }
-    verify_ticket_schema_shape(connection, TicketSchemaShape::TestNext18).unwrap();
+    verify_ticket_schema_shape(connection, TicketSchemaShape::TestNext19).unwrap();
 }
 
 #[test]
 fn next_step_appends_once_preserves_data_constraints_and_host_commit_ownership() {
-    for version in [15, 16, 17] {
+    for version in [16, 17, 18] {
         let temp = tempdir().unwrap();
         let path = temp.path().join("ticket.db");
         let connection = Connection::open(&path).unwrap();
@@ -166,7 +172,8 @@ fn next_step_appends_once_preserves_data_constraints_and_host_commit_ownership()
                 17,
                 "Retire Ticket orchestration plans into historical comments",
             ),
-            (18, EXTENSION_NAME),
+            (18, "Ticket related Worker evidence"),
+            (19, EXTENSION_NAME),
         ]
         .into_iter()
         .filter(|(next, _)| *next > version)
@@ -207,11 +214,11 @@ fn next_step_receipt_failure_rolls_back_all_steps_and_allows_host_retry_or_rollb
     let temp = tempdir().unwrap();
     let path = temp.path().join("ticket.db");
     let connection = Connection::open(&path).unwrap();
-    preimage(&connection, 15);
+    preimage(&connection, 16);
     connection
         .execute_batch(
             "CREATE TRIGGER reject_next_receipt BEFORE INSERT ON ticket_schema_migrations
-         WHEN NEW.version=18 BEGIN SELECT RAISE(ABORT,'injected next receipt failure'); END;",
+         WHEN NEW.version=19 BEGIN SELECT RAISE(ABORT,'injected next receipt failure'); END;",
         )
         .unwrap();
     let before = schema(&connection);
@@ -269,7 +276,7 @@ fn next_step_fresh_install_uses_direct_baseline_and_verification_rejects_weakene
     extend(&connection).unwrap();
     let history = rows(&connection, MIGRATION_TABLE);
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0][0], Value::Integer(18));
+    assert_eq!(history[0][0], Value::Integer(19));
     assert_eq!(history[0][1], Value::Text(BASELINE_MIGRATION_NAME.into()));
     connection.execute_batch("COMMIT").unwrap();
     connection

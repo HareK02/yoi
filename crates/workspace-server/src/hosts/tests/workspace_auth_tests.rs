@@ -383,3 +383,177 @@ async fn remote_workdir_authorization_failures_keep_safe_reason_without_dispatch
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_capacity_reaches_signed_runtime_route_and_local_provider_with_bounded_faults() {
+    // The observation opener is the only substitute. HTTP signing/verification,
+    // inventory client, Runtime admission and descriptor measurement are real.
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use workdir::{
+        FilesystemCapacityRequest, LocalWorkdirSession, Workdir, WorkdirError,
+        WorkdirFailureReason, WorkdirSessionHandle,
+    };
+    use worker_runtime::execution::{
+        WorkerExecutionBackend, WorkerExecutionResult, WorkerExecutionSpawnRequest,
+        WorkerExecutionSpawnResult,
+    };
+    use worker_runtime::{Runtime, RuntimeOptions, RuntimeWorkspaceScope};
+    struct Backend {
+        root: PathBuf,
+        calls: AtomicUsize,
+        gate: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    }
+    impl WorkerExecutionBackend for Backend {
+        fn backend_id(&self) -> &str {
+            "capacity-route-only"
+        }
+        fn spawn_worker(&self, _: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
+            panic!("capacity cannot spawn")
+        }
+        fn dispatch_input(
+            &self,
+            _: &worker_runtime::identity::WorkerRef,
+            _: worker_runtime::interaction::WorkerInput,
+        ) -> WorkerExecutionResult {
+            panic!("capacity cannot dispatch input")
+        }
+        fn open_workdir_session(
+            &self,
+            _: &str,
+        ) -> Result<
+            WorkdirSessionHandle,
+            worker_runtime::working_directory::WorkingDirectoryDiagnostic,
+        > {
+            panic!("capacity cannot open credential-bearing session")
+        }
+        fn open_workdir_observation_session(
+            &self,
+            id: &str,
+        ) -> Result<WorkdirSessionHandle, WorkdirError> {
+            assert_eq!(id, "capacity-id");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(Arc::new(LocalWorkdirSession::external_read_only(
+                Workdir::new(id),
+                &self.root,
+                workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
+            )?))
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let fixture = Fixture::new().await;
+        let root = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Backend {
+            root: root.path().into(),
+            calls: AtomicUsize::new(0),
+            gate: Mutex::new(None),
+        });
+        let runtime =
+            Runtime::with_execution_backend(RuntimeOptions::default(), backend.clone()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = RemoteRuntimeConfig::new(RUNTIME, "Runtime", &base, None)
+            .with_timeout(Duration::from_secs(2));
+        config.workspace_authorization = Some(fixture.authorizer.clone());
+        let mut remote =
+            RemoteWorkerRuntime::new(config, WORKSPACE.into(), BACKEND.into()).unwrap();
+        let app = worker_runtime::http_server::runtime_http_router_with_workspace_auth(
+            runtime.clone(),
+            None,
+            worker_runtime::http_server::WorkspaceRuntimeHttpAuth {
+                verifier: fixture.verifier(),
+                runtime_id: RUNTIME.into(),
+            },
+        );
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = FilesystemCapacityRequest {
+            path: workdir::WorkdirPath::root(),
+        };
+        let observed = remote
+            .filesystem_capacity("capacity-id", request.clone())
+            .await
+            .unwrap();
+        assert!(observed.total_bytes.get() > 0);
+        assert_eq!(observed.path, request.path);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !serde_json::to_string(&observed)
+                .unwrap()
+                .contains(root.path().to_str().unwrap())
+        );
+        let owner = RuntimeWorkspaceScope::new(WORKSPACE, BACKEND);
+        assert!(runtime.list_workers_scoped(&owner).unwrap().is_empty());
+        // Rejected capability goes through the actual Runtime middleware, not a
+        // fixture response. It must never reach the provider or become HTTP502.
+        let mut unauthorized = remote.clone();
+        unauthorized.workspace_authorization = None;
+        unauthorized.bearer_token = Some("invalid-capability".into());
+        let refusal = unauthorized
+            .filesystem_capacity("capacity-id", request.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refusal.classification_source(), WorkdirError::Denied(_)),
+            "{refusal:?}"
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        // Keep the real provider opener in flight until the client's short
+        // deadline expires; cleanup admission cannot be released by disconnect.
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        *backend.gate.lock().unwrap() = Some((entered, gate));
+        remote.request_timeout = Duration::from_millis(100);
+        let slow = remote.clone();
+        let slow_request = request.clone();
+        let pending =
+            tokio::spawn(
+                async move { slow.filesystem_capacity("capacity-id", slow_request).await },
+            );
+        wait.await.unwrap();
+        let timed_out = pending.await.unwrap().unwrap_err();
+        assert_eq!(
+            timed_out.failure_reason(),
+            Some(WorkdirFailureReason::HttpTimeout)
+        );
+        assert!(runtime.cleanup_working_directory("capacity-id").is_err());
+        release.send(()).unwrap();
+        server.shutdown().await;
+        // Socket loss is injected below the HTTP provider. Do not call this a
+        // successful Runtime-route run: success above used the complete route.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        remote.base_url = format!("http://{}", listener.local_addr().unwrap());
+        remote.request_timeout = Duration::from_secs(2);
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let lost = remote
+            .filesystem_capacity("capacity-id", request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                lost.failure_reason(),
+                Some(WorkdirFailureReason::HttpTransfer | WorkdirFailureReason::HttpConnect)
+            ),
+            "{lost:?}"
+        );
+        peer.await.unwrap();
+        assert!(runtime.list_workers_scoped(&owner).unwrap().is_empty());
+    })
+    .await
+    .expect("bounded inventory Runtime integration");
+}

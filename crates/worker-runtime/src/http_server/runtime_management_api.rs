@@ -707,12 +707,25 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         value: runtime_api::CreateWorkerRequest,
     ) -> Result<runtime_api::WorkerResponse, runtime_api::RuntimeApiError> {
         let request: CreateWorkerRequest = request(value)?;
-        let worker = match auth_workspace_scope(&self.state, auth_extension().as_ref())
-            .map_err(api_error)?
-        {
-            Some(scope) => self.state.runtime.create_worker_scoped(&scope, request),
-            None => self.state.runtime.create_worker(request),
-        }
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        // Reconstruction may synchronously call the Server, which authenticates
+        // by looking this Worker up over HTTP. Keep the reactor available, and
+        // capture the authenticated scope before leaving its task-local context.
+        // The blocking task owns creation even if the HTTP waiter disconnects.
+        let worker = tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.create_worker_scoped(&scope, request),
+            None => runtime.create_worker(request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                500,
+                "runtime_create_task_failed",
+                "Worker creation outcome is unknown",
+            )
+        })?
         .map_err(RuntimeHttpRestError::runtime)
         .map_err(api_error)?;
         let worker = response(worker)?;
@@ -823,6 +836,58 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         .map_err(RuntimeHttpRestError::runtime)
         .map_err(api_error)?;
         response(outcome)
+    }
+
+    async fn cancel_worker_operation(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, runtime_api::RuntimeApiError> {
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.cancel_worker_operation_scoped(&scope, &worker_ref, request),
+            None => runtime.cancel_worker_operation(&worker_ref, request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                503,
+                "cancel_result_unavailable",
+                "Cancellation admission result is unavailable; query the same request",
+            )
+            .with_control(runtime_api::control_failure::RuntimeControlCause::ResultUnavailable)
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)
+    }
+
+    async fn worker_cancel_outcome(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerCancelRequest,
+    ) -> Result<runtime_api::WorkerCancelResult, runtime_api::RuntimeApiError> {
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.worker_cancel_outcome_scoped(&scope, &worker_ref, request),
+            None => runtime.worker_cancel_outcome(&worker_ref, request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                503,
+                "cancel_result_unavailable",
+                "Cancellation admission result is unavailable; query the same request",
+            )
+            .with_control(runtime_api::control_failure::RuntimeControlCause::ResultUnavailable)
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)
     }
 
     async fn cancel_worker(
@@ -1048,6 +1113,112 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         }
         .map_err(RuntimeHttpRestError::runtime_control)
         .map_err(api_error)
+    }
+
+    async fn observe_worker_workdir_route(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerWorkdirRouteObservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteObservation, runtime_api::RuntimeApiError> {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Route observations require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .observe_worker_workdir_route_scoped(&scope, &worker_ref, &request.alias)
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)
+    }
+
+    async fn reserve_worker_workdir_change(
+        &self,
+        worker_id: String,
+        reservation: runtime_api::WorkerWorkdirRouteReservationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirRouteReserved, runtime_api::RuntimeApiError> {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Route reservations require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        // This may synchronously call back into the Backend/provider. Keep the
+        // HTTP reactor available, including for callbacks served by this Runtime.
+        tokio::task::spawn_blocking(move || {
+            runtime.reserve_source_bound_workdir_change_scoped(&scope, &worker_ref, reservation)
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                500,
+                "runtime_route_reservation_task_failed",
+                "Route reservation outcome is unknown",
+            )
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)
+    }
+
+    async fn apply_reserved_worker_workdir_change(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirAttachmentsOperationReceipt, runtime_api::RuntimeApiError>
+    {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Reserved Workdir changes require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .apply_reserved_worker_workdir_change_scoped(&scope, &worker_ref, request)
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)
+    }
+
+    async fn settle_reserved_worker_workdir_change(
+        &self,
+        worker_id: String,
+        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<runtime_api::WorkerWorkdirChangeSettled, runtime_api::RuntimeApiError> {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Reserved Workdir changes require an authenticated Workspace",
+                )
+            })?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        self.state
+            .runtime
+            .settle_worker_workdir_change_scoped(&scope, &worker_ref, request.clone())
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)?;
+        Ok(runtime_api::WorkerWorkdirChangeSettled {
+            worker_ref: runtime_api::WorkerRef {
+                worker_id: worker_ref.worker_id,
+            },
+            request,
+        })
     }
 
     async fn observe_worker_workdir_attachments_operation(

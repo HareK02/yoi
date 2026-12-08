@@ -2,14 +2,26 @@
 //! Runtime identity/catalog uses the shared Workdirless fixture; Git is not exercised.
 use super::*;
 
-struct InitialMrAuthority(merge_request::CurrentAssignment, String);
-impl merge_request::AssignmentSource for InitialMrAuthority {
-    fn current_assignment(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MrOpenCaller {
+    pub ticket_id: String,
+    pub runtime_id: String,
+    pub worker_id: String,
+}
+struct InitialMrAuthority(MrOpenCaller, String);
+impl merge_request::OpenAdmission for InitialMrAuthority {
+    fn authorize_open(
         &self,
-        _: &str,
+        workspace: &str,
         ticket: &str,
-    ) -> std::result::Result<Option<merge_request::CurrentAssignment>, String> {
-        Ok((ticket == self.0.ticket_id).then(|| self.0.clone()))
+        repository: &str,
+        worker: &merge_request::WorkerIdentity,
+    ) -> std::result::Result<bool, String> {
+        Ok(workspace == TEST_WORKSPACE_ID
+            && ticket == self.0.ticket_id
+            && repository == self.1
+            && worker.runtime_id == self.0.runtime_id
+            && worker.worker_id == self.0.worker_id)
     }
 }
 impl merge_request::RepositorySource for InitialMrAuthority {
@@ -43,8 +55,7 @@ async fn mr_worker_http_assignment_requires_permission_and_preserves_cas_history
         .unwrap()
         .id;
     let initial = Arc::new(InitialMrAuthority(
-        merge_request::CurrentAssignment {
-            assignment_id: "initial-ticket-assignment".into(),
+        MrOpenCaller {
             ticket_id: ticket.clone(),
             runtime_id: f.source.runtime_id.clone(),
             worker_id: f.source.worker_id.clone(),
@@ -337,8 +348,7 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
         .unwrap()
         .id;
     let initial = Arc::new(InitialMrAuthority(
-        merge_request::CurrentAssignment {
-            assignment_id: "initial-query".into(),
+        MrOpenCaller {
             ticket_id: ticket.clone(),
             runtime_id: f.source.runtime_id.clone(),
             worker_id: f.source.worker_id.clone(),

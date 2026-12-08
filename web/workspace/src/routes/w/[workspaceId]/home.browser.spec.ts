@@ -56,7 +56,7 @@ test("Home shows actual reviews, active assignments/blockers, and recent records
   mount();
   expect(await screen.findByText("Changes requested")).toBeTruthy();
   expect(await screen.findByText("Blocked by T-99")).toBeTruthy();
-  expect(screen.getByText("W-7")).toBeTruthy();
+  expect(screen.queryByText("W-7")).toBeNull();
   expect(await screen.findByText("closed ticket T-105"))
     .toBeTruthy();
   expect(screen.getByText("Review pending")).toBeTruthy();
@@ -156,7 +156,7 @@ test("a failed Ticket detail preserves the summary without inventing no-assignee
   const feed = await data("home-owner", fixtureFetch("/tickets/T-101"))
     .dashboard.active;
   expect(feed.rows[0].detail).toBe("Assignment and blockers unavailable");
-  expect(feed.rows[0].workerKey).toBeUndefined();
+  expect("workerKey" in feed.rows[0]).toBe(false);
   expect(feed.rows[0].attention).toBeUndefined();
   expect(feed.errors[0]).toContain("T-101");
 });

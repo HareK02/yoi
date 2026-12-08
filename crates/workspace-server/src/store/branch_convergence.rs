@@ -60,5 +60,6 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
     tail.push((148, schema_convergence::MIGRATION_NAME));
     tail.push((149, external_workdir_owner::MIGRATION_NAME));
     tail.push((150, runtime_enrollment_store::MIGRATION_NAME));
+    tail.push((151, ticket_worker_separation::MIGRATION_NAME));
     Ok(tail)
 }

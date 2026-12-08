@@ -16,6 +16,7 @@ struct Fixture {
     app: Router,
     identity: RuntimeIdentityMaterial,
     now: Arc<AtomicI64>,
+    workers: HashMap<String, String>,
 }
 
 impl Fixture {
@@ -24,76 +25,44 @@ impl Fixture {
         let mut api = test_api(root.path()).await;
         let identity = RuntimeIdentityMaterial::generate("workdirless-runtime").unwrap();
         configure_runtime_request_auth(&mut api, &identity, "workdirless-runtime");
-        let runtime = WorkdirlessFixtureRuntime::default();
-        for worker in ["1", "2"] {
-            seed_worker_source_member(&api, WorkdirlessFixtureRuntime::RUNTIME_ID, worker);
-            // Runtime membership does not grant operation authority. Issue the
-            // fixture's bounded operations through the normal owner resolver.
-            let operation = WorkerControlOperation {
-                operation_id: format!("admission-worker-{worker}"),
-                input_fingerprint: format!("admission-worker-{worker}"),
-            };
-            let (_, _, _, grant) = core_worker_creation::resolve_creation_profile(
-                &api,
-                None,
-                Some(&test_owner_actor().account_id),
-                &server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                    assignment: Some(test_operation_assignment(
-                        &api,
-                        &[
-                            "filesystem.read",
-                            "filesystem.write",
-                            "ticket.create",
-                            "ticket.read",
-                            "ticket.query",
-                            "ticket.relation.read",
-                        ],
-                    )),
-                },
-                WorkdirlessFixtureRuntime::RUNTIME_ID,
-                Some("builtin:coder".into()),
-                Some(&operation),
-                feature_initialization::CreationAuthority::Ordinary,
+        api.runtime
+            .register_or_replace(WorkdirlessFixtureRuntime::default());
+        let mut workers = HashMap::new();
+        for label in ["1", "2"] {
+            // Owner creation saves the real launch archive and execution grant
+            // together. Membership or a grant alone cannot establish provider policy.
+            let Json(created) = create_workspace_worker_as_owner(
+                State(api.clone()),
+                HeaderMap::new(),
+                Json(CreateWorkspaceWorkerRequest {
+                    runtime_id: WorkdirlessFixtureRuntime::RUNTIME_ID.into(),
+                    display_name: format!("admission-worker-{label}"),
+                    singleton_key: None,
+                    profile: Some("builtin:coder".into()),
+                    initial_submit: Vec::new(),
+                    workdir_attachments: Vec::new(),
+                    feature_connections: Default::default(),
+                    control_operation_id: Some(format!("admission-worker-{label}")),
+                    authorization:
+                        server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                            assignment: Some(test_operation_assignment(
+                                &api,
+                                &[
+                                    "filesystem.read",
+                                    "filesystem.write",
+                                    "ticket.create",
+                                    "ticket.read",
+                                    "ticket.query",
+                                    "ticket.relation.read",
+                                ],
+                            )),
+                        },
+                }),
             )
+            .await
             .unwrap();
-            let mut grant = grant.unwrap();
-            grant.worker_id = worker.into();
-            api.config_store
-                .bind_core_worker_execution_grant(&grant)
-                .unwrap();
-            runtime.workers.lock().unwrap().push(InternalWorkerSummary {
-                last_finished_submission_request_id: None,
-                observation: runtime_api::WorkerObservationState::Unavailable,
-                restore_observation_token: None,
-                lifecycle: Some(protocol::WorkerLifecycleState::Active),
-                worker: RuntimeWorkerRef::new(WorkdirlessFixtureRuntime::RUNTIME_ID, worker),
-                host_id: "fixture-host".into(),
-                display_name: worker.into(),
-                label: worker.into(),
-                profile: None,
-                singleton_key: None,
-                tags: Vec::new(),
-                workspace: InternalWorkerWorkspaceSummary {
-                    visibility: "workspace".into(),
-                    identity: TEST_WORKSPACE_ID.into(),
-                    workspace_id: Some(TEST_WORKSPACE_ID.into()),
-                },
-                availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
-                state: "idle".into(),
-                execution_reconstructed: false,
-                worker_state: None,
-                last_seen_at: None,
-                pinned: false,
-                retention_state: "normal".into(),
-                implementation: InternalWorkerImplementationSummary {
-                    kind: "fixture".into(),
-                    display_hint: "fixture".into(),
-                },
-                workdir_attachments: Vec::new(),
-                diagnostics: Vec::new(),
-            });
+            workers.insert(label.into(), created.worker_id);
         }
-        api.runtime.register_or_replace(runtime);
         let now = Arc::new(AtomicI64::new(START));
         let clock = now.clone();
         let mut server = WorkspaceServerApi::new_for_test(api.config.clone(), api.store.clone());
@@ -116,7 +85,12 @@ impl Fixture {
             app,
             identity,
             now,
+            workers,
         }
+    }
+
+    fn worker_id<'a>(&'a self, label: &'a str) -> &'a str {
+        self.workers.get(label).map(String::as_str).unwrap_or(label)
     }
 
     fn request(
@@ -127,6 +101,7 @@ impl Fixture {
         issued: i64,
         permission: &str,
     ) -> Request<Body> {
+        let worker = worker.map(|worker| self.worker_id(worker));
         let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&self.identity)
             .issue(
                 "server-test",
@@ -152,9 +127,28 @@ impl Fixture {
             .unwrap()
     }
 
+    fn connection_id(&self, worker: &str) -> String {
+        self.api
+            .store
+            .list_worker_workdir_links(
+                TEST_WORKSPACE_ID,
+                &RuntimeWorkerRef::new(
+                    WorkdirlessFixtureRuntime::RUNTIME_ID,
+                    self.worker_id(worker),
+                ),
+            )
+            .unwrap()
+            .into_iter()
+            .find(|link| link.unlinked_at.is_none() && link.alias == "attachment")
+            .map(|link| link.connection_id)
+            .unwrap_or_else(|| "absent-attachment".into())
+    }
+
     fn operation(&self, worker: &str) -> Request<Body> {
         let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+            operation_ref: None,
             target_workdir: "attachment".into(),
+            expected_connection_id: self.connection_id(worker),
             operation: WorkdirSessionOperation::Read(workdir::ReadRequest {
                 path: workdir::WorkdirPath::new("visible.txt").unwrap(),
                 offset: 0,
@@ -233,7 +227,7 @@ impl Fixture {
             .attach_worker_workdir(&WorkerWorkdirLinkRecord {
                 connection_id: String::new(),
                 workspace_id: TEST_WORKSPACE_ID.into(),
-                worker: RuntimeWorkerRef::new("workdirless-runtime", worker),
+                worker: RuntimeWorkerRef::new("workdirless-runtime", self.worker_id(worker)),
                 workdir_id: id.clone(),
                 alias: "attachment".into(),
                 capabilities,
@@ -348,6 +342,92 @@ async fn assert_json(response: Response, status: StatusCode) -> Value {
     } else {
         serde_json::from_slice(&bytes).unwrap()
     }
+}
+
+#[tokio::test]
+async fn attachment_inventory_resolves_without_reentering_restore_session_fence() {
+    let f = Fixture::new().await;
+    let _provider = f.attach("1");
+    let worker = RuntimeWorkerRef::new(WorkdirlessFixtureRuntime::RUNTIME_ID, f.worker_id("1"));
+    let _session_guard = current_worker_session_lock(&f.api, &worker)
+        .lock_owned()
+        .await;
+    let path =
+        format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-attachments?limit=100&offset=0");
+    let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&f.identity)
+        .issue(
+            "server-test",
+            TEST_WORKSPACE_ID,
+            Some(f.worker_id("1")),
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            "GET",
+            &path,
+            &[],
+            START,
+            60,
+        )
+        .unwrap();
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(
+            worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+            proof,
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = tokio::time::timeout(BOUND, f.app.clone().oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    let body = assert_json(response, StatusCode::OK).await;
+    assert_eq!(body["items"][0]["connection_id"], f.connection_id("1"));
+}
+
+#[tokio::test]
+async fn stale_operation_connection_cannot_retarget_reused_alias() {
+    let f = Fixture::new().await;
+    let mut provider = f.attach("1");
+    let stale_request = f.operation("1");
+    let worker = RuntimeWorkerRef::new(WorkdirlessFixtureRuntime::RUNTIME_ID, f.worker_id("1"));
+    let mut link = f
+        .api
+        .store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &worker)
+        .unwrap()
+        .into_iter()
+        .find(|link| link.unlinked_at.is_none())
+        .unwrap();
+    let old_connection = link.connection_id.clone();
+    f.api
+        .store
+        .detach_worker_workdir_connection(
+            TEST_WORKSPACE_ID,
+            &worker,
+            "attachment",
+            &old_connection,
+            "2",
+        )
+        .unwrap();
+    link.connection_id.clear();
+    link.linked_at = "3".into();
+    f.api.store.attach_worker_workdir(&link).unwrap();
+    assert_ne!(f.connection_id("1"), old_connection);
+
+    let response = tokio::time::timeout(BOUND, f.app.clone().oneshot(stale_request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_json(response, StatusCode::CONFLICT).await;
+    assert!(
+        provider.try_recv().is_err(),
+        "stale connection must not reach the provider"
+    );
+
+    let (fresh, reply) = f.start_read("1", &mut provider).await;
+    reply.send(Ok(read_result())).unwrap();
+    let response = tokio::time::timeout(BOUND, fresh).await.unwrap().unwrap();
+    assert_json(response, StatusCode::OK).await;
 }
 
 #[tokio::test]
@@ -871,7 +951,7 @@ async fn revoked_runtime_and_persisted_workspace_fence_reject_new_requests() {
             .issue(
                 "server-test",
                 TEST_WORKSPACE_ID,
-                Some("2"),
+                Some(f.worker_id("2")),
                 worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
                 "GET",
                 &path,
@@ -956,7 +1036,7 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
                 &format!("/api/w/{TEST_WORKSPACE_ID}/workers"),
                 json!({
                     "runtime_id": WorkdirlessFixtureRuntime::RUNTIME_ID, "display_name": "callback parent",
-                    "control_operation_id": "create-callback-parent",
+                    "control_operation_id": "admission-callback-parent",
                     "profile": "builtin:companion", "initial_submit": [],
                     "feature_connections": [{"feature_id":"builtin:subjektiv","version":1,"payload":{"subject_id":subject.id}}],
                 }),
@@ -980,15 +1060,40 @@ async fn create_and_restore_session_callbacks_finish_while_deletion_start_waits(
         };
         let app = f.app.clone();
         let mut parent = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
-        worker_id = tokio::select! {
-            entered = tokio::time::timeout(BOUND, entries.recv()) => {
-                entered.expect("create/restore did not reach Runtime").unwrap()
+        let entry_or_response = tokio::time::timeout(BOUND, async {
+            tokio::select! {
+                entry = entries.recv() => Ok(entry.unwrap_or_else(|| {
+                    panic!("Runtime callback channel closed (restore={restore})")
+                })),
+                response = &mut parent => Err(response.unwrap_or_else(|error| {
+                    panic!("create/restore task failed before callback (restore={restore}): {error}")
+                })),
             }
-            response = &mut parent => {
-                let response = response.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let _ = release.send(());
+            panic!(
+                "create/restore did not reach Runtime or return a response (restore={restore}, parent_finished={})",
+                parent.is_finished()
+            );
+        });
+        worker_id = match entry_or_response {
+            Ok(worker_id) => worker_id,
+            Err(response) => {
+                // Keep response headers distinct from bounded body collection failures.
                 let status = response.status();
-                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                panic!("create/restore settled before Runtime callback: {status} {}", String::from_utf8_lossy(&body));
+                let body =
+                    match tokio::time::timeout(BOUND, to_bytes(response.into_body(), 64 * 1024))
+                        .await
+                    {
+                        Ok(Ok(bytes)) => format!("{bytes:?}"),
+                        Ok(Err(error)) => format!("body unavailable or over 64KiB: {error}"),
+                        Err(_) => "body collection timed out after response headers".into(),
+                    };
+                panic!(
+                    "create/restore returned before Runtime callback (restore={restore}): HTTP {status}: {body}"
+                );
             }
         };
         // Use the actual deletion start route, not just the admission helper.

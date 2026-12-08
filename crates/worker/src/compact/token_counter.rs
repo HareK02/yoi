@@ -33,7 +33,11 @@ pub struct SplitPoint {
     pub source: EstimateSource,
 }
 
-fn split_for_retained_impl(history: &[Item], records: &[UsageRecord], retained: u64) -> SplitPoint {
+pub(crate) fn split_for_retained_impl(
+    history: &[Item],
+    records: &[UsageRecord],
+    retained: u64,
+) -> SplitPoint {
     let prefix = prefix_bytes(history);
     let current = tokens_at(history, records, history.len(), &prefix);
     if current.tokens <= retained {

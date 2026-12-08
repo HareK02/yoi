@@ -170,6 +170,7 @@ impl Tool for ConversationTool {
                     conversation_id: input.conversation_id,
                     query: ChatMessagePageQuery {
                         after_sequence: input.after_sequence,
+                        before_sequence: None,
                         // Small default pages keep the chat body responsive; callers
                         // can explicitly request more within the Backend ceiling.
                         limit: Some(input.limit.unwrap_or(5)),

@@ -630,6 +630,135 @@ mod startup_binding_tests {
         assert!(!serde_json::to_string(&result).unwrap().contains(&endpoint));
     }
 
+    #[cfg(feature = "http-server")]
+    #[test]
+    #[serial_test::serial(worker_allocation)]
+    fn profile_factory_workdir_transport_failure_reaches_create_result_and_storage() {
+        use workdir::failure::{
+            WorkdirFailureDetails, WorkdirFailureOperation, WorkdirFailureVisibility,
+        };
+        require_restore_test_environment();
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let factory = ProfileRuntimeWorkerFactory::new(root.path())
+            .with_runtime_id("workdir-startup-runtime")
+            .with_runtime_store_dir(root.path().join("runtime"))
+            .with_spawn_model_client_factory(|| Box::new(MockClient::new(vec![])));
+        let backend = WorkerRuntimeExecutionBackend::new(factory).unwrap();
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), Arc::new(backend))
+                .unwrap();
+        let archive = crate::profile_archive::ProfileSourceArchive::build_evaluated_profile(
+            "profile-source-archive:workdir-startup".into(), "builtin:companion".into(),
+            serde_json::json!({"slug":"workdir-startup", "description":"Workdir startup test", "scope":"workspace_read",
+                "model":{"scheme":"anthropic", "model_id":"unused", "auth":{"kind":"none"}},
+                "engine":{"max_tokens":100}, "feature":{"subjektiv":{"enabled":false}}})
+        ).unwrap();
+        let mut bundle = test_bundle();
+        bundle.profile_source_archive = Some(archive.clone());
+        let bundle = bundle.with_computed_digest();
+        runtime.store_config_bundle(bundle.clone()).unwrap();
+        let mut request = create_request("Workdir startup cause");
+        request.profile_source = crate::catalog::ProfileSourceArchiveSource::Embedded { archive };
+        request.config_bundle = Some(ConfigBundleRef {
+            id: bundle.metadata.id.clone(),
+            digest: bundle.metadata.digest.clone(),
+        });
+        request.workspace_api = Some(WorkspaceApiRef {
+            workspace_id: "adapter-test".into(),
+            base_url: endpoint.clone(),
+        });
+        request
+            .workdir_attachments
+            .push(WorkingDirectoryAttachmentClaim {
+                provider: crate::catalog::WorkdirAttachmentProvider::Workspace,
+                alias: WorkdirAttachmentAlias::new("checkout").unwrap(),
+                working_directory_id: "provider-source".into(),
+                relative_cwd: None,
+                capabilities: WorkdirSessionCapabilities::READ_ONLY,
+            });
+        let error = runtime.create_worker(request).unwrap_err();
+        let failure = error
+            .create_failure()
+            .expect("create must retain startup evidence");
+        let projected = failure
+            .startup()
+            .primary
+            .project_for::<error_contract::InternalTransfer, WorkdirFailureDetails>(
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            projected.details().operation,
+            WorkdirFailureOperation::SessionOpen
+        );
+        assert_eq!(
+            projected.details().classification,
+            workdir::http::WorkdirTransportErrorCode::Transport
+        );
+        let stored = failure.encode_storage().unwrap();
+        let runtime_api::startup::DecodeStoredWorkerCreateFailure::Known(reopened) =
+            runtime_api::startup::decode_stored_worker_create_failure(&stored)
+        else {
+            panic!("factory Workdir cause must remain readable from storage")
+        };
+        let reopened = reopened
+            .startup()
+            .primary
+            .project_for::<error_contract::InternalTransfer, WorkdirFailureDetails>(
+                &WorkdirFailureVisibility {
+                    can_view_cause: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(reopened.details(), projected.details());
+        assert!(!stored.contains(&endpoint));
+        assert!(!stored.contains(root.path().to_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn profile_factory_manifest_failure_identifies_operation_without_source_text() {
+        use protocol::startup_failure::{RuntimeStartupReason, StartupStage};
+        let root = tempfile::tempdir().unwrap();
+        let factory = ProfileRuntimeWorkerFactory::new(root.path())
+            .with_runtime_store_dir(root.path().join("runtime"));
+        let mut request = create_request("invalid Profile selector");
+        request.profile = ProfileSelector::Builtin("builtin:PRIVATE_PROFILE_CANARY".into());
+        let worker_ref = WorkerRef::new(request.worker_id);
+        let failure = match factory
+            .spawn_controller(WorkerExecutionSpawnRequest {
+                worker_ref: worker_ref.clone(),
+                request,
+                workspace_scope: None,
+                context: test_execution_context(worker_ref),
+                workdir_attachments: BTreeMap::new(),
+                config_bundle: Some(test_bundle()),
+            })
+            .await
+        {
+            Err(failure) => failure,
+            Ok(_) => panic!("unknown Profile must not start"),
+        };
+        let result = failure.execution_result(WorkerExecutionOperation::Spawn);
+        let Some(error_contract::DecodeFailure::Known(primary)) =
+            result.startup_failure::<RuntimeStartupCause>()
+        else {
+            panic!("factory must identify the failed operation")
+        };
+        assert_eq!(primary.facts().cause().stage, StartupStage::Reconstruction);
+        assert_eq!(
+            primary.facts().cause().reason,
+            RuntimeStartupReason::ManifestResolveFailed
+        );
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains("PRIVATE_PROFILE_CANARY"));
+        assert!(!format!("{failure} {failure:?}").contains("PRIVATE_PROFILE_CANARY"));
+    }
+
     #[tokio::test]
     async fn current_connection_mismatch_rejects_before_session_record_and_reopens_typed_cause() {
         for response in [

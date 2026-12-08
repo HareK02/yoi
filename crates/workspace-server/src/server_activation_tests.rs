@@ -87,17 +87,6 @@ async fn activation_requires_verified_passkey_and_never_grants_hosting_authority
             .unwrap()
     );
     assert!(f.credentials(&issued.user).is_empty());
-    rejected(
-        f.post(
-            "/api/auth/passkeys/login/options",
-            None,
-            None,
-            serde_json::json!({"handle":issued.user.handle}),
-        )
-        .await,
-        StatusCode::BAD_REQUEST,
-        "passkey",
-    );
     // A valid attestation for a different challenge cannot activate this identity.
     let options = f.activation_options(&issued).await;
     let mut tampered = Fixture::credential(abandoned, &mut authenticator());

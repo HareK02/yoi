@@ -512,7 +512,10 @@ struct Fixture {
     source: RuntimeWorkerRef,
     id: String,
 }
-fn fixture_capture(range: &JournalSourceRange, text: &str) -> session_store::capture::CaptureDto {
+fn fixture_capture(
+    range: &JournalSourceRange,
+    text: &str,
+) -> session_store::capture::SessionCapture {
     use session_store::capture::*;
     let descriptor = session_store::public_material::PublicMaterialDescriptor {
         identity: session_store::public_material::PublicMaterialIdentity {
@@ -526,12 +529,11 @@ fn fixture_capture(range: &JournalSourceRange, text: &str) -> session_store::cap
         sha256: range.source.content_sha256.clone(),
         total_bytes: range.source.total_bytes,
     };
-    CaptureDto {
-        version: 1,
-        session_id: range.source.session_id.clone(),
-        segment_id: range.source.pointer.segment_id.to_string(),
-        view_entry_count: range.source.order + 1,
-        entries: vec![CaptureEntryDto {
+    SessionCapture::from_entries(
+        range.source.session_id.clone(),
+        range.source.pointer.segment_id.to_string(),
+        range.source.order + 1,
+        vec![CaptureEntryDto {
             entry_id: range
                 .source
                 .pointer
@@ -558,7 +560,9 @@ fn fixture_capture(range: &JournalSourceRange, text: &str) -> session_store::cap
                 boundary: None,
             },
         }],
-    }
+        Default::default(),
+    )
+    .unwrap()
 }
 
 impl Fixture {
@@ -6679,7 +6683,7 @@ mod immutable {
             let before = f.store.read_journal(&f.host, &f.id).unwrap();
             assert_eq!(input.selected_ranges[0].source.order, before.process_order);
             assert_eq!(input.selected_ranges[0].bytes.start, before.process_byte);
-            for (entry, range) in input.capture.entries.iter().zip(&input.selected_ranges) {
+            for (entry, range) in input.capture.entries().zip(&input.selected_ranges) {
                 let session_store::capture::CaptureBody::CanonicalPublic {
                     text, byte_offset, ..
                 } = &entry.body

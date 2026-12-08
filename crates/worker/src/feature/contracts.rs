@@ -46,7 +46,7 @@ mod management_continuity;
 pub use management_continuity::*;
 
 pub const WORKER_CONTROL_SERVICE_ID: &str = "worker.control";
-pub const WORKER_CONTROL_SERVICE_VERSION: &str = "3";
+pub const WORKER_CONTROL_SERVICE_VERSION: &str = "4";
 pub const WORKER_LIFECYCLE_SERVICE_ID: &str = "worker.lifecycle";
 pub const WORKER_LIFECYCLE_SERVICE_VERSION: &str = "1";
 
@@ -70,7 +70,6 @@ pub enum WorkerControlInputKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerControlStopKind {
-    Cancel,
     Stop,
 }
 
@@ -83,6 +82,33 @@ pub trait WorkerControlService: Send + Sync {
         runtime_id: String,
         worker_id: String,
     ) -> Result<WorkspaceResponse, WorkspaceClientError>;
+    async fn inspect_workdir(
+        &self,
+        request: server_api::worker_workdirs::ManagedWorkerWorkdirInspectRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = request;
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker Workdir inspection is unavailable".into(),
+        ))
+    }
+    async fn change_workdir(
+        &self,
+        request: server_api::worker_workdirs::ManagedWorkerWorkdirMutationRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = request;
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker Workdir changes are unavailable".into(),
+        ))
+    }
+    async fn workdir_status(
+        &self,
+        request: server_api::worker_workdirs::ManagedWorkerWorkdirStatusRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = request;
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker Workdir status is unavailable".into(),
+        ))
+    }
     async fn send_input(
         &self,
         subject: WorkerControlSubject,
@@ -91,6 +117,18 @@ pub trait WorkerControlService: Send + Sync {
         segments: Option<Vec<protocol::Segment>>,
         submission_request_id: Option<String>,
     ) -> Result<WorkspaceResponse, WorkspaceClientError>;
+    async fn cancel_worker(
+        &self,
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let _ = (runtime_id, worker_id, request, lookup_only);
+        Err(WorkspaceClientError::Unavailable(
+            "Runtime Worker cancellation is unavailable".into(),
+        ))
+    }
     async fn stop_worker(
         &self,
         subject: WorkerControlSubject,

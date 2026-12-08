@@ -120,6 +120,81 @@ async fn successor_body(f: &Fixture) -> RuntimeWorkerRef {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_subject_lineage_denies_domain_deletion_before_workspace_snapshot() {
+    let f = Fixture::new().await;
+    replace_policy(&f, &["worker.create"], &["ticket.query"]).await;
+    let child = f
+        .child("before-domain-deletion", vec![query_permission()])
+        .await;
+    let saved = f.core_grant(&child);
+    assert_check(&f, &child, "ticket.query", StatusCode::OK).await;
+    open_subjektiv_store(&f.api)
+        .unwrap()
+        .begin_subject_deletion(&f.subject, "domain-first-deletion")
+        .unwrap();
+    let workspace_snapshot: i64 = f
+        .api
+        .config_store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM subject_deletion_workers WHERE workspace_id=?1",
+                [TEST_WORKSPACE_ID],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        workspace_snapshot, 0,
+        "domain deletion must fence the pre-snapshot window"
+    );
+    let error = subject_authorization::authorize(
+        &f.api,
+        &child,
+        &server_api::authorization::OperationAuthorizationRequest {
+            operation: "ticket.query".into(),
+            resource: PermissionResource::Workspace {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error.error, Error::WorkspacePermissionDenied(_)));
+    assert!(subject_authorization::validate_bound_worker(&f.api, &child).is_err());
+    assert_eq!(f.core_grant(&child), saved);
+    // A required Subject provider failure remains unavailable, never ordinary
+    // authority or an established policy denial, even with a persisted core row.
+    f.api
+        .feature_storage
+        .open(&f.api.subjektiv_registration)
+        .unwrap()
+        .with_connection(|conn| {
+            conn.execute_batch("ALTER TABLE store_scope RENAME TO unavailable_subject_scope")?;
+            Ok(())
+        })
+        .unwrap();
+    let error = subject_authorization::authorize(
+        &f.api,
+        &child,
+        &server_api::authorization::OperationAuthorizationRequest {
+            operation: "ticket.query".into(),
+            resource: PermissionResource::Workspace {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+            },
+        },
+    )
+    .unwrap_err();
+    let failure = subject_authorization::http_authorization_error(
+        error,
+        workdir::authorization::HostAuthorizationVerification::Unverified,
+    );
+    assert_eq!(
+        failure.authorization.unwrap().classification,
+        workdir::authorization::HostAuthorizationClassification::Unavailable
+    );
+    assert_eq!(f.core_grant(&child), saved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn body_succession_preserves_delegated_workers_but_denies_old_body_authority() {
     let f = Fixture::new().await;
     replace_policy(

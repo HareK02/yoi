@@ -435,6 +435,21 @@ impl Store for FsStore {
         Self::parse_jsonl(&content, session_id, segment_id)
     }
 
+    fn read_all_bounded(
+        &self,
+        session_id: SessionId,
+        segment_id: SegmentId,
+        max_bytes: u64,
+    ) -> Result<(Vec<LogEntry>, u64), StoreError> {
+        let bytes =
+            crate::read_without_atime_bounded(&self.log_path(session_id, segment_id), max_bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(StoreError::ReadLimitExceeded);
+        }
+        let used = bytes.len() as u64;
+        Ok((Self::parse_jsonl(&bytes, session_id, segment_id)?, used))
+    }
+
     fn list_sessions(&self) -> Result<Vec<SessionId>, StoreError> {
         let mut sessions = Vec::new();
         if !self.root.exists() {

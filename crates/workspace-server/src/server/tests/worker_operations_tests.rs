@@ -882,7 +882,11 @@ async fn generic_management_aliases_cannot_bypass_worker_grants_or_target_bound_
                 context(),
                 "offline-runtime".into(),
                 "subject".into(),
-                lifecycle()
+                server_api::WorkerCancelRequest {
+                    request_id: "unauthorized-cancel".into(),
+                    expected_observation_token: "old".into(),
+                    reason: None,
+                }
             )
             .await
             .is_err()

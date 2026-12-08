@@ -159,7 +159,7 @@ fn lifecycle_transitions_require_evidence_and_preserve_entry_and_terminal_proven
             .unwrap();
             assert!(store.get("W", "T").unwrap().state.is_canceled());
         } else {
-            let input = super::integration::completion(&later);
+            let input = super::integration::completion(&store, &later);
             let merged = store.complete(input.clone()).unwrap();
             assert_eq!(store.complete(input).unwrap(), merged);
             assert_eq!(
@@ -212,7 +212,7 @@ fn list_filters_group_both_open_phases_and_completed_without_conflating_state() 
     );
     assert!(list(MergeRequestStateFilter::Merged).is_empty());
     store
-        .complete(super::integration::completion(&review))
+        .complete(super::integration::completion(&store, &review))
         .unwrap();
     assert!(list(MergeRequestStateFilter::Open).is_empty());
     assert!(

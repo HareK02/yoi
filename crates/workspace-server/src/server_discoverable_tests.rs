@@ -344,17 +344,13 @@ impl Fixture {
             generated_auth_contract_router(ServerApiContractService::Workspace(self.api.clone()));
     }
 
-    async fn login_options_at(
-        &self,
-        origin: &str,
-        handle: Option<&str>,
-    ) -> PasskeyLoginOptionsResponse {
+    async fn login_options_at(&self, origin: &str) -> PasskeyLoginOptionsResponse {
         let (status, _, body) = self
             .post(
                 "/api/auth/passkeys/login/options",
                 None,
                 Some(origin),
-                serde_json::json!({"handle": handle}),
+                serde_json::json!({}),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -363,7 +359,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn multiple_origins_derive_distinct_rps_and_cookie_flags_for_registration_and_both_logins() {
+async fn multiple_origins_derive_distinct_rps_and_cookie_flags_for_registration_and_login() {
     let mut f = Fixture::new().await;
     f.set_origins(&[ORIGIN_URL, LOCAL_ORIGIN]);
     for (origin, rp, handle, secure) in [
@@ -406,8 +402,8 @@ async fn multiple_origins_derive_distinct_rps_and_cookie_flags_for_registration_
             secure
         );
         let expected: AuthUserResponse = serde_json::from_value(body).unwrap();
-        for handle in [None, Some(handle)] {
-            let options = f.login_options_at(origin, handle).await;
+        {
+            let options = f.login_options_at(origin).await;
             assert_eq!(options.public_key.public_key.rp_id, rp);
             let credential = key
                 .do_authentication(Url::parse(origin).unwrap(), options.public_key)
@@ -464,9 +460,9 @@ async fn registration_and_login_completion_reject_removed_origin_or_different_al
     let mut key = authenticator();
     let (_, alice) = f.enroll("registration", None, "alice", &mut key).await;
     for remove in [false, true] {
-        for handle in [None, Some("alice")] {
+        {
             f.set_origins(&[ORIGIN_URL, LOCAL_ORIGIN]);
-            let options = f.login_options_at(ORIGIN_URL, handle).await;
+            let options = f.login_options_at(ORIGIN_URL).await;
             let credential = key
                 .do_authentication(Url::parse(ORIGIN_URL).unwrap(), options.public_key)
                 .unwrap();
@@ -544,9 +540,9 @@ async fn multiple_allowed_origins_do_not_relax_signed_origin_or_rp_verification(
         f.credentials(&alice)[0].credential_id.clone(),
     ))
     .unwrap();
-    for handle in [None, Some("alice")] {
+    {
         for wrong_rp in [false, true] {
-            let mut options = f.login_options_at(ORIGIN_URL, handle).await;
+            let mut options = f.login_options_at(ORIGIN_URL).await;
             let signed_origin = if wrong_rp {
                 LOCAL_ORIGIN
             } else {
@@ -628,7 +624,7 @@ async fn origin_allowlist_rejects_host_only_matches_and_body_transport_disagreem
         StatusCode::BAD_REQUEST,
         "webauthn_origin_mismatch",
     );
-    let options = f.login_options_at("https://WORKSPACE.TEST:443", None).await;
+    let options = f.login_options_at("https://WORKSPACE.TEST:443").await;
     assert_eq!(options.public_key.public_key.rp_id, "workspace.test");
     let (cookie, _) = f
         .enroll("registration", None, "csrf", &mut authenticator())
@@ -752,7 +748,7 @@ async fn cross_rp_addition_requires_current_owner_and_lists_only_safe_owner_meta
         assert!(!metadata.to_string().contains(&key.public_key_cose));
     }
     assert_eq!(f.discoverable_login(&mut remote_key).await, alice);
-    let options = f.login_options_at(LOCAL_ORIGIN, None).await;
+    let options = f.login_options_at(LOCAL_ORIGIN).await;
     let credential = local_key
         .do_authentication(Url::parse(LOCAL_ORIGIN).unwrap(), options.public_key)
         .unwrap();

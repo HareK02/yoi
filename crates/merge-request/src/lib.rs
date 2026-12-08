@@ -68,7 +68,8 @@ pub struct MergeRequestAuth {
     pub repository_id: String,
     pub runtime_id: String,
     pub worker_id: String,
-    /// Ticket assignment for open/legacy Complete; MR Worker operation ID for review actions.
+    /// Ticket assignment for legacy Complete; MR Worker operation ID for review actions.
+    /// Ignored by OPEN, which uses Host admission for the authenticated Worker instead.
     pub assignment_id: String,
 }
 
@@ -635,19 +636,21 @@ pub struct TicketCompletionEvent {
     pub completed_by: WorkerIdentity,
     pub created_at: DateTime<Utc>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CurrentAssignment {
-    pub assignment_id: String,
-    pub ticket_id: String,
-    pub runtime_id: String,
-    pub worker_id: String,
-}
-pub trait AssignmentSource: Send + Sync {
-    fn current_assignment(
+pub trait OpenAdmission: Send + Sync {
+    /// Host admission for OPEN, independent of Ticket participation and MR ownership.
+    /// The Host must bind `worker` to its authenticated caller and check the current
+    /// `merge_request.open` permission for this Ticket and Repository. A related
+    /// Worker record, Profile, or legacy assignment is not an authorization grant.
+    /// Hosts without this admission boundary fail closed, even with an assignment.
+    fn authorize_open(
         &self,
-        workspace_id: &str,
-        ticket_id: &str,
-    ) -> Result<Option<CurrentAssignment>, String>;
+        _workspace_id: &str,
+        _ticket_id: &str,
+        _repository_id: &str,
+        _worker: &WorkerIdentity,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 pub trait RepositorySource: Send + Sync {
     fn repository_belongs_to_workspace(
@@ -677,17 +680,18 @@ pub enum MergeRequestError {
 }
 
 /// SQLite storage for Workspace/Repository-scoped MR records and thread events.
-/// External authority owns Git operations and source observation; this store checks supplied results,
-/// current assignments, and review evidence. Ticket completion decisions are not this store's responsibility.
+/// External authority owns Git operations and source observation; this store checks Host open
+/// admission, MR ownership at completion, and review evidence.
+/// Ticket completion decisions are not this store's responsibility.
 pub struct MergeRequestStore {
     conn: Arc<Mutex<Connection>>,
-    assignments: Arc<dyn AssignmentSource>,
+    open_admission: Arc<dyn OpenAdmission>,
     repositories: Arc<dyn RepositorySource>,
 }
 impl MergeRequestStore {
     pub fn open(
         path: impl AsRef<Path>,
-        assignments: Arc<dyn AssignmentSource>,
+        open_admission: Arc<dyn OpenAdmission>,
         repositories: Arc<dyn RepositorySource>,
     ) -> Result<Self, MergeRequestError> {
         let conn = Connection::open(path)?;
@@ -695,7 +699,7 @@ impl MergeRequestStore {
         migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            assignments,
+            open_admission,
             repositories,
         })
     }
@@ -730,7 +734,7 @@ impl MergeRequestStore {
             ));
         }
         let merge_request_id = i.merge_request_id.clone();
-        self.assigned(&i.auth, &i.ticket_id, &i.repository_id)?;
+        self.authorize_open(&i.auth, &i.ticket_id, &i.repository_id)?;
         let mut c = self.lock()?;
         // Acquire the writer before reading the open-MR conflict snapshot. A
         // deferred read-to-write upgrade can fail immediately with SQLITE_BUSY
@@ -1198,7 +1202,7 @@ impl MergeRequestStore {
                 "operation fingerprint mismatch".into(),
             ));
         }
-        self.current_assignment_auth(&i.auth, &i.ticket_id, &mr.repository_id)?;
+        self.current_worker_auth(&i.auth, &mr)?;
         if !mr.state.is_open() {
             return Err(MergeRequestError::Conflict(
                 "Merge Request is not open".into(),
@@ -1243,7 +1247,7 @@ impl MergeRequestStore {
     }
 
     /// Records externally performed integration results with the approved source.
-    /// Rechecks assignments, Ticket content/state, and valid approval before commit.
+    /// Rechecks open_admission, Ticket content/state, and valid approval before commit.
     /// Replay with the same operation ID and all inputs returns the same result; reuse with different inputs is rejected.
     pub fn complete(&self, i: CompleteMergeRequest) -> Result<MergeEvent, MergeRequestError> {
         self.complete_with_admission(i, |_| Ok(()))
@@ -1295,19 +1299,7 @@ impl MergeRequestStore {
                 "Merge Request is not open".into(),
             ));
         }
-        let assignment_is_current: bool = transaction.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM ticket_current_worker_assignments
-                 WHERE workspace_id=?1 AND ticket_id=?2 AND assignment_id=?3
-             )",
-            params![i.auth.workspace_id, i.ticket_id, i.auth.assignment_id],
-            |row| row.get(0),
-        )?;
-        if !assignment_is_current {
-            return Err(MergeRequestError::Unauthorized(
-                "completion assignment changed before commit".into(),
-            ));
-        }
+        self.current_worker_auth(&i.auth, &mr)?;
         let MergeRequestState::Integration { started_by } = &mr.state else {
             return Err(MergeRequestError::NotReady(
                 "Merge Request has no confirmed integration entry".into(),
@@ -1333,7 +1325,7 @@ impl MergeRequestStore {
             ));
         }
         // Case openness is not an integration phase. Exact source approval,
-        // current Ticket content and active assignment fencing above remain
+        // current Ticket content and MR Worker ownership fencing above remain
         // the independent MR integration guards.
         let issued_grants = {
             let mut statement = transaction.prepare(
@@ -1665,37 +1657,28 @@ impl MergeRequestStore {
             limit.clamp(1, 200),
         )
     }
-    fn assigned(&self, a: &MergeRequestAuth, t: &str, r: &str) -> Result<(), MergeRequestError> {
-        self.repo(a, r)?;
-        let x = self
-            .assignments
-            .current_assignment(&a.workspace_id, t)
-            .map_err(MergeRequestError::Operation)?
-            .ok_or_else(|| MergeRequestError::Unauthorized("no assignment".into()))?;
-        if x.assignment_id != a.assignment_id
-            || x.runtime_id != a.runtime_id
-            || x.worker_id != a.worker_id
-        {
-            return Err(MergeRequestError::Unauthorized(
-                "not current assigned Worker".into(),
-            ));
-        }
-        Ok(())
-    }
-    fn current_assignment_auth(
+    /// Check current Host admission before source/provider reads. This is not a
+    /// retained grant: creation rechecks it before any MR/evidence writes.
+    /// The Host separately validates Ticket targets, observes the published target,
+    /// and checks the actual caller's clean Workdir against the published source.
+    pub fn authorize_open(
         &self,
         a: &MergeRequestAuth,
-        t: &str,
-        r: &str,
+        ticket_id: &str,
+        repository_id: &str,
     ) -> Result<(), MergeRequestError> {
-        self.repo(a, r)?;
-        let x = self
-            .assignments
-            .current_assignment(&a.workspace_id, t)
+        self.repo(a, repository_id)?;
+        nonempty("ticket_id", ticket_id)?;
+        nonempty("runtime_id", &a.runtime_id)?;
+        nonempty("worker_id", &a.worker_id)?;
+        if !self
+            .open_admission
+            .authorize_open(&a.workspace_id, ticket_id, repository_id, &a.actor())
             .map_err(MergeRequestError::Operation)?
-            .ok_or_else(|| MergeRequestError::Unauthorized("no assignment".into()))?;
-        if x.assignment_id != a.assignment_id {
-            return Err(MergeRequestError::Unauthorized("stale assignment".into()));
+        {
+            return Err(MergeRequestError::Unauthorized(
+                "Host denied merge_request.open for this Worker, Ticket and Repository".into(),
+            ));
         }
         Ok(())
     }

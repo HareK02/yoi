@@ -29,6 +29,20 @@
     import WorkerContextStatus from "#lib/workspace/console/WorkerContextStatus.svelte";
     import { resolveWorkerControlShortcut } from "#lib/workspace/console/worker-control-shortcuts.ts";
     import {
+        beginCancelAttempt,
+        canStartNewCancellation,
+        failCancelAttempt,
+        settleCancelAttempt,
+        cancelOperationPath,
+        cancelRequestInit,
+        cancelTargetKey,
+        createCancelOperation,
+        readCancelObservationToken,
+        readCancelResult,
+        type CancelAttempt,
+        type CancelOperation,
+    } from "#lib/workspace/console/cancel-operation.ts";
+    import {
         consoleWorkerViews,
         createConsoleProjector,
         isConsoleProjectionEvent,
@@ -260,10 +274,15 @@
     let reloadToken = $state(0);
 
     type ConsoleTarget = WorkerSessionTarget;
-
+    let cancellations = $state.raw<Record<string, CancelAttempt>>({});
+    let cancellationHistory = $state.raw<Record<string, CancelAttempt[]>>({});
+    let preparingCancellation = $state.raw<string[]>([]);
     const consoleTarget = $derived(
         resolveWorkerSessionTarget(workspaceId, runtimeId, workerId),
     );
+    const cancellationKey = $derived(consoleTarget ? cancelTargetKey(consoleTarget) : "");
+    const cancellation = $derived(cancellations[cancellationKey] ?? null);
+    const cancellationPreparing = $derived(preparingCancellation.includes(cancellationKey));
     const controlAlertId = $derived(
         `worker-console-control:${runtimeId ?? "unresolved"}:${workerId ?? "unresolved"}`,
     );
@@ -366,7 +385,7 @@
             hasAttachments: draftHasAttachments,
         }),
     );
-    const canStopFromComposer = $derived(workerRunning && canSendComposerControl);
+    const canStopFromComposer = $derived(workerRunning && consoleTarget !== null && !cancellation && !cancellationPreparing);
     const composerSubmitDisabled = $derived(
         rewindEntryId ? !canSendComposerControl : workerRunning ? !canStopFromComposer : workerPaused ? !canNotifyDraft : !canSubmitDraft,
     );
@@ -862,7 +881,7 @@
     let nextWorkerCommandId = 1;
 
     function lifecycleMethod(
-        command: "pause" | "cancel" | "resume" | "compact",
+        command: "pause" | "resume" | "compact",
     ): ProtocolMethod | null {
         const state = consoleProjection.workerState;
         if (!state) {
@@ -880,8 +899,6 @@
         switch (command) {
             case "pause":
                 return { method: "pause", params: { command: envelope } };
-            case "cancel":
-                return { method: "cancel", params: { command: envelope } };
             case "resume":
                 return { method: "resume", params: { command: envelope } };
             case "compact":
@@ -889,7 +906,63 @@
         }
     }
 
+    async function requestCancellation(operation: CancelOperation, lookupOnly: boolean) {
+        const key = operation.targetKey;
+        const previous = cancellations[key];
+        if (previous?.busy) return;
+        const attempt = beginCancelAttempt(operation, previous ?? null, lookupOnly);
+        cancellations = { ...cancellations, [key]: attempt };
+        try {
+            const response = await fetch(cancelOperationPath(operation, lookupOnly), cancelRequestInit(operation));
+            const result = await readCancelResult(response, operation.request.request_id);
+            cancellations = { ...cancellations, [key]: settleCancelAttempt(attempt, result) };
+        } catch (error) {
+            cancellations = { ...cancellations, [key]: failCancelAttempt(attempt, error, lookupOnly) };
+        }
+    }
+
+    async function startCancellation() {
+        const target = consoleTarget;
+        if (!target) return;
+        const key = cancelTargetKey(target);
+        if (cancellations[key] || preparingCancellation.includes(key)) return;
+        preparingCancellation = [...preparingCancellation, key];
+        try {
+            // Obtain the current fence from Backend details, not the WS state snapshot.
+            const detailsPath = workspaceApiPath(target.workspaceId,
+                `/runtimes/${encodeURIComponent(target.runtimeId)}/workers/${encodeURIComponent(target.workerId)}`);
+            const observation = await readCancelObservationToken(await fetch(detailsPath, {
+                credentials: "same-origin", headers: { accept: "application/json" },
+            }));
+            if (consoleTarget === null || cancelTargetKey(consoleTarget) !== key) return;
+            const operation = createCancelOperation(target, observation, crypto.randomUUID());
+            // Save before dispatch. All further reconciliation uses this exact body and path.
+            await requestCancellation(operation, false);
+        } catch {
+            if (consoleTarget && cancelTargetKey(consoleTarget) === key) {
+                pushWorkspaceAlert("error", "Could not obtain the current cancellation fence or request identity. No cancellation request was sent.", {
+                    id: controlAlertId, title: "Worker cancellation",
+                });
+            }
+        } finally {
+            preparingCancellation = preparingCancellation.filter((candidate) => candidate !== key);
+        }
+    }
+
+    function allowNewCancellation() {
+        if (!cancellation || !canStartNewCancellation(cancellation)) return;
+        cancellationHistory = { ...cancellationHistory,
+            [cancellationKey]: [...(cancellationHistory[cancellationKey] ?? []), cancellation] };
+        const next = { ...cancellations };
+        delete next[cancellationKey];
+        cancellations = next;
+    }
+
     function sendWorkerControl(command: "pause" | "cancel" | "resume") {
+        if (command === "cancel") {
+            void startCancellation();
+            return;
+        }
         const label = command[0].toUpperCase() + command.slice(1);
         const method = lifecycleMethod(command);
         if (method) sendControl(method, label);
@@ -1136,14 +1209,17 @@
             handleComposerCommand();
             return;
         }
+        if (workerRunning && source === "form") {
+            if (canStopFromComposer) sendWorkerControl("cancel");
+            return;
+        }
         if (!canSendComposerControl) return;
         if (workerPaused) {
             void submitDraft(value, "notify");
             return;
         }
         if (workerRunning) {
-            if (source === "form") sendWorkerControl("cancel");
-            else void submitDraft(value, "notify");
+            void submitDraft(value, "notify");
             return;
         }
         void submitDraft(value);
@@ -2197,6 +2273,44 @@
         </section>
     {/if}
 
+    {#if cancellationPreparing}
+        <p class="cancellation-status" role="status">Reading the current Worker cancellation fence…</p>
+    {/if}
+    {#if cancellation}
+        <section class="cancellation-status" aria-label="Worker cancellation">
+            <p role="status">{cancellation.message}</p>
+            <div class="cancellation-actions">
+                <button type="button" disabled={cancellation.busy}
+                    onclick={() => { if (cancellation) void requestCancellation(cancellation.operation, true); }}
+                >Check cancellation outcome</button>
+                {#if canStartNewCancellation(cancellation)}
+                    <button type="button" onclick={allowNewCancellation}>Allow a new cancellation</button>
+                {/if}
+            </div>
+            <details>
+                <summary>Cancellation request details</summary>
+                <dl>
+                    <dt>Request ID</dt><dd><code>{cancellation.operation.request.request_id}</code></dd>
+                    <dt>Read-only query</dt><dd><code>POST {cancelOperationPath(cancellation.operation, true)}</code></dd>
+                    <dt>Exact request body</dt><dd><code>{cancellation.operation.body}</code></dd>
+                </dl>
+                <p>The check sends the exact original request, including its observation token. It does not retry Cancel or Restore. This page retains the request while open; no automatic cancellation or cleanup follows.</p>
+            </details>
+        </section>
+    {/if}
+    {#if (cancellationHistory[cancellationKey]?.length ?? 0) > 0}
+        <details class="cancellation-status">
+            <summary>Previous cancellation requests</summary>
+            {#each cancellationHistory[cancellationKey] as previous (previous.operation.request.request_id)}
+                <p>{previous.message}</p>
+                <dl>
+                    <dt>Request ID</dt><dd><code>{previous.operation.request.request_id}</code></dd>
+                    <dt>Read-only query</dt><dd><code>POST {cancelOperationPath(previous.operation, true)}</code></dd>
+                    <dt>Exact request body</dt><dd><code>{previous.operation.body}</code></dd>
+                </dl>
+            {/each}
+        </details>
+    {/if}
     <form class="console-composer" onsubmit={sendMessage}>
         <div
             class="composer-input-shell"
@@ -2341,7 +2455,7 @@
                         class:stop={workerRunning && !rewindEntryId}
                         type="submit"
                         aria-label={rewindEntryId ? "Rewind to selected input" : workerRunning
-                            ? "Stop Worker"
+                            ? "Cancel current turn"
                             : sending
                               ? "Sending message"
                               : "Send message"}
@@ -2420,6 +2534,41 @@
         min-height: 0;
         overflow: hidden;
         overscroll-behavior: contain;
+    }
+
+    .cancellation-status {
+        flex: 0 1 auto;
+        min-height: 0;
+        max-height: 35vh;
+        overflow: auto;
+        padding: var(--space-2) var(--space-3);
+        color: var(--text);
+        font-size: var(--font-size-body);
+        line-height: var(--line-height-body);
+        overflow-wrap: anywhere;
+    }
+
+    .cancellation-status p { margin: 0 0 var(--space-2); }
+    .cancellation-status dl { margin: var(--space-2) 0; }
+    .cancellation-status dd { margin: 0 0 var(--space-2); }
+    .cancellation-status code { font-family: var(--font-mono); }
+    .cancellation-status summary { cursor: pointer; }
+    .cancellation-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-2); }
+    .cancellation-actions button {
+        padding: var(--space-1) var(--space-2);
+        border: 1px solid var(--line-strong);
+        border-radius: var(--radius-soft);
+        color: var(--text);
+        background: transparent;
+        font: inherit;
+        cursor: pointer;
+    }
+    .cancellation-actions button:hover:not(:disabled) { background: var(--interactive-hover); }
+    .cancellation-actions button:active:not(:disabled) { background: var(--interactive-selected); }
+    .cancellation-actions button:disabled { color: var(--text-faint); cursor: default; }
+    .cancellation-actions button:focus-visible, .cancellation-status summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
     }
 
     .console-card {

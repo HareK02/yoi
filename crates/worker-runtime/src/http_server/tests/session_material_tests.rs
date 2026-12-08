@@ -1464,7 +1464,7 @@ fn recording_capture_rejects_scope_session_cursor_and_budget_without_returning_b
     let f = Fixture::new();
     let request = f.recording_request();
     let frozen = f.capture(f.source());
-    assert_eq!(frozen.capture.entries.len(), 3);
+    assert_eq!(frozen.capture.entries().count(), 3);
     let mut request = request;
     for invalid in 0..5 {
         let mut bad = request.clone();
@@ -1502,7 +1502,7 @@ fn recording_capture_rejects_scope_session_cursor_and_budget_without_returning_b
     else {
         panic!()
     };
-    assert_eq!(slice.capture.entries.len(), 1);
+    assert_eq!(slice.capture.entries().count(), 1);
     assert_eq!(slice.next.unwrap().canonical_order, 1);
 }
 
@@ -1577,8 +1577,11 @@ fn recording_capture_compaction_preserves_original_descriptors_and_excludes_summ
     )
     .unwrap();
     let frozen = f.capture(f.source());
-    assert_eq!(frozen.capture.entries.len(), old.capture.entries.len() + 1);
-    for entry in &old.capture.entries {
+    assert_eq!(
+        frozen.capture.entries().count(),
+        old.capture.entries().count() + 1
+    );
+    for entry in old.capture.entries() {
         assert_eq!(
             frozen.capture.recording_text(entry.order).unwrap(),
             old.capture.recording_text(entry.order).unwrap()
@@ -1602,7 +1605,7 @@ fn recording_capture_compaction_preserves_original_descriptors_and_excludes_summ
         .unwrap();
     assert_eq!(serde_json::to_vec(&frozen).unwrap(), bytes);
     assert_eq!(
-        f.capture(f.source()).capture.entries.len(),
-        frozen.capture.entries.len() + 1
+        f.capture(f.source()).capture.entries().count(),
+        frozen.capture.entries().count() + 1
     );
 }

@@ -1,9 +1,20 @@
 mod workdir_open;
 mod workdir_selector;
+mod workdir_stack;
 
 use super::*;
 use std::io::Write;
 use tracing::instrument::WithSubscriber;
+
+fn connection_id(api: &WorkspaceApi, worker: &RuntimeWorkerRef, alias: &str) -> String {
+    api.store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, worker)
+        .unwrap()
+        .into_iter()
+        .find(|link| link.unlinked_at.is_none() && link.alias == alias)
+        .map(|link| link.connection_id)
+        .unwrap_or_else(|| "missing-attachment".into())
+}
 
 #[derive(Clone, Default)]
 struct CapturedApiLog(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -46,19 +57,36 @@ async fn request_with_logs(app: Router, request: Request<Body>) -> (StatusCode, 
     let body: Value = serde_json::from_slice(&body).unwrap();
     if body.get("yoi_failure").is_some() {
         assert_eq!(content_type, error_contract::problem::PROBLEM_CONTENT_TYPE);
-        assert!(matches!(
-            api_macros::http::decode_problem_response::<workdir::failure::WorkdirFailureDetails>(
+        let control_problem = matches!(
+            api_macros::http::decode_problem_response::<
+                protocol::control_failure::RuntimeControlCause,
+            >(
                 body.to_string().as_bytes(),
                 status.as_u16(),
                 content_type.to_str().unwrap(),
-                &server_api::WorkdirHttpBoundary,
-                error_contract::Budget::new(
-                    error_contract::MAX_FAILURE_BYTES,
-                    error_contract::MAX_FAILURE_BYTES
-                ),
+                &runtime_api::control_failure::ControlBoundary,
+                error_contract::Budget::new(16384, 16384),
             ),
             error_contract::DecodeFailure::Known(_)
-        ));
+        );
+        assert!(
+            control_problem
+                || matches!(
+                    api_macros::http::decode_problem_response::<
+                        workdir::failure::WorkdirFailureDetails,
+                    >(
+                        body.to_string().as_bytes(),
+                        status.as_u16(),
+                        content_type.to_str().unwrap(),
+                        &server_api::WorkdirHttpBoundary,
+                        error_contract::Budget::new(
+                            error_contract::MAX_FAILURE_BYTES,
+                            error_contract::MAX_FAILURE_BYTES
+                        ),
+                    ),
+                    error_contract::DecodeFailure::Known(_)
+                )
+        );
     } else {
         assert_eq!(
             content_type, "application/json",
@@ -201,7 +229,10 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
                 text.contains(&format!("retention {phase} failed")),
                 "{text}"
             );
-            assert!(text.contains("read Worker retention receipt"), "{text}");
+            assert!(
+                text.contains("runtime store read Worker retention receipt"),
+                "{text}"
+            );
             assert!(text.contains("os error"), "{text}");
             assert!(text.contains(&worker.worker_id), "{text}");
             assert!(text.contains(&prepared.plan.operation_id), "{text}");
@@ -256,6 +287,44 @@ fn retention_failure_details_keep_causes_without_paths_or_credentials() {
     let bounded = retention_failure_detail(&"あ".repeat(1000));
     assert!(bounded.len() <= 1024 + '…'.len_utf8());
     assert!(bounded.ends_with('…'));
+}
+
+#[test]
+fn generated_control_error_preserves_command_observation_in_problem() {
+    use protocol::control_failure::{RuntimeControlCause, RuntimeControlFailure};
+    let cause = RuntimeControlCause::CommandAcknowledgementTimedOut;
+    let command = protocol::WorkerCommandResult::Unconfirmed {
+        command: protocol::WorkerCommandKind::Cancel,
+        command_id: Some(17),
+        delivery: protocol::WorkerCommandDelivery::Unknown,
+        reason: protocol::WorkerCommandObservationFailure::TimedOut,
+    };
+    let mut diagnostic = RuntimeDiagnostic::new(cause.reason(), "warning", cause.explanation());
+    diagnostic.control = Some(cause);
+    diagnostic.command = Some(command.clone());
+    let error = ApiError::with_diagnostics(
+        Error::RuntimeControlFailed {
+            runtime_id: "runtime".into(),
+            cause,
+        },
+        vec![diagnostic],
+    )
+    .into_repository_api_error();
+    let response = api_macros::HttpError::custom_response(&error).unwrap();
+    assert_eq!(response.status, 504);
+    match api_macros::http::decode_problem_response::<RuntimeControlFailure>(
+        response.body.as_ref(),
+        response.status,
+        response.content_type,
+        &runtime_api::control_failure::ControlBoundary,
+        error_contract::Budget::new(16384, 16384),
+    ) {
+        error_contract::DecodeFailure::Known(received) => {
+            assert_eq!(received.facts().cause().cause, cause);
+            assert_eq!(received.facts().cause().command.as_ref(), Some(&command));
+        }
+        _ => panic!("command observation was lost at the Problem boundary"),
+    }
 }
 
 #[tokio::test]
@@ -356,22 +425,15 @@ async fn generated_cancellation_errors_preserve_response_and_log_details() {
     };
 
     let (status, body, events) = request_with_logs(app.clone(), request("body-secret")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert_eq!(body["error"], "Bad Gateway");
-    assert_eq!(
-        body["message"],
-        "workspace_ticket_implementation_cancel_rejected: Runtime did not cancel the assigned Worker Worker"
-    );
-    assert!(
-        !body["diagnostics"].as_array().unwrap().is_empty(),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["yoi_failure"]["domain"], "runtime_control");
+    assert_eq!(body["yoi_failure"]["reason"], "execution_rejected");
+    assert_eq!(body["yoi_failure"]["details"], "execution_rejected");
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["method"], "POST");
     assert_eq!(events[0]["path"], path);
-    assert_eq!(events[0]["status"], 502);
-    assert_eq!(events[0]["message"], body["message"]);
-    assert_eq!(events[0]["kind"], body["diagnostics"][0]["code"]);
+    assert_eq!(events[0]["status"], 409);
+    assert_eq!(events[0]["kind"], "embedded_worker_execution_rejected");
     let diagnostics = events[0]["diagnostics"].as_str().unwrap();
     assert!(
         diagnostics.contains("fixture cancellation rejected"),
@@ -506,7 +568,9 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             "POST",
             &format!("{path}?token=query-secret"),
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+                operation_ref: None,
                 target_workdir: "checkout".to_string(),
+                expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
                 operation: WorkdirSessionOperation::CommandStatus(handle.clone()),
             })
             .unwrap(),
@@ -573,6 +637,8 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             ));
             response
                 .send(Err(WorkdirTransportError {
+                    host_authorization: None,
+                    operation_ref: None,
                     failure_reason: None,
                     denial_reason: reason,
                     code,
@@ -635,6 +701,8 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
         );
     }
     for reason in [
+        workdir::WorkdirFailureReason::ProviderBusy,
+        workdir::WorkdirFailureReason::ProviderUnavailable,
         workdir::WorkdirFailureReason::SessionClosed,
         workdir::WorkdirFailureReason::CommandTerminalMissing,
         workdir::WorkdirFailureReason::HttpTimeout,
@@ -643,13 +711,16 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
         workdir::WorkdirFailureReason::AuthorizationStale,
         workdir::WorkdirFailureReason::RuntimeStopped,
     ] {
+        let reference = workdir::diagnostic::OperationRef::fresh();
         let request = runtime_source_request(
             &identity,
             Some(&fixture.worker.worker_id),
             "POST",
             &path,
             serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+                operation_ref: Some(reference),
                 target_workdir: "checkout".into(),
+                expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
                 operation: WorkdirSessionOperation::CommandOutput(workdir::CommandOutputRequest {
                     handle: handle.clone(),
                     cursor: 0,
@@ -674,6 +745,8 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
             ));
             response
                 .send(Err(WorkdirTransportError {
+                    host_authorization: None,
+                    operation_ref: None,
                     code: Code::Unavailable,
                     message: "body-secret /private/provider/path".into(),
                     denial_reason: None,
@@ -701,6 +774,19 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
         assert!(!body.to_string().contains("/private/provider/path"));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["failure_reason"], reason.as_str());
+        assert_eq!(
+            body["yoi_failure"]["details"]["operation_ref"],
+            reference.to_string()
+        );
+        assert_eq!(events[0]["operation_ref"], reference.to_string());
+        assert_eq!(
+            events[0]["connection_id_hash"],
+            crate::worker_source::diagnostic_id_hash(&connection_id(
+                &fixture.api,
+                &fixture.worker,
+                "checkout"
+            ),)
+        );
         assert_eq!(events[0]["failure_stage"], reason.stage().as_str());
         assert_eq!(events[0]["operation"], "command_output");
         assert_eq!(events[0]["workdir_stage"], "provider_dispatch");
@@ -736,7 +822,9 @@ async fn generated_workdir_api_errors_preserve_response_and_log_details() {
     configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
     let body = serde_json::to_vec(&server_api::CurrentWorkerWorkdirOperationRequest {
+        operation_ref: None,
         target_workdir: "checkout".to_string(),
+        expected_connection_id: connection_id(&fixture.api, &fixture.worker, "checkout"),
         operation: WorkdirSessionOperation::CommandStatus(CommandHandle("body-secret".to_string())),
     })
     .unwrap();
@@ -755,8 +843,13 @@ async fn generated_workdir_api_errors_preserve_response_and_log_details() {
     ))
     .into_repository_api_error();
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, serde_json::to_value(expected).unwrap());
+    let mut expected = serde_json::to_value(expected).unwrap();
+    let reference: workdir::diagnostic::OperationRef =
+        serde_json::from_value(body["operation_ref"].clone()).unwrap();
+    expected["operation_ref"] = serde_json::to_value(reference).unwrap();
+    assert_eq!(body, expected);
     assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["operation_ref"], reference.to_string());
     assert_eq!(events[0]["kind"], "workdir_session_operation_api_403");
     assert_eq!(events[0]["message"], "Workdir operation failed");
     assert_eq!(events[0]["operation"], "command_status");
@@ -864,7 +957,7 @@ async fn self_workdir_provider_refusals_log_operation_identity_without_request_t
             Some(&fixture.worker.worker_id),
             "POST",
             &format!("{path}?token=query-secret"),
-            serde_json::to_vec(&json!({"target_workdir": "checkout", "operation": operation}))
+            serde_json::to_vec(&json!({"target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"), "operation": operation}))
                 .unwrap(),
         );
         let (status, body, events) = request_with_logs(app.clone(), request).await;
@@ -911,7 +1004,7 @@ async fn self_workdir_provider_refusals_log_operation_identity_without_request_t
         "POST",
         &format!("{path}?token=query-secret"),
         serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "authorize_scope", "request": {
                 "path": "", "permission": "read",
                 "rules": [{"target": "", "permission": "read", "recursive": true}],
@@ -954,6 +1047,7 @@ async fn self_workdir_attachment_rejection_hashes_oversized_alias_and_omits_unkn
         &path,
         serde_json::to_vec(&json!({
             "target_workdir": alias,
+            "expected_connection_id": "missing-attachment",
             "operation": {"operation": "command_status", "request": "body-secret"}
         }))
         .unwrap(),
@@ -1000,7 +1094,7 @@ async fn self_workdir_session_open_refusals_keep_reason_before_registry_conversi
         configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         let request = runtime_source_request(&identity, Some(&fixture.worker.worker_id), "POST", &path, serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "read", "request": {"path": "README.md", "offset": 0, "limit": 10, "max_bytes": 1024}}
         })).unwrap());
         let (status, body, events) =
@@ -1070,7 +1164,7 @@ async fn self_workdir_post_start_registration_failure_does_not_claim_pre_dispatc
         "POST",
         &path,
         serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "command_start", "request": {
                 "command": "body-secret", "start_id":"00000000-0000-0000-0000-000000000001", "timeout_secs": 1, "transport_byte_budget": 1048576,
                 "cwd": "", "tool_call_id": "body-secret"
@@ -1200,7 +1294,7 @@ async fn saturated_host_before_command_start_returns_availability_without_a_prov
         "POST",
         &path,
         serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "command_start", "request": {
                 "command": "not-dispatched", "start_id":"00000000-0000-0000-0000-000000000001", "timeout_secs": 1, "transport_byte_budget": 1048576,
                 "cwd": "", "tool_call_id": "not-dispatched"
@@ -1340,7 +1434,7 @@ async fn session_open_failure_causes_survive_registry_api_conversion_without_raw
         configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         let request = runtime_source_request(&identity, Some(&fixture.worker.worker_id), "POST", &path, serde_json::to_vec(&json!({
-            "target_workdir": "checkout",
+            "target_workdir": "checkout", "expected_connection_id": connection_id(&fixture.api, &fixture.worker, "checkout"),
             "operation": {"operation": "read", "request": {"path":"README.md", "offset":0, "limit":10, "max_bytes":1024}}
         })).unwrap());
         let (status, body, events) =

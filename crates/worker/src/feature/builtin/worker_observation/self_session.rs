@@ -37,22 +37,34 @@ pub(crate) fn capture(
     let mut segment = active;
     let mut expected: Option<Vec<String>> = None;
     let mut visited = HashSet::new();
-    let mut captures = Vec::new();
+    let mut views = Vec::new();
+    let mut corrections = HashSet::new();
     let mut total = 0usize;
+    // This ceiling bounds actual replay allocation, independently of portable JSON export.
+    let mut remaining_bytes = 256 * 1024 * 1024u64;
     loop {
-        if visited.len() >= 256 || !visited.insert(segment) {
-            return Err("Self Session lineage is cyclic or exceeds the read limit".into());
+        if visited.len() >= 256 {
+            return Err(format!(
+                "capture resource limit: phase=replay, dimension=segments, limit=256, used={}, lower_bound=false",
+                visited.len() + 1
+            ));
         }
-        if store
-            .read_entry_count(session, segment)
-            .map_err(|e| e.to_string())?
-            > CaptureLimits::default().max_entries
-        {
-            return Err("Self Session record limit exceeded".into());
+        if !visited.insert(segment) {
+            return Err("Self Session lineage is cyclic".into());
         }
-        let mut log = store
-            .read_all(session, segment)
-            .map_err(|e| e.to_string())?;
+        let (mut log, used) = store.read_all_bounded(session, segment, remaining_bytes).map_err(|error| {
+            if matches!(error, session_store::StoreError::ReadLimitExceeded) {
+                format!("capture resource limit: phase=replay, dimension=saved_bytes, limit={}, used={}, lower_bound=true", 256 * 1024 * 1024u64, 256 * 1024 * 1024u64 - remaining_bytes + remaining_bytes.saturating_add(1))
+            } else { error.to_string() }
+        })?;
+        remaining_bytes = remaining_bytes.saturating_sub(used);
+        let records = log.len();
+        if records > CaptureLimits::default().max_entries {
+            return Err(format!(
+                "capture resource limit: phase=replay, dimension=records, limit={}, used={records}, lower_bound=false",
+                CaptureLimits::default().max_entries
+            ));
+        }
         if let Some(ids) = expected.take() {
             log = adopted_prefix(log, &ids)?;
         }
@@ -104,60 +116,51 @@ pub(crate) fn capture(
         } else {
             None
         };
+        for record in &log {
+            if let LogEntry::ToolResultCorrected { entry, .. } = record {
+                corrections.insert(entry.metadata.entry_id.0.clone());
+            }
+        }
         let history = crate::session_history::restore_history_entries(session, segment, &log)?;
         total = total
             .checked_add(history.len())
             .ok_or("Self Session read limit exceeded")?;
         if total > CaptureLimits::default().max_entries {
-            return Err("Self Session read limit exceeded".into());
+            return Err(format!(
+                "capture resource limit: phase=replay, dimension=entries, limit={}, used={total}, lower_bound=false",
+                CaptureLimits::default().max_entries
+            ));
         }
-        captures.push(
-            SessionCapture::from_complete_history(
-                session.to_string(),
-                segment.to_string(),
-                history,
-            )
-            .to_dto(),
-        );
+        views.push((
+            segment.to_string(),
+            Arc::new(agen::History::from_entries(history)),
+        ));
         match next {
             Some(id) => segment = id,
             None => break,
         }
     }
-    captures.reverse();
-    let mut dto =
-        SessionCapture::from_complete_history(session.to_string(), active.to_string(), Vec::new())
-            .to_dto();
-    let mut seen = HashMap::<String, usize>::new();
-    for capture in captures {
-        for mut entry in capture.entries {
-            if let Some(&index) = seen.get(&entry.entry_id) {
-                // A later adopted correction may replace the body, but not the
-                // original source location or the stable entry identity.
-                entry.order = dto.entries[index].order;
-                entry.source = dto.entries[index].source.clone();
-                dto.entries[index] = entry;
-            } else {
-                entry.order = dto.entries.len() as u64;
-                seen.insert(entry.entry_id.clone(), dto.entries.len());
-                dto.entries.push(entry);
-            }
-        }
-    }
-    dto.view_entry_count = dto.entries.len() as u64;
-    SessionCapture::try_from_dto(dto, CaptureLimits::default()).map_err(|e| e.to_string())
+    views.reverse();
+    SessionCapture::from_adopted_history_views(
+        session.to_string(),
+        active.to_string(),
+        views,
+        &corrections,
+    )
+    .map_err(|e| e.to_string())
 }
 
-fn adopted_prefix(log: Vec<LogEntry>, expected: &[String]) -> Result<Vec<LogEntry>, String> {
+fn adopted_prefix(mut log: Vec<LogEntry>, expected: &[String]) -> Result<Vec<LogEntry>, String> {
+    use std::borrow::Cow;
     let mut consumed = 0;
-    let mut prefix = Vec::new();
-    let mut seen = HashMap::<String, session_store::LoggedHistoryEntry>::new();
-    for mut record in log {
-        // Keep trailing corrections, but never cross the next history addition.
+    let mut keep = 0;
+    let mut truncate = None;
+    let mut seen = HashMap::<String, Cow<'_, session_store::LoggedHistoryEntry>>::new();
+    for (record_index, record) in log.iter().enumerate() {
         if consumed == expected.len()
-            && !prefix.is_empty()
+            && keep > 0
             && matches!(
-                &record,
+                record,
                 LogEntry::AnnotatedSegmentStart { .. }
                     | LogEntry::AnnotatedUserInput { .. }
                     | LogEntry::AnnotatedAssistantItem { .. }
@@ -167,28 +170,28 @@ fn adopted_prefix(log: Vec<LogEntry>, expected: &[String]) -> Result<Vec<LogEntr
         {
             break;
         }
-        let additions = match &record {
+        let additions: Vec<Cow<'_, session_store::LoggedHistoryEntry>> = match record {
             LogEntry::AnnotatedSegmentStart { history, .. }
-            | LogEntry::AnnotatedUserInput { history, .. } => history.clone(),
+            | LogEntry::AnnotatedUserInput { history, .. } => {
+                history.iter().map(Cow::Borrowed).collect()
+            }
             LogEntry::AnnotatedAssistantItem { entry, .. }
-            | LogEntry::AnnotatedToolResult { entry, .. } => vec![entry.clone()],
-            LogEntry::AnnotatedSystemItem { entry, .. } => vec![entry.to_history_entry()],
+            | LogEntry::AnnotatedToolResult { entry, .. } => vec![Cow::Borrowed(entry)],
+            LogEntry::AnnotatedSystemItem { entry, .. } => {
+                vec![Cow::Owned(entry.to_history_entry())]
+            }
             LogEntry::ToolResultCorrected { entry, .. } => {
                 if seen.contains_key(&entry.metadata.entry_id.0) {
-                    seen.insert(entry.metadata.entry_id.0.clone(), entry.clone());
+                    seen.insert(entry.metadata.entry_id.0.clone(), Cow::Borrowed(entry));
                 }
                 Vec::new()
             }
             _ => Vec::new(),
         };
-        let mut truncate_at = None;
         for (index, entry) in additions.into_iter().enumerate() {
             let id = &entry.metadata.entry_id.0;
-            // A precommitted assistant item may also be logged at turn flush.
-            // Adoption names logical identities, not physical append count. Only
-            // exact duplicates can be skipped; changed bodies need correction records.
             if let Some(previous) = seen.get(id) {
-                if previous != &entry {
+                if previous.as_ref() != entry.as_ref() {
                     return Err(
                         "Self Session repeated history identity has conflicting content".into(),
                     );
@@ -196,7 +199,7 @@ fn adopted_prefix(log: Vec<LogEntry>, expected: &[String]) -> Result<Vec<LogEntr
                 continue;
             }
             if consumed == expected.len() {
-                truncate_at = Some(index);
+                truncate = Some((record_index, index));
                 break;
             }
             if id != &expected[consumed] {
@@ -205,19 +208,24 @@ fn adopted_prefix(log: Vec<LogEntry>, expected: &[String]) -> Result<Vec<LogEntr
             consumed += 1;
             seen.insert(id.clone(), entry);
         }
-        if let Some(index) = truncate_at {
-            match &mut record {
-                LogEntry::AnnotatedSegmentStart { history, .. }
-                | LogEntry::AnnotatedUserInput { history, .. } => history.truncate(index),
-                _ => return Err("Self Session adopted history boundary is invalid".into()),
-            }
+        keep = record_index + 1;
+        if truncate.is_some() {
+            break;
         }
-        prefix.push(record);
     }
     if consumed != expected.len() {
         return Err("Self Session adopted history is missing".into());
     }
-    Ok(prefix)
+    drop(seen);
+    log.truncate(keep);
+    if let Some((record_index, index)) = truncate {
+        match &mut log[record_index] {
+            LogEntry::AnnotatedSegmentStart { history, .. }
+            | LogEntry::AnnotatedUserInput { history, .. } => history.truncate(index),
+            _ => return Err("Self Session adopted history boundary is invalid".into()),
+        }
+    }
+    Ok(log)
 }
 
 #[cfg(test)]

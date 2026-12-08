@@ -1,5 +1,9 @@
 #![doc = include_str!("../README.md")]
 
+mod capacity;
+pub use capacity::{
+    CapacityCount, FilesystemCapacityRequest, FilesystemCapacityResult, FilesystemInodes,
+};
 mod checked;
 pub use checked::{CheckedTarget, identity_validator};
 mod descriptor_ignore;

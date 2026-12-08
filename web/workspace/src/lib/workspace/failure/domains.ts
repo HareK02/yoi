@@ -14,7 +14,12 @@ export type DomainFieldContract =
     readonly fields: Readonly<Record<string, DomainFieldContract>>;
     readonly required: readonly string[];
   }
-  | { readonly any_of: readonly DomainFieldContract[] };
+  | { readonly any_of: readonly DomainFieldContract[] }
+  | {
+    readonly string_pattern: string;
+    readonly min_length: number;
+    readonly max_length: number;
+  };
 type DomainContract = {
   version: number;
   fields: Readonly<Record<string, DomainFieldContract>>;
@@ -41,6 +46,12 @@ function accepts(contract: DomainFieldContract, value: unknown): boolean {
   }
   if ("any_of" in contract) {
     return contract.any_of.some((choice) => accepts(choice, value));
+  }
+  if ("string_pattern" in contract) {
+    return typeof value === "string" &&
+      value.length >= contract.min_length &&
+      value.length <= contract.max_length &&
+      new RegExp(contract.string_pattern).test(value);
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;

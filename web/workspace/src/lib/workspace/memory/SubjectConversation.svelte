@@ -23,6 +23,7 @@
   let messages = $state<ChatMessage[]>([]);
   let hasMore = $state(false);
   let reading = $state(false);
+  let loadingOlder = $state(false);
   let sending = $state(false);
   let draft = $state('');
   let draftKey = $state<string | null>(null);
@@ -92,6 +93,7 @@
       conversation = null;
       messages = [];
       hasMore = false;
+      loadingOlder = false;
       reading = false;
       sending = false;
       draft = '';
@@ -113,7 +115,7 @@
       reading = true;
       connectionState = 'connecting';
       context.client = new ConversationMessagingClient(scope, context.controller.signal, {
-        onPage: (page, restored) => {
+        onPage: (page, restored, hasOlder) => {
           if (!current(context)) return;
           const nextDraftKey = conversationDraftKey(context.scope, page.conversation.id);
           if (nextDraftKey !== draftKey) {
@@ -124,7 +126,7 @@
           }
           conversation = page.conversation;
           messages = restored;
-          hasMore = page.has_more;
+          hasMore = hasOlder;
           reading = false;
           historyError = null;
           if (attempt && attempt.conversationId !== conversation.id) {
@@ -178,6 +180,18 @@
         withdrawAccess(context);
       }
     } finally { if (current(context)) reading = false; }
+  }
+
+  async function loadOlder(): Promise<void> {
+    const context = active;
+    if (!context || !current(context) || loadingOlder || inaccessible) return;
+    loadingOlder = true;
+    try { await context.client?.loadOlder(); }
+    catch (error) {
+      if (!current(context)) return;
+      historyError = error instanceof ConversationApiError ? error.message : 'Older history could not be loaded.';
+      if (error instanceof ConversationApiError && [401, 403, 404].includes(error.status ?? 0)) withdrawAccess(context);
+    } finally { if (current(context)) loadingOlder = false; }
   }
 
   async function send(retry = false): Promise<void> {
@@ -257,11 +271,11 @@
   {#if conversation}
     {#key draftKey}
       <ConversationHistory {messages} {accountId} {subjectName}
+        hasOlder={hasMore && !inaccessible} {loadingOlder} onloadolder={loadOlder}
         outgoing={outgoing.filter(item => item.request.conversationId === conversation?.id)}
         onretry={retryMessage} retryDisabled={sending || storageBlocked || inaccessible} />
     {/key}
   {/if}
-  {#if hasMore && !inaccessible}<button class="workspace-secondary-button" type="button" onclick={() => refresh()} disabled={reading}>Load newer messages</button>{/if}
 
   {#if sendError}<p class="error" role="alert">{sendError}</p>{/if}
   {#if storageBlocked}<button class="workspace-secondary-button" type="button" onclick={recheckStorage} disabled={sending}>Recheck local storage</button>{/if}

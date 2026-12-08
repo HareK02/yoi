@@ -312,6 +312,7 @@ impl ProfileFailureFixture {
             runtime
                 .test_runtime_store()
                 .write_worker_record(&PersistedWorkerRecord {
+                    cancel_results: Default::default(),
                     workdir_attachments_guard: crate::runtime::WorkdirAttachmentsGuard::default(),
                     restore_guard: crate::runtime::RestoreGuard::default(),
                     worker_ref: worker_ref.clone(),
@@ -1365,7 +1366,7 @@ fn profile_restore_repaired_source_reprepares_fresh_deferred_scope_after_binding
             };
             assert!(matches!(raw_replacement.read(read()).await, Err(workdir::WorkdirError::SessionClosed)));
             let fenced = new_session.read(read()).await.unwrap_err();
-            assert!(matches!(&fenced, workdir::WorkdirError::Unavailable(message) if message == "Workdir attachment is detached"), "{fenced:?}");
+            assert!(matches!(fenced.classification_source(), workdir::WorkdirError::Unavailable(message) if message == "Workdir attachment is detached"), "{fenced:?}");
             Ok(())
         })
         .unwrap();

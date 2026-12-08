@@ -30,7 +30,7 @@ Deno.test("ticket child operations reset across Workspaces even when the retaine
     /\{#key JSON\.stringify\(\[data\.workspaceId, ticket\.id\]\)\}([\s\S]*?)\{\/key\}/g,
   )].map((match) => match[1]);
   for (
-    const child of ["TicketTags", "TicketHandling", "TicketWorkerObservation"]
+    const child of ["TicketTags", "TicketHandling", "TicketRelatedWorkers"]
   ) {
     assert(
       keyedChildren.some((block) => block.includes(`<${child}`)),
@@ -44,7 +44,6 @@ Deno.test("ticket detail fences stale mutation responses", () => {
     const operation of [
       "async function mutate(",
       "async function runCaseDecision(",
-      "async function mutateAssignment(",
     ]
   ) {
     const operationStart = pageSource.indexOf(operation);
@@ -63,22 +62,10 @@ Deno.test("ticket detail fences stale mutation responses", () => {
   }
 });
 
-Deno.test("ticket responsibility display does not claim Worker liveness or work authority", () => {
-  assertStringIncludes(pageSource, "Role assignments and manual Workers");
-  assertStringIncludes(
-    pageSource,
-    "Assignments are retained independently of Worker state.",
-  );
-  assertStringIncludes(
-    pageSource,
-    "assignmentPrincipalLabel(assignment.principal)",
-  );
-  const modelSource = Deno.readTextFileSync(
-    new URL("../src/lib/workspace/tickets/ticket-panel.ts", import.meta.url),
-  );
-  assertStringIncludes(modelSource, 'principal.kind === "subject"');
-  assertStringIncludes(modelSource, "principal.subject_id");
-  assertStringIncludes(modelSource, "principal.runtime_id");
-  assertStringIncludes(modelSource, "principal.worker_id");
-  assert(!pageSource.includes("No active role assignment."));
+Deno.test("Ticket page preserves Subject handling and removes Worker assignment, cancellation and launch controls", () => {
+  assertStringIncludes(pageSource, "<TicketHandling");
+  assertStringIncludes(pageSource, "<TicketRelatedWorkers");
+  for (const removed of ["mutateAssignment", "assignExistingWorker", "cancelImplementation", "ticketWorkerLaunchHref", "manualBindings", "current_worker", "can_start_manual_worker"]) {
+    assert(!pageSource.includes(removed), removed);
+  }
 });

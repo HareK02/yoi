@@ -94,7 +94,14 @@ async fn command_admission_and_unknown_evidence_survive_runtime_http_client() {
             assert_eq!(error.command_result(), Some(&command));
             assert_eq!(
                 error.control_cause(),
-                Some(protocol::control_failure::RuntimeControlCause::ExecutionRejected)
+                Some(match disposition {
+                    D::InvalidState =>
+                        protocol::control_failure::RuntimeControlCause::CommandInvalidState,
+                    D::StaleCommandId =>
+                        protocol::control_failure::RuntimeControlCause::CommandIdStale,
+                    D::Conflict => protocol::control_failure::RuntimeControlCause::CommandConflict,
+                    D::Accepted => unreachable!(),
+                })
             );
         }
     }
@@ -129,7 +136,13 @@ async fn command_admission_and_unknown_evidence_survive_runtime_http_client() {
         assert_eq!(error.command_result(), Some(&command));
         assert_eq!(
             error.control_cause(),
-            Some(protocol::control_failure::RuntimeControlCause::ResultUnavailable)
+            Some(
+                if reason == protocol::WorkerCommandObservationFailure::TimedOut {
+                    protocol::control_failure::RuntimeControlCause::CommandAcknowledgementTimedOut
+                } else {
+                    protocol::control_failure::RuntimeControlCause::ResultUnavailable
+                }
+            )
         );
     }
     assert_eq!(

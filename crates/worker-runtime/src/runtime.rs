@@ -83,8 +83,11 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 include!("runtime/lifecycle.rs");
+pub(crate) mod cancel;
 mod publication;
+pub(crate) use cancel::CancelRequestResult;
 mod workdir_attachments;
+mod workdir_capacity;
 mod workdir_session;
 pub(crate) use workdir_attachments::WorkdirAttachmentsGuard;
 
@@ -122,6 +125,39 @@ impl Drop for WorkdirOperationGuard {
                 _ => {}
             }
         }
+    }
+}
+
+impl WorkdirOperationGuard {
+    fn reserve<'a>(
+        state: &Arc<Mutex<RuntimeState>>,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, RuntimeError> {
+        let mut ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
+        ids.sort();
+        ids.dedup();
+        let mut current = state.lock().map_err(|_| RuntimeError::StatePoisoned)?;
+        current.ensure_running()?;
+        for id in &ids {
+            current.ensure_workdir_not_removing(id)?;
+        }
+        for id in &ids {
+            match current
+                .workdir_operations
+                .entry(id.clone())
+                .or_insert(WorkdirOperation::Use(0))
+            {
+                WorkdirOperation::Use(count) => *count += 1,
+                WorkdirOperation::Cleanup => {
+                    unreachable!("cleanup admission checked under state lock")
+                }
+            }
+        }
+        Ok(Self {
+            state: Arc::downgrade(state),
+            ids,
+            cleanup: false,
+        })
     }
 }
 
@@ -569,31 +605,7 @@ impl Runtime {
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<WorkdirOperationGuard, RuntimeError> {
-        let mut ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
-        ids.sort();
-        ids.dedup();
-        let mut state = self.lock()?;
-        state.ensure_running()?;
-        for id in &ids {
-            state.ensure_workdir_not_removing(id)?;
-        }
-        for id in &ids {
-            match state
-                .workdir_operations
-                .entry(id.clone())
-                .or_insert(WorkdirOperation::Use(0))
-            {
-                WorkdirOperation::Use(count) => *count += 1,
-                WorkdirOperation::Cleanup => {
-                    unreachable!("cleanup admission checked under state lock")
-                }
-            }
-        }
-        Ok(WorkdirOperationGuard {
-            state: Arc::downgrade(&self.inner),
-            ids,
-            cleanup: false,
-        })
+        WorkdirOperationGuard::reserve(&self.inner, ids)
     }
 
     /// Create a memory-backed Runtime with generated identity.
@@ -1129,7 +1141,103 @@ impl Runtime {
         let session = backend
             .open_workdir_session(working_directory_id)
             .map_err(RuntimeError::WorkingDirectory)?;
-        Ok(workdir_session::retain_operation(session, operation))
+        Ok(workdir_session::scope_operations(session, operation))
+    }
+
+    /// Open a source with a Backend-authenticated current Profile ceiling.
+    /// Physical binding is only the coordinate/lease source, never authority.
+    pub fn open_profile_workdir_session_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        id: &str,
+        policy: &workdir::http::ProviderWorkdirSourcePolicy,
+    ) -> Result<workdir::WorkdirSessionHandle, RuntimeError> {
+        let operation = self.reserve_workdir_use([id])?;
+        let backend = {
+            let mut state = self.lock()?;
+            state.ensure_running()?;
+            state.ensure_workspace_owner(scope, false)?;
+            state.execution_backend.clone().ok_or_else(|| {
+                RuntimeError::ExecutionBackendUnavailable {
+                    message: "provider source factory unavailable".into(),
+                }
+            })?
+        };
+        let source = backend
+            .open_profile_workdir_session(id, policy)
+            .map_err(RuntimeError::WorkingDirectory)?;
+        Ok(workdir_session::scope_operations(source, operation))
+    }
+
+    /// Open under a pending binding authenticated by the Workspace Backend.
+    /// Unlike owner=None this names its exact target and generation. Provider
+    /// policy and resources remain in the real provider session, not a DTO.
+    pub fn open_prepared_workdir_session_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        binding: &workdir::http::PreparedWorkdirSessionBinding,
+    ) -> Result<workdir::WorkdirSessionHandle, RuntimeError> {
+        if [
+            &binding.operation_id,
+            &binding.child_id,
+            &binding.expected_generation,
+            &binding.worker_runtime_id,
+            &binding.worker_id,
+            &binding.alias,
+            &binding.connection_id,
+            &binding.working_directory_id,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
+        {
+            return Err(RuntimeError::InvalidRequest(
+                "incomplete prepared Workdir binding".into(),
+            ));
+        }
+        let operation = self.reserve_workdir_use([binding.working_directory_id.as_str()])?;
+        let backend = {
+            let mut state = self.lock()?;
+            state.ensure_running()?;
+            state.ensure_workspace_owner(scope, false)?;
+            let runtime_id = state.runtime_identity.as_deref().ok_or_else(|| {
+                RuntimeError::InvalidRequest("provider Runtime identity is unavailable".into())
+            })?;
+            if runtime_id == binding.worker_runtime_id {
+                let worker_id = WorkerId::parse(&binding.worker_id).ok_or_else(|| {
+                    RuntimeError::InvalidRequest("invalid prepared Worker".into())
+                })?;
+                let worker = state
+                    .workers
+                    .get(&worker_id)
+                    .filter(|worker| worker.belongs_to_workspace(&scope.workspace_id))
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidRequest(
+                            "prepared Worker is not in this Workspace".into(),
+                        )
+                    })?;
+                if worker.workdir_attachments_guard.generation != binding.expected_generation {
+                    return Err(RuntimeError::InvalidRequest(
+                        "prepared attachment generation changed".into(),
+                    ));
+                }
+            }
+            state.execution_backend.clone().ok_or_else(|| {
+                RuntimeError::ExecutionBackendUnavailable {
+                    message: "prepared Workdir source requires its provider".into(),
+                }
+            })?
+        };
+        backend
+            .working_directory(&binding.working_directory_id)
+            .map_err(RuntimeError::WorkingDirectory)?;
+        let source = backend
+            .open_prepared_workdir_session(binding)
+            .map_err(RuntimeError::WorkingDirectory)?;
+        // Attenuate the actual provider handle; never synthesize a root scope
+        // from requested capabilities or model-facing environment metadata.
+        let session = workdir::WorkdirToolBroker::with_capabilities(source, binding.capabilities)
+            .tool_session();
+        Ok(workdir_session::scope_operations(session, operation))
     }
 
     /// Cleanup a Runtime-owned working directory.
@@ -1483,6 +1591,7 @@ impl Runtime {
             let durable_request = durable_create_worker_request(&request);
             let execution_owner = WorkerLifecycleOperationId::new();
             let record = WorkerRecord {
+                cancel_results: BTreeMap::new(),
                 workdir_attachments_guard: WorkdirAttachmentsGuard::default(),
                 restore_guard: RestoreGuard::default(),
                 worker_ref: worker_ref.clone(),
@@ -2541,6 +2650,11 @@ impl Runtime {
                 // exact operation; never allocate replacement execution or apply
                 // candidate preparation. The current observation still fences
                 // stale callers, and a second request cannot steal this receipt.
+                if candidate.workdir_attachments_guard.has_pending_route() {
+                    return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                        worker_id: worker_ref.worker_id,
+                    });
+                }
                 let recovering_pending = candidate.pending_restore().is_some()
                     && candidate.pending_stop().is_none()
                     && candidate.restore_guard.active_request_id.is_none();
@@ -5137,6 +5251,15 @@ impl Runtime {
         if let Some(scope) = scope {
             self.ensure_worker_in_workspace(scope, worker_ref)?;
         }
+        self.cancel_worker_locked(worker_ref, reason)
+    }
+
+    // Both entry paths hold the lifecycle lock and have checked current scope.
+    fn cancel_worker_locked(
+        &self,
+        worker_ref: &WorkerRef,
+        reason: Option<String>,
+    ) -> Result<WorkerLifecycleAck, RuntimeError> {
         {
             let state = self.lock()?;
             state.ensure_running()?;
@@ -8899,6 +9022,7 @@ impl RestoreGuard {
 
 #[derive(Debug, Clone)]
 struct WorkerRecord {
+    cancel_results: BTreeMap<String, CancelRequestResult>,
     workdir_attachments_guard: WorkdirAttachmentsGuard,
     restore_guard: RestoreGuard,
     worker_ref: WorkerRef,
@@ -9004,8 +9128,24 @@ impl WorkerRecord {
     }
     fn apply_logical_workdir_attachments(
         &mut self,
-        mut attachments: Vec<LogicalWorkdirAttachment>,
+        attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<(), RuntimeError> {
+        self.apply_logical_workdir_attachments_with_route_admission(attachments, false)
+    }
+
+    // Only the exact Controller reservation can replace a Runtime-local route.
+    // Plain projection updates and Restore preparation cannot retire local claims
+    // as evidence of a live exchange they never reserved or applied.
+    fn apply_logical_workdir_attachments_with_route_admission(
+        &mut self,
+        mut attachments: Vec<LogicalWorkdirAttachment>,
+        reserved_route_change: bool,
+    ) -> Result<(), RuntimeError> {
+        if !reserved_route_change && self.workdir_attachments_guard.has_pending_route() {
+            return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                worker_id: self.worker_id,
+            });
+        }
         validate_logical_workdir_attachments(&attachments)?;
         attachments.sort_by(|left, right| left.alias.cmp(&right.alias));
         if !attachments.is_empty() && self.workspace_id.is_none() {
@@ -9036,6 +9176,7 @@ impl WorkerRecord {
                 .as_str();
             if let Some(logical_id) = logical_by_alias.get(&local.alias)
                 && *logical_id != local_id
+                && !reserved_route_change
             {
                 return Err(RuntimeError::InvalidRequest(format!(
                     "logical Workdir attachment alias `{}` conflicts with Runtime-local Workdir {}",
@@ -9301,6 +9442,7 @@ impl WorkerRecord {
         };
         // Authority is canonical, including an explicitly empty logical set.
         Self {
+            cancel_results: worker.cancel_results,
             workdir_attachments_guard: worker.workdir_attachments_guard,
             restore_guard: worker.restore_guard,
             worker_ref: worker.worker_ref,
@@ -9414,6 +9556,7 @@ impl WorkerRecord {
             ),
         };
         PersistedWorkerRecord {
+            cancel_results: self.cancel_results.clone(),
             workdir_attachments_guard: self.workdir_attachments_guard.clone(),
             restore_guard: self.restore_guard.clone(),
             worker_ref: self.worker_ref.clone(),
@@ -9803,6 +9946,9 @@ fn runtime_worker_create_failure_fields(
     error: &RuntimeError,
 ) -> (&'static str, Option<String>, Option<String>) {
     match error {
+        RuntimeError::CancelObservationStale { .. }
+        | RuntimeError::CancelRequestConflict { .. }
+        | RuntimeError::CancelResultCapacity { .. } => (error.control_cause().reason(), None, None),
         RuntimeError::RestoreObservationStale { .. } => ("restore_observation_stale", None, None),
         RuntimeError::RestoreObservationConflict { .. } => {
             ("restore_observation_conflict", None, None)
@@ -10238,6 +10384,10 @@ fn delete_parent_session_source(
 #[cfg(test)]
 mod tests {
     include!("runtime/lifecycle_tests.rs");
+    #[cfg(feature = "fs-store")]
+    mod durable_cancel_tests {
+        include!("runtime/cancel_tests.rs");
+    }
     #[cfg(not(feature = "fs-store"))]
     #[test]
     fn subject_release_without_filesystem_sources_rejects_before_reservation() {
@@ -11991,6 +12141,8 @@ mod tests {
         submission_receipt_queries: Mutex<Vec<WorkerInput>>,
         stop_result: Mutex<Option<WorkerExecutionResult>>,
         cancel_result: Mutex<Option<WorkerExecutionResult>>,
+        cancel_count: std::sync::atomic::AtomicUsize,
+        before_cancel_result: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         stop_gate: Mutex<Option<Arc<RestoreGate>>>,
         stop_count: Mutex<u64>,
         stop_operation_ids: Mutex<Vec<WorkerLifecycleOperationId>>,
@@ -12650,6 +12802,10 @@ mod tests {
         }
 
         fn cancel_worker(&self, _worker_ref: &WorkerRef) -> WorkerExecutionResult {
+            self.cancel_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(before) = self.before_cancel_result.lock().unwrap().take() {
+                before();
+            }
             self.cancel_result
                 .lock()
                 .unwrap()
@@ -13156,42 +13312,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_workdir_session_clones_exclude_cleanup_until_close_or_final_drop() {
-        for close in [false, true] {
-            let (runtime, backend) = runtime_and_backend();
-            let root = tempfile::tempdir().unwrap();
-            let id = "workdir-live-session";
-            let provider: workdir::WorkdirSessionHandle = Arc::new(
-                workdir::LocalWorkdirSession::materialized_bound_with_environment(
-                    workdir::Workdir::new(id),
-                    root.path().to_path_buf(),
-                    root.path().to_path_buf(),
-                    manifest::SharedScope::new(manifest::Scope::writable(root.path()).unwrap()),
-                    workdir::WorkdirSessionCapabilities::ALL,
-                    BTreeMap::new(),
-                    Vec::new(),
-                ),
-            );
-            let session = workdir_session::retain_operation(
-                provider,
-                runtime.reserve_workdir_use([id]).unwrap(),
-            );
-            let clone = session.clone();
-            drop(session);
-            assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
-            assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 0);
-            if close {
-                clone.close().await.unwrap();
-                clone.close().await.unwrap();
-                // A closed wrapper may remain alive without reserving storage.
-                assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
-                assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 1);
-            } else {
-                drop(clone);
-                assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
-                assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 1);
-            }
-        }
+    async fn idle_workdir_session_handles_do_not_reserve_runtime_cleanup() {
+        let (runtime, backend) = runtime_and_backend();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("proof.txt"), "request lifetime").unwrap();
+        let id = "workdir-idle-session";
+        let provider: workdir::WorkdirSessionHandle =
+            Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                workdir::Workdir::new(id),
+                root.path().to_path_buf(),
+                root.path().to_path_buf(),
+                manifest::SharedScope::new(manifest::Scope::writable(root.path()).unwrap()),
+                workdir::WorkdirSessionCapabilities::ALL,
+            ));
+        let session =
+            workdir_session::scope_operations(provider, runtime.reserve_workdir_use([id]).unwrap());
+        let clone = session.clone();
+        drop(session);
+        assert!(runtime.lock().unwrap().workdir_operations.is_empty());
+        clone
+            .stat(workdir::StatRequest {
+                path: workdir::WorkdirPath::new("proof.txt").unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(runtime.lock().unwrap().workdir_operations.is_empty());
+        // The fixture backend rejects cleanup itself. Reaching it proves an idle
+        // Runtime handle does not retain the old session-lifetime reservation.
+        assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
+        assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 1);
+        clone.close().await.unwrap();
+        assert!(runtime.lock().unwrap().workdir_operations.is_empty());
+        assert_workdir_busy(runtime.cleanup_working_directory(id).unwrap_err());
+        assert_eq!(backend.cleanup_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -14291,6 +14444,113 @@ mod tests {
             Err(RuntimeError::WorkerNotFound { .. })
         ));
         assert!(runtime.lock().unwrap().workspace_owners.is_empty());
+    }
+
+    #[test]
+    fn reserved_route_exchange_prunes_only_replaced_local_restore_claims() {
+        let runtime = runtime_with_backend();
+        let workspace_scope = scope("workspace-a", "server-a");
+        let worker = runtime
+            .create_worker_scoped(
+                &workspace_scope,
+                scoped_task_request("local route replacement", "workspace-a"),
+            )
+            .unwrap();
+        let mut record = runtime
+            .lock()
+            .unwrap()
+            .worker(&worker.worker_ref)
+            .unwrap()
+            .clone();
+        let alias = workdir::WorkdirAttachmentAlias::new("checkout").unwrap();
+        let retained_alias = workdir::WorkdirAttachmentAlias::new("reference").unwrap();
+        // Exercise the durable claim transform, not provider or live-use admission.
+        // The real Controller admission path is covered by reserved_live_change.
+        for (name, id) in [(&alias, "old-local"), (&retained_alias, "retained-local")] {
+            record
+                .workdir_attachments
+                .push(WorkingDirectoryAttachmentStatus {
+                    alias: name.clone(),
+                    working_directory: serde_json::from_value(serde_json::json!({
+                        "summary": {
+                            "working_directory_id": id, "repository_id": "repo",
+                            "materializer_kind": "runtime_git_clone", "status": "active"
+                        }
+                    }))
+                    .unwrap(),
+                });
+            record.request.as_mut().unwrap().workdir_attachments.push(
+                WorkingDirectoryAttachmentClaim {
+                    provider: Default::default(),
+                    alias: name.clone(),
+                    working_directory_id: id.into(),
+                    relative_cwd: Some("nested".into()),
+                    capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+                },
+            );
+            record
+                .request
+                .as_mut()
+                .unwrap()
+                .workdir_attachment_requests
+                .push(WorkingDirectoryAttachmentRequest {
+                    alias: name.clone(),
+                    working_directory: WorkingDirectoryRequest {
+                        repository: WorkingDirectoryRepository {
+                            id: "repo".into(),
+                            provider: "git".into(),
+                            source: server_api::RepositorySource {
+                                kind: server_api::RepositorySourceKind::Https,
+                                uri: "https://example.invalid/repository.git".into(),
+                            },
+                            source_fingerprint: "source".into(),
+                            selector: None,
+                        },
+                        display_name: None,
+                        materializer: MaterializerKind::RuntimeGitClone,
+                        backend_workdir_id: Some(id.into()),
+                        materialization: None,
+                    },
+                });
+        }
+        let desired = vec![
+            LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "new-remote".into(),
+                capabilities: workdir::WorkdirSessionCapabilities::ALL,
+            },
+            LogicalWorkdirAttachment {
+                alias: retained_alias.clone(),
+                working_directory_id: "retained-local".into(),
+                capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+            },
+        ];
+        let mut projection = record.clone();
+        assert!(
+            projection
+                .apply_logical_workdir_attachments(desired.clone())
+                .is_err()
+        );
+        assert_eq!(projection.workdir_attachments, record.workdir_attachments);
+        assert_eq!(projection.request, record.request);
+        record
+            .apply_logical_workdir_attachments_with_route_admission(desired.clone(), true)
+            .unwrap();
+        assert_eq!(record.logical_workdir_attachments, desired);
+        assert_eq!(record.workdir_attachments.len(), 1);
+        assert_eq!(record.workdir_attachments[0].alias, retained_alias);
+        let request = record.request.as_ref().unwrap();
+        assert_eq!(request.workdir_attachment_requests.len(), 1);
+        assert_eq!(request.workdir_attachment_requests[0].alias, retained_alias);
+        assert_eq!(request.workdir_attachments.len(), 1);
+        assert_eq!(
+            request.workdir_attachments[0].working_directory_id,
+            "retained-local"
+        );
+        assert_eq!(
+            request.workdir_attachments[0].relative_cwd.as_deref(),
+            Some("nested")
+        );
     }
 
     #[test]
@@ -20878,7 +21138,7 @@ mod tests {
             &std::fs::read(root.join("runtime.json")).expect("runtime snapshot"),
         )
         .expect("runtime snapshot json");
-        runtime_snapshot["schema_version"] = serde_json::json!(20);
+        runtime_snapshot["schema_version"] = serde_json::json!(21);
         std::fs::write(
             root.join("runtime.json"),
             serde_json::to_vec_pretty(&runtime_snapshot).expect("runtime snapshot bytes"),
@@ -20887,7 +21147,11 @@ mod tests {
         let mut worker_identity: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&worker_path).expect("worker aggregate"))
                 .expect("worker aggregate json");
-        worker_identity["schema_version"] = serde_json::json!(20);
+        worker_identity["schema_version"] = serde_json::json!(21);
+        worker_identity
+            .as_object_mut()
+            .unwrap()
+            .remove("cancel_results");
         std::fs::write(
             &worker_path,
             serde_json::to_vec_pretty(&worker_identity).expect("worker record bytes"),
@@ -20902,7 +21166,7 @@ mod tests {
             &std::fs::read(root.join("runtime.json")).expect("preflight runtime snapshot"),
         )
         .expect("preflight runtime json");
-        assert_eq!(preflight_runtime["schema_version"], serde_json::json!(20));
+        assert_eq!(preflight_runtime["schema_version"], serde_json::json!(21));
         assert!(!execution_path.exists());
 
         let backend = Arc::new(TestExecutionBackend::default());

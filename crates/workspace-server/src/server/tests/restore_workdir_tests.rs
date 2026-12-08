@@ -4,12 +4,7 @@
 
 use super::*;
 
-#[tokio::test]
-async fn restore_keeps_offline_external_and_unmaterialized_repository_attachments() {
-    let temp = tempfile::tempdir().unwrap();
-    init_clean_git_workspace(temp.path());
-    let (api, execution) = test_api_with_recording_backend(temp.path()).await;
-    execution.accept_restores();
+async fn create_restore_worker(api: &WorkspaceApi) -> RuntimeWorkerRef {
     let Json(created) = create_workspace_worker_as_owner(
         State(api.clone()),
         HeaderMap::new(),
@@ -29,7 +24,16 @@ async fn restore_keeps_offline_external_and_unmaterialized_repository_attachment
     )
     .await
     .unwrap();
-    let worker = RuntimeWorkerRef::new(&created.runtime_id, &created.worker_id);
+    RuntimeWorkerRef::new(&created.runtime_id, &created.worker_id)
+}
+
+#[tokio::test]
+async fn restore_keeps_offline_external_and_unmaterialized_repository_attachments() {
+    let temp = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(temp.path());
+    let (api, execution) = test_api_with_recording_backend(temp.path()).await;
+    execution.accept_restores();
+    let worker = create_restore_worker(&api).await;
     let grant = ExternalWorkdirGrantRecord {
         grant_id: "restore-external-grant".into(),
         workspace_id: TEST_WORKSPACE_ID.into(),
@@ -196,4 +200,115 @@ async fn restore_keeps_offline_external_and_unmaterialized_repository_attachment
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn durable_managed_intent_blocks_new_and_owned_restore_before_execution() {
+    use crate::store::managed_workdirs::{
+        ManagedWorkdirOperationRecord, ManagedWorkdirOperationStore,
+    };
+    use server_api::worker_workdirs::{
+        ManagedWorkerWorkdirMutationRequest, ManagedWorkerWorkdirOperation,
+        ManagedWorkerWorkdirOperationState, ManagedWorkerWorkdirTarget,
+    };
+
+    for retain_preparation in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(temp.path());
+        let (api, execution) = test_api_with_recording_backend(temp.path()).await;
+        execution.accept_restores();
+        let worker = create_restore_worker(&api).await;
+        api.runtime
+            .stop_worker(
+                &worker,
+                WorkerLifecycleRequest {
+                    stop_intent: None,
+                    reason: None,
+                    ticket_assignment: None,
+                },
+            )
+            .unwrap();
+        let request = server_api::WorkerRestoreRequest {
+            expected_observation_token: api
+                .runtime
+                .worker(&worker)
+                .unwrap()
+                .restore_observation_token
+                .unwrap(),
+            request_id: "restore-with-pending-connection".into(),
+        };
+        if retain_preparation {
+            // A previous caller retained preparation but has not dispatched
+            // execution. Recovery must not reuse it across a new pending fence.
+            let (result, preparation) = api
+                .runtime
+                .coordinate_worker_restore(
+                    &worker,
+                    runtime_api::WorkerRestoreCoordinationRequest {
+                        expected_observation_token: request.expected_observation_token.clone(),
+                        request_id: request.request_id.clone(),
+                        preparation: Some(runtime_api::WorkerRestorePreparation {
+                            workspace_api: Some(
+                                runtime_contract_restore(api.workspace_api_ref(&worker.runtime_id))
+                                    .unwrap(),
+                            ),
+                            workdir_attachments: Some(Vec::new()),
+                            repository_access: Vec::new(),
+                            repository_access_workdirs: Vec::new(),
+                        }),
+                    },
+                )
+                .unwrap();
+            assert!(result.is_none());
+            assert!(preparation.is_some());
+        }
+        let pending = ManagedWorkdirOperationRecord {
+            operation: ManagedWorkerWorkdirOperation {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                request: ManagedWorkerWorkdirMutationRequest {
+                    operation_id: "pending-connection-before-reserve".into(),
+                    target: ManagedWorkerWorkdirTarget {
+                        runtime_id: worker.runtime_id.clone(),
+                        worker_id: worker.worker_id.clone(),
+                    },
+                    alias: "source".into(),
+                    expected_connection: None,
+                    desired: None,
+                },
+                state: ManagedWorkerWorkdirOperationState::Accepted,
+            },
+            source_namespace: "authenticated-manager".into(),
+            runtime_request: runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+                request_id: "connection-runtime-child".into(),
+                expected_generation: "observed-generation".into(),
+                logical_workdir_attachments: Vec::new(),
+            },
+        };
+        assert!(
+            api.config_store
+                .accept_managed_workdir_operation(&pending)
+                .unwrap()
+        );
+        let before = execution.restore_operations.lock().unwrap().clone();
+        let error = api.restore_workspace_worker(&worker, request).unwrap_err();
+        assert!(
+            matches!(error.error, Error::WorkdirAttachmentConflict(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            *execution.restore_operations.lock().unwrap(),
+            before,
+            "pending intent must be rejected before Restore effects, including an empty binding set"
+        );
+        assert_eq!(
+            api.config_store
+                .managed_workdir_operation(
+                    TEST_WORKSPACE_ID,
+                    &pending.source_namespace,
+                    &pending.operation.request,
+                )
+                .unwrap(),
+            Some(pending)
+        );
+    }
 }

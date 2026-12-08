@@ -141,6 +141,7 @@ impl WorkdirToolError {
         };
         // Retain the real source until the owning domain has extracted its facts.
         // Tool visibility allows only this domain's closed enums/static templates.
+        let operation_ref = error.operation_ref();
         let failure = FailureFacts::new(WorkdirFailure::new(operation, error))
             .and_then(|facts| {
                 project_failure::<Tool, _>(
@@ -164,6 +165,11 @@ impl WorkdirToolError {
                 );
                 // Content may be pruned; recovery constraints must remain visible.
                 output.summary.push_str(guidance);
+                if let Some(reference) = operation_ref {
+                    output
+                        .summary
+                        .push_str(&format!(" Operation reference: {reference}."));
+                }
                 output
             });
         let message = failure

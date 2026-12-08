@@ -404,7 +404,8 @@ fn verify_backend_connection(
             let kind = match &error {
                 WorkspaceClientError::Unavailable(_) => "unavailable",
                 WorkspaceClientError::InvalidPath(_) => "invalid_path",
-                WorkspaceClientError::AuthorizationRejected { .. } => "authorization_rejected",
+                WorkspaceClientError::AuthorizationRejected { .. }
+                | WorkspaceClientError::AuthorizationFailed(_) => "authorization_rejected",
                 WorkspaceClientError::Request(_) => "request",
             };
             tracing::warn!(

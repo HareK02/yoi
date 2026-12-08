@@ -133,7 +133,7 @@ Deno.test("account addition keeps pending and recovery visible at desktop and mo
                 { exact: true },
               ).waitFor();
               await page.getByText(
-                "Verify migration before retiring older-key login",
+                "Verify ID-free login with a saved key",
                 { exact: true },
               ).click();
               await page.screenshot({

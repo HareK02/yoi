@@ -526,3 +526,73 @@ async fn repository_runtime_proof_401_keeps_generic_envelope_on_both_routers() {
         }
     }
 }
+
+#[tokio::test]
+async fn authorization_rejection_http_correlates_closed_facts_with_private_store_diagnostics() {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationReason as R,
+    };
+    for (reason, verification, available, expected) in [
+        (
+            "runtime_trust_authority_unavailable",
+            "unverified",
+            true,
+            R::RuntimeTrustAuthorityUnavailable,
+        ),
+        (
+            "replay_authority_unavailable",
+            "request_verified",
+            true,
+            R::ReplayAuthorityUnavailable,
+        ),
+        ("replay", "request_verified", false, R::Replay),
+    ] {
+        let mut error =
+            crate::worker_source::RuntimeRequestProofError::from(crate::Error::DbCapacityExceeded);
+        error.reason = reason;
+        error.verification = verification;
+        error.availability = available;
+        error.token_id_hash = Some(crate::worker_source::diagnostic_id_hash(
+            "private-jti-secret",
+        ));
+        let logs = CapturedAuthLog::default();
+        let response = tracing::subscriber::with_default(logs.subscriber(), || {
+            runtime_request_proof_rejection(
+                "POST",
+                "/api/w/workspace/authorization/check",
+                "workspace",
+                &error,
+            )
+        });
+        assert_eq!(
+            response.status().as_u16(),
+            if available { 503 } else { 401 }
+        );
+        let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let decoded: server_api::RepositoryApiError = serde_json::from_slice(&bytes).unwrap();
+        let diagnostic = decoded.authorization.unwrap();
+        assert_eq!(diagnostic.reason, expected);
+        assert_eq!(diagnostic.verification.as_str(), verification);
+        assert_eq!(
+            diagnostic.classification,
+            if available { C::Unavailable } else { C::Denied }
+        );
+        let (event, log) = logs.event();
+        assert_eq!(
+            event["request_id"],
+            diagnostic.request_ref.unwrap().to_string()
+        );
+        assert_eq!(event["reason"], reason);
+        assert_eq!(event["proof_verification"], verification);
+        assert_eq!(event["store_cause"], "db_capacity_exceeded");
+        let public = String::from_utf8(bytes.to_vec()).unwrap();
+        for secret in [
+            "private-jti-secret",
+            "db_capacity_exceeded",
+            "claimed_token_id_hash",
+        ] {
+            assert!(!public.contains(secret));
+        }
+        assert!(!log.contains("private-jti-secret"));
+    }
+}

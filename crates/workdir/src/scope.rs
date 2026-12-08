@@ -114,7 +114,12 @@ impl WorkdirToolBroker {
     pub fn at_cwd(source: WorkdirSessionHandle, cwd: FsPath) -> Result<Self, WorkdirError> {
         let cwd = FsPath::new(cwd.as_str())?;
         let capabilities = source.capabilities();
-        Ok(Self::with_capabilities_and_cwd(source, capabilities, cwd))
+        Ok(Self::with_capabilities_and_cwd(
+            source,
+            capabilities,
+            cwd,
+            true,
+        ))
     }
 
     /// Own a session behind an additional Backend-authored capability ceiling.
@@ -123,13 +128,23 @@ impl WorkdirToolBroker {
         source: WorkdirSessionHandle,
         capabilities: WorkdirSessionCapabilities,
     ) -> Self {
-        Self::with_capabilities_and_cwd(source, capabilities, FsPath::root())
+        Self::with_capabilities_and_cwd(source, capabilities, FsPath::root(), true)
+    }
+
+    /// Borrow a policy-bearing source whose connection owner retains teardown.
+    /// Closing this view cleans up its own commands/leases, never that source.
+    pub fn borrowed_with_capabilities(
+        source: WorkdirSessionHandle,
+        capabilities: WorkdirSessionCapabilities,
+    ) -> Self {
+        Self::with_capabilities_and_cwd(source, capabilities, FsPath::root(), false)
     }
 
     fn with_capabilities_and_cwd(
         source: WorkdirSessionHandle,
         capabilities: WorkdirSessionCapabilities,
         cwd: FsPath,
+        closes_source: bool,
     ) -> Self {
         let capabilities = source.capabilities().intersection(capabilities);
         let (command_events, _) = broadcast::channel(64);
@@ -152,7 +167,7 @@ impl WorkdirToolBroker {
             forwarded_starts: Arc::new(Mutex::new(HashSet::new())),
             forwarded_terminals: Arc::new(Mutex::new(HashSet::new())),
             command_events,
-            closes_source: true,
+            closes_source,
             #[cfg(test)]
             command_start_gate: Mutex::new(None),
         });
@@ -685,6 +700,23 @@ enum ScopedCommandStartOutcome {
 // Generic I/O, availability and transport errors do not prove absence of effects.
 fn definitive_start_rejection(error: &WorkdirError) -> Option<WorkdirError> {
     Some(match error {
+        // A replayed rejection is a new observation, not the prior request's
+        // diagnostic identity. The current caller supplies its own reference.
+        WorkdirError::OperationContext { source, .. } => definitive_start_rejection(source)?,
+        WorkdirError::HostAuthorizationContext { diagnostic, source }
+            if diagnostic.is_consistent()
+                && matches!(source.classification_source(), WorkdirError::Unavailable(_)) =>
+        {
+            // This adapter failure precedes provider dispatch. Do not leave a
+            // pending start that close/recovery would resubmit to authorization.
+            diagnostic.into_workdir_error()
+        }
+        WorkdirError::HostAuthorizationContext { diagnostic, source } => {
+            WorkdirError::HostAuthorizationContext {
+                diagnostic: *diagnostic,
+                source: Box::new(definitive_start_rejection(source)?),
+            }
+        }
         WorkdirError::FailureContext { reason, source } => {
             definitive_start_rejection(source)?.with_failure_reason(*reason)
         }
@@ -735,8 +767,12 @@ fn unresolved_start_recovery(error: WorkdirError) -> WorkdirError {
     let unknown = WorkdirError::OutcomeUnknown(
         "prior command start remains unresolved; exact identity recovery failed".into(),
     );
-    match error.failure_reason() {
+    let unknown = match error.failure_reason() {
         Some(reason) => unknown.with_failure_reason(reason),
+        None => unknown,
+    };
+    match error.operation_ref() {
+        Some(reference) => unknown.with_operation_ref(reference),
         None => unknown,
     }
 }
@@ -1223,6 +1259,10 @@ impl ScopedWorkdirSession {
 
 #[async_trait]
 impl WorkdirSession for ScopedWorkdirSession {
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.source.attachment_connection_id()
+    }
+
     fn workdir(&self) -> &Workdir {
         self.source.workdir()
     }
@@ -1451,6 +1491,40 @@ impl WorkdirSession for ScopedWorkdirSession {
         Ok(result)
     }
 
+    async fn filesystem_capacity(
+        &self,
+        request: crate::FilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.checked_filesystem_capacity(crate::CheckedFilesystemCapacityRequest::new(request))
+            .await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        mut request: crate::CheckedFilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        let _scope_guard = self.scope_lock.lock().await;
+        request.validate()?;
+        let caller_path = request.request.path.clone();
+        request.request.path = self
+            .resolve_operation_path(&caller_path, WorkdirToolScopePermission::Read)
+            .await?;
+        self.ensure_read(&request.request.path, WorkdirSessionCapability::Read)?;
+        for layer in &mut request.scope_layers {
+            for rule in layer {
+                rule.target = self.resolve_path(&rule.target)?;
+            }
+        }
+        if let Some(rules) = &self.scope {
+            request.scope_layers.push(rules.clone());
+        }
+        request.validate()?;
+        let mut result = self.source.checked_filesystem_capacity(request).await?;
+        self.ensure_active()?;
+        result.path = caller_path;
+        Ok(result)
+    }
+
     async fn stat(&self, mut request: StatRequest) -> Result<StatResult, WorkdirError> {
         let path = self
             .resolve_operation_path(&request.path, WorkdirToolScopePermission::Read)
@@ -1580,11 +1654,11 @@ impl WorkdirSession for ScopedWorkdirSession {
         let owner = self.self_ref.upgrade().ok_or(WorkdirError::SessionClosed)?;
         // Retain the session and admission guard through registration even if
         // the transport/caller drops its start future after provider acceptance.
-        tokio::spawn(async move { owner.start_command_owned(request).await })
-            .await
-            .map_err(|error| {
-                WorkdirError::Unavailable(format!("command start task failed: {error}"))
-            })?
+        tokio::spawn(crate::diagnostic::inherit(async move {
+            owner.start_command_owned(request).await
+        }))
+        .await
+        .map_err(|error| WorkdirError::Unavailable(format!("command start task failed: {error}")))?
     }
 
     async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {
@@ -1686,6 +1760,10 @@ impl ReadOnlyWorkdirSession {
 
 #[async_trait]
 impl WorkdirSession for ReadOnlyWorkdirSession {
+    fn attachment_connection_id(&self) -> Option<&str> {
+        self.inner.attachment_connection_id()
+    }
+
     fn workdir(&self) -> &Workdir {
         self.inner.workdir()
     }
@@ -1765,6 +1843,20 @@ impl WorkdirSession for ReadOnlyWorkdirSession {
             .intersection(WorkdirSessionCapabilities::READ_ONLY);
         Ok(result)
     }
+    async fn filesystem_capacity(
+        &self,
+        request: crate::FilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.inner.filesystem_capacity(request).await
+    }
+
+    async fn checked_filesystem_capacity(
+        &self,
+        request: crate::CheckedFilesystemCapacityRequest,
+    ) -> Result<crate::FilesystemCapacityResult, WorkdirError> {
+        self.inner.checked_filesystem_capacity(request).await
+    }
+
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
         self.inner.stat(request).await
     }

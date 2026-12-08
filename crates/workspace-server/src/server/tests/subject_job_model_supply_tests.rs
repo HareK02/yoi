@@ -187,6 +187,7 @@ async fn model_worker(
             subjektiv_journal: !consolidation,
         })
         .unwrap();
+    worker.install_compaction_feature().unwrap();
     worker
         .engine_mut()
         .set_system_prompt("Bound Job model fixture");

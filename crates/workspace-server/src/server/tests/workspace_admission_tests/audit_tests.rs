@@ -64,6 +64,7 @@ impl ProviderProbe {
             operation_id,
             operation,
             response,
+            ..
         } = command
         else {
             panic!("expected write dispatch, received cancellation")
@@ -155,8 +156,8 @@ impl Fixture {
                 .execute(
                     "UPDATE worker_workdir_links SET capabilities='read_write' \
                      WHERE workspace_id=?1 AND runtime_id='workdirless-runtime' \
-                     AND worker_id='1' AND alias='attachment' AND unlinked_at IS NULL",
-                    [TEST_WORKSPACE_ID],
+                     AND worker_id=?2 AND alias='attachment' AND unlinked_at IS NULL",
+                    [TEST_WORKSPACE_ID, self.worker_id("1")],
                 )
                 .unwrap(),
             1
@@ -255,7 +256,9 @@ impl AuditHttpFixture {
         let path = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations");
         let expected_operation = workdir::failure::WorkdirFailureOperation::from(&operation);
         let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+            operation_ref: None,
             target_workdir: "attachment".into(),
+            expected_connection_id: self.fixture.connection_id("1"),
             operation,
         })
         .unwrap();
@@ -834,7 +837,9 @@ async fn unmapped_checkout_refuses_before_external_dispatch_or_audit() {
         },
     });
     let body = serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+        operation_ref: None,
         target_workdir: "attachment".into(),
+        expected_connection_id: f.connection_id("1"),
         operation,
     })
     .unwrap();

@@ -524,6 +524,10 @@
         ],
         "type": "string"
       },
+      "CapacityCount": {
+        "description": "Exact unsigned count. JSON uses decimal text rather than a lossy JS number.",
+        "type": "string"
+      },
       "Category": {
         "enum": [
           "authorization",
@@ -714,6 +718,13 @@
           "conversation_id": {
             "type": "string"
           },
+          "created_at": {
+            "description": "RFC3339 UTC milliseconds projected from the saved UUIDv7 identity's issuance time,\nnot delivery or commit completion. Null when that identity has no representable time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -755,6 +766,7 @@
         },
         "required": [
           "id",
+          "created_at",
           "conversation_id",
           "sequence",
           "sender",
@@ -773,6 +785,7 @@
             "$ref": "#/components/schemas/ChatConversation"
           },
           "has_more": {
+            "description": "More messages exist in the requested cursor direction.",
             "type": "boolean"
           },
           "messages": {
@@ -794,6 +807,18 @@
         "properties": {
           "after_sequence": {
             "default": null,
+            "description": "Exclusive newer cursor. With neither cursor, reads forward from the beginning.",
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "before_sequence": {
+            "default": null,
+            "description": "Exclusive older cursor, mutually exclusive with `after_sequence`.\nReads the nearest older messages, still returned in ascending sequence order.",
             "format": "uint64",
             "maximum": 9007199254740991,
             "minimum": 0,
@@ -1866,7 +1891,7 @@
           },
           "control_operation_id": {
             "default": null,
-            "description": "Backend idempotency key used only for authenticated Worker-owned spawn/control.",
+            "description": "Caller-chosen idempotency key for ordinary Worker creation.\nAccount-origin creation requires it; Worker-origin creation binds it through\nthe authenticated worker-control reservation. Exact retries retain the same\nkey and full input.",
             "type": [
               "string",
               "null"
@@ -3675,6 +3700,66 @@
         ],
         "type": "object"
       },
+      "FailureEnvelope_WorkdirFailureDetails": {
+        "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/Category"
+          },
+          "context": {
+            "$ref": "#/components/schemas/FailureContext"
+          },
+          "details": {
+            "$ref": "#/components/schemas/WorkdirFailureDetails"
+          },
+          "details_version": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "domain": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "explanation": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "required_extensions": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          },
+          "version": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "required_extensions",
+          "domain",
+          "reason",
+          "category",
+          "details_version",
+          "details",
+          "explanation",
+          "context"
+        ],
+        "type": "object"
+      },
       "FailureEnvelope_WorkdirManagementCause": {
         "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
         "properties": {
@@ -3857,6 +3942,65 @@
           }
         ]
       },
+      "FilesystemCapacityResult": {
+        "additionalProperties": false,
+        "description": "Capacity of a shared filesystem, not Workdir usage or a per-Workspace quota.\nValues for Workdirs on the same filesystem must not be summed. OS-reported\navailability is not a write guarantee; quotas and concurrent use can still\nprevent writes. Inode accounting is absent when the filesystem cannot report it.",
+        "properties": {
+          "available_bytes": {
+            "$ref": "#/components/schemas/CapacityCount"
+          },
+          "free_bytes": {
+            "$ref": "#/components/schemas/CapacityCount"
+          },
+          "inodes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FilesystemInodes"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at_epoch_millis": {
+            "description": "Epoch milliseconds restricted to JSON-safe integers; out-of-range clocks fail.",
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "$ref": "#/components/schemas/FsPath"
+          },
+          "total_bytes": {
+            "$ref": "#/components/schemas/CapacityCount"
+          }
+        },
+        "required": [
+          "path",
+          "observed_at_epoch_millis",
+          "total_bytes",
+          "free_bytes",
+          "available_bytes"
+        ],
+        "type": "object"
+      },
+      "FilesystemInodes": {
+        "additionalProperties": false,
+        "properties": {
+          "free": {
+            "$ref": "#/components/schemas/CapacityCount"
+          },
+          "total": {
+            "$ref": "#/components/schemas/CapacityCount"
+          }
+        },
+        "required": [
+          "total",
+          "free"
+        ],
+        "type": "object"
+      },
       "FinalizeFacts": {
         "additionalProperties": false,
         "properties": {
@@ -3962,6 +4106,10 @@
           "selector"
         ],
         "type": "object"
+      },
+      "FsPath": {
+        "description": "Scope-checked filesystem path. Relative paths resolve below the bound\nWorkdir root; absolute paths require an explicit matching scope rule.",
+        "type": "string"
       },
       "GenerateRepositorySshCredentialRequest": {
         "additionalProperties": false,
@@ -4091,6 +4239,99 @@
           "status"
         ],
         "type": "object"
+      },
+      "HostAuthorizationClassification": {
+        "enum": [
+          "denied",
+          "unavailable",
+          "transport",
+          "invalid_response",
+          "outcome_unknown",
+          "rejected",
+          "request_failed"
+        ],
+        "type": "string"
+      },
+      "HostAuthorizationFailure": {
+        "additionalProperties": false,
+        "properties": {
+          "classification": {
+            "$ref": "#/components/schemas/HostAuthorizationClassification"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/HostAuthorizationReason"
+          },
+          "request_ref": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirOperationRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verification": {
+            "$ref": "#/components/schemas/HostAuthorizationVerification"
+          }
+        },
+        "required": [
+          "classification",
+          "reason",
+          "verification"
+        ],
+        "type": "object"
+      },
+      "HostAuthorizationReason": {
+        "enum": [
+          "invalid",
+          "invalid_format",
+          "invalid_encoding",
+          "malformed_claims",
+          "invalid_runtime_public_key",
+          "invalid_signature",
+          "issuer_mismatch",
+          "audience_mismatch",
+          "workspace_mismatch",
+          "worker_mismatch",
+          "permission_mismatch",
+          "method_mismatch",
+          "path_mismatch",
+          "body_digest_mismatch",
+          "issued_in_future",
+          "expired",
+          "backend_audience_unavailable",
+          "runtime_trust_authority_unavailable",
+          "runtime_trust_missing_or_revoked",
+          "replay_authority_unavailable",
+          "replay",
+          "verification_time_out_of_range",
+          "worker_catalog_authority_unavailable",
+          "worker_reservation_authority_unavailable",
+          "worker_catalog_membership",
+          "worker_singleton_authority_unavailable",
+          "worker_singleton_authority_denied",
+          "db_capacity_exceeded",
+          "db_executor_unavailable",
+          "db_operation_outcome_unknown",
+          "database_authority_unavailable",
+          "host_authorization_denied",
+          "host_authorization_unavailable",
+          "host_authorization_transport",
+          "host_authorization_response_invalid",
+          "host_authorization_outcome_unknown",
+          "host_authorization_rejected",
+          "host_authorization_request_failed"
+        ],
+        "type": "string"
+      },
+      "HostAuthorizationVerification": {
+        "enum": [
+          "unverified",
+          "signature_verified",
+          "request_verified"
+        ],
+        "type": "string"
       },
       "HostListResponse": {
         "additionalProperties": false,
@@ -6598,15 +6839,9 @@
       },
       "PasskeyLoginOptionsRequest": {
         "additionalProperties": false,
-        "description": "Normal discoverable login omits the handle: the authenticator selects a credential.\nAn explicit handle selects legacy identified-account login, for non-resident keys or\nkeys registered with an old random WebAuthn user handle. This never adds a key or\nfalls back to another identity. Authenticate first, then enroll an RK from Account.\nExisting challenge states are short-lived and are not migrated to the new ceremony.",
+        "description": "The authenticator selects a credential without a preselected account.",
         "properties": {
           "browser_origin": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "handle": {
             "type": [
               "string",
               "null"
@@ -11946,6 +12181,17 @@
         "additionalProperties": false,
         "description": "Error body shared by the existing repository routes and their generated adapters.",
         "properties": {
+          "authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostAuthorizationFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Closed Host proof diagnostics; no proof, raw claims or store causes."
+          },
           "diagnostics": {
             "default": [],
             "items": {
@@ -12168,6 +12414,17 @@
               "execution_unavailable",
               "execution_failed",
               "execution_rejected",
+              "command_controller_closed",
+              "command_subject_release_reserved",
+              "command_id_exhausted",
+              "command_invalid_state",
+              "command_id_stale",
+              "command_conflict",
+              "command_acknowledgement_timed_out",
+              "command_send_failed",
+              "cancel_observation_stale",
+              "cancel_request_conflict",
+              "cancel_result_capacity",
               "restore_observation_stale",
               "restore_observation_conflict",
               "restore_admission_busy",
@@ -13142,6 +13399,17 @@
           "execution_unavailable",
           "execution_failed",
           "execution_rejected",
+          "command_controller_closed",
+          "command_subject_release_reserved",
+          "command_id_exhausted",
+          "command_invalid_state",
+          "command_id_stale",
+          "command_conflict",
+          "command_acknowledgement_timed_out",
+          "command_send_failed",
+          "cancel_observation_stale",
+          "cancel_request_conflict",
+          "cancel_result_capacity",
           "restore_observation_stale",
           "restore_observation_conflict",
           "restore_admission_busy",
@@ -13600,7 +13868,21 @@
           "metadata_read_failed",
           "provider_failed",
           "attribution_failed",
-          "feature_failed"
+          "feature_failed",
+          "workspace_connection_failed",
+          "profile_source_failed",
+          "manifest_resolve_failed",
+          "feature_binding_failed",
+          "prompt_projection_failed",
+          "session_store_failed",
+          "metadata_store_failed",
+          "runtime_layout_failed",
+          "feature_storage_failed",
+          "plugin_failed",
+          "backend_job_binding_failed",
+          "flow_feature_failed",
+          "workdir_scope_failed",
+          "retired_profile"
         ],
         "type": "string"
       },
@@ -14984,7 +15266,7 @@
             "type": "string"
           },
           "orchestrator_assignment_id": {
-            "description": "Observed delegation required for Orchestrator Ticket starts; manual starts omit it.",
+            "description": "Observed delegation for replay of accepted legacy Worker starts.\nNew Subject delegations omit it; new Worker claims are retired.",
             "type": [
               "string",
               "null"
@@ -15787,6 +16069,65 @@
                   },
                   "domain": {
                     "const": "worker_startup",
+                    "type": "string"
+                  },
+                  "explanation": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "reason": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "required_extensions": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 8,
+                    "type": "array"
+                  },
+                  "version": {
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "version",
+                  "required_extensions",
+                  "domain",
+                  "reason",
+                  "category",
+                  "details_version",
+                  "details",
+                  "explanation",
+                  "context"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                "properties": {
+                  "category": {
+                    "$ref": "#/components/schemas/Category"
+                  },
+                  "context": {
+                    "$ref": "#/components/schemas/FailureContext"
+                  },
+                  "details": {
+                    "$ref": "#/components/schemas/WorkdirFailureDetails"
+                  },
+                  "details_version": {
+                    "format": "uint16",
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "domain": {
+                    "const": "workdir",
                     "type": "string"
                   },
                   "explanation": {
@@ -18079,32 +18420,6 @@
         ],
         "type": "object"
       },
-      "TicketAssignmentSummary": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "runtime_id": {
-            "type": "string"
-          },
-          "worker_id": {
-            "type": "string"
-          },
-          "worker_resource_key": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "assignment_id",
-          "runtime_id",
-          "worker_id"
-        ],
-        "type": "object"
-      },
       "TicketAssignmentTracking": {
         "additionalProperties": false,
         "properties": {
@@ -18939,16 +19254,6 @@
               }
             ]
           },
-          "current_worker": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentSummary"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "event_count": {
             "format": "uint",
             "maximum": 9007199254740991,
@@ -19044,6 +19349,9 @@
           "record_source": {
             "type": "string"
           },
+          "related_workers": {
+            "$ref": "#/components/schemas/TicketRelatedWorkersResponse"
+          },
           "relations": {
             "$ref": "#/components/schemas/TicketDetailRelationView"
           },
@@ -19110,6 +19418,7 @@
           "implementation_reports",
           "assignments",
           "assignment_tracking",
+          "related_workers",
           "assignment_diagnostics",
           "action_eligibility",
           "merge_requests",
@@ -20555,16 +20864,6 @@
               }
             ]
           },
-          "current_worker": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentSummary"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "evidence": {
             "$ref": "#/components/schemas/TicketEvidenceSummary"
           },
@@ -20952,6 +21251,164 @@
         "required": [
           "kind",
           "target"
+        ],
+        "type": "object"
+      },
+      "TicketRelatedWorkerAddRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "operation_key": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runtime_id",
+          "worker_id",
+          "operation_key"
+        ],
+        "type": "object"
+      },
+      "TicketRelatedWorkerProvenance": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "added",
+                "type": "string"
+              },
+              "operation_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "operation_key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Historical role is evidence only, never a current responsibility/review grant.",
+            "properties": {
+              "assignment_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "legacy_assignment",
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "assignment_id",
+              "role"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TicketRelatedWorkerResponse": {
+        "description": "Historical identity metadata, not a Runtime availability observation.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TicketRelatedWorkerProvenance"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "ticket_id": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          },
+          "worker_resource_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "ticket_id",
+          "record_id",
+          "runtime_id",
+          "worker_id",
+          "actor",
+          "at",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "TicketRelatedWorkersQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint",
+            "maximum": 100,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TicketRelatedWorkersResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TicketRelatedWorkerResponse"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket_id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "ticket_id",
+          "items"
         ],
         "type": "object"
       },
@@ -21517,7 +21974,7 @@
       },
       "TicketWorkerAttachmentBinding": {
         "additionalProperties": false,
-        "description": "Selected existing live Workdir attachment, including its current connection\nidentity. The Workspace authority validates the selection against live\nattachments; callers must select them explicitly, and use an empty list\nonly when the Worker has no live Workdirs.",
+        "description": "Exact attachment selection retained for replay of accepted legacy Worker claims.\nNew connection intents use the managed Worker Workdir operations, not Ticket assignment.",
         "properties": {
           "alias": {
             "type": "string"
@@ -21765,6 +22222,106 @@
         ],
         "type": "object"
       },
+      "WorkdirAuditFailure": {
+        "additionalProperties": false,
+        "description": "Audit persistence is independent of the provider result and never authorizes a resend.\nOnly server-generated correlation and closed classifications cross this boundary.",
+        "properties": {
+          "operation_id": {
+            "type": "string"
+          },
+          "operation_outcome": {
+            "$ref": "#/components/schemas/WorkdirAuditOperationOutcome"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/WorkdirAuditFailureReason"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/WorkdirAuditStage"
+          }
+        },
+        "required": [
+          "operation_id",
+          "stage",
+          "operation_outcome",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "WorkdirAuditFailureReason": {
+        "enum": [
+          "audit_store_unavailable"
+        ],
+        "type": "string"
+      },
+      "WorkdirAuditOperationOutcome": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "not_dispatched",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "succeeded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/WorkdirTransportErrorCode"
+              },
+              "kind": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkdirAuditStage": {
+        "enum": [
+          "before_dispatch",
+          "dispatch_rejected",
+          "response_received",
+          "response_unknown"
+        ],
+        "type": "string"
+      },
       "WorkdirDenialReason": {
         "description": "Closed diagnostic vocabulary for denial reasons, excluding paths and free text.\n\nAssigned by the branch deciding denial, never inferred from error text. Missing reasons from\nlegacy providers remain unknown. Distinguishes PermissionDenied with an OS error code from\nsynthetic PermissionDenied of unknown origin, without asserting the specific OS-level cause.\nRemote provider reasons are reported data, not authority or independent attestation.\n`DenialContext` adds diagnostics without changing error classification or retry/cleanup rules.",
         "oneOf": [
@@ -21809,6 +22366,63 @@
           }
         ]
       },
+      "WorkdirFailureDetails": {
+        "additionalProperties": false,
+        "description": "Allowlisted observations, not a second operation result. Missing reasons stay\nabsent, including when an older provider supplied only a classification.",
+        "properties": {
+          "classification": {
+            "$ref": "#/components/schemas/WorkdirTransportErrorCode"
+          },
+          "denial_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirDenialReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirFailureReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host_authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostAuthorizationFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operation": {
+            "$ref": "#/components/schemas/WorkdirFailureOperation"
+          },
+          "operation_ref": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirOperationRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "classification"
+        ],
+        "type": "object"
+      },
       "WorkdirFailureOperation": {
         "description": "Only the operation kind is retained, never its arguments or target path.",
         "enum": [
@@ -21820,6 +22434,8 @@
           "checkout_search",
           "checkout_observe",
           "checkout_execute",
+          "filesystem_capacity",
+          "checked_filesystem_capacity",
           "stat",
           "read",
           "read_bytes",
@@ -21838,8 +22454,22 @@
       "WorkdirFailureReason": {
         "description": "Bounded operational diagnostics, never provider text, paths or credentials.\nReasons describe an observation, not retry permission or proof of no effects.",
         "enum": [
+          "host_authorization_denied",
+          "host_authorization_unavailable",
+          "host_authorization_transport",
+          "host_authorization_response_invalid",
+          "host_authorization_outcome_unknown",
+          "host_authorization_rejected",
+          "host_authorization_request_failed",
           "session_closed",
+          "attachment_revoked",
+          "attachment_admission_closed",
           "provider_unavailable",
+          "provider_busy",
+          "provider_lock_poisoned",
+          "provider_capacity_reached",
+          "provider_io_failed",
+          "provider_io_timeout",
           "provider_grant_expired",
           "provider_admission_closed",
           "provider_dispatch_rejected",
@@ -21875,6 +22505,53 @@
           "attachment_projection_unavailable"
         ],
         "type": "string"
+      },
+      "WorkdirHttpProblem": {
+        "description": "Untrusted wire DTO. Unknown RFC extensions are ignored; yoi_failure is mandatory here.",
+        "properties": {
+          "audit_failures": {
+            "items": {
+              "$ref": "#/components/schemas/WorkdirAuditFailure"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "instance": {
+            "maxLength": 2048,
+            "type": "string"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 599,
+            "minimum": 400,
+            "type": "integer"
+          },
+          "title": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": {
+            "maxLength": 2048,
+            "type": "string"
+          },
+          "yoi_failure": {
+            "$ref": "#/components/schemas/FailureEnvelope_WorkdirFailureDetails"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "yoi_failure"
+        ],
+        "type": "object"
       },
       "WorkdirManagementCause": {
         "oneOf": [
@@ -21921,8 +22598,28 @@
                   }
                 ]
               },
+              "host_authorization": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HostAuthorizationFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "operation": {
                 "$ref": "#/components/schemas/WorkdirFailureOperation"
+              },
+              "operation_ref": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkdirOperationRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -21940,6 +22637,17 @@
               "execution_unavailable",
               "execution_failed",
               "execution_rejected",
+              "command_controller_closed",
+              "command_subject_release_reserved",
+              "command_id_exhausted",
+              "command_invalid_state",
+              "command_id_stale",
+              "command_conflict",
+              "command_acknowledgement_timed_out",
+              "command_send_failed",
+              "cancel_observation_stale",
+              "cancel_request_conflict",
+              "cancel_result_capacity",
               "restore_observation_stale",
               "restore_observation_conflict",
               "restore_admission_busy",
@@ -22146,6 +22854,77 @@
         ],
         "type": "string"
       },
+      "WorkdirOperationApiError": {
+        "additionalProperties": false,
+        "description": "Error body for current-Worker Workdir operations.\n\nDomain/service failures preserve the existing Repository-style API envelope,\nwhile provider failures preserve the established typed Workdir transport\nenvelope and HTTP status classification.",
+        "properties": {
+          "audit_failures": {
+            "items": {
+              "$ref": "#/components/schemas/WorkdirAuditFailure"
+            },
+            "type": "array"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirTransportErrorCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "diagnostics": {
+            "items": {
+              "$ref": "#/components/schemas/Diagnostic"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host_authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostAuthorizationFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "operation_ref": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirOperationRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Safe diagnostic correlation only; never an authority or retry key."
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "WorkdirOperationRef": {
+        "maxLength": 36,
+        "minLength": 36,
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
       "WorkdirTransportErrorCode": {
         "description": "Stable, host-path-free error code crossing the Runtime boundary.",
         "enum": [
@@ -22206,6 +22985,178 @@
             "type": "object"
           }
         ]
+      },
+      "WorkerCancelOutcome": {
+        "description": "Cancellation admission evidence, never execution termination or cleanup proof.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "not_found",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "already_stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/RuntimeControlCause"
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkerCommandResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage": {
+                "$ref": "#/components/schemas/WorkerCancelStage"
+              },
+              "state": {
+                "const": "unconfirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause",
+              "stage"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/RuntimeControlCause"
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkerCommandResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stage": {
+                "$ref": "#/components/schemas/WorkerCancelStage"
+              },
+              "state": {
+                "const": "rejected",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "cause",
+              "stage"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "$ref": "#/components/schemas/WorkerCommandResult"
+              },
+              "state": {
+                "const": "accepted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "command"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkerCancelRequest": {
+        "additionalProperties": false,
+        "description": "A fenced cancellation request. Exact replay never dispatches another command.",
+        "properties": {
+          "expected_observation_token": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "expected_observation_token"
+        ],
+        "type": "object"
+      },
+      "WorkerCancelResult": {
+        "additionalProperties": false,
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/WorkerCancelOutcome"
+          },
+          "recording_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeControlCause"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "replayed",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "WorkerCancelStage": {
+        "enum": [
+          "admission",
+          "execution_lookup",
+          "controller_admission",
+          "command_observation"
+        ],
+        "type": "string"
       },
       "WorkerCommandAcknowledgement": {
         "properties": {
@@ -23469,6 +24420,27 @@
           "workspace_id",
           "item",
           "diagnostics"
+        ],
+        "type": "object"
+      },
+      "WorkingDirectoryFilesystemCapacityResponse": {
+        "additionalProperties": false,
+        "description": "The Workspace route and opaque Workdir identity bind a root-directory observation.\nNo host path, mount identity, endpoint, credential or provider handle is disclosed.",
+        "properties": {
+          "capacity": {
+            "$ref": "#/components/schemas/FilesystemCapacityResult"
+          },
+          "working_directory_id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "working_directory_id",
+          "capacity"
         ],
         "type": "object"
       },
@@ -25716,7 +26688,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:757cef773b85e3ec2b184b16b16c987d277a81f093dd7e6c335a09615d6925a7"
+    "x-yoi-source-digest": "sha256:1703a301d428b21100052ce6b7cdfa7df1690b07d8f6d3d44cca261cd3e9b9dc"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -29286,7 +30258,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RuntimeWorkerLifecycleRequest"
+                "$ref": "#/components/schemas/WorkerCancelRequest"
               }
             }
           },
@@ -29297,7 +30269,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RuntimeWorkerLifecycleResult"
+                  "$ref": "#/components/schemas/WorkerCancelResult"
                 }
               }
             },
@@ -43003,7 +43975,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RuntimeWorkerLifecycleRequest"
+                "$ref": "#/components/schemas/WorkerCancelRequest"
               }
             }
           },
@@ -43014,7 +43986,209 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RuntimeWorkerLifecycleResult"
+                  "$ref": "#/components/schemas/WorkerCancelResult"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/runtimes/{runtime_id}/workers/{worker_id}/cancel/outcome": {
+      "post": {
+        "operationId": "runtime_worker_cancel_outcome",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "runtime_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "worker_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerCancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCancelResult"
                 }
               }
             },
@@ -52739,6 +53913,240 @@
         ]
       }
     },
+    "/api/w/{workspace_id}/tickets/{id}/related-workers": {
+      "post": {
+        "operationId": "ticket_related_worker_add",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketRelatedWorkerAddRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketRelatedWorkerResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/tickets/{id}/related-workers/query": {
+      "post": {
+        "operationId": "ticket_related_workers_query",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketRelatedWorkersQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketRelatedWorkersResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
     "/api/w/{workspace_id}/tickets/{id}/relation-view": {
       "get": {
         "operationId": "ticket_relation_view",
@@ -55428,6 +56836,173 @@
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/WorkdirManagementProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/working-directories/{working_directory_id}/filesystem-capacity": {
+      "get": {
+        "operationId": "workspace_workdir_filesystem_capacity",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "working_directory_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkingDirectoryFilesystemCapacityResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirOperationApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkdirHttpProblem"
                 }
               }
             },

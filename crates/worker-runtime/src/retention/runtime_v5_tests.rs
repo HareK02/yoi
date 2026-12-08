@@ -76,6 +76,9 @@ fn stopped_worker(root: &Path, schema: u32) -> (WorkerId, SessionId, SegmentId) 
     worker_document["workdir_attachments_guard"] =
         serde_json::to_value(crate::runtime::WorkdirAttachmentsGuard::default()).unwrap();
     worker_document["logical_workdir_attachments"] = json!([]);
+    if schema == SCHEMA_VERSION {
+        worker_document["cancel_results"] = json!({});
+    }
     write_json(&aggregate.join("worker.json"), &worker_document);
     let (session, segment) = write_v4_session(&aggregate);
     let mut metadata = session_store::WorkerMetadata::new(
@@ -229,7 +232,7 @@ fn completed_v4_archive(
 
 #[test]
 fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging() {
-    for runtime_schema in [20, 21, SCHEMA_VERSION] {
+    for runtime_schema in [21, 22, SCHEMA_VERSION] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         let (worker, session, segment) = runtime_fixture(&root, runtime_schema);
@@ -251,7 +254,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
         // Also cover an archive which already has a local storage attestation
         // from an earlier schema migration. Keep ingestion bytes immutable;
         // harmless marker whitespace makes current storage differ from them.
-        if runtime_schema == 20 {
+        if runtime_schema == 21 {
             let marker = archive.join("session/session.json");
             let mut bytes = fs::read(&marker).unwrap();
             bytes.push(b'\n');
@@ -364,7 +367,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
 
 #[test]
 fn corrupt_archive_does_not_block_startup_or_healthy_session_migration_and_repair_converges() {
-    for runtime_schema in [20, 21, SCHEMA_VERSION] {
+    for runtime_schema in [21, 22, SCHEMA_VERSION] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         let (worker, session, segment) = runtime_fixture(&root, runtime_schema);

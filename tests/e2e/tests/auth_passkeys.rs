@@ -6,7 +6,7 @@
 //! 通常ケースのHTTPはproxy／redirect／cookie storeなし、各要求にtimeoutを設ける。
 //! 実Server CLIにはstatic assets設定経路がない。明示選択browser_sessionsは本番static shellを
 //! loopback proxyで実Backendへ接続し、Cookieの自然消失と復帰を検証する。
-//! native_migrationは同じshellと実BackendをChromium native WebAuthn/CTAP2へ接続する。
+//! native_discoverableは同じshellと実BackendをChromium native WebAuthn/CTAP2へ接続する。
 //! 固定expiry sessionを公開store APIで作るfixture境界と、14日実時間経過の未検証は同moduleに記す。
 
 use std::error::Error;
@@ -35,8 +35,8 @@ use yoi_e2e::WorkerE2eEnvironment;
 mod browser_process;
 #[path = "auth_passkeys/browser_sessions.rs"]
 mod browser_sessions;
-#[path = "auth_passkeys/native_migration.rs"]
-mod native_migration;
+#[path = "auth_passkeys/native_discoverable.rs"]
+mod native_discoverable;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const BROWSER_ORIGIN: &str = "http://localhost:5173";
@@ -1255,11 +1255,11 @@ fn hosting_policy_rejects_spoofing_inflight_registration_and_survives_restart() 
                 .post(format!("{base}/api/auth/passkeys/login/options"))
                 .header(ORIGIN, BROWSER_ORIGIN)
                 .json(&json!({"handle": pending_handle, "browser_origin": BROWSER_ORIGIN})),
-            "rejected in-flight registration did not create an account",
+            "retired identified login cannot be used to inspect an account",
             &artifacts,
         )?,
-        StatusCode::BAD_REQUEST,
-        "unknown_auth_user",
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unknown field",
     )?;
     rejected(
         send(
@@ -1532,14 +1532,6 @@ fn activation_with_disabled_self_registration_survives_reopen_and_enables_only_p
         &artifacts,
     )?)?;
     assert!(whoami["actor"].is_null());
-    activation_denied(send(
-        client
-            .post(format!("{base}/api/auth/passkeys/login/options"))
-            .header(ORIGIN, BROWSER_ORIGIN)
-            .json(&json!({"handle": issue.user.handle, "browser_origin": BROWSER_ORIGIN})),
-        "cancelled activation has no usable passkey",
-        &artifacts,
-    )?)?;
     environment.restart_backend()?;
     base = environment
         .server_url
@@ -2014,14 +2006,6 @@ fn activation_bad_attestation_stays_pending_and_concurrent_ceremonies_store_only
         "real WebAuthn verifier rejects malformed attestation",
         artifacts,
     )?)?;
-    activation_denied(send(
-        client
-            .post(format!("{base}/api/auth/passkeys/login/options"))
-            .header(ORIGIN, BROWSER_ORIGIN)
-            .json(&json!({"handle": issue.user.handle, "browser_origin": BROWSER_ORIGIN})),
-        "failed verifier did not activate or save a credential",
-        artifacts,
-    )?)?;
     let mut first_key = ResidentAuthenticator::new(true);
     let first = activation_credential(
         activation_options(&client, base, artifacts, &issue)?,
@@ -2062,7 +2046,7 @@ fn activation_bad_attestation_stays_pending_and_concurrent_ceremonies_store_only
         first_won, second_won,
         "exactly one concurrent activation may succeed"
     );
-    let (winner_response, loser_response, winner, winner_key, loser_key) = if first_won {
+    let (winner_response, loser_response, _winner, winner_key, loser_key) = if first_won {
         (
             first_response,
             second_response,
@@ -2099,29 +2083,29 @@ fn activation_bad_attestation_stays_pending_and_concurrent_ceremonies_store_only
         client
             .post(format!("{base}/api/auth/passkeys/login/options"))
             .header(ORIGIN, BROWSER_ORIGIN)
-            .json(&json!({"handle": issue.user.handle, "browser_origin": BROWSER_ORIGIN})),
-        "reread only persisted credential after concurrent activation",
+            .json(&json!({"browser_origin": BROWSER_ORIGIN})),
+        "normal login has no preselected account",
         artifacts,
     )?)?;
-    let wire = serde_json::to_value(&options.public_key)?;
-    let allowed = wire["publicKey"]["allowCredentials"]
-        .as_array()
-        .ok_or("login credentials missing")?;
-    assert_eq!(
-        allowed.len(),
-        1,
-        "failed verifier and losing ceremony must not store credentials"
-    );
-    assert_eq!(
-        allowed[0]["id"],
-        serde_json::to_value(winner)?["credential"]["id"]
-    );
-    assert!(
-        loser_key
-            .do_authentication(BROWSER_ORIGIN.parse()?, options.public_key)
-            .is_err(),
-        "losing authenticator must have no usable persisted credential"
-    );
+    assert!(options.public_key.public_key.allow_credentials.is_empty());
+    let credential = loser_key.do_authentication(BROWSER_ORIGIN.parse()?, options.public_key)?;
+    let response = send(
+        client
+            .post(format!("{base}/api/auth/passkeys/login/complete"))
+            .header(ORIGIN, BROWSER_ORIGIN)
+            .json(&PasskeyLoginCompleteRequest {
+                challenge_id: options.challenge_id,
+                credential,
+            }),
+        "unsaved losing credential cannot authenticate",
+        artifacts,
+    )?;
+    assert!(response.headers().get(SET_COOKIE).is_none());
+    rejected(
+        response,
+        StatusCode::BAD_REQUEST,
+        "unknown_passkey_credential",
+    )?;
     let (logged_in, cookie) = login(&client, base, artifacts, &issue.user.handle, winner_key)?;
     assert_eq!(logged_in.user, issue.user);
     access(&client, base, artifacts, &cookie, false)?;

@@ -72,10 +72,14 @@ function harness(scope = props) {
     participant_account_id: scope.accountId,
     last_user_message_id: null as string | null,
   };
-  const page = (after = 0) => {
-    const newer = messages.filter(m => m.sequence > after);
-    return { conversation: { ...conversation }, messages: structuredClone(newer.slice(0, 100)), has_more: newer.length > 100 };
+  const page = (after = 0, before: number | null = null, limit = 100) => {
+    const selected = before === null
+      ? messages.filter(m => m.sequence > after)
+      : messages.filter(m => m.sequence < before);
+    const bounded = before === null ? selected.slice(0, limit) : selected.slice(-limit);
+    return { conversation: { ...conversation }, messages: structuredClone(bounded), has_more: selected.length > limit };
   };
+  transport.request.mockClear();
   transport.request.mockImplementation(async command => {
     if (command.kind === "open") return { kind: "opened", conversation: { ...conversation } };
     if (command.kind === "post") {
@@ -84,7 +88,7 @@ function harness(scope = props) {
       if (mode === "conflict" || mode === "failed") return { kind: "rejected", status: mode === "conflict" ? 409 : 500 };
       let message = messages.find(m => m.operation_id === body.operation_id);
       if (!message) {
-        message = { id: "m" + (messages.length + 1), conversation_id: "c", sequence: messages.length + 1,
+        message = { id: "m" + (messages.length + 1), conversation_id: "c", sequence: messages.length + 1, created_at: "2026-11-01T05:30:00.000Z",
           sender: { kind: "user", account_id: scope.accountId }, ...body, last_user_message_id: "m" + (messages.length + 1) };
         messages.push(message);
       }
@@ -99,14 +103,14 @@ function harness(scope = props) {
     }
     if (readStatus !== 200) return { kind: "rejected", status: readStatus };
     if (command.kind === "subscribe") return { kind: "subscribed", subscription_id: "sub", selector: command.selector, page: page(command.selector.after_sequence) };
-    if (command.kind === "history") return { kind: "history", page: page(command.query.after_sequence ?? 0) };
+    if (command.kind === "history") return { kind: "history", page: page(command.query.after_sequence ?? 0, command.query.before_sequence, command.query.limit ?? 100) };
     throw new Error("unexpected command");
   });
   function reply(text: string) {
     messages.push({
       id: `m${messages.length + 1}`,
       conversation_id: "c",
-      sequence: messages.length + 1,
+      sequence: messages.length + 1, created_at: "2026-11-01T05:30:00.000Z",
       sender: { kind: "subject", subject_id: scope.subjectId },
       text,
       reply_to: null,
@@ -351,26 +355,50 @@ test("accepted clear failure blocks new input; local recheck clears only the mat
   expect(h.posts).toHaveLength(1);
 });
 
-test("more than one page follows saved sequence, reconnect adds only unseen messages, and permission loss removes composer/history", async () => {
+test("recent history loads older saved messages in sequence, reconnect adds only unseen messages, and permission loss removes composer/history", async () => {
   const h = harness();
   for (let i = 1; i <= 105; ++i) h.reply(`Public reply ${i}`);
   render(SubjectConversation, props);
-  await screen.findByText("Public reply 100");
-  expect(screen.queryByText("Public reply 101")).toBeNull();
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Load newer messages" }),
-  );
   await screen.findByText("Public reply 105");
-  h.reconnect();
-  await waitFor(() =>
-    expect(screen.getAllByRole('listitem', { name: 'Research companion' }))
-      .toHaveLength(105)
+  expect(screen.getByText("Public reply 6", { exact: true })).not.toBeNull();
+  expect(screen.queryByText("Public reply 5", { exact: true })).toBeNull();
+  expect(screen.getAllByRole('listitem', { name: 'Research companion' }))
+    .toHaveLength(100);
+  expect(transport.request).toHaveBeenCalledWith({
+    kind: 'history',
+    selector: { subject_id: props.subjectId, conversation_id: 'c', after_sequence: 0 },
+    query: { after_sequence: null, before_sequence: Number.MAX_SAFE_INTEGER, limit: 100 },
+  });
+  await fireEvent.click(
+    screen.getByRole("button", { name: "Load older messages" }),
   );
+  await screen.findByText("Public reply 1", { exact: true });
+  expect(transport.request).toHaveBeenCalledWith({
+    kind: 'history',
+    selector: { subject_id: props.subjectId, conversation_id: 'c', after_sequence: 105 },
+    query: { after_sequence: null, before_sequence: 6, limit: 100 },
+  });
+  expect(screen.getAllByRole('listitem', { name: 'Research companion' })
+    .map(row => row.dataset.messageId)).toEqual(h.messages.map(message => message.id));
+  expect(screen.queryByRole('button', { name: 'Load older messages' })).toBeNull();
+  h.reply('Public reply 106');
+  h.reconnect();
+  await screen.findByText('Public reply 106');
+  await waitFor(() =>
+    expect(screen.getAllByRole('listitem', { name: 'Research companion' })
+      .map(row => row.dataset.messageId)).toEqual(h.messages.map(message => message.id))
+  );
+  expect(transport.request).toHaveBeenLastCalledWith({
+    kind: 'subscribe',
+    selector: { subject_id: props.subjectId, conversation_id: 'c', after_sequence: 105 },
+  });
   h.deny(403);
   await refresh();
   await screen.findByText("You do not have access to this conversation.");
   expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Conversation history' })).toBeNull();
   expect(screen.queryByText("Public reply 1", { exact: true })).toBeNull();
+  expect(screen.queryByText("Public reply 106", { exact: true })).toBeNull();
 });
 
 test("corrupt or mismatched stored input fails closed rather than silently issuing a new operation", async () => {

@@ -37,7 +37,12 @@ export type MessagingTermination = "access_revoked" | "lagged" | "server_shutdow
 
 export type ChatMessageSender = { "kind": "user", account_id: string, } | { "kind": "subject", subject_id: string, };
 
-export type ChatMessage = { id: string, conversation_id: string, sequence: number, sender: ChatMessageSender, text: string, reply_to: string | null,
+export type ChatMessage = { id: string,
+/**
+ * RFC3339 UTC milliseconds projected from the saved UUIDv7 identity's issuance time,
+ * not delivery or commit completion. Null when that identity has no representable time.
+ */
+created_at: string | null, conversation_id: string, sequence: number, sender: ChatMessageSender, text: string, reply_to: string | null,
 /**
  * Opaque related-work reference, not a grant or an attachment path.
  */
@@ -51,9 +56,22 @@ export type ChatCreateConversationRequest = { operation_id: string, subject_id: 
 
 export type ChatUserMessageRequest = { operation_id: string, text: string, reply_to: string | null, work_ref: string | null, };
 
-export type ChatMessagePageQuery = { after_sequence: number | null, limit: number | null, };
+export type ChatMessagePageQuery = {
+/**
+ * Exclusive newer cursor. With neither cursor, reads forward from the beginning.
+ */
+after_sequence: number | null,
+/**
+ * Exclusive older cursor, mutually exclusive with `after_sequence`.
+ * Reads the nearest older messages, still returned in ascending sequence order.
+ */
+before_sequence: number | null, limit: number | null, };
 
-export type ChatMessagePage = { conversation: ChatConversation, messages: Array<ChatMessage>, has_more: boolean, };
+export type ChatMessagePage = { conversation: ChatConversation, messages: Array<ChatMessage>,
+/**
+ * More messages exist in the requested cursor direction.
+ */
+has_more: boolean, };
 
 export type ChatDelivery = { "state": "no_current_body" } | { "state": "accepted", runtime_id: string, worker_id: string, } | { "state": "rejected", runtime_id: string, worker_id: string, detail: string, } | { "state": "unknown", runtime_id: string, worker_id: string, detail: string, } | { "state": "unavailable", detail: string, };
 
@@ -80,12 +98,18 @@ export function validChatMessage(m: ChatMessage): boolean {
     [m.reply_to, m.work_ref, m.last_user_message_id].every(chatReference) &&
     chatIdentifier(m.sender.kind === 'user' ? m.sender.account_id : m.sender.subject_id);
 }
-export function validChatPage(page: ChatMessagePage, after = 0): boolean {
+export function validChatQuery(query: ChatMessagePageQuery): boolean {
+  const cursor = (n: number | null | undefined) => n == null || (Number.isSafeInteger(n) && n >= 0 && n <= CHAT_LIMITS.maxCounter);
+  return !(query.after_sequence != null && query.before_sequence != null) &&
+    cursor(query.after_sequence) && cursor(query.before_sequence) &&
+    (query.limit == null || (Number.isInteger(query.limit) && query.limit >= 1 && query.limit <= CHAT_LIMITS.maxPageLimit));
+}
+export function validChatPage(page: ChatMessagePage, after = 0, before: number | null = null): boolean {
   let previous = after;
   const ids = new Set<string>();
   return validChatConversation(page.conversation) && page.messages.length <= CHAT_LIMITS.maxPageLimit &&
     (!page.has_more || page.messages.length > 0) && page.messages.every(m => {
-      const valid = validChatMessage(m) && m.conversation_id === page.conversation.id && m.sequence > previous && !ids.has(m.id) &&
+      const valid = validChatMessage(m) && m.conversation_id === page.conversation.id && m.sequence > previous && (before === null || m.sequence < before) && !ids.has(m.id) &&
         (m.sender.kind === 'user' ? m.sender.account_id === page.conversation.participant_account_id : m.sender.subject_id === page.conversation.subject_id);
       previous = m.sequence; ids.add(m.id); return valid;
     });

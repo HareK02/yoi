@@ -380,8 +380,15 @@ impl WorkerAuthorityView {
                 |row| row.get::<_, bool>(0),
             )?)
         })?;
-        if deleting
-            || self
+        if deleting {
+            return Err(denied("Worker belonged to an explicitly deleted Subject"));
+        }
+        // A core binding is positive provenance, not a failed Subject lookup.
+        // Its lineage checks consult the Subject provider only for Subject roots;
+        // Account-root Workers must not depend on that provider being available.
+        // Retained legacy Workers still need the provider's deletion tombstone.
+        if self.core_grant(worker)?.is_none()
+            && self
                 .subject_store()?
                 .worker_subject_deleted(&worker.runtime_id, &worker.worker_id)
                 .map_err(subjektiv_store_error)?
@@ -646,7 +653,7 @@ fn policy(api: &WorkspaceApi, subject_id: &str) -> ApiResult<Option<CurrentSubje
     WorkerAuthorityView::from(api).policy(subject_id)
 }
 
-fn current_body_subject(
+pub(super) fn current_body_subject(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
 ) -> ApiResult<Option<String>> {
@@ -915,7 +922,7 @@ pub(super) fn has_subject_authority(
         let Some(grant) = core else { break };
         use server_api::authorization::{CoreWorkerGrantParent, CoreWorkerGrantSource};
         match grant.source {
-            CoreWorkerGrantSource::Account { .. } => break,
+            CoreWorkerGrantSource::Account { .. } => return Ok(false),
             CoreWorkerGrantSource::LaunchPolicy { parent, .. }
             | CoreWorkerGrantSource::Delegation { parent } => match parent {
                 CoreWorkerGrantParent::SubjectBody { .. }
@@ -962,6 +969,56 @@ pub(super) fn worker_permissions(
     authority.subject_permissions(worker)
 }
 
+/// Coarse connection capabilities are attenuated by current issued execution
+/// authority. This does not convert a path grant into a root grant: the live
+/// source policy and provider still check every access and Restore.
+pub(super) fn workdir_connection_capabilities(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    workdir: &str,
+    ceiling: workdir::WorkdirSessionCapabilities,
+) -> ApiResult<workdir::WorkdirSessionCapabilities> {
+    use workdir::WorkdirSessionCapabilities as Caps;
+    let authority = WorkerAuthorityView::from(api);
+    authority.require_not_deleted(worker)?;
+    if let Some(permissions) = job_permissions(api, worker)? {
+        return Ok(super::workdir_authorization::intersect_capabilities(
+            &permissions,
+            workdir,
+            ceiling,
+        ));
+    }
+    if let Some(grant) = authority.live_core_grant(worker)? {
+        let mut permitted = Caps::EMPTY;
+        for (operation, capabilities) in [
+            ("filesystem.read", Caps::READ_ONLY),
+            ("filesystem.write", Caps::WRITE_ONLY),
+            ("bash.execute", Caps::COMMAND_ONLY),
+        ] {
+            if authority.core_key_allowed(&grant, operation)? {
+                permitted = permitted.union(capabilities);
+            }
+        }
+        return Ok(ceiling.intersection(permitted));
+    }
+    let permissions = if let Some(grant) = authority.live_child_grant(worker)? {
+        grant.permissions
+    } else if let Some(subject) = authority.current_body_subject(worker)? {
+        authority
+            .policy(&subject)?
+            .ok_or_else(|| denied("Subject permissions are unset"))?
+            .legacy_read(&authority)?
+            .execution
+    } else {
+        return Err(denied("Worker execution authority is unbound"));
+    };
+    Ok(super::workdir_authorization::intersect_capabilities(
+        &permissions,
+        workdir,
+        ceiling,
+    ))
+}
+
 fn validate_worker(api: &WorkspaceApi, worker: &RuntimeWorkerRef) -> ApiResult<()> {
     validate_bound_worker(api, worker)
 }
@@ -974,7 +1031,15 @@ pub(super) fn plugin_execution_identity(
     worker: &RuntimeWorkerRef,
 ) -> ApiResult<crate::plugin_plan::HostExecutionIdentity> {
     validate_worker(api, worker)?;
-    let (principal_id, delegation_id) = if let Some(grant) = live_child_grant(api, worker)? {
+    let (principal_id, delegation_id) = if WorkerAuthorityView::from(api)
+        .live_core_grant(worker)?
+        .is_some()
+    {
+        (
+            format!("worker:{}/{}", worker.runtime_id, worker.worker_id),
+            None,
+        )
+    } else if let Some(grant) = live_child_grant(api, worker)? {
         (
             format!("subject:{}", grant.subject_id),
             Some(grant.source_change_id),
@@ -1553,6 +1618,100 @@ impl std::fmt::Debug for BoundOperationClient {
             .finish_non_exhaustive()
     }
 }
+// Both bindings select closed facts from typed authority errors, never Display
+// text or HTTP status. Private causes share a reference with public diagnostics.
+fn authorization_failure(
+    error: &ApiError,
+    verification: workdir::authorization::HostAuthorizationVerification,
+) -> workdir::authorization::HostAuthorizationFailure {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+    let (classification, reason, private_cause) = match &error.error {
+        Error::WorkspacePermissionDenied(_) => (C::Denied, R::HostDenied, "permission_denied"),
+        Error::DbCapacityExceeded => (C::Unavailable, R::HostUnavailable, "db_capacity_exceeded"),
+        Error::DbExecutorUnavailable => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "db_executor_unavailable",
+        ),
+        Error::DbOperationOutcomeUnknown => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "db_operation_outcome_unknown",
+        ),
+        Error::Sqlite(_) => (C::Unavailable, R::HostUnavailable, "sqlite_unavailable"),
+        Error::SubjektivStorage(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "subject_storage_unavailable",
+        ),
+        Error::Io(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "authority_io_unavailable",
+        ),
+        Error::Config(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "authority_configuration_unavailable",
+        ),
+        Error::Store(_) => (
+            C::Unavailable,
+            R::HostUnavailable,
+            "authority_store_unavailable",
+        ),
+        _ => (C::RequestFailed, R::RequestFailed, "other"),
+    };
+    let diagnostic = F {
+        classification,
+        reason,
+        verification,
+        request_ref: Some(workdir::diagnostic::OperationRef::fresh()),
+    };
+    tracing::warn!(
+        event = "host_operation_authorization_failed",
+        operation_ref = ?workdir::diagnostic::current(),
+        correlation = ?workdir::diagnostic::correlation(),
+        request_ref = ?diagnostic.request_ref,
+        reason = diagnostic.reason.as_str(),
+        verification = diagnostic.verification.as_str(),
+        classification = ?diagnostic.classification,
+        private_cause,
+        "Host authorization was not established; provider not dispatched"
+    );
+    diagnostic
+}
+
+pub(super) fn bound_authorization_error(error: ApiError) -> worker::WorkspaceClientError {
+    worker::WorkspaceClientError::AuthorizationFailed(authorization_failure(
+        &error,
+        workdir::authorization::HostAuthorizationVerification::Unverified,
+    ))
+}
+
+pub(super) fn http_authorization_error(
+    error: ApiError,
+    verification: workdir::authorization::HostAuthorizationVerification,
+) -> server_api::RepositoryApiError {
+    use workdir::authorization::HostAuthorizationClassification as C;
+    let diagnostic = authorization_failure(&error, verification);
+    let status = match diagnostic.classification {
+        C::Denied => 403,
+        C::Unavailable => 503,
+        _ => 500,
+    };
+    let mut response = server_api::RepositoryApiError::new(
+        status,
+        "Host authorization failed",
+        "Host authorization was not established; this response does not grant execution authority",
+        Vec::new(),
+    );
+    response.authorization = Some(diagnostic);
+    response
+}
+
 impl worker::WorkspaceClient for BoundOperationClient {
     fn workspace_id(&self) -> Option<&str> {
         Some(&self.api.config.workspace_id)
@@ -1584,7 +1743,7 @@ impl worker::WorkspaceClient for BoundOperationClient {
                 resource: resource.clone(),
             },
         )
-        .map_err(|error| worker::WorkspaceClientError::Request(error.error.to_string()))
+        .map_err(bound_authorization_error)
     }
     fn authorize_operation_scope(
         &self,
@@ -1599,7 +1758,7 @@ impl worker::WorkspaceClient for BoundOperationClient {
                 resource: resource.clone(),
             },
         )
-        .map_err(|error| worker::WorkspaceClientError::Request(error.error.to_string()))
+        .map_err(bound_authorization_error)
     }
 }
 

@@ -1692,20 +1692,4 @@ WHEN NEW.principal_kind = 'worker' AND (
     AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id
     AND state IN ('executing', 'failed', 'succeeded')))
 BEGIN SELECT RAISE(ABORT, 'Worker is missing or removal is reserved'); END;
-DROP TRIGGER IF EXISTS ticket_unfinished_work_blocks_worker_delete;
-CREATE TRIGGER ticket_unfinished_work_blocks_worker_delete
-BEFORE DELETE ON worker_registry
-WHEN EXISTS (SELECT 1 FROM ticket_active_worker_assignments
-    WHERE workspace_id = OLD.workspace_id AND runtime_id = OLD.runtime_id
-      AND worker_id = OLD.worker_id)
-BEGIN SELECT RAISE(ABORT, 'Worker has unfinished Ticket work'); END;
-DROP TRIGGER IF EXISTS ticket_unfinished_work_blocks_worker_move;
-CREATE TRIGGER ticket_unfinished_work_blocks_worker_move
-BEFORE UPDATE OF runtime_id, worker_id, workspace_id ON worker_registry
-WHEN (OLD.runtime_id != NEW.runtime_id OR OLD.worker_id != NEW.worker_id OR OLD.workspace_id != NEW.workspace_id)
- AND EXISTS (SELECT 1 FROM ticket_active_worker_assignments
-    WHERE workspace_id = OLD.workspace_id AND runtime_id = OLD.runtime_id
-      AND worker_id = OLD.worker_id)
-BEGIN SELECT RAISE(ABORT, 'Worker has unfinished Ticket work'); END;
-
 -- Subject deletion schema is composed by store.rs.

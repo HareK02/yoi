@@ -128,6 +128,7 @@ async fn command_page(
         match result {
             Err(error)
                 if attempt < 2
+                    && error.host_authorization().is_none()
                     && matches!(
                         error.classification_source(),
                         workdir::WorkdirError::Transport(_)
@@ -164,6 +165,7 @@ async fn command_start(
         match result {
             Err(error)
                 if attempt < 2
+                    && error.host_authorization().is_none()
                     && matches!(
                         error.classification_source(),
                         workdir::WorkdirError::Transport(_)
@@ -241,7 +243,7 @@ impl BashTool {
         // between provider admission and local registration. This short owner
         // finishes recovery; an unclaimed returned guard then cancels and drains.
         let startup_call_id = call_id.clone();
-        let startup = tokio::spawn(async move {
+        let startup = tokio::spawn(workdir::diagnostic::inherit(async move {
             let call_id = startup_call_id;
             let handle = command_start(&guard.session, request)
                 .await
@@ -283,7 +285,7 @@ impl BashTool {
                 })?;
             }
             Ok::<_, ToolError>((guard, handle))
-        });
+        }));
         let (mut guard, handle) = startup
             .await
             .map_err(|_| ToolError::ExecutionFailed("command startup owner failed".into()))??;
@@ -475,6 +477,18 @@ pub struct BashResult {
 }
 
 impl BashResult {
+    pub fn stdout_source(&self) -> crate::ReadSource {
+        crate::ReadSource::BashOutput {
+            output_id: self.metadata.id.clone(),
+            stream: workdir::CommandStream::Stdout,
+        }
+    }
+    pub fn stderr_source(&self) -> crate::ReadSource {
+        crate::ReadSource::BashOutput {
+            output_id: self.metadata.id.clone(),
+            stream: workdir::CommandStream::Stderr,
+        }
+    }
     pub fn stdout_entry(&self) -> String {
         format!("/bash-output/{}/stdout", self.metadata.id)
     }
@@ -487,6 +501,7 @@ impl BashResult {
     pub fn tool_output(&self) -> ToolOutput {
         let content = serde_json::json!({
             "stdout_preview": self.stdout_preview, "stderr_preview": self.stderr_preview,
+            "stdout_source": self.stdout_source(), "stderr_source": self.stderr_source(),
             "preview_omitted": self.preview_omitted, "output": self.metadata,
             "timeout_secs": self.timeout_secs,
             "stdout_entry": self.stdout_entry(), "stderr_entry": self.stderr_entry(), "order_entry": self.order_entry(),
@@ -591,7 +606,7 @@ pub fn routed_bash_tool(
 ) -> ToolDefinition {
     Arc::new(move || {
         let meta = ToolMeta::new("Bash")
-            .description("Execute a shell command in one selected Workdir. Workdir owns launch, lossless bounded byte transport, timeout and cancel; Bash owns preview, quota-limited ephemeral output and read-only virtual references. This is not a sandbox.")
+            .description("Execute a shell command in one selected Workdir. Workdir owns launch, lossless bounded byte transport, timeout and cancel; Bash owns preview, quota-limited ephemeral output and read-only virtual references. Pass stdout_source or stderr_source unchanged as Read.source for bounded follow-up lines without a Workdir. References expire and require current output visibility; WIP entry references remain separate. This is not a sandbox.")
             .input_schema(BashTool::input_schema());
         let tool: Arc<dyn Tool> = Arc::new(BashTool::new(router.clone(), output.clone()));
         (meta, crate::workdir_audit::with_receipts(tool))

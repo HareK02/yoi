@@ -100,7 +100,7 @@ impl ConnectedJournalModel {
             input_json,
             "render preserves the exact persisted JSON bytes"
         );
-        assert!(frozen.capture.entries.iter().all(|entry| matches!(
+        assert!(frozen.capture.entries().all(|entry| matches!(
             &entry.body, session_store::capture::CaptureBody::CanonicalPublic { text, .. } if !text.is_empty())));
         let ranges = serde_json::to_value(&frozen.selected_ranges).unwrap();
         // Runtime Controllers deliberately retain alias-routed core schemas for their
@@ -580,7 +580,7 @@ async fn backend_real_runtime_journal_release_and_next_body_persisted_startup() 
         let attempt = crate::backend_job::attempt_id(&saved.request.job_id, saved.current_attempt);
         assert_eq!(*rendered, original.worker_input(&attempt).unwrap());
         let input = subjektiv::journal::recording::JournalInput::decode(&original.input).unwrap();
-        assert_eq!(input.capture.session_id, old_attr.session_id);
+        assert_eq!(input.capture.session_id(), old_attr.session_id);
         assert!(actual.contains("User chose B rather than A"));
         assert!(actual.contains("Partial B implementation"));
     }
@@ -1597,6 +1597,7 @@ async fn seed_unstarted_pending_head(
     std::fs::create_dir_all(&aggregate).unwrap();
     let record = json!({
         "schema_version": snapshot["schema_version"],
+        "cancel_results": {},
         "workdir_attachments_guard": {
             "generation": uuid::Uuid::now_v7().to_string(),
             "owners": {},
@@ -1866,8 +1867,14 @@ async fn connected_restore_fixture_with_source(
             )
             .is_err()
         );
-        runtime["schema_version"] = json!(20);
-        record["schema_version"] = json!(20);
+        runtime["schema_version"] = json!(21);
+        record["schema_version"] = json!(21);
+        // Schema 21 predates cancellation receipts. Never discard real evidence
+        // when constructing a historical fixture from this never-started Worker.
+        assert_eq!(
+            record.as_object_mut().unwrap().remove("cancel_results"),
+            Some(json!({}))
+        );
         write(&root.join("runtime.json"), &runtime);
         write(&aggregate.join("worker.json"), &record);
         write(&aggregate.join("metadata.json"), &old_metadata);
@@ -1898,11 +1905,11 @@ async fn connected_restore_fixture_with_source(
         let read = |path: &std::path::Path| -> Value {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
         };
-        // Reopen applies both retired-Memory (21) and attachment-expectation (22)
-        // migrations. This already Feature-initialized request must remain frozen.
-        assert_eq!(read(&root.join("runtime.json"))["schema_version"], 22);
+        // Reopen converts supported schema 21 through the current Runtime schema.
+        // This already Feature-initialized request must remain frozen.
+        assert_eq!(read(&root.join("runtime.json"))["schema_version"], 23);
         let record = read(&aggregate.join("worker.json"));
-        assert_eq!(record["schema_version"], 22);
+        assert_eq!(record["schema_version"], 23);
         assert_eq!(record["execution_state"]["execution"]["request"], request);
         assert_eq!(
             read(&aggregate.join("metadata.json")),

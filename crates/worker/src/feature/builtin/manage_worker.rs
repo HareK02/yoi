@@ -15,6 +15,11 @@ use serde::Deserialize;
 
 use protocol::Segment;
 use server_api::authorization::PermissionResource;
+use server_api::worker_workdirs::{
+    ManagedWorkerWorkdirInspectRequest, ManagedWorkerWorkdirInspection,
+    ManagedWorkerWorkdirMutationRequest, ManagedWorkerWorkdirOperation,
+    ManagedWorkerWorkdirOperationState, ManagedWorkerWorkdirStatusRequest,
+};
 use server_api::{BrowserWorkerWorkingDirectorySelection, CreateWorkspaceWorkerRequest};
 
 use crate::feature::contracts::{
@@ -249,6 +254,46 @@ impl WorkerControlService for WorkspaceWorkerControlService {
         )
     }
 
+    async fn inspect_workdir(
+        &self,
+        request: ManagedWorkerWorkdirInspectRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        if !self.runtime_worker_control {
+            return Err(WorkspaceClientError::Unavailable(
+                "Runtime Worker Workdir inspection is unavailable".into(),
+            ));
+        }
+        self.client.authorize_operation(
+            "worker.list",
+            &PermissionResource::Workspace {
+                workspace_id: self.workspace_id.clone(),
+            },
+        )?;
+        self.client.execute_server_operation(
+            crate::worker::WorkspaceServerOperation::WorkerControlWorkdirInspect(request),
+        )
+    }
+
+    async fn change_workdir(
+        &self,
+        request: ManagedWorkerWorkdirMutationRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        self.authorize_runtime_operation("worker.workdir_connections")?;
+        self.client.execute_server_operation(
+            crate::worker::WorkspaceServerOperation::WorkerControlWorkdirChange(request),
+        )
+    }
+
+    async fn workdir_status(
+        &self,
+        request: ManagedWorkerWorkdirStatusRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        self.authorize_runtime_operation("worker.workdir_connections")?;
+        self.client.execute_server_operation(
+            crate::worker::WorkspaceServerOperation::WorkerControlWorkdirStatus(request),
+        )
+    }
+
     async fn send_input(
         &self,
         subject: WorkerControlSubject,
@@ -343,22 +388,8 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 runtime_id,
                 worker_id,
             } => {
-                self.authorize_runtime_operation(match kind {
-                    WorkerControlStopKind::Cancel => "worker.cancel",
-                    WorkerControlStopKind::Stop => "worker.stop",
-                })?;
+                self.authorize_runtime_operation("worker.stop")?;
                 let operation = match kind {
-                    WorkerControlStopKind::Cancel => {
-                        crate::worker::WorkspaceServerOperation::WorkerControlCancel {
-                            runtime_id,
-                            worker_id,
-                            request: server_api::RuntimeWorkerLifecycleRequest {
-                                stop_intent: None,
-                                reason,
-                                ticket_assignment: None,
-                            },
-                        }
-                    }
                     WorkerControlStopKind::Stop => {
                         crate::worker::WorkspaceServerOperation::WorkerControlStop {
                             runtime_id,
@@ -374,11 +405,6 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 self.client.execute_server_operation(operation)
             }
             WorkerControlSubject::SubWorker { name, session_id } => {
-                if kind != WorkerControlStopKind::Stop {
-                    return Err(WorkspaceClientError::Request(
-                        "cancel is not available for parent-owned subworkers".to_string(),
-                    ));
-                }
                 self.ensure_permission(
                     &WorkerObservationSubjectRef::SubWorker {
                         name: name.clone(),
@@ -417,6 +443,34 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 })
             }
         }
+    }
+
+    async fn cancel_worker(
+        &self,
+        runtime_id: String,
+        worker_id: String,
+        request: server_api::WorkerCancelRequest,
+        lookup_only: bool,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        self.authorize_runtime_operation(if lookup_only {
+            "worker.observe"
+        } else {
+            "worker.cancel"
+        })?;
+        let operation = if lookup_only {
+            crate::worker::WorkspaceServerOperation::WorkerControlCancelOutcome {
+                runtime_id,
+                worker_id,
+                request,
+            }
+        } else {
+            crate::worker::WorkspaceServerOperation::WorkerControlCancel {
+                runtime_id,
+                worker_id,
+                request,
+            }
+        };
+        self.client.execute_server_operation(operation)
     }
 
     async fn spawn_worker(
@@ -896,6 +950,19 @@ struct WorkerSubmitInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct WorkerCancelInput {
+    /// Exact Runtime Worker target returned by WorkerList.
+    target: RuntimeWorkerTargetInput,
+    /// Caller-chosen stable identity; retain this and the full request for outcome lookup.
+    request_id: String,
+    /// Exact restore_observation_token from WorkerDetails; never refresh it for lookup.
+    expected_observation_token: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct WorkerStopInput {
     /// Exact Worker target returned by WorkerList; self is not accepted.
     target: WorkerTargetInput,
@@ -921,23 +988,31 @@ struct WorkspaceWorkerTool {
 enum WorkerOperation {
     List,
     Details,
+    WorkdirInspect,
+    WorkdirChange,
+    WorkdirStatus,
     Spawn,
     SendInput,
     Notify,
     Cancel,
+    CancelOutcome,
     Stop,
     Restore,
     Remove,
 }
 
 impl WorkerOperation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 13] = [
         Self::List,
         Self::Details,
+        Self::WorkdirInspect,
+        Self::WorkdirChange,
+        Self::WorkdirStatus,
         Self::Spawn,
         Self::SendInput,
         Self::Notify,
         Self::Cancel,
+        Self::CancelOutcome,
         Self::Stop,
         Self::Restore,
         Self::Remove,
@@ -947,10 +1022,14 @@ impl WorkerOperation {
         match self {
             Self::List => "WorkerList",
             Self::Details => "WorkerDetails",
+            Self::WorkdirInspect => "WorkerWorkdirInspect",
+            Self::WorkdirChange => "WorkerWorkdirChange",
+            Self::WorkdirStatus => "WorkerWorkdirStatus",
             Self::Spawn => "WorkerSpawn",
             Self::SendInput => "WorkerSendInput",
             Self::Notify => "WorkerNotify",
             Self::Cancel => "WorkerCancel",
+            Self::CancelOutcome => "WorkerCancelOutcome",
             Self::Stop => "WorkerStop",
             Self::Restore => "WorkerRestore",
             Self::Remove => "WorkerRemove",
@@ -963,10 +1042,19 @@ impl WorkerOperation {
                 "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket handling, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failures are shown as unavailable for that target, not Idle; other granted Workers remain listed. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
             }
             Self::Details => {
-                "Read current details of a Runtime target selected from WorkerList under its current control grant. Returns all live Workdir attachment alias/working_directory_id/connection_id for explicit TicketWorkerAssign selection when binding-read permission exists (null is not an empty set), plus the current Restore observation token when permitted. This read is not an operation receipt or a grant; effects recheck state, permissions and fences. Refresh before a new Restore intent, not for replay of an unknown outcome."
+                "Read current details of a Runtime target selected from WorkerList under its current control grant. Returns all live Workdir attachment alias/working_directory_id/connection_id for explicit connection management when binding-read permission exists (null is not an empty set), plus the current Restore observation token when permitted. This read is not an operation receipt or a grant; effects recheck state, permissions and fences. Refresh before a new Restore intent, not for replay of an unknown outcome."
+            }
+            Self::WorkdirInspect => {
+                "Inspect one managed Runtime Worker's Workdir connection by exact target runtime_id/worker_id and alias. Returns the current connection observation for a deliberate change; null means no connection, while a null environment is unknown, not unrestricted. Backend checks current target observation authority. This read never attaches, opens a provider, grants access, or manages internal SubWorkers."
+            }
+            Self::WorkdirChange => {
+                "Request a managed Runtime Worker's Workdir connection change independently of Ticket assignment and lifecycle. Inspect first; provide a stable operation_id, exact target and alias, required expected_connection (the complete observation or explicit null), and required desired (Workdir id/capabilities or explicit null to disconnect). Backend checks target control authority, current resource grants, provider ceilings and safe application. Preserve the exact full input and operation_id for replay; stale conflicts require rereading and deliberate new intent. Accepted, settling, failed and unknown are not completed application and settlement. After an uncertain outcome inspect WorkerWorkdirStatus with the original full request; never blindly resend or mint another operation. No scope/cwd/Profile changes or internal SubWorker management."
+            }
+            Self::WorkdirStatus => {
+                "Read a saved managed Runtime Worker Workdir operation using its exact original full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no accepted operation record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket handling, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
             }
             Self::Spawn => {
-                "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, TicketWorkerAssign, and subsequent WorkerSendInput are independent operations. For Ticket implementation work, create with empty initial_submit, assign the existing Worker, then send the work request only after confirmed assignment. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of the Ticket implementation assignment; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission; an optional Flow segment requests a new Flow instance, not continuation. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
+                "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, Ticket participation and WorkerSendInput are independent operations. Record Ticket involvement with TicketRelatedWorkerAdd without granting resources or starting work; manage Workdir connections with WorkerWorkdirInspect/Change/Status under current control and resource grants. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of Ticket involvement records; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission; an optional Flow segment requests a new Flow instance, not continuation. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
             }
             Self::SendInput => {
                 "Start a fresh turn for an Idle Worker. Runtime input may include typed segments; attaching a Flow segment is a new Flow START request, even for the same Flow name, never implicit continuation. To continue an existing pinned active Flow, send normal text without a Flow segment. Notify and SubWorkers remain text-only. A restored Session retains pinned Flow instructions; catalog updates do not migrate it. An active Flow rejects any new Flow start without changing the existing instance; explicit selection on a new Worker or after a terminal instance resolves the current catalog through normal Runtime checks. For MR continuation, include its identity and current intent; the Worker must reread saved phase/ownership/source/review/publications, not assume a new implementation or repeat approval. Non-Idle Workers reject WorkerSendInput without queueing. Use WorkerNotify for advisory information during work already in progress. Direct SubWorkers also require Idle."
@@ -974,7 +1062,12 @@ impl WorkerOperation {
             Self::Notify => {
                 "Send an advisory notification to a known Runtime Worker so information can be incorporated into work already in progress without creating a queued Submit."
             }
-            Self::Cancel => "Cancel the current turn of a known Runtime Worker when allowed.",
+            Self::Cancel => {
+                "Request fenced cancellation of a known Runtime Worker's current turn. Supply caller-chosen stable request_id and exact restore_observation_token from WorkerDetails as expected_observation_token. Retain the complete input. Accepted means command admission, not actual termination, Session cleanup, Ticket conclusion or release. On unknown outcome use WorkerCancelOutcome with the identical input; never automatically issue a new Cancel or Restore."
+            }
+            Self::CancelOutcome => {
+                "Read saved cancellation evidence without rerunning Cancel. Supply the exact original WorkerCancel target, request_id, expected_observation_token and reason. Inspect outcome, cause, stage and command; not_found means no saved result was found, not proof of no effect. This lookup never retries, restores or cleans up the Worker."
+            }
             Self::Stop => {
                 "Stop a known Runtime Worker when allowed. Stop is independent of Ticket conclusion: it does not end unfinished work, remove retained session records, release attachments, or delete Workdirs."
             }
@@ -1014,6 +1107,36 @@ impl Tool for WorkspaceWorkerTool {
                         authority_id(&runtime_id, "runtime_id")?,
                         authority_id(&worker_id, "worker_id")?,
                     )
+                    .await
+                    .map_err(control_tool_error)?
+            }
+            WorkerOperation::WorkdirInspect => {
+                let request = parse::<ManagedWorkerWorkdirInspectRequest>(
+                    input_json,
+                    self.operation.tool_name(),
+                )?;
+                self.control
+                    .inspect_workdir(request)
+                    .await
+                    .map_err(control_tool_error)?
+            }
+            WorkerOperation::WorkdirChange => {
+                let request = parse::<ManagedWorkerWorkdirMutationRequest>(
+                    input_json,
+                    self.operation.tool_name(),
+                )?;
+                self.control
+                    .change_workdir(request)
+                    .await
+                    .map_err(control_tool_error)?
+            }
+            WorkerOperation::WorkdirStatus => {
+                let request = parse::<ManagedWorkerWorkdirStatusRequest>(
+                    input_json,
+                    self.operation.tool_name(),
+                )?;
+                self.control
+                    .workdir_status(request)
                     .await
                     .map_err(control_tool_error)?
             }
@@ -1122,7 +1245,74 @@ impl Tool for WorkspaceWorkerTool {
                 }
                 response
             }
-            WorkerOperation::Cancel | WorkerOperation::Stop => {
+            WorkerOperation::Cancel | WorkerOperation::CancelOutcome => {
+                let input = parse::<WorkerCancelInput>(input_json, self.operation.tool_name())?;
+                let RuntimeWorkerTargetInput::RuntimeWorker {
+                    runtime_id,
+                    worker_id,
+                } = input.target;
+                let runtime_id = authority_id(&runtime_id, "runtime_id")?;
+                let worker_id = authority_id(&worker_id, "worker_id")?;
+                let request = server_api::WorkerCancelRequest {
+                    request_id: exact_cancel_field(input.request_id, "request_id", 512)?,
+                    expected_observation_token: exact_cancel_field(
+                        input.expected_observation_token,
+                        "expected_observation_token",
+                        512,
+                    )?,
+                    reason: input.reason,
+                };
+                request
+                    .validate()
+                    .map_err(|message| ToolError::InvalidArgument(message.into()))?;
+                let encode = crate::worker::encode_workspace_path_segment;
+                let guidance = format!(
+                    "request_id={}; read-only WorkerCancelOutcome with the exact original input (POST /api/w/{}/worker-control/workers/{}/{}/cancel/outcome). Do not create a fresh Cancel or Restore; admission is not termination or cleanup",
+                    request.request_id,
+                    encode(self.control.workspace_id()),
+                    encode(&runtime_id),
+                    encode(&worker_id),
+                );
+                let recoverable_error = |error: ToolError| match error {
+                    ToolError::ExecutionFailure(mut output) => {
+                        output.summary = format!("{guidance}. {}", output.summary);
+                        ToolError::ExecutionFailure(output)
+                    }
+                    _ => ToolError::ExecutionFailed(format!(
+                        "{guidance}. Cancellation result could not be observed safely"
+                    )),
+                };
+                let response = self
+                    .control
+                    .cancel_worker(
+                        runtime_id,
+                        worker_id,
+                        request.clone(),
+                        self.operation == WorkerOperation::CancelOutcome,
+                    )
+                    .await
+                    .map_err(|error| recoverable_error(control_tool_error(error)))?;
+                if response.is_success() {
+                    let result: server_api::WorkerCancelResult = if response.body.len() <= 64 * 1024
+                    {
+                        serde_json::from_str(&response.body)
+                            .map_err(|_| recoverable_error(invalid_worker_target_response()))?
+                    } else {
+                        return Err(recoverable_error(invalid_worker_target_response()));
+                    };
+                    if result.request_id != request.request_id
+                        || (self.operation == WorkerOperation::Cancel
+                            && matches!(result.outcome, server_api::WorkerCancelOutcome::NotFound))
+                    {
+                        return Err(recoverable_error(invalid_worker_target_response()));
+                    }
+                }
+                let mut output =
+                    tool_output(self.operation, response).map_err(recoverable_error)?;
+                output.summary = format!("{}. {guidance}", output.summary);
+                return Ok(output);
+            }
+            WorkerOperation::Stop => {
                 let input = if self.runtime_worker_control {
                     parse::<WorkerStopInput>(input_json, self.operation.tool_name())?
                 } else {
@@ -1134,13 +1324,8 @@ impl Tool for WorkspaceWorkerTool {
                     }
                 };
                 let subject = worker_control_subject(input.target)?;
-                let kind = if self.operation == WorkerOperation::Cancel {
-                    WorkerControlStopKind::Cancel
-                } else {
-                    WorkerControlStopKind::Stop
-                };
                 self.control
-                    .stop_worker(subject, kind, input.reason)
+                    .stop_worker(subject, WorkerControlStopKind::Stop, input.reason)
                     .await
                     .map_err(control_tool_error)?
             }
@@ -1253,8 +1438,14 @@ fn control_tool_error(error: WorkspaceClientError) -> ToolError {
         // Legacy clients have not attested a typed domain verdict. Their text is
         // neither a cause classifier nor safe material to copy into model history.
         WorkspaceClientError::Request(_) => C::ResultUnavailable,
-        WorkspaceClientError::AuthorizationRejected { status: 401 | 403 } => C::AuthorizationFailed,
-        WorkspaceClientError::AuthorizationRejected { .. } => C::ResultUnavailable,
+        WorkspaceClientError::AuthorizationFailed(diagnostic)
+            if diagnostic.classification
+                == workdir::authorization::HostAuthorizationClassification::Denied =>
+        {
+            C::AuthorizationFailed
+        }
+        WorkspaceClientError::AuthorizationRejected { .. }
+        | WorkspaceClientError::AuthorizationFailed(_) => C::ResultUnavailable,
     };
     worker_tool_failure(cause, tools::failure::ToolFailureBoundary::Observation, &())
 }
@@ -1409,6 +1600,63 @@ fn tool_output(
             },
         ));
     }
+    if operation == WorkerOperation::WorkdirInspect {
+        serde_json::from_str::<ManagedWorkerWorkdirInspection>(&response.body)
+            .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?;
+    }
+    if matches!(
+        operation,
+        WorkerOperation::WorkdirChange | WorkerOperation::WorkdirStatus
+    ) {
+        let receipt: Option<ManagedWorkerWorkdirOperation> = if operation
+            == WorkerOperation::WorkdirStatus
+        {
+            serde_json::from_str(&response.body)
+                .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?
+        } else {
+            Some(
+                serde_json::from_str(&response.body)
+                    .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?,
+            )
+        };
+        let Some(receipt) = receipt else {
+            return Ok(ToolOutput {
+                summary: "WorkerWorkdirStatus found no accepted operation record; no application outcome inferred".into(),
+                content: Some(response.body),
+                attachments: Vec::new(),
+            });
+        };
+        let summary = match &receipt.state {
+            ManagedWorkerWorkdirOperationState::Accepted => {
+                "accepted; application unconfirmed, retain the exact original request for status"
+            }
+            ManagedWorkerWorkdirOperationState::Settling { .. } => {
+                "application confirmed; reservation settlement unconfirmed, retain the exact original request"
+            }
+            ManagedWorkerWorkdirOperationState::Applied { .. } => {
+                "applied; connection and reservation settlement confirmed"
+            }
+            ManagedWorkerWorkdirOperationState::Failed { .. } => {
+                return Err(worker_tool_failure(
+                    C::ExecutionFailed,
+                    B::Execution,
+                    &receipt,
+                ));
+            }
+            ManagedWorkerWorkdirOperationState::Unknown { .. } => {
+                return Err(worker_tool_failure(
+                    C::ResultUnavailable,
+                    B::Observation,
+                    &receipt,
+                ));
+            }
+        };
+        return Ok(ToolOutput {
+            summary: format!("{} {summary}", operation.tool_name()),
+            content: Some(response.body),
+            attachments: Vec::new(),
+        });
+    }
     if operation == WorkerOperation::Details {
         let mut payload: serde_json::Value =
             serde_json::from_str(&response.body).map_err(|_| invalid_worker_target_response())?;
@@ -1533,6 +1781,9 @@ fn tool_output(
                     Ok(PublicStartupFailure::Runtime(failure)) => {
                         tools::failure::execution_failure(&failure, boundary, &restored, 64 * 1024)
                     }
+                    Ok(PublicStartupFailure::Workdir(failure)) => {
+                        tools::failure::execution_failure(&failure, boundary, &restored, 64 * 1024)
+                    }
                     Err(_) => worker_tool_failure(
                         C::ResultUnavailable,
                         B::Observation,
@@ -1556,7 +1807,54 @@ fn tool_output(
             attachments: Vec::new(),
         });
     }
-    if matches!(operation, WorkerOperation::Stop | WorkerOperation::Cancel) {
+    if matches!(
+        operation,
+        WorkerOperation::Cancel | WorkerOperation::CancelOutcome
+    ) {
+        if response.body.len() > 64 * 1024 {
+            return Err(worker_tool_failure(
+                C::ResponseTooLarge,
+                B::Observation,
+                &(),
+            ));
+        }
+        let result: server_api::WorkerCancelResult = serde_json::from_str(&response.body)
+            .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?;
+        use server_api::WorkerCancelOutcome as O;
+        if let Some(cause) = result.recording_failure {
+            let mut error = worker_tool_failure(cause, B::Observation, &result);
+            if let ToolError::ExecutionFailure(output) = &mut error {
+                output.summary = format!(
+                    "Observed Cancel admission evidence is retained in this response, but final recording failed; this is not a saved receipt. Do not resend cancellation. {}",
+                    output.summary
+                );
+            }
+            return Err(error);
+        }
+        let summary = match &result.outcome {
+            O::AlreadyStopped => {
+                "Worker was already stopped; no Cancel command was issued. This does not prove an earlier cancellation or cleanup succeeded"
+            }
+            O::Accepted { .. } => {
+                "Cancel command admission accepted; actual turn termination, Session cleanup and Ticket release are not established"
+            }
+            O::NotFound => "No saved cancellation result found; this is not proof of no effect",
+            O::Unconfirmed { cause, .. } => {
+                return Err(worker_tool_failure(*cause, B::Observation, &result));
+            }
+            O::Rejected { cause, .. } => {
+                return Err(worker_tool_failure(*cause, B::Execution, &result));
+            }
+        };
+        return Ok(ToolOutput {
+            summary: summary.into(),
+            content: Some(
+                serde_json::to_string(&result).map_err(|_| invalid_worker_target_response())?,
+            ),
+            attachments: Vec::new(),
+        });
+    }
+    if operation == WorkerOperation::Stop {
         let lifecycle: server_api::RuntimeWorkerLifecycleResult =
             serde_json::from_str(&response.body)
                 .map_err(|_| worker_tool_failure(C::InvalidResponse, B::Observation, &()))?;
@@ -1657,6 +1955,21 @@ fn worker_tool_contribution(
         WorkerOperation::Details => {
             definition::<WorkerDetailsInput>(operation, control, runtime_worker_control)
         }
+        WorkerOperation::WorkdirInspect => definition::<ManagedWorkerWorkdirInspectRequest>(
+            operation,
+            control,
+            runtime_worker_control,
+        ),
+        WorkerOperation::WorkdirChange => definition::<ManagedWorkerWorkdirMutationRequest>(
+            operation,
+            control,
+            runtime_worker_control,
+        ),
+        WorkerOperation::WorkdirStatus => definition::<ManagedWorkerWorkdirStatusRequest>(
+            operation,
+            control,
+            runtime_worker_control,
+        ),
         WorkerOperation::Spawn => {
             definition::<WorkerSpawnInput>(operation, control, runtime_worker_control)
         }
@@ -1669,7 +1982,10 @@ fn worker_tool_contribution(
                 definition::<DirectSubWorkerMessageInput>(operation, control, false)
             }
         }
-        WorkerOperation::Cancel | WorkerOperation::Stop => {
+        WorkerOperation::Cancel | WorkerOperation::CancelOutcome => {
+            definition::<WorkerCancelInput>(operation, control, runtime_worker_control)
+        }
+        WorkerOperation::Stop => {
             if runtime_worker_control {
                 definition::<WorkerStopInput>(operation, control, true)
             } else {
@@ -1709,6 +2025,16 @@ fn definition<I: JsonSchema + 'static>(
 fn parse<T: for<'de> Deserialize<'de>>(input: &str, tool: &str) -> Result<T, ToolError> {
     serde_json::from_str(input)
         .map_err(|error| ToolError::InvalidArgument(format!("invalid {tool} input: {error}")))
+}
+
+fn exact_cancel_field(value: String, field: &str, max_bytes: usize) -> Result<String, ToolError> {
+    if value.trim().is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
+        return Err(ToolError::InvalidArgument(format!(
+            "{field} must be nonblank, contain no controls and be at most {max_bytes} bytes"
+        )));
+    }
+    // Opaque request identities and fences must not be trimmed or regenerated.
+    Ok(value)
 }
 
 fn authority_id(value: &str, field: &str) -> Result<String, ToolError> {
@@ -1759,6 +2085,7 @@ mod tests {
             Mutex<Vec<server_api::authorization::BoundOperationAuthorizationRequest>>,
         denied: std::sync::atomic::AtomicBool,
         removals: Mutex<Vec<(String, String, String)>>,
+        cancel_response: Mutex<Option<WorkspaceResponse>>,
     }
 
     impl WorkspaceClient for RecordingWorkspaceClient {
@@ -1803,13 +2130,50 @@ mod tests {
             let is_worker_list = request.path.ends_with("/worker-control/workers");
             let is_worker_details = request.path.ends_with("/runtime-a/worker-a");
             let is_worker_input = request.path.ends_with("/input");
-            let is_worker_lifecycle =
-                request.path.ends_with("/cancel") || request.path.ends_with("/stop");
+            let is_workdir_inspect = request.path.ends_with("/workdir-connections/inspect");
+            let is_workdir_mutation = request.path.ends_with("/workdir-connections/change")
+                || request.path.ends_with("/workdir-connections/status");
+            let workdir_response = if is_workdir_inspect || is_workdir_mutation {
+                let body: serde_json::Value =
+                    serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                Some(
+                    if is_workdir_inspect {
+                        serde_json::json!({
+                            "workspace_id":"workspace/test", "target":body["target"],
+                            "alias":body["alias"], "connection":null, "environment":null,
+                        })
+                    } else {
+                        serde_json::json!({
+                            "workspace_id":"workspace/test", "request":body,
+                            "state":{"state":"accepted"},
+                        })
+                    }
+                    .to_string(),
+                )
+            } else {
+                None
+            };
+            let is_worker_cancel =
+                request.path.ends_with("/cancel") || request.path.ends_with("/cancel/outcome");
+            let cancel_request = is_worker_cancel.then(|| {
+                serde_json::from_str::<server_api::WorkerCancelRequest>(
+                    request.body.as_deref().unwrap(),
+                )
+                .unwrap()
+            });
+            let is_worker_lifecycle = request.path.ends_with("/stop");
             self.requests.lock().unwrap().push(request);
+            if is_worker_cancel {
+                if let Some(response) = self.cancel_response.lock().unwrap().take() {
+                    return Ok(response);
+                }
+            }
             Ok(WorkspaceResponse {
                 content_type: None,
                 status: 200,
-                body: if is_worker_list {
+                body: if let Some(body) = workdir_response {
+                    body
+                } else if is_worker_list {
                     serde_json::json!({
                         "limit":500, "truncated":false,
                         "items": [
@@ -1848,6 +2212,23 @@ mod tests {
                         runtime_id: "runtime-a".into(),
                         worker_id: "worker-a".into(),
                         diagnostics: vec![],
+                    })
+                    .unwrap()
+                } else if let Some(cancel) = cancel_request {
+                    serde_json::to_string(&server_api::WorkerCancelResult {
+                        request_id: cancel.request_id,
+                        recording_failure: None,
+                        replayed: false,
+                        outcome: server_api::WorkerCancelOutcome::Accepted {
+                            command: Some(protocol::WorkerCommandResult::Acknowledged {
+                                acknowledgement: protocol::WorkerCommandAcknowledgement {
+                                    command_id: 1,
+                                    command: protocol::WorkerCommandKind::Cancel,
+                                    disposition: protocol::WorkerCommandDisposition::Accepted,
+                                    state: protocol::WorkerStateSnapshot::initial(),
+                                },
+                            }),
+                        },
                     })
                     .unwrap()
                 } else if is_worker_lifecycle {
@@ -2057,7 +2438,7 @@ mod tests {
             replayed: false,
         };
         let error = tool_output(
-            WorkerOperation::Cancel,
+            WorkerOperation::Stop,
             WorkspaceResponse {
                 status: 200,
                 content_type: None,
@@ -2077,7 +2458,7 @@ mod tests {
         )
         .unwrap();
         let error = tool_output(
-            WorkerOperation::Cancel,
+            WorkerOperation::Stop,
             WorkspaceResponse {
                 status: problem.status,
                 content_type: Some(problem.content_type.into()),
@@ -3063,6 +3444,296 @@ mod tests {
         );
     }
 
+    // Connection: registered Tools, DTO schemas, typed control service and HTTP
+    // serialization are production code; only authorization and Backend replies
+    // are replaced by RecordingWorkspaceClient. No target grant is fabricated here.
+    #[tokio::test]
+    async fn published_workdir_tools_preserve_full_requests_and_recheck_operation_authority() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        let mut pending = Vec::new();
+        let mut hooks = crate::HookRegistryBuilder::default();
+        let report = crate::feature::FeatureRegistryBuilder::new()
+            .with_module(manage_worker_feature(client.clone(), None, false))
+            .install_into_pending(&mut pending, &mut hooks);
+        assert!(report.reports[0].installed);
+        let tools: Vec<_> = pending.into_iter().map(|definition| definition()).collect();
+        let inspect = serde_json::json!({
+            "target":{"runtime_id":"runtime-a", "worker_id":"worker-a"},
+            "alias":"source",
+        });
+        let mutation = serde_json::json!({
+            "operation_id":"exact-intent", "target":inspect["target"], "alias":"source",
+            "expected_connection":{
+                "connection_id":"old-connection", "working_directory_id":"old-workdir",
+                "capabilities":workdir::WorkdirSessionCapabilities::READ_ONLY,
+            },
+            "desired":{
+                "working_directory_id":"new-workdir",
+                "capabilities":workdir::WorkdirSessionCapabilities::READ_WRITE,
+            },
+        });
+        for (name, route, operation, input) in [
+            ("WorkerWorkdirInspect", "inspect", "worker.list", inspect),
+            (
+                "WorkerWorkdirChange",
+                "change",
+                "worker.workdir_connections",
+                mutation.clone(),
+            ),
+            (
+                "WorkerWorkdirStatus",
+                "status",
+                "worker.workdir_connections",
+                mutation,
+            ),
+        ] {
+            let (meta, tool) = tools.iter().find(|(meta, _)| meta.name == name).unwrap();
+            assert!(jsonschema::is_valid(&meta.input_schema, &input));
+            let mut invalid_inputs = Vec::new();
+            for target in [
+                serde_json::json!({"kind":"sub_worker", "name":"child", "session_id":"session"}),
+                serde_json::json!({"kind":"self"}),
+                serde_json::json!({"runtime_id":"runtime-a", "worker_id":"worker-a", "subject_id":"claimed"}),
+            ] {
+                let mut invalid = input.clone();
+                invalid["target"] = target;
+                invalid_inputs.push(invalid);
+            }
+            let mut extra = input.clone();
+            extra["scope"] = serde_json::json!([]);
+            invalid_inputs.push(extra);
+            if route != "inspect" {
+                for required in ["operation_id", "expected_connection", "desired"] {
+                    let mut missing = input.clone();
+                    missing.as_object_mut().unwrap().remove(required);
+                    invalid_inputs.push(missing);
+                }
+                let mut disconnect = input.clone();
+                disconnect["expected_connection"] = serde_json::Value::Null;
+                disconnect["desired"] = serde_json::Value::Null;
+                assert!(jsonschema::is_valid(&meta.input_schema, &disconnect));
+            }
+            let before = client.requests.lock().unwrap().len();
+            let before_checks = client.authorizations.lock().unwrap().len();
+            for invalid in invalid_inputs {
+                assert!(
+                    !jsonschema::is_valid(&meta.input_schema, &invalid),
+                    "{name}: {invalid}"
+                );
+                assert!(
+                    tool.execute(&invalid.to_string(), ToolExecutionContext::direct())
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(client.requests.lock().unwrap().len(), before);
+            assert_eq!(client.authorizations.lock().unwrap().len(), before_checks);
+            client
+                .denied
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                tool.execute(&input.to_string(), ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(client.requests.lock().unwrap().len(), before);
+            client
+                .denied
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            for call_id in ["first-call", "exact-replay-another-call"] {
+                let output = tool
+                    .execute(
+                        &input.to_string(),
+                        ToolExecutionContext::new(call_id, "batch", 0),
+                    )
+                    .await
+                    .unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+                if route != "inspect" {
+                    assert_eq!(body["request"], input);
+                    assert!(output.summary.contains("accepted; application unconfirmed"));
+                    assert!(!output.summary.contains("completed"));
+                }
+            }
+            {
+                let requests = client.requests.lock().unwrap();
+                assert_eq!(requests.len(), before + 2);
+                for request in &requests[before..] {
+                    assert_eq!(request.method, crate::worker::WorkspaceRequestMethod::Post);
+                    assert_eq!(
+                        request.path,
+                        format!(
+                            "/api/w/workspace%2Ftest/worker-control/workdir-connections/{route}"
+                        )
+                    );
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(request.body.as_deref().unwrap())
+                            .unwrap(),
+                        input
+                    );
+                }
+                assert_eq!(requests[before].body, requests[before + 1].body);
+            }
+            client
+                .denied
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                tool.execute(&input.to_string(), ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(client.requests.lock().unwrap().len(), before + 2);
+            let checks = client.authorizations.lock().unwrap();
+            for check in &checks[before_checks..] {
+                assert_eq!(check.operation, operation);
+                assert_eq!(
+                    check.resource,
+                    if route == "inspect" {
+                        PermissionResource::Workspace {
+                            workspace_id: "workspace/test".into(),
+                        }
+                    } else {
+                        PermissionResource::WorkerOperation {
+                            workspace_id: "workspace/test".into(),
+                        }
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workdir_receipts_distinguish_application_settlement_failure_and_unknown() {
+        for operation in [
+            WorkerOperation::WorkdirChange,
+            WorkerOperation::WorkdirStatus,
+        ] {
+            for (state, summary, cause) in [
+                (
+                    serde_json::json!({"state":"accepted"}),
+                    "accepted; application unconfirmed",
+                    None,
+                ),
+                (
+                    serde_json::json!({"state":"settling", "connection":null}),
+                    "application confirmed; reservation settlement unconfirmed",
+                    None,
+                ),
+                (
+                    serde_json::json!({"state":"applied", "connection":null}),
+                    "applied; connection and reservation settlement confirmed",
+                    None,
+                ),
+                (
+                    serde_json::json!({"state":"failed", "reason":"stale_connection"}),
+                    "",
+                    Some(protocol::control_failure::RuntimeControlCause::ExecutionFailed),
+                ),
+                (
+                    serde_json::json!({"state":"unknown", "reason":"response_lost"}),
+                    "",
+                    Some(protocol::control_failure::RuntimeControlCause::ResultUnavailable),
+                ),
+            ] {
+                let receipt = serde_json::json!({
+                    "workspace_id":"workspace/test",
+                    "request":{
+                        "operation_id":"original", "target":{"runtime_id":"r", "worker_id":"w"},
+                        "alias":"source", "expected_connection":null, "desired":null,
+                    },
+                    "state":state,
+                });
+                let result = tool_output(
+                    operation,
+                    WorkspaceResponse {
+                        content_type: None,
+                        status: 200,
+                        body: receipt.to_string(),
+                    },
+                );
+                if let Some(cause) = cause {
+                    let boundary = if state["state"] == "failed" {
+                        tools::failure::ToolFailureBoundary::Execution
+                    } else {
+                        tools::failure::ToolFailureBoundary::Observation
+                    };
+                    assert_eq!(
+                        assert_control_failure(result.unwrap_err(), boundary, cause),
+                        receipt
+                    );
+                } else {
+                    let output = result.unwrap();
+                    assert!(output.summary.contains(summary));
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            output.content.as_deref().unwrap()
+                        )
+                        .unwrap(),
+                        receipt
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workdir_status_absent_record_is_not_mutation_success_or_failure() {
+        let response = || WorkspaceResponse {
+            content_type: None,
+            status: 200,
+            body: "null".into(),
+        };
+        let output = tool_output(WorkerOperation::WorkdirStatus, response()).unwrap();
+        assert!(output.summary.contains("no accepted operation record"));
+        assert_eq!(output.content.as_deref(), Some("null"));
+        for operation in [
+            WorkerOperation::WorkdirChange,
+            WorkerOperation::WorkdirInspect,
+        ] {
+            assert_control_failure(
+                tool_output(operation, response()).unwrap_err(),
+                tools::failure::ToolFailureBoundary::Observation,
+                protocol::control_failure::RuntimeControlCause::InvalidResponse,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subworker_only_service_cannot_manage_runtime_workdirs() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        let control = WorkspaceWorkerControlService {
+            workspace_id: "workspace/test".into(),
+            client: client.clone(),
+            registry: None,
+            runtime_worker_control: false,
+        };
+        let target = server_api::worker_workdirs::ManagedWorkerWorkdirTarget {
+            runtime_id: "runtime-a".into(),
+            worker_id: "worker-a".into(),
+        };
+        assert!(
+            control
+                .inspect_workdir(ManagedWorkerWorkdirInspectRequest {
+                    target: target.clone(),
+                    alias: "source".into(),
+                })
+                .await
+                .is_err()
+        );
+        let mutation = ManagedWorkerWorkdirMutationRequest {
+            operation_id: "intent".into(),
+            target,
+            alias: "source".into(),
+            expected_connection: None,
+            desired: None,
+        };
+        assert!(control.change_workdir(mutation.clone()).await.is_err());
+        assert!(control.workdir_status(mutation).await.is_err());
+        assert!(client.requests.lock().unwrap().is_empty());
+        assert!(client.authorizations.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn canonical_worker_tool_family_uses_one_target_based_namespace() {
         assert_eq!(
@@ -3070,10 +3741,14 @@ mod tests {
             [
                 "WorkerList",
                 "WorkerDetails",
+                "WorkerWorkdirInspect",
+                "WorkerWorkdirChange",
+                "WorkerWorkdirStatus",
                 "WorkerSpawn",
                 "WorkerSendInput",
                 "WorkerNotify",
                 "WorkerCancel",
+                "WorkerCancelOutcome",
                 "WorkerStop",
                 "WorkerRestore",
                 "WorkerRemove",
@@ -3446,6 +4121,8 @@ mod tests {
                         "runtime_id": "runtime-1",
                         "worker_id": "worker-7",
                     },
+                    "request_id": "caller-cancel-1",
+                    "expected_observation_token": "exact-observed-token",
                     "reason": "superseded",
                 }),
                 "/cancel",
@@ -3477,14 +4154,17 @@ mod tests {
                         .contains("model processing and work completion are unconfirmed")
                 );
             } else {
-                let receipt: server_api::RuntimeWorkerLifecycleResult =
+                let receipt: server_api::WorkerCancelResult =
                     serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
-                assert_eq!(receipt.state, server_api::WorkerOperationState::Accepted);
-                assert!(
-                    output
-                        .summary
-                        .contains("does not prove execution termination")
-                );
+                assert_eq!(receipt.request_id, "caller-cancel-1");
+                assert!(matches!(
+                    receipt.outcome,
+                    server_api::WorkerCancelOutcome::Accepted { command: Some(_) }
+                ));
+                assert!(output.summary.contains("admission accepted"));
+                assert!(output.summary.contains("actual turn termination"));
+                assert!(output.summary.contains("WorkerCancelOutcome"));
+                assert!(output.summary.contains("/cancel/outcome"));
             }
             let check = client
                 .authorizations
@@ -3517,6 +4197,110 @@ mod tests {
                 assert_eq!(body["kind"], expected_kind);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_keeps_exact_lookup_input_and_unknown_receipt_without_retry() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        let args = serde_json::json!({
+            "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
+            "request_id":" exact-cancel ", "expected_observation_token":" exact-token ", "reason":"cancel run"
+        });
+        for (index, operation) in [WorkerOperation::Cancel, WorkerOperation::CancelOutcome]
+            .into_iter()
+            .enumerate()
+        {
+            let receipt = serde_json::json!({
+                "request_id":" exact-cancel ", "replayed":index == 1,
+                "outcome":{"state":"unconfirmed", "cause":"command_acknowledgement_timed_out",
+                    "stage":"command_observation", "command":{"kind":"unconfirmed", "command":"cancel",
+                    "command_id":41, "delivery":"enqueued", "reason":"timed_out"}}
+            });
+            *client.cancel_response.lock().unwrap() = Some(WorkspaceResponse {
+                status: 200,
+                content_type: None,
+                body: receipt.to_string(),
+            });
+            let error = WorkspaceWorkerTool {
+                operation,
+                control: test_control(client.clone()),
+                runtime_worker_control: true,
+            }
+            .execute(&args.to_string(), ToolExecutionContext::direct())
+            .await
+            .unwrap_err();
+            let ToolError::ExecutionFailure(output) = error else {
+                panic!("typed failure evidence lost: {error:?}")
+            };
+            assert!(output.summary.contains("WorkerCancelOutcome"));
+            assert!(output.summary.contains("Do not create a fresh Cancel"));
+            let content = output.content.as_deref().unwrap();
+            assert!(content.contains("command_acknowledgement_timed_out"));
+            assert!(content.contains("command_observation"));
+            assert!(content.contains(" exact-cancel "));
+            assert!(content.contains("41"));
+            assert_eq!(client.requests.lock().unwrap().len(), index + 1);
+        }
+        let requests = client.requests.lock().unwrap();
+        assert!(requests[0].path.ends_with("/cancel"));
+        assert!(requests[1].path.ends_with("/cancel/outcome"));
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_keeps_observed_ack_when_final_recording_failed() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        *client.cancel_response.lock().unwrap() = Some(WorkspaceResponse {
+            status: 200, content_type: None,
+            body: serde_json::json!({
+                "request_id":"cancel-recording-failed", "replayed":false, "recording_failure":"persistence_failed",
+                "outcome":{"state":"accepted", "command":{"kind":"acknowledged", "acknowledgement":{
+                    "command":"cancel", "command_id":42, "disposition":"accepted", "state":protocol::WorkerStateSnapshot::initial()
+                }}}
+            }).to_string(),
+        });
+        let error = WorkspaceWorkerTool {
+            operation: WorkerOperation::Cancel,
+            control: test_control(client.clone()),
+            runtime_worker_control: true,
+        }
+        .execute(
+            &serde_json::json!({
+                "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
+                "request_id":"cancel-recording-failed", "expected_observation_token":"observed"
+            })
+            .to_string(),
+            ToolExecutionContext::direct(),
+        )
+        .await
+        .unwrap_err();
+        let ToolError::ExecutionFailure(output) = error else {
+            panic!("typed result lost: {error:?}")
+        };
+        assert!(output.summary.contains("not a saved receipt"));
+        let body: serde_json::Value =
+            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(body["result"]["outcome"]["state"], "accepted");
+        assert_eq!(
+            body["result"]["outcome"]["command"]["acknowledgement"]["command_id"],
+            42
+        );
+        assert_eq!(body["result"]["recording_failure"], "persistence_failed");
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_tool_rejects_control_reason_before_dispatch() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        for operation in [WorkerOperation::Cancel, WorkerOperation::CancelOutcome] {
+            let error = WorkspaceWorkerTool { operation, control:test_control(client.clone()), runtime_worker_control:true }
+                .execute(&serde_json::json!({
+                    "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
+                    "request_id":"cancel", "expected_observation_token":"token", "reason":"unicode\u{85}control"
+                }).to_string(), ToolExecutionContext::direct()).await.unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArgument(_)));
+        }
+        assert!(client.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3750,17 +4534,23 @@ mod tests {
                         )
                         .await
                 }
-                "worker.cancel" | "worker.stop" => {
+                "worker.cancel" => {
                     control
-                        .stop_worker(
-                            subject,
-                            if op == "worker.cancel" {
-                                WorkerControlStopKind::Cancel
-                            } else {
-                                WorkerControlStopKind::Stop
+                        .cancel_worker(
+                            "target-runtime".into(),
+                            "target-worker".into(),
+                            server_api::WorkerCancelRequest {
+                                request_id: "cancel-intent".into(),
+                                expected_observation_token: "observed".into(),
+                                reason: None,
                             },
-                            None,
+                            false,
                         )
+                        .await
+                }
+                "worker.stop" => {
+                    control
+                        .stop_worker(subject, WorkerControlStopKind::Stop, None)
                         .await
                 }
                 "worker.restore" => {
@@ -3903,7 +4693,12 @@ mod tests {
             (
                 "WorkerCancel",
                 "worker.cancel",
-                serde_json::json!({"reason":"cancel"}),
+                serde_json::json!({"reason":"cancel", "request_id":"cancel-original", "expected_observation_token":"observed"}),
+            ),
+            (
+                "WorkerCancelOutcome",
+                "worker.observe",
+                serde_json::json!({"reason":"cancel", "request_id":"cancel-original", "expected_observation_token":"observed"}),
             ),
             (
                 "WorkerStop",
@@ -3954,7 +4749,7 @@ mod tests {
                 assert!(client.removals.lock().unwrap().is_empty(), "{tool_name}");
             }
         }
-        assert_eq!(client.authorizations.lock().unwrap().len(), 12);
+        assert_eq!(client.authorizations.lock().unwrap().len(), 14);
     }
 
     #[tokio::test]

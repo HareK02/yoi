@@ -48,6 +48,37 @@ use crate::{Error, Result};
 #[path = "ticket_browse.rs"]
 mod ticket_browse;
 
+pub(crate) fn project_ticket_related_worker(
+    store: &dyn ControlPlaneStore,
+    workspace_id: &str,
+    record: ticket::TicketRelatedWorkerRecord,
+) -> Result<server_api::TicketRelatedWorkerResponse> {
+    let worker =
+        worker_runtime::identity::RuntimeWorkerRef::new(&record.runtime_id, &record.worker_id);
+    let worker_resource_key = store.worker_resource_key(workspace_id, &worker)?;
+    Ok(server_api::TicketRelatedWorkerResponse {
+        record,
+        worker_resource_key,
+    })
+}
+
+pub(crate) fn project_ticket_related_workers(
+    store: &dyn ControlPlaneStore,
+    workspace_id: &str,
+    page: ticket::TicketRelatedWorkersPage,
+) -> Result<server_api::TicketRelatedWorkersResponse> {
+    Ok(server_api::TicketRelatedWorkersResponse {
+        workspace_id: page.workspace_id,
+        ticket_id: page.ticket_id,
+        items: page
+            .items
+            .into_iter()
+            .map(|record| project_ticket_related_worker(store, workspace_id, record))
+            .collect::<Result<_>>()?,
+        next_cursor: page.next_cursor,
+    })
+}
+
 const DETAIL_BODY_LIMIT: usize = 64 * 1024;
 const TICKET_EVENT_LIMIT: usize = 100;
 const TICKET_EVENT_BODY_LIMIT: usize = 16 * 1024;
@@ -75,25 +106,7 @@ struct AuthorityMergeRequestSource {
     store: SqliteWorkspaceStore,
 }
 
-impl merge_request::AssignmentSource for AuthorityMergeRequestSource {
-    fn current_assignment(
-        &self,
-        workspace_id: &str,
-        ticket_id: &str,
-    ) -> std::result::Result<Option<merge_request::CurrentAssignment>, String> {
-        self.store
-            .get_current_ticket_worker_assignment(workspace_id, ticket_id)
-            .map(|assignment| {
-                assignment.map(|assignment| merge_request::CurrentAssignment {
-                    assignment_id: assignment.assignment_id,
-                    ticket_id: ticket_id.to_string(),
-                    runtime_id: assignment.worker.runtime_id,
-                    worker_id: assignment.worker.worker_id,
-                })
-            })
-            .map_err(|error| error.to_string())
-    }
-}
+impl merge_request::OpenAdmission for AuthorityMergeRequestSource {}
 
 impl merge_request::RepositorySource for AuthorityMergeRequestSource {
     fn repository_belongs_to_workspace(
@@ -554,6 +567,7 @@ impl SqliteWorkspaceAuthority {
             .list_current_ticket_role_assignments(&self.workspace_id, id)?;
         let assignments = role_assignments
             .iter()
+            .filter(|assignment| assignment.role != TicketAssignmentRole::Worker)
             .cloned()
             .map(|assignment| TicketRoleAssignmentSummary {
                 assignment_id: assignment.assignment_id,
@@ -580,38 +594,17 @@ impl SqliteWorkspaceAuthority {
                 assigned_at: assignment.assigned_at,
             })
             .collect::<Vec<_>>();
-        let current_worker = role_assignments
-            .iter()
-            .find(|assignment| assignment.role == TicketAssignmentRole::Worker)
-            .and_then(|assignment| {
-                assignment
-                    .principal
-                    .worker()
-                    .map(|worker| (assignment, worker))
-            })
-            .map(|(assignment, worker)| {
-                let worker_resource_key = self
-                    .store
-                    .worker_resource_key(&self.workspace_id, &worker)?;
-                Ok::<_, Error>(TicketAssignmentSummary {
-                    assignment_id: assignment.assignment_id.clone(),
-                    runtime_id: worker.runtime_id,
-                    worker_id: worker.worker_id,
-                    worker_resource_key,
-                })
-            })
-            .transpose()?;
-        // Work start eligibility uses unfinished work. Delegation authoring and
-        // clearing use the retained current pointer, including after close.
-        let active_role_assignments = self
-            .store
-            .list_active_ticket_role_assignments(&self.workspace_id, id)?;
+        let related_workers = project_ticket_related_workers(
+            &self.store,
+            &self.workspace_id,
+            dependency_backend.related_workers(
+                TicketIdOrSlug::Id(id.into()),
+                ticket::TicketRelatedWorkersQuery::default(),
+            )?,
+        )?;
         let has_orchestrator = role_assignments
             .iter()
             .any(|assignment| assignment.role == TicketAssignmentRole::Orchestrator);
-        let has_worker = active_role_assignments
-            .iter()
-            .any(|assignment| assignment.role == TicketAssignmentRole::Worker);
         let targets = ticket
             .meta
             .targets
@@ -648,17 +641,14 @@ impl SqliteWorkspaceAuthority {
             // Case openness is not readiness. These are explicit operations;
             // occupancy remains an independent resource constraint.
             // Delegation neither occupies nor transfers existing Worker work.
-            // Start eligibility below separately retains unfinished-work guards.
             // A fresh operation explicitly delegates/reissues even to the same
             // principal. Expected-assignment CAS (when supplied) and source
             // authority are checked by the mutation, not by Ticket phase.
             can_assign_orchestrator: true,
             can_unassign_orchestrator: has_orchestrator,
             can_queue: ticket.meta.workflow_state == TicketState::Open,
-            // Unfinished dependencies remain relation diagnostics, not a blanket
-            // start refusal. Backend start/assign still validates authorization,
-            // resource grants, reservations and actual unfinished work.
-            can_start_manual_worker: ticket.meta.workflow_state == TicketState::Open && !has_worker,
+            // Worker creation, input and connections belong to Worker management.
+            can_start_manual_worker: false,
             queue_tickets: dependency_check.queue_tickets.clone(),
             blockers: action_blockers,
         };
@@ -798,7 +788,7 @@ impl SqliteWorkspaceAuthority {
             relations,
             implementation_reports,
             assignments,
-            current_worker,
+            related_workers,
             assignment_diagnostics,
             action_eligibility,
             merge_requests,
@@ -1787,7 +1777,6 @@ fn ticket_query_item(
         evidence: detail.evidence.clone(),
         merge_requests: detail.merge_requests.clone(),
         merge_request: detail.merge_request.clone(),
-        current_worker: detail.current_worker.clone(),
     }
 }
 
@@ -2481,7 +2470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unfinished_dependencies_remain_diagnostic_without_disabling_manual_start() {
+    async fn unfinished_dependencies_remain_diagnostic_with_retired_ticket_worker_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -2519,7 +2508,7 @@ mod tests {
         let authority = SqliteWorkspaceAuthority::new(&path, "w").unwrap();
         let detail = authority.ticket(&dependent.id).unwrap();
         assert!(detail.targets.is_empty());
-        assert!(detail.action_eligibility.can_start_manual_worker);
+        assert!(!detail.action_eligibility.can_start_manual_worker);
         assert!(detail.action_eligibility.blockers.is_empty());
         assert_eq!(detail.relations.blockers.len(), 1);
         assert_eq!(
@@ -2556,7 +2545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_worker_eligibility_accepts_explicit_states_without_reviving_released_work() {
+    async fn retired_ticket_worker_start_stays_disabled_without_discarding_involvement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -2593,7 +2582,7 @@ mod tests {
             .create(ticket::NewTicket::new("Explicit work"))
             .unwrap();
         let authority = SqliteWorkspaceAuthority::new(&path, "w").unwrap();
-        for (state, allowed) in [("open", true), ("closed", false)] {
+        for state in ["open", "closed"] {
             conn.execute(
                 "UPDATE typed_tickets SET workflow_state=?1 WHERE ticket_id=?2",
                 rusqlite::params![state, ticket.id],
@@ -2605,7 +2594,7 @@ mod tests {
                     .unwrap()
                     .action_eligibility
                     .can_start_manual_worker,
-                allowed,
+                false,
                 "{state}"
             );
         }
@@ -2644,7 +2633,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            authority
+            !authority
                 .ticket(&ticket.id)
                 .unwrap()
                 .action_eligibility
@@ -2671,18 +2660,16 @@ mod tests {
         )
         .unwrap();
         let detail = authority.ticket(&ticket.id).unwrap();
-        assert!(detail.action_eligibility.can_start_manual_worker);
-        assert_eq!(detail.assignments.len(), 2);
-        let worker = detail
-            .assignments
-            .iter()
-            .find(|a| a.role == "worker")
-            .unwrap();
-        assert_eq!(worker.assignment_id, record.assignment_id);
+        assert!(!detail.action_eligibility.can_start_manual_worker);
+        assert_eq!(detail.assignments.len(), 1);
         assert_eq!(
-            detail.current_worker.unwrap().assignment_id,
-            record.assignment_id
+            detail.assignments[0].assignment_id,
+            orchestrator.assignment_id
         );
+        assert_eq!(detail.assignments[0].role, "orchestrator");
+        assert!(detail.related_workers.items.iter().any(|related|
+            matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == &record.assignment_id)
+        ));
     }
 
     #[tokio::test]

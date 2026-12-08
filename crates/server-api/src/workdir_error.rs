@@ -24,6 +24,8 @@ mod tests {
         use workdir::http::WorkdirTransportErrorCode as Code;
         for classification in [Code::Unavailable, Code::Denied, Code::OutcomeUnknown] {
             let details = WorkdirFailureDetails {
+                host_authorization: None,
+                operation_ref: Some(workdir::diagnostic::OperationRef::fresh()),
                 operation: WorkdirFailureOperation::SessionOpen,
                 classification,
                 denial_reason: None,
@@ -53,6 +55,7 @@ mod tests {
                 WorkdirHttpApiError::decode_received(502, response.content_type, &wire).unwrap();
             assert_eq!(decoded.status_code(), 502);
             assert_eq!(decoded.details(), Some(&details));
+            assert_eq!(decoded.legacy().operation_ref, details.operation_ref);
             assert!(
                 WorkdirHttpApiError::decode_received(
                     classification.http_status(),
@@ -62,6 +65,36 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn legacy_transport_keeps_only_a_typed_operation_reference() {
+        let reference = workdir::diagnostic::OperationRef::fresh();
+        let transport = workdir::http::WorkdirTransportError {
+            host_authorization: None,
+            operation_ref: Some(reference),
+            code: workdir::http::WorkdirTransportErrorCode::Unavailable,
+            message: "Workdir session is unavailable".into(),
+            denial_reason: None,
+            failure_reason: Some(workdir::WorkdirFailureReason::ProviderUnavailable),
+        };
+        let mut body = serde_json::to_value(transport).unwrap();
+        let decoded = WorkdirHttpApiError::decode_received(
+            503,
+            "application/json",
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.legacy().operation_ref, Some(reference));
+        body["operation_ref"] = serde_json::json!("private-path-or-credential-not-a-reference");
+        assert!(
+            WorkdirHttpApiError::decode_received(
+                503,
+                "application/json",
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -132,6 +165,7 @@ impl WorkdirHttpApiError {
         projected: ProjectedFailure<Browser, WorkdirFailureDetails>,
     ) -> Self {
         let details = *projected.details();
+        legacy.operation_ref = details.operation_ref;
         let response =
             api_macros::http::problem_response(&projected, &WorkdirHttpBoundary, "", budget())
                 .expect("fixed boundary budget accommodates the static fallback");
@@ -192,16 +226,20 @@ impl WorkdirHttpApiError {
                                 "Workdir session opening failed",
                                 Vec::new(),
                             ));
+                        legacy.host_authorization = details.host_authorization;
                         legacy.denial_reason = details.denial_reason;
                         legacy.failure_reason = details.failure_reason;
+                        legacy.operation_ref = details.operation_ref;
                         legacy.failure_details = Some(details);
                         legacy
                     } else {
                         WorkdirOperationApiError::provider(workdir::http::WorkdirTransportError {
+                            host_authorization: details.host_authorization,
                             code: details.classification,
                             message: "Workdir operation failed".into(),
                             denial_reason: details.denial_reason,
                             failure_reason: details.failure_reason,
+                            operation_ref: details.operation_ref,
                         })
                     };
                     legacy.audit_failures = wire.audit_failures;
@@ -309,7 +347,23 @@ impl JsonSchema for WorkdirHttpApiError {
         WorkdirHttpErrorWire::json_schema(generator)
     }
 }
-impl api_macros::openapi::OpenApiSchema for WorkdirHttpApiError {}
+impl api_macros::openapi::OpenApiSchema for WorkdirHttpProblem {}
+impl api_macros::openapi::OpenApiSchema for WorkdirHttpApiError {
+    fn response_schema(
+        builder: &mut api_macros::openapi::OpenApiBuilder,
+        content_type: &str,
+    ) -> Result<serde_json::Value, api_macros::openapi::OpenApiError> {
+        match content_type {
+            "application/json" => builder.schema_ref::<WorkdirOperationApiError>(),
+            error_contract::problem::PROBLEM_CONTENT_TYPE => {
+                builder.schema_ref::<WorkdirHttpProblem>()
+            }
+            _ => Err(api_macros::openapi::OpenApiError::InvalidContract(
+                "unsupported Workdir error representation".into(),
+            )),
+        }
+    }
+}
 impl api_macros::reqwest::HttpClientError for WorkdirHttpApiError {
     fn decode_error(
         response: &api_macros::reqwest::ReceivedResponse,
@@ -319,5 +373,70 @@ impl api_macros::reqwest::HttpClientError for WorkdirHttpApiError {
             response.content_type()?,
             response.body(),
         )
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R, HostAuthorizationVerification as V,
+    };
+    use workdir::failure::{WorkdirFailure, WorkdirFailureOperation, WorkdirFailureVisibility};
+
+    #[test]
+    fn host_authorization_http_projection_preserves_original_reason_stage_and_request_reference() {
+        let diagnostic = F {
+            classification: C::Unavailable,
+            reason: R::ReplayAuthorityUnavailable,
+            verification: V::RequestVerified,
+            request_ref: Some(workdir::diagnostic::OperationRef::fresh()),
+        };
+        let source = diagnostic
+            .into_workdir_error()
+            .with_operation_ref(workdir::diagnostic::OperationRef::fresh());
+        let transport = workdir::http::WorkdirTransportError::from_workdir_error(&source);
+        let facts = error_contract::FailureFacts::new(WorkdirFailure::new(
+            WorkdirFailureOperation::CommandStart,
+            source,
+        ))
+        .unwrap();
+        let projected = error_contract::project_failure::<Browser, _>(
+            &facts,
+            &WorkdirFailureVisibility {
+                can_view_cause: true,
+            },
+        )
+        .unwrap();
+        let error = WorkdirHttpApiError::projected(
+            WorkdirOperationApiError::provider(transport),
+            projected,
+        );
+        let response = error.custom_response().unwrap();
+        assert_eq!(response.status, 503);
+        let decoded =
+            WorkdirHttpApiError::decode_received(503, response.content_type, &response.body)
+                .unwrap();
+        assert_eq!(
+            decoded.details().unwrap().host_authorization,
+            Some(diagnostic)
+        );
+        assert_eq!(decoded.legacy().host_authorization, Some(diagnostic));
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            body["yoi_failure"]["reason"],
+            "replay_authority_unavailable"
+        );
+        assert_eq!(
+            body["yoi_failure"]["context"]["operations"][1]["stage"],
+            "request_verified"
+        );
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("does not establish insufficient permissions")
+        );
     }
 }

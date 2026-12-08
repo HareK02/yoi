@@ -1,4 +1,4 @@
-//! Ordinary library integration tests: the production Worker attachment client,
+//! Ordinary library integration tests: the production Runtime attachment opener,
 //! signed Workspace HTTP router, live operation authorization, external transport
 //! and pinned local provider are connected. Only Runtime Worker execution and the
 //! client-to-router socket are replaced; the admission fixture owns isolated DBs.
@@ -7,7 +7,6 @@ use super::*;
 use workdir::{
     BoundedReadLimits, LocalWorkdirSession, Workdir, WorkdirSessionCapabilities as Caps,
 };
-use worker::feature::builtin::manage_workdir::WorkspaceAttachedWorkdirSession;
 use worker::{WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceResponse};
 
 struct SignedClient {
@@ -36,17 +35,40 @@ impl WorkspaceClient for SignedClient {
         &self,
         request: WorkspaceRequest,
     ) -> std::result::Result<WorkspaceResponse, WorkspaceClientError> {
-        assert!(matches!(
-            request.method,
-            worker::WorkspaceRequestMethod::Post
-        ));
-        let request = self.fixture.request(
-            Some("1"),
-            &request.path,
-            request.body.unwrap_or_default().into_bytes(),
-            START,
-            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
-        );
+        let opening =
+            request.path == format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/open");
+        let body = request.body.unwrap_or_default().into_bytes();
+        let method = match request.method {
+            worker::WorkspaceRequestMethod::Get => "GET",
+            worker::WorkspaceRequestMethod::Post => "POST",
+            other => panic!("unexpected fixture method: {other:?}"),
+        };
+        let proof =
+            worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&self.fixture.identity)
+                .issue(
+                    "server-test",
+                    TEST_WORKSPACE_ID,
+                    Some(self.fixture.worker_id("1")),
+                    worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+                    method,
+                    &request.path,
+                    &body,
+                    START,
+                    60,
+                )
+                .unwrap();
+        let request = Request::builder()
+            .method(method)
+            .uri(&request.path)
+            .header("x-yoi-runtime-id", WorkdirlessFixtureRuntime::RUNTIME_ID)
+            .header("x-yoi-worker-id", self.fixture.worker_id("1"))
+            .header(
+                worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+                proof,
+            )
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
         tokio::task::block_in_place(|| {
             self.handle.block_on(async {
                 let response =
@@ -63,10 +85,17 @@ impl WorkspaceClient for SignedClient {
                 let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
                     .await
                     .unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                if opening {
+                    assert!(
+                        (200..300).contains(&status),
+                        "isolated fixture provider open failed: HTTP {status} {body}"
+                    );
+                }
                 Ok(WorkspaceResponse {
                     status,
                     content_type,
-                    body: String::from_utf8(body.to_vec()).unwrap(),
+                    body,
                 })
             })
         })
@@ -84,8 +113,10 @@ async fn assert_revoked(response: Response) {
     let status = response.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-    // The current grant-lineage contract reports revoked grants as InvalidInput.
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // The live operation fence classifies grant revocation as a permission denial.
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "Forbidden");
+    assert!(!body["operation_ref"].as_str().unwrap().is_empty());
     assert!(
         body["message"]
             .as_str()
@@ -135,12 +166,17 @@ async fn run_with_external_provider(capabilities: Caps) {
         fixture: f.clone(),
         handle: tokio::runtime::Handle::current(),
     });
-    let source = WorkspaceAttachedWorkdirSession::handle_for_workdir_with_capabilities(
+    let source = worker_runtime::open_workspace_workdir_attachment_for_test(
         client,
-        "attachment",
-        "external-1",
-        capabilities,
-    );
+        workdir::WorkdirAttachmentSessionRequest {
+            alias: workdir::WorkdirAttachmentAlias::new("attachment").unwrap(),
+            working_directory_id: "external-1".into(),
+            expected_connection_id: Some(f.connection_id("1")),
+            capabilities,
+            environment: None,
+        },
+    )
+    .unwrap();
     // The shared contract checks two writable siblings, conflict rejection,
     // parent exclusion and lease release through the Server operation entrypoint.
     tokio::time::timeout(
@@ -178,7 +214,9 @@ async fn run_with_external_provider(capabilities: Caps) {
             Some(worker),
             &format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-session/operations"),
             serde_json::to_vec(&WorkspaceWorkdirSessionOperationRequest {
+                operation_ref: None,
                 target_workdir: "attachment".into(),
+                expected_connection_id: f.connection_id(worker),
                 operation,
             })
             .unwrap(),
@@ -239,7 +277,7 @@ async fn run_with_external_provider(capabilities: Caps) {
         .core_worker_execution_grant(
             TEST_WORKSPACE_ID,
             WorkdirlessFixtureRuntime::RUNTIME_ID,
-            "1",
+            f.worker_id("1"),
         )
         .unwrap()
         .unwrap();

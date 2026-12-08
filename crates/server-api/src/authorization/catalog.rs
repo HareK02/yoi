@@ -328,6 +328,16 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
                 "Use the existing authorized Ticket queue route; does not bypass actor restrictions.",
             ),
             (
+                "ticket.related_worker.read",
+                "Read Ticket Worker participation",
+                "Read retained Worker involvement records without querying Runtime state.",
+            ),
+            (
+                "ticket.related_worker.add",
+                "Record Ticket Worker participation",
+                "Append Worker involvement evidence; does not start, rebind, control or grant authority to a Worker.",
+            ),
+            (
                 "ticket.assignment.assign",
                 "Delegate Ticket",
                 "Assign to an authorized Subject; current body, Ticket targets and execution grants are checked separately. Assignment does not start a Worker.",
@@ -796,6 +806,10 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
         ("worker.restore", "Restore Worker"),
         ("worker.remove", "Remove Worker"),
         ("worker.observe", "Observe Worker session"),
+        (
+            "worker.workdir_connections",
+            "Manage Worker Workdir connections",
+        ),
     ] {
         catalog.push(PermissionOperationDescriptor {
             operation: operation.into(), label: label.into(),

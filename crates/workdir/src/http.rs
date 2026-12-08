@@ -12,11 +12,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CommandHandle, CommandOutput, CommandOutputRequest, CommandRequest, CommandStatus, EditRequest,
-    EditResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest, ListResult,
-    ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult,
-    WorkdirError, WorkdirId, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest,
-    WorkdirSession, WorkdirSessionCapabilities, WriteRequest, WriteResult,
+    CheckedFilesystemCapacityRequest, CommandHandle, CommandOutput, CommandOutputRequest,
+    CommandRequest, CommandStatus, EditRequest, EditResult, FilesystemCapacityRequest,
+    FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest, GrepResult, ListRequest,
+    ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult, StatRequest,
+    StatResult, WorkdirError, WorkdirId, WorkdirScopeAuthorizationRequest,
+    WorkdirScopeOverlapRequest, WorkdirSession, WorkdirSessionCapabilities, WriteRequest,
+    WriteResult,
 };
 
 /// Opaque Runtime-owned identifier for one ephemeral Workdir session.
@@ -49,6 +51,41 @@ pub struct OpenWorkdirSessionRequest {
     /// ownership of the Workdir. Runtime servers reject cross-workspace owners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_worker_id: Option<String>,
+    /// A Backend-validated pending binding, not an unowned provider open. Only
+    /// the authenticated Workspace Host may submit it after saving its exact
+    /// management child. It changes binding admission, never provider policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_binding: Option<PreparedWorkdirSessionBinding>,
+    /// Server-authored current launch/Profile ceiling. Never accepted from model input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<ProviderWorkdirSourcePolicy>,
+}
+
+/// Attachment-relative policy compiled by the authenticated Backend from both
+/// the bound launch and current registered Profile. These are authority inputs,
+/// not a session environment projection or a physical checkout's permissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWorkdirSourcePolicy {
+    pub authority_id: String,
+    pub allow: Vec<crate::WorkdirToolScopeRule>,
+    pub deny: Vec<crate::WorkdirToolScopeRule>,
+    pub capabilities: WorkdirSessionCapabilities,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedWorkdirSessionBinding {
+    pub operation_id: String,
+    pub child_id: String,
+    pub expected_generation: String,
+    pub worker_runtime_id: String,
+    pub worker_id: String,
+    pub alias: String,
+    pub connection_id: String,
+    pub working_directory_id: String,
+    pub capabilities: WorkdirSessionCapabilities,
+    pub source_policy: ProviderWorkdirSourcePolicy,
 }
 
 // Admission deadlines bound close-before-open receipts without expiring live sessions.
@@ -60,6 +97,8 @@ impl Default for OpenWorkdirSessionRequest {
         Self {
             session_id: WorkdirSessionId(format!("{deadline}.{}", uuid::Uuid::now_v7())),
             owner_worker_id: None,
+            prepared_binding: None,
+            source_policy: None,
         }
     }
 }
@@ -110,6 +149,8 @@ pub enum WorkdirSessionOperation {
     CheckoutSearch(crate::CheckoutSearchRequest),
     CheckoutObserve(crate::WorkdirPath),
     CheckoutExecute(crate::CheckoutRequest),
+    FilesystemCapacity(FilesystemCapacityRequest),
+    CheckedFilesystemCapacity(CheckedFilesystemCapacityRequest),
     Stat(StatRequest),
     Read(ReadRequest),
     ReadBytes(ReadBytesRequest),
@@ -128,6 +169,8 @@ pub enum WorkdirSessionOperation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkdirSessionOperationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub operation: WorkdirSessionOperation,
 }
 
@@ -145,6 +188,8 @@ pub enum WorkdirSessionOperationResult {
     CheckoutSearch(crate::CheckoutSearchResult),
     CheckoutObserve(crate::CheckoutObservation),
     CheckoutExecute(crate::CheckoutResult),
+    FilesystemCapacity(FilesystemCapacityResult),
+    CheckedFilesystemCapacity(FilesystemCapacityResult),
     Stat(StatResult),
     Read(ReadResult),
     ReadBytes(ReadBytesResult),
@@ -235,6 +280,14 @@ pub async fn dispatch_workdir_session_operation(
             .checkout_execute(request)
             .await
             .map(WorkdirSessionOperationResult::CheckoutExecute),
+        WorkdirSessionOperation::FilesystemCapacity(request) => session
+            .filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::FilesystemCapacity),
+        WorkdirSessionOperation::CheckedFilesystemCapacity(request) => session
+            .checked_filesystem_capacity(request)
+            .await
+            .map(WorkdirSessionOperationResult::CheckedFilesystemCapacity),
         WorkdirSessionOperation::Stat(request) => session
             .stat(request)
             .await
@@ -357,6 +410,10 @@ impl WorkdirTransportErrorCode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkdirTransportError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_authorization: Option<crate::authorization::HostAuthorizationFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_ref: Option<crate::diagnostic::OperationRef>,
     pub code: WorkdirTransportErrorCode,
     pub message: String,
     /// Internal provider diagnostics. Public response boundaries may omit this.
@@ -371,6 +428,19 @@ impl WorkdirTransportError {
     pub fn from_workdir_error(error: &WorkdirError) -> Self {
         use WorkdirTransportErrorCode as Code;
         let (code, message) = match error {
+            WorkdirError::HostAuthorizationContext { diagnostic, source } => {
+                let mut transport = Self::from_workdir_error(source);
+                transport.host_authorization = Some(*diagnostic);
+                return transport;
+            }
+            WorkdirError::OperationContext {
+                operation_ref,
+                source,
+            } => {
+                let mut transport = Self::from_workdir_error(source);
+                transport.operation_ref = Some(*operation_ref);
+                return transport;
+            }
             WorkdirError::FailureContext { reason, source } => {
                 let mut transport = Self::from_workdir_error(source);
                 transport.failure_reason = Some(*reason);
@@ -395,6 +465,8 @@ impl WorkdirTransportError {
             ),
             WorkdirError::Unsupported(capability) => {
                 return Self {
+                    host_authorization: error.host_authorization(),
+                    operation_ref: crate::diagnostic::current(),
                     code: Code::Unsupported,
                     message: format!("Workdir capability {capability:?} is not available"),
                     denial_reason: None,
@@ -454,6 +526,8 @@ impl WorkdirTransportError {
             }
         };
         Self {
+            host_authorization: error.host_authorization(),
+            operation_ref: crate::diagnostic::current(),
             code,
             message: message.to_string(),
             denial_reason: error.denial_reason(),
@@ -510,8 +584,21 @@ impl WorkdirTransportError {
             Code::Transport => WorkdirError::Transport("Workdir transport failed".into()),
             Code::Internal => WorkdirError::OperationFailed,
         };
+        let error = if let Some(diagnostic) = self.host_authorization {
+            WorkdirError::HostAuthorizationContext {
+                diagnostic,
+                source: Box::new(error),
+            }
+        } else {
+            error
+        };
         let error = if let Some(reason) = self.failure_reason {
             error.with_failure_reason(reason)
+        } else {
+            error
+        };
+        let error = if let Some(reference) = self.operation_ref {
+            error.with_operation_ref(reference)
         } else {
             error
         };
@@ -711,7 +798,13 @@ mod client {
                     "operations",
                 ],
             )?;
-            let operation = WorkdirSessionOperationRequest { operation };
+            let operation_ref = Some(
+                crate::diagnostic::current().unwrap_or_else(crate::diagnostic::OperationRef::fresh),
+            );
+            let operation = WorkdirSessionOperationRequest {
+                operation,
+                operation_ref,
+            };
             let body = serde_json::to_vec(&operation)
                 .map_err(|error| WorkdirError::Unavailable(error.to_string()))?;
             let token = self
@@ -727,7 +820,16 @@ mod client {
                 .send()
                 .await
                 .map_err(http_unavailable)?;
-            decode_response(response).await
+            let result: Result<WorkdirSessionOperationResult, WorkdirError> =
+                decode_response(response).await;
+            result.map_err(|error| {
+                if error.operation_ref().is_some() && error.operation_ref() != operation_ref {
+                    WorkdirError::Transport("Workdir response diagnostic reference mismatch".into())
+                        .with_failure_reason(crate::WorkdirFailureReason::HttpResponseInvalid)
+                } else {
+                    error
+                }
+            })
         }
 
         fn mismatch(expected: &str) -> WorkdirError {
@@ -920,17 +1022,59 @@ mod client {
                         Some(reason) => outcome.with_failure_reason(reason),
                         None => outcome,
                     };
-                    Err(match error.denial_reason() {
+                    let outcome = match error.denial_reason() {
                         Some(reason) => WorkdirError::DenialContext {
                             reason,
                             source: Box::new(outcome),
                         },
+                        None => outcome,
+                    };
+                    Err(match error.operation_ref() {
+                        Some(reference) => outcome.with_operation_ref(reference),
                         None => outcome,
                     })
                 }
                 Err(error) => Err(error),
             }
         }
+        async fn filesystem_capacity(
+            &self,
+            request: FilesystemCapacityRequest,
+        ) -> Result<FilesystemCapacityResult, WorkdirError> {
+            crate::checkout::validate_path(&request.path)?;
+            let expected_path = request.path.clone();
+            match self
+                .operate(WorkdirSessionOperation::FilesystemCapacity(request))
+                .await?
+            {
+                WorkdirSessionOperationResult::FilesystemCapacity(result)
+                    if result.path == expected_path =>
+                {
+                    Ok(result)
+                }
+                _ => Err(Self::mismatch("filesystem_capacity")),
+            }
+        }
+
+        async fn checked_filesystem_capacity(
+            &self,
+            request: CheckedFilesystemCapacityRequest,
+        ) -> Result<FilesystemCapacityResult, WorkdirError> {
+            request.validate()?;
+            let expected_path = request.request.path.clone();
+            match self
+                .operate(WorkdirSessionOperation::CheckedFilesystemCapacity(request))
+                .await?
+            {
+                WorkdirSessionOperationResult::CheckedFilesystemCapacity(result)
+                    if result.path == expected_path =>
+                {
+                    Ok(result)
+                }
+                _ => Err(Self::mismatch("checked_filesystem_capacity")),
+            }
+        }
+
         async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
             match self.operate(WorkdirSessionOperation::Stat(request)).await? {
                 WorkdirSessionOperationResult::Stat(result) => Ok(result),
@@ -1022,8 +1166,12 @@ mod client {
                     let outcome = WorkdirError::OutcomeUnknown(
                         "command start response lost; retain session cleanup ownership and do not retry start".into(),
                     );
-                    Err(match error.failure_reason() {
+                    let outcome = match error.failure_reason() {
                         Some(reason) => outcome.with_failure_reason(reason),
+                        None => outcome,
+                    };
+                    Err(match error.operation_ref() {
+                        Some(reference) => outcome.with_operation_ref(reference),
                         None => outcome,
                     })
                 }
@@ -1306,7 +1454,10 @@ mod client {
             let stat = StatRequest {
                 path: crate::WorkdirPath::new("file").unwrap(),
             };
-            let error = remote.stat(stat.clone()).await.unwrap_err();
+            let reference = crate::diagnostic::OperationRef::fresh();
+            let error = crate::diagnostic::scope(reference, remote.stat(stat.clone()))
+                .await
+                .unwrap_err();
             assert!(matches!(
                 error,
                 WorkdirError::Unavailable(message) if message == "authorization rejected request 2"
@@ -1328,6 +1479,7 @@ mod client {
                         "POST".to_string(),
                         "/v1/workdir-sessions/s/operations".to_string(),
                         serde_json::to_vec(&WorkdirSessionOperationRequest {
+                            operation_ref: Some(reference),
                             operation: WorkdirSessionOperation::Stat(stat),
                         })
                         .unwrap(),
@@ -1473,6 +1625,8 @@ mod tests {
             (WorkdirTransportErrorCode::Internal, 500, "operation failed"),
         ] {
             let transport = WorkdirTransportError {
+                host_authorization: None,
+                operation_ref: None,
                 failure_reason: None,
                 code,
                 denial_reason: None,

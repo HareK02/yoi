@@ -27,7 +27,6 @@
                 <div class="row-meta"><span>{row.kind}</span><code>{row.reference}</code></div>
                 <strong class:machine-title={row.kind === 'Merge Request'}>{row.title}</strong>
                 <span class="row-status">{row.status}</span>
-                {#if row.workerKey}<span class="row-detail">Coder <code>{row.workerKey}</code></span>{/if}
                 {#if row.detail}<span class="row-detail">{row.detail}</span>{/if}
                 {#if date}<time datetime={date}>Updated {displayDate(date)}</time>{:else}<span class="row-detail">Update time unavailable</span>{/if}
               </a>

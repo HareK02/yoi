@@ -819,3 +819,215 @@ async fn journal_browser_cookie_read_post_retains_origin_check_for_non_owner_rea
         }
     }
 }
+
+// The production user route must keep recording failure observable after cleanup,
+// independently of the original Worker and Journal checkpoint. No Runtime is used.
+#[tokio::test]
+async fn journal_browser_observes_retained_job_failure_without_exposing_input_or_retrying() {
+    use crate::backend_job::BackgroundJobCause;
+    let f = Fixture::new().await;
+    let token = seed_test_workspace_owner_token(f.api.store.as_ref(), "browser-job-failure").await;
+    let request = recording_request(&f, "browser-recording-job");
+    let now = Utc::now().to_rfc3339();
+    let reserved = f
+        .api
+        .store
+        .reserve_backend_job(TEST_WORKSPACE_ID, &request, &now)
+        .unwrap();
+    let cause = BackgroundJobCause::DeadlineExceeded.storage().unwrap();
+    f.api
+        .store
+        .finish_backend_job_attempt_with_cause(
+            TEST_WORKSPACE_ID,
+            &request.job_id,
+            &reserved.attempt.attempt_id,
+            BackendJobAttemptState::Failed,
+            "timeout",
+            "PRIVATE_LEGACY_FAILURE",
+            Some(&cause),
+            &now,
+        )
+        .unwrap();
+    let before = f
+        .api
+        .store
+        .get_backend_job(TEST_WORKSPACE_ID, &request.job_id)
+        .unwrap()
+        .unwrap();
+    let page = browser_call(
+        &f,
+        &token,
+        json!({"action":"sessions","after":null,"limit":1}),
+    )
+    .await;
+    let session = &page["value"]["items"][0];
+    assert_eq!(session["unreflected_sources"], true);
+    let job = &session["recording_job"];
+    assert_eq!(job["job_id"], request.job_id);
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["attempt_state"], "failed");
+    assert_eq!(job["cleanup_state"], "completed");
+    assert_eq!(job["result_accepted"], false);
+    assert_eq!(job["application"], serde_json::Value::Null);
+    assert_eq!(job["failure"]["state"], "known");
+    assert_eq!(job["failure"]["reason"], "deadline_exceeded");
+    let wire = page.to_string();
+    for secret in [
+        "JOB_INPUT_MUST_NOT_APPEAR",
+        "PRIVATE_JOB_INSTRUCTION",
+        "PRIVATE_LEGACY_FAILURE",
+        "fixture://private-source",
+    ] {
+        assert!(!wire.contains(secret));
+    }
+    assert_eq!(
+        f.api
+            .store
+            .get_backend_job(TEST_WORKSPACE_ID, &request.job_id)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+}
+
+fn recording_request(f: &Fixture, id: &str) -> BackendJobRequest {
+    use crate::backend_job::{BackendJobGrants, SubjektivJournalGrant};
+    BackendJobRequest {
+        job_id: id.into(),
+        purpose: "subjektiv_journal".into(),
+        input_ref: "fixture://private-source".into(),
+        input: json!({"private": "JOB_INPUT_MUST_NOT_APPEAR"}),
+        instruction: "PRIVATE_JOB_INSTRUCTION".into(),
+        profile: "builtin:subjektiv-journal-recording".into(),
+        grants: BackendJobGrants {
+            subjektiv_journal: Some(SubjektivJournalGrant {
+                binding_id: "fixture-lifetime".into(),
+                subject_id: subject(&f),
+                session_id: f.ranges[0].source.session_id.clone(),
+                journal_id: f.journal_id.clone(),
+                selected_ranges: f.ranges.clone(),
+            }),
+            ..Default::default()
+        },
+        serialization_key: Some(crate::backend_job::journal_serialization_key(&f.journal_id)),
+        source_worker: None,
+        notification_target: None,
+        limits: Default::default(),
+    }
+}
+
+// Exercise real result acceptance/application through the user read route. Execution
+// is a store fixture, not a model run; observation must not run cleanup or recovery.
+#[tokio::test]
+async fn journal_browser_job_observation_separates_acceptance_application_and_finalization() {
+    use crate::backend_job::JobResultApplicationDisposition;
+    let f = Fixture::new().await;
+    let token =
+        seed_test_workspace_owner_token(f.api.store.as_ref(), "browser-job-application").await;
+    let request = recording_request(&f, "browser-applied-job");
+    let now = Utc::now().to_rfc3339();
+    let reserved = f
+        .api
+        .store
+        .reserve_backend_job(TEST_WORKSPACE_ID, &request, &now)
+        .unwrap();
+    let query = json!({"action":"sessions","after":null,"limit":1});
+    let pending = browser_call(&f, &token, query.clone()).await;
+    assert_eq!(
+        pending["value"]["items"][0]["recording_job"]["state"],
+        "pending"
+    );
+    assert_eq!(
+        pending["value"]["items"][0]["recording_job"]["result_accepted"],
+        false
+    );
+    let worker = RuntimeWorkerRef::new(RUNTIME, Uuid::new_v4().to_string());
+    seed_worker_source_member(&f.api, RUNTIME, &worker.worker_id);
+    f.api
+        .store
+        .claim_backend_job_attempt_dispatch(
+            TEST_WORKSPACE_ID,
+            &request.job_id,
+            &reserved.attempt.attempt_id,
+            &now,
+        )
+        .unwrap();
+    f.api
+        .store
+        .bind_backend_job_attempt_worker(
+            TEST_WORKSPACE_ID,
+            &request.job_id,
+            &reserved.attempt.attempt_id,
+            &worker,
+            Some("fixture-run"),
+            &now,
+        )
+        .unwrap();
+    let accepted = f
+        .api
+        .store
+        .accept_backend_job_result(
+            TEST_WORKSPACE_ID,
+            &worker,
+            &BackendJobResultSubmission {
+                job_id: request.job_id.clone(),
+                attempt_id: reserved.attempt.attempt_id.clone(),
+                input_digest: reserved.job.input_digest.clone(),
+                result: json!({"private":"RESULT_MUST_NOT_APPEAR"}),
+            },
+            &now,
+        )
+        .unwrap();
+    let finalizing = browser_call(&f, &token, query.clone()).await;
+    let job = &finalizing["value"]["items"][0]["recording_job"];
+    assert_eq!(job["state"], "finalizing");
+    assert_eq!(job["attempt_state"], "completed");
+    assert_eq!(job["result_accepted"], true);
+    assert_eq!(job["cleanup_state"], "pending");
+    assert!(job["application"].is_null());
+    f.api
+        .store
+        .record_backend_job_result_application(
+            TEST_WORKSPACE_ID,
+            &accepted.attempt,
+            &accepted.job.intent_fingerprint,
+            JobResultApplicationDisposition::NotRequired,
+            &now,
+        )
+        .unwrap();
+    let not_required = browser_call(&f, &token, query.clone()).await;
+    let job = &not_required["value"]["items"][0]["recording_job"];
+    assert_eq!(job["application"], "not_required");
+    assert_eq!(job["state"], "finalizing");
+    assert_eq!(
+        not_required["value"]["items"][0]["unreflected_sources"],
+        true
+    );
+    assert!(!not_required.to_string().contains("RESULT_MUST_NOT_APPEAR"));
+    for response in [pending, finalizing, not_required] {
+        println!(
+            "JOURNAL_BROWSER_CONTRACT {}",
+            json!({"workspace_id":TEST_WORKSPACE_ID,"subject_id":subject(&f),"request":query,"response":response})
+        );
+    }
+    let other = f
+        .store
+        .create_subject(crate::subjektiv::SubjectRole::new("other-job-subject").unwrap())
+        .unwrap();
+    let (status, bytes) = response(
+        build_router(f.api.clone()),
+        browser_request(&other.id, Some(&token), query),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&bytes).contains(&request.job_id));
+    assert_eq!(
+        f.api
+            .store
+            .get_backend_job(TEST_WORKSPACE_ID, &request.job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        BackendJobState::Finalizing
+    );
+}

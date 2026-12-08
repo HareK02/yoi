@@ -38,12 +38,12 @@ const mime: Record<string, string> = {
   ".png": "image/png",
   ".ico": "image/x-icon",
 };
-const options = (login: boolean, legacy = false) => ({
+const options = (login: boolean) => ({
   challenge_id: "synthetic-challenge-only",
   public_key: login
     ? {
       challenge: "dWk",
-      allowCredentials: legacy ? [{ type: "public-key", id: "dWk" }] : [],
+      allowCredentials: [],
       userVerification: "required",
     }
     : {
@@ -192,6 +192,9 @@ Deno.serve({ hostname: "127.0.0.1", port: Number(port) }, async (request) => {
       }],
     });
   }
+  if (path === "/api/auth/passkeys/addition-code" && request.method === "GET") {
+    return Response.json({ user, public_urls: [url.origin], active: null });
+  }
   if (path === "/api/auth/passkeys/addition/result") {
     return Response.json({ status: "unknown" });
   }
@@ -280,10 +283,7 @@ Deno.serve({ hostname: "127.0.0.1", port: Number(port) }, async (request) => {
       return new Response(null, { status: 401 });
     }
     if (stage === "options") {
-      const body = await request.json();
-      return Response.json(
-        options(purpose === "login", typeof body.handle === "string"),
-      );
+      return Response.json(options(purpose === "login"));
     }
     state.signedIn = true;
     state.expired = false;

@@ -887,7 +887,10 @@ async fn workspace_config_real_selected_invoke_backend_wip_edit_create_delete_im
     mount_workspace_config_wip(&mut mounts, &feature).unwrap();
     worker::feature::builtin::manage_workdir::wip::mount_workspace_workdir_wip(
         &mut mounts,
-        &worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(client.clone()),
+        &worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(
+            client.clone(),
+            Arc::new(workdir::WorkdirSessionRouter::new()),
+        ),
         true,
         false,
     )
@@ -1303,7 +1306,10 @@ async fn assert_config_production_http_adapter(
     .unwrap();
     worker::feature::builtin::manage_workdir::wip::mount_workspace_workdir_wip(
         &mut mounts,
-        &worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(client),
+        &worker::feature::builtin::manage_workdir::ManageWorkdirFeature::new(
+            client,
+            Arc::new(workdir::WorkdirSessionRouter::new()),
+        ),
         true,
         false,
     )

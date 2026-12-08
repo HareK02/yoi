@@ -180,8 +180,8 @@ pub(super) fn validate_capture(
     member: &WorkerRemovalSessionMember,
     slice: session_store::capture::RecordingCaptureSlice,
     budget: usize,
-) -> Result<session_store::capture::CaptureDto> {
-    if slice.capture.session_id != member.session_id.to_string()
+) -> Result<session_store::capture::SessionCapture> {
+    if slice.capture.session_id() != member.session_id.to_string()
         || serde_json::to_vec(&slice)
             .map_err(|error| Error::Store(error.to_string()))?
             .len()

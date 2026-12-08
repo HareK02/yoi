@@ -143,8 +143,12 @@ async fn backend_operation(
             format!("/api/w/{TEST_WORKSPACE_ID}/workers/remove"),
             json!({"target_runtime_id":target.runtime_id,"target_worker_id":target.worker_id,"reason":"authorization matrix"}),
         ),
-        "cancel" | "stop" => (
-            format!("{base}/{permission}"),
+        "cancel" => (
+            format!("{base}/cancel"),
+            json!({"request_id":Uuid::now_v7().to_string(),"expected_observation_token":"not-used-before-authorization","reason":"authorization matrix"}),
+        ),
+        "stop" => (
+            format!("{base}/stop"),
             json!({"reason":"authorization matrix"}),
         ),
         _ => panic!("unknown matrix operation {permission}"),
@@ -335,6 +339,10 @@ fn tool_arguments(name: &str, target: &RuntimeWorkerRef) -> Value {
     let mut args = json!({"target":subject_value(target)});
     match name {
         "WorkerSendInput" | "WorkerNotify" => args["content"] = json!("public tool input"),
+        "WorkerCancel" => {
+            args["request_id"] = json!("denied-cancel-intent");
+            args["expected_observation_token"] = json!("not-used-before-authorization");
+        }
         "WorkerRemove" => args["reason"] = json!("must not remove"),
         "WorkerRestore" => {
             args["expected_observation_token"] = json!("not-used-before-authorization");

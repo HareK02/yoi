@@ -12,8 +12,8 @@ use crate::{Result, TicketError, sqlite_err};
 
 const MIGRATION_TABLE: &str = "ticket_schema_migrations";
 const MAX_SCHEMA_DIAGNOSTICS: usize = 32;
-const LATEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 17;
-const OLDEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 15;
+const LATEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 18;
+const OLDEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 16;
 const BASELINE_MIGRATION_NAME: &str = "ticket schema baseline";
 
 #[derive(Clone, Copy)]
@@ -321,16 +321,16 @@ pub fn migrate_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
 /// composer and request paths must use read-only verification instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoricalTicketSchemaTarget {
-    /// Service outbox, before work-decomposition parent links.
-    Outbox15,
     /// Work decomposition, before retiring historical orchestration records.
     ParentLinks16,
+    /// Retired orchestration records, before related Worker evidence.
+    PlanRetired17,
 }
 impl HistoricalTicketSchemaTarget {
     fn shape(self) -> TicketSchemaShape {
         match self {
-            Self::Outbox15 => TicketSchemaShape::Outbox15,
             Self::ParentLinks16 => TicketSchemaShape::ParentLinks16,
+            Self::PlanRetired17 => TicketSchemaShape::PlanRetired17,
         }
     }
 }
@@ -356,7 +356,7 @@ pub fn migrate_historical_sqlite_ticket_schema_in_transaction(
 /// A savepoint rolls back this component on failure without committing host work.
 /// Already-current schemas are verified, never repaired or backfilled.
 pub fn migrate_sqlite_ticket_schema_in_transaction(connection: &Connection) -> Result<()> {
-    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::PlanRetired17)
+    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::RelatedWorkers18)
 }
 
 fn migrate_ticket_schema_to_in_transaction(
@@ -422,30 +422,30 @@ fn migrate_ticket_schema_to_in_transaction(
 
 #[derive(Clone, Copy)]
 enum TicketSchemaShape {
-    Outbox15,
     ParentLinks16,
     PlanRetired17,
+    RelatedWorkers18,
     #[cfg(test)]
-    TestNext18,
+    TestNext19,
 }
 impl TicketSchemaShape {
     fn from_version(version: i64) -> Self {
         match version {
-            15 => Self::Outbox15,
             16 => Self::ParentLinks16,
             17 => Self::PlanRetired17,
+            18 => Self::RelatedWorkers18,
             #[cfg(test)]
-            18 => Self::TestNext18,
+            19 => Self::TestNext19,
             _ => unreachable!(),
         }
     }
     fn version(self) -> i64 {
         match self {
-            Self::Outbox15 => 15,
             Self::ParentLinks16 => 16,
             Self::PlanRetired17 => 17,
+            Self::RelatedWorkers18 => 18,
             #[cfg(test)]
-            Self::TestNext18 => 18,
+            Self::TestNext19 => 19,
         }
     }
 
@@ -474,7 +474,7 @@ pub fn verify_historical_sqlite_ticket_schema(
 
 /// Verifies the current Ticket-owned SQLite schema without executing DDL.
 pub fn verify_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
-    verify_ticket_schema_shape(connection, TicketSchemaShape::PlanRetired17)
+    verify_ticket_schema_shape(connection, TicketSchemaShape::RelatedWorkers18)
 }
 
 fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape) -> Result<()> {
@@ -780,14 +780,6 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
         );
     }
     for table in OWNED_TABLES {
-        if shape.version() < 16
-            && matches!(
-                *table,
-                "typed_ticket_parent_links" | "typed_ticket_parent_operations"
-            )
-        {
-            continue;
-        }
         collect_foreign_key_check_diagnostics(connection, table, &mut diagnostics);
     }
 
@@ -806,11 +798,12 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
     }
     collect_content_change_diagnostics(connection, &mut diagnostics)?;
     collect_service_outbox_diagnostics(connection, &mut diagnostics)?;
-    if shape.version() >= 16 {
-        collect_parent_link_diagnostics(connection, &mut diagnostics)?;
+    collect_parent_link_diagnostics(connection, &mut diagnostics)?;
+    if shape.version() >= 18 {
+        collect_related_worker_diagnostics(connection, &mut diagnostics)?;
     }
     #[cfg(test)]
-    if matches!(shape, TicketSchemaShape::TestNext18) {
+    if matches!(shape, TicketSchemaShape::TestNext19) {
         future_tests::collect_extension_diagnostics(connection, &mut diagnostics)?;
     }
     if diagnostics.is_empty() {
@@ -844,9 +837,12 @@ fn install_schema(connection: &Connection, shape: TicketSchemaShape) -> Result<(
     connection
         .execute_batch(crate::service_outbox::OUTBOX_SCHEMA_SQL)
         .map_err(sqlite_err)?;
-    if shape.version() >= 16 {
+    connection
+        .execute_batch(crate::parent_links::SCHEMA_SQL)
+        .map_err(sqlite_err)?;
+    if shape.version() >= 18 {
         connection
-            .execute_batch(crate::parent_links::SCHEMA_SQL)
+            .execute_batch(crate::related_workers::SCHEMA_SQL)
             .map_err(sqlite_err)?;
     }
     if shape.version() < 17 {
@@ -855,7 +851,7 @@ fn install_schema(connection: &Connection, shape: TicketSchemaShape) -> Result<(
             .map_err(sqlite_err)?;
     }
     #[cfg(test)]
-    if matches!(shape, TicketSchemaShape::TestNext18) {
+    if matches!(shape, TicketSchemaShape::TestNext19) {
         future_tests::apply_extension(connection)?;
     }
     Ok(())
@@ -863,12 +859,10 @@ fn install_schema(connection: &Connection, shape: TicketSchemaShape) -> Result<(
 
 fn apply_component_migration(connection: &Connection, version: i64) -> Result<()> {
     match version {
-        16 => connection
-            .execute_batch(crate::parent_links::SCHEMA_SQL)
-            .map_err(sqlite_err),
         17 => crate::retire_orchestration_plans::migrate(connection),
+        18 => crate::related_workers::migrate(connection),
         #[cfg(test)]
-        18 => future_tests::apply_extension(connection),
+        19 => future_tests::apply_extension(connection),
         _ => unreachable!("bounded component migration"),
     }
 }
@@ -885,8 +879,9 @@ fn component_migration_name(version: i64) -> &'static str {
         15 => "Ticket Service transactional outbox",
         16 => "Ticket work-decomposition parent links",
         17 => "Retire Ticket orchestration plans into historical comments",
+        18 => "Ticket related Worker evidence",
         #[cfg(test)]
-        18 => future_tests::EXTENSION_NAME,
+        19 => future_tests::EXTENSION_NAME,
         _ => unreachable!("bounded component receipt"),
     }
 }
@@ -1011,6 +1006,44 @@ fn collect_parent_link_diagnostics(
             );
         }
     }
+    Ok(())
+}
+
+fn collect_related_worker_diagnostics(
+    connection: &Connection,
+    diagnostics: &mut Vec<String>,
+) -> Result<()> {
+    // Compare complete owned definitions, including composite Ticket FK, absence of
+    // Runtime/registry FKs, receipt uniqueness, append-only guards and transactional
+    // capture of newly inserted Worker assignment identities. Trigger
+    // bodies contain semicolons, so split at CREATE boundaries rather than ';'.
+    for ddl in crate::related_workers::SCHEMA_SQL.split("CREATE ").skip(1) {
+        let expected = format!("CREATE {}", ddl.trim().trim_end_matches(';'));
+        let words: Vec<_> = expected.split_whitespace().collect();
+        let kind = words[1].to_ascii_lowercase();
+        let name = words[2];
+        let actual: Option<String> = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2",
+                params![kind, name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let normalize = |sql: &str| {
+            sql.trim()
+                .trim_end_matches(';')
+                .split_whitespace()
+                .collect::<String>()
+        };
+        if actual.as_deref().map(normalize) != Some(normalize(&expected)) {
+            push_diagnostic(
+                diagnostics,
+                format!("invalid Ticket related Worker {kind} {name}"),
+            );
+        }
+    }
+    collect_foreign_key_check_diagnostics(connection, "typed_ticket_related_workers", diagnostics);
     Ok(())
 }
 
@@ -1577,7 +1610,7 @@ mod tests {
 
         let error = migrate_sqlite_ticket_schema(&connection).unwrap_err();
         assert!(error.to_string().contains(
-            "migration history must contain a canonical baseline and ordered migrations through 17"
+            "migration history must contain a canonical baseline and ordered migrations through 18"
         ));
         assert_eq!(load_applied_migrations(&connection).unwrap().len(), 2);
     }
@@ -1599,7 +1632,7 @@ mod tests {
 
         let error = migrate_sqlite_ticket_schema(&connection).unwrap_err();
         assert!(error.to_string().contains(
-            "migration history must contain a canonical baseline and ordered migrations through 17"
+            "migration history must contain a canonical baseline and ordered migrations through 18"
         ));
         assert!(!table_exists(&connection, "typed_tickets").unwrap());
     }

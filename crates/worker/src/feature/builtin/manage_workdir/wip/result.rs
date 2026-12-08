@@ -136,6 +136,7 @@ pub(super) fn attached() -> TypeExpr {
         field("workspace_id", true, TypeExpr::String),
         field("alias", true, TypeExpr::String),
         field("working_directory_id", true, TypeExpr::String),
+        field("connection_id", true, TypeExpr::String),
         field("capabilities", true, TypeExpr::Json),
         field("environment", true, TypeExpr::Json),
         field("attached", true, TypeExpr::Boolean),

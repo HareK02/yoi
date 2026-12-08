@@ -39,7 +39,7 @@ async fn show_worker(
 }
 
 #[tokio::test]
-async fn target_edits_preserve_worker_reads_and_input_but_deny_mismatched_workdirs() {
+async fn target_edits_preserve_independent_worker_connections_and_input() {
     for clear_targets in [false, true] {
         let fixture = assigned_fixture().await;
         let before_links = fixture
@@ -81,43 +81,45 @@ async fn target_edits_preserve_worker_reads_and_input_but_deny_mismatched_workdi
         assert_eq!(listed.workdir_attachments, shown.workdir_attachments);
         assert_eq!(shown.workdir_attachments.len(), 2);
         for attachment in &shown.workdir_attachments {
-            let denied = clear_targets || attachment.alias == "checkout";
-            assert_eq!(attachment.effective_permissions.read, !denied);
-            assert!(!attachment.effective_permissions.write);
-            assert!(!attachment.effective_permissions.command);
-            if denied {
-                assert!(shown.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.code == "worker_workdir_ticket_target_mismatch"
-                        && diagnostic
-                            .message
-                            .contains(&attachment.working_directory.working_directory_id)
-                }));
-                let workdir = fixture
-                    .api
-                    .store
-                    .get_workdir_registry(
-                        TEST_WORKSPACE_ID,
-                        &attachment.working_directory.working_directory_id,
-                    )
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(workdir.creation_selector.as_deref(), Some("develop"));
-                let link = before_links
-                    .iter()
-                    .find(|link| link.workdir_id == workdir.workdir_id)
-                    .unwrap();
-                assert!(
-                    effective_worker_workdir_capabilities(
-                        &fixture.api,
-                        &fixture.worker,
-                        &workdir,
-                        link.capabilities,
-                    )
-                    .is_err()
-                );
-            }
+            let link = before_links
+                .iter()
+                .find(|link| link.alias == attachment.alias)
+                .unwrap();
+            let workdir = fixture
+                .api
+                .store
+                .get_workdir_registry(TEST_WORKSPACE_ID, &link.workdir_id)
+                .unwrap()
+                .unwrap();
+            let effective = effective_worker_workdir_capabilities(
+                &fixture.api,
+                &fixture.worker,
+                &workdir,
+                link.capabilities,
+            )
+            .unwrap();
+            assert_eq!(effective, link.capabilities);
+            assert_eq!(
+                attachment.effective_permissions.read,
+                effective.supports(workdir::WorkdirSessionCapability::Read)
+            );
+            assert_eq!(
+                attachment.effective_permissions.write,
+                effective.supports(workdir::WorkdirSessionCapability::Write)
+            );
+            assert_eq!(
+                attachment.effective_permissions.command,
+                effective.supports(workdir::WorkdirSessionCapability::Command)
+            );
+            assert_eq!(workdir.creation_selector.as_deref(), Some("develop"));
         }
-        assert!(sync_runtime_worker_workdir_attachments(&fixture.api, &fixture.worker).is_err());
+        assert!(
+            shown
+                .diagnostics
+                .iter()
+                .all(|diagnostic| { diagnostic.code != "worker_workdir_ticket_target_mismatch" })
+        );
+        sync_runtime_worker_workdir_attachments(&fixture.api, &fixture.worker).unwrap();
         let after_links = fixture
             .api
             .store
@@ -192,6 +194,12 @@ async fn worker_detail_is_independent_of_the_list_limit() {
 #[tokio::test]
 async fn unrelated_projection_errors_do_not_block_worker_detail_or_become_grants() {
     let fixture = assigned_fixture().await;
+    let Json(before) = show_worker(&fixture.api, &fixture.worker).await.unwrap();
+    let links = fixture
+        .api
+        .store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
+        .unwrap();
     fixture
         .api
         .config_store
@@ -204,11 +212,15 @@ async fn unrelated_projection_errors_do_not_block_worker_detail_or_become_grants
     seed_worker_source_member(&fixture.api, &unrelated.runtime_id, &unrelated.worker_id);
     let Json(detail) = show_worker(&fixture.api, &unrelated).await.unwrap();
     assert_eq!(detail.worker_id, unrelated.worker_id);
-    let error = show_worker(&fixture.api, &fixture.worker)
-        .await
-        .unwrap_err();
+    let Json(after) = show_worker(&fixture.api, &fixture.worker).await.unwrap();
+    assert_eq!(after.workdir_attachments, before.workdir_attachments);
     assert_eq!(
-        api_error_status(&error.error),
-        StatusCode::INTERNAL_SERVER_ERROR
+        fixture
+            .api
+            .store
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
+            .unwrap(),
+        links,
+        "unrelated Ticket projection failures cannot mint connection grants"
     );
 }

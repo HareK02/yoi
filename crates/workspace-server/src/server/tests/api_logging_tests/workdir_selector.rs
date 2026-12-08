@@ -1,9 +1,10 @@
-//! Signed self Workdir HTTP -> real Ticket assignment/storage/capability checks
+//! Signed self Workdir HTTP -> retained connection/source capability checks
 //! -> local provider. Only Runtime session lookup is replaced by the fixture.
 use super::*;
 
 #[tokio::test]
-async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_repository_access() {
+async fn self_workdir_operations_use_connection_capabilities_not_ticket_targets_or_creation_selector()
+ {
     use workdir::WorkdirSessionCapabilities as Caps;
     let mut fixture = manual_worker_assignment_fixture().await;
     let Json(assignment) = scoped_set_ticket_assignment(
@@ -59,7 +60,7 @@ async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_re
             Some(&fixture.worker.worker_id),
             "POST",
             &path,
-            serde_json::to_vec(&json!({"target_workdir": alias, "operation": operation})).unwrap(),
+            serde_json::to_vec(&json!({"target_workdir": alias, "expected_connection_id": connection_id(&fixture.api, &fixture.worker, alias), "operation": operation})).unwrap(),
         )
     };
     let read = json!({"operation":"read", "request":{"path":"proof.txt", "offset":0, "limit":10, "max_bytes":1024}});
@@ -125,6 +126,8 @@ async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_re
             },
         )
         .unwrap();
+    // Ticket target edits neither shrink checkout's retained write permission
+    // nor widen docs' read-only connection. Their identities remain unchanged.
     for alias in ["checkout", "docs"] {
         let (status, body, _) = request_with_logs(app.clone(), request(alias, read.clone())).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -133,14 +136,25 @@ async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_re
             request(
                 alias,
                 json!({
-                    "operation":"write", "request":{"path":"blocked.txt", "content":[120]}
+                    "operation":"write", "request":{"path":"after-target-edit.txt", "content":[120]}
                 }),
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            status,
+            if alias == "checkout" {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{body}"
+        );
     }
-    assert!(!root.path().join("blocked.txt").exists());
+    assert_eq!(
+        std::fs::read(root.path().join("after-target-edit.txt")).unwrap(),
+        b"x"
+    );
     backend
         .edit_item(
             fixture.ticket_id.clone().into(),
@@ -151,7 +165,11 @@ async fn self_workdir_operations_ignore_creation_selector_but_enforce_current_re
         )
         .unwrap();
     let (status, body, _) = request_with_logs(app, request("checkout", read)).await;
-    assert!(!status.is_success(), "{body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "clearing Ticket targets is not resource revocation: {body}"
+    );
     for id in [&fixture.main_workdir_id, &fixture.docs_workdir_id] {
         assert_eq!(
             fixture

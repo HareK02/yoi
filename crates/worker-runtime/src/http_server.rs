@@ -15,6 +15,8 @@ mod controller_fixture;
 mod runtime_management_api;
 #[cfg(test)]
 mod workdir_close_tests;
+#[cfg(test)]
+mod workdir_operation_lifetime_tests;
 
 use crate::auth::{RuntimeAuthContext, unix_now_seconds};
 use crate::catalog::{
@@ -314,6 +316,13 @@ fn runtime_http_router_with_auth_and_ssh_keyscan_program(
             post(publish_repository_source),
         )
         .route(
+            remaining_route(
+                runtime_api::RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY,
+                &["POST"],
+            ),
+            post(working_directory_filesystem_capacity),
+        )
+        .route(
             remaining_route(runtime_api::RUNTIME_ROUTE_WORKDIR_SESSIONS, &["POST"]),
             post(open_workdir_session),
         )
@@ -393,6 +402,8 @@ struct RuntimeHttpWorkdirSession {
     owner: RuntimeWorkspaceScope,
     session: WorkdirSessionHandle,
     owner_worker_id: Option<String>,
+    prepared_binding: Option<workdir::http::PreparedWorkdirSessionBinding>,
+    source_policy: Option<workdir::http::ProviderWorkdirSourcePolicy>,
     operations: Arc<tokio::sync::RwLock<()>>,
     close_attempt: Option<tokio::sync::watch::Receiver<Option<RuntimeHttpWorkdirCloseResult>>>,
 }
@@ -992,6 +1003,14 @@ async fn open_workdir_session(
                 .ok_or_else(RuntimeHttpWorkdirError::invalid_request)
         })
         .transpose()?;
+    if let Some(binding) = &request.prepared_binding {
+        if binding.working_directory_id != working_directory_id
+            || request.owner_worker_id.as_deref() != Some(binding.worker_id.as_str())
+            || request.source_policy.as_ref() != Some(&binding.source_policy)
+        {
+            return Err(RuntimeHttpWorkdirError::invalid_request());
+        }
+    }
     // Deadline validation and pruning share the admission fence with DELETE.
     let mut closed = state
         .closed_workdir_sessions
@@ -1014,6 +1033,8 @@ async fn open_workdir_session(
         if record.owner != owner
             || record.session.workdir().id().as_str() != working_directory_id
             || record.owner_worker_id != request.owner_worker_id
+            || record.prepared_binding != request.prepared_binding
+            || record.source_policy != request.source_policy
             || record.close_attempt.is_some()
         {
             return Err(RuntimeHttpWorkdirError::not_found());
@@ -1026,10 +1047,24 @@ async fn open_workdir_session(
         }));
     }
     closed.reserve(owner.clone(), &session_id, false)?;
-    let session = state
-        .runtime
-        .open_workdir_session_scoped(&owner, &working_directory_id, owner_worker_ref.as_ref())
-        .map_err(RuntimeHttpWorkdirError::runtime)?;
+    let session = match &request.prepared_binding {
+        Some(binding) => state
+            .runtime
+            .open_prepared_workdir_session_scoped(&owner, binding),
+        None if request.source_policy.is_some() => {
+            state.runtime.open_profile_workdir_session_scoped(
+                &owner,
+                &working_directory_id,
+                request.source_policy.as_ref().expect("checked policy"),
+            )
+        }
+        None => state.runtime.open_workdir_session_scoped(
+            &owner,
+            &working_directory_id,
+            owner_worker_ref.as_ref(),
+        ),
+    }
+    .map_err(RuntimeHttpWorkdirError::runtime)?;
     let response = OpenWorkdirSessionResponse {
         session_id: session_id.clone(),
         workdir_id: session.workdir().id().clone(),
@@ -1045,11 +1080,29 @@ async fn open_workdir_session(
             owner,
             session,
             owner_worker_id: request.owner_worker_id,
+            prepared_binding: request.prepared_binding,
+            source_policy: request.source_policy,
             operations: Default::default(),
             close_attempt: None,
         },
     );
     Ok(Json(response))
+}
+
+async fn working_directory_filesystem_capacity(
+    State(state): State<RuntimeHttpState>,
+    Path(working_directory_id): Path<String>,
+    auth: Option<Extension<RuntimeAuthContext>>,
+    body: Result<Json<workdir::FilesystemCapacityRequest>, JsonRejection>,
+) -> Result<Json<workdir::FilesystemCapacityResult>, RuntimeHttpWorkdirError> {
+    let Json(request) = body.map_err(|_| RuntimeHttpWorkdirError::invalid_request())?;
+    let owner = required_workdir_owner(auth)?;
+    state
+        .runtime
+        .working_directory_filesystem_capacity_scoped(&owner, &working_directory_id, request)
+        .await
+        .map(Json)
+        .map_err(RuntimeHttpWorkdirError::from)
 }
 
 async fn run_workdir_session_operation(
@@ -1059,53 +1112,65 @@ async fn run_workdir_session_operation(
     body: Result<Json<WorkdirSessionOperationRequest>, JsonRejection>,
 ) -> Result<Json<WorkdirSessionOperationResult>, RuntimeHttpWorkdirError> {
     let Json(request) = body.map_err(|_| RuntimeHttpWorkdirError::invalid_request())?;
-    let owner = required_workdir_owner(auth)?;
-    let (source, _operation) = {
-        let sessions = state
-            .workdir_sessions
-            .lock()
-            .map_err(|_| RuntimeHttpWorkdirError::internal())?;
-        let record = sessions
-            .get(&session_id)
-            .filter(|record| record.owner == owner && record.close_attempt.is_none())
-            .ok_or_else(RuntimeHttpWorkdirError::not_found)?;
-        let operation = record
-            .operations
-            .clone()
-            .try_read_owned()
-            .map_err(|_| RuntimeHttpWorkdirError::not_found())?;
-        (record.session.clone(), operation)
-    };
-    let result = tokio::spawn(async move {
-        let session = source.as_ref();
-        let _operation = _operation;
-        let operation = request.operation;
-
-        let result = match operation {
-            WorkdirSessionOperation::CommandOutput(request) if request.wait => {
-                let cursor = request.cursor;
-                let output = match tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    session.command_output(request),
-                )
-                .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => CommandOutput {
-                        chunks: Vec::new(),
-                        next_cursor: cursor,
-                        terminal: None,
-                    },
-                };
-                WorkdirSessionOperationResult::CommandOutput(output)
-            }
-            operation => dispatch_workdir_session_operation(session, operation).await?,
+    let reference = request
+        .operation_ref
+        .unwrap_or_else(workdir::diagnostic::OperationRef::fresh);
+    workdir::diagnostic::scope(reference, async {
+        let owner = required_workdir_owner(auth)?;
+        let (source, _operation) = {
+            let sessions = state
+                .workdir_sessions
+                .lock()
+                .map_err(|_| RuntimeHttpWorkdirError::internal())?;
+            let record = sessions
+                .get(&session_id)
+                .filter(|record| record.owner == owner && record.close_attempt.is_none())
+                .ok_or_else(RuntimeHttpWorkdirError::not_found)?;
+            let operation = record
+                .operations
+                .clone()
+                .try_read_owned()
+                .map_err(|_| RuntimeHttpWorkdirError::not_found())?;
+            (record.session.clone(), operation)
         };
-        Ok::<_, RuntimeHttpWorkdirError>(result)
+        // Tokio task-local values do not cross spawn; explicitly carry the diagnostic
+        // into the provider task without altering the admission/close fence.
+        let result = tokio::spawn(workdir::diagnostic::scope(reference, async move {
+            let session = source.as_ref();
+            let _operation = _operation;
+            let operation = request.operation;
+
+            let result = match operation {
+                WorkdirSessionOperation::CommandOutput(request) if request.wait => {
+                    let cursor = request.cursor;
+                    let output = match tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        session.command_output(request),
+                    )
+                    .await
+                    {
+                        Ok(result) => result?,
+                        Err(_) => CommandOutput {
+                            chunks: Vec::new(),
+                            next_cursor: cursor,
+                            terminal: None,
+                        },
+                    };
+                    WorkdirSessionOperationResult::CommandOutput(output)
+                }
+                operation => dispatch_workdir_session_operation(session, operation).await?,
+            };
+            Ok::<_, RuntimeHttpWorkdirError>(result)
+        }))
+        .await
+        .map_err(|_| RuntimeHttpWorkdirError::internal())??;
+        Ok(Json(result))
     })
     .await
-    .map_err(|_| RuntimeHttpWorkdirError::internal())??;
-    Ok(Json(result))
+    .map_err(|mut error: RuntimeHttpWorkdirError| {
+        error.payload.operation_ref = Some(reference);
+        error
+    })
 }
 
 async fn close_workdir_session(
@@ -2416,7 +2481,8 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
         return Some(SSH_HOST_KEY_PROBE_OPERATION);
     }
     if path.starts_with("/v1/workdir-sessions")
-        || (path.starts_with("/v1/working-directories/") && path.ends_with("/sessions"))
+        || (path.starts_with("/v1/working-directories/")
+            && (path.ends_with("/sessions") || path.ends_with("/filesystem-capacity")))
     {
         return Some("workdirs:operate");
     }
@@ -2445,6 +2511,16 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
     ) && *method == Method::POST
     {
         return Some("workers:delete");
+    }
+    // Cancellation admission mutates execution; its POST outcome lookup is read-only.
+    // Both still pass through the ordinary Worker-bound capability verification.
+    if path.starts_with("/v1/workers/") && *method == Method::POST {
+        if path.ends_with("/cancel/operations") {
+            return Some("workers:stop");
+        }
+        if path.ends_with("/cancel/outcome") {
+            return Some("workers:read");
+        }
     }
     if path.ends_with("/stop")
         || path.ends_with("/stop/outcome")
@@ -2493,6 +2569,8 @@ impl RuntimeHttpWorkdirError {
         Self {
             status,
             payload: WorkdirTransportError {
+                host_authorization: None,
+                operation_ref: workdir::diagnostic::current(),
                 failure_reason: None,
                 denial_reason: None,
                 code,
@@ -2586,6 +2664,7 @@ impl IntoResponse for RuntimeHttpWorkdirError {
             tracing::warn!(
                 target: "worker_runtime::workdir",
                 event = "workdir_provider_failure",
+                operation_ref = self.payload.operation_ref.map(tracing::field::display),
                 status = self.status.as_u16(),
                 code = self.payload.code.as_str(),
                 failure_reason = reason.as_str(),
@@ -2849,6 +2928,9 @@ fn status_for_runtime_error(error: &RuntimeError) -> StatusCode {
         | RuntimeError::StopRequestInterrupted { .. }
         | RuntimeError::StopRequestFailed { .. }
         | RuntimeError::StopAdmissionBusy { .. }
+        | RuntimeError::CancelObservationStale { .. }
+        | RuntimeError::CancelRequestConflict { .. }
+        | RuntimeError::CancelResultCapacity { .. }
         | RuntimeError::WorkdirAttachmentsRequestConflict { .. }
         | RuntimeError::WorkdirAttachmentsGenerationStale { .. }
         | RuntimeError::RuntimeStoreAlreadyOpen { .. }
@@ -2891,7 +2973,10 @@ fn code_for_runtime_error(error: &RuntimeError) -> String {
         RuntimeError::StopAdmissionBusy { .. } => "stop_admission_busy".to_string(),
         RuntimeError::StopRequestInterrupted { .. } => "stop_request_interrupted".into(),
         RuntimeError::StopRequestFailed { .. }
-        | RuntimeError::WorkerStopPersistenceFailed { .. } => error.control_cause().reason().into(),
+        | RuntimeError::WorkerStopPersistenceFailed { .. }
+        | RuntimeError::CancelObservationStale { .. }
+        | RuntimeError::CancelRequestConflict { .. }
+        | RuntimeError::CancelResultCapacity { .. } => error.control_cause().reason().into(),
         RuntimeError::WorkdirAttachmentsRequestConflict { .. } => {
             "workdir_attachments_request_conflict".to_string()
         }
@@ -2952,11 +3037,15 @@ mod tests {
     mod attachment_operation_tests;
     #[cfg(feature = "fs-store")]
     mod attachment_sync_tests;
+    mod cancel_operation_tests;
     mod command_admission_result_tests;
     mod command_transport_tests;
+    mod create_reentry_tests;
+    mod filesystem_capacity_tests;
     mod runtime_workdir_failure_tests;
     #[cfg(feature = "fs-store")]
     mod session_material_tests;
+    mod workdir_tool_diagnostic_tests;
 
     use super::*;
     use crate::auth::RuntimeIdentityMaterial;
@@ -3095,6 +3184,7 @@ mod tests {
             runtime_api::RUNTIME_ROUTE_SSH_PROBE,
             runtime_api::RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE,
             runtime_api::RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH,
+            runtime_api::RUNTIME_ROUTE_WORKING_DIRECTORY_FILESYSTEM_CAPACITY,
             runtime_api::RUNTIME_ROUTE_WORKDIR_SESSIONS,
             runtime_api::RUNTIME_ROUTE_WORKDIR_SESSION_OPERATIONS,
             runtime_api::RUNTIME_ROUTE_WORKDIR_SESSION,
@@ -3588,6 +3678,8 @@ mod tests {
                     owner: RuntimeWorkspaceScope::new("workspace-a", "https://backend.test"),
                     session,
                     owner_worker_id: None,
+                    prepared_binding: None,
+                    source_policy: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },
@@ -3602,6 +3694,7 @@ mod tests {
             .with_state(state.clone())
             .layer(middleware::from_fn_with_state(state, require_runtime_auth));
         let body = serde_json::to_vec(&WorkdirSessionOperationRequest {
+            operation_ref: None,
             operation: WorkdirSessionOperation::Stat(StatRequest {
                 path: WorkdirPath::new("hello.txt").unwrap(),
             }),
@@ -3738,6 +3831,15 @@ mod tests {
             required_runtime_permission(&Method::POST, "/v1/workers/7/workdir-attachments"),
             Some("workers:input")
         );
+        for path in [
+            "/v1/workers/7/workdir-attachments/changes/apply",
+            "/v1/workers/7/workdir-attachments/changes/settle",
+        ] {
+            assert_eq!(
+                required_runtime_permission(&Method::POST, path),
+                Some("workers:input")
+            );
+        }
     }
 
     fn test_bundle(profile: ProfileSelector) -> ConfigBundle {
@@ -3902,6 +4004,8 @@ mod tests {
                     owner: owner.clone(),
                     session: session.clone(),
                     owner_worker_id: None,
+                    prepared_binding: None,
+                    source_policy: None,
                     operations: Default::default(),
                     close_attempt: None,
                 },
@@ -3916,6 +4020,7 @@ mod tests {
             expires_at: u64::MAX,
         };
         let operation = WorkdirSessionOperationRequest {
+            operation_ref: None,
             operation: WorkdirSessionOperation::Stat(StatRequest {
                 path: WorkdirPath::new("hello.txt").expect("logical path"),
             }),
@@ -3932,6 +4037,7 @@ mod tests {
         assert!(matches!(result, WorkdirSessionOperationResult::Stat(_)));
 
         let authorization = WorkdirSessionOperationRequest {
+            operation_ref: None,
             operation: WorkdirSessionOperation::AuthorizeScope(
                 workdir::WorkdirScopeAuthorizationRequest {
                     rules: vec![workdir::WorkdirToolScopeRule {
@@ -3965,6 +4071,7 @@ mod tests {
             symlink_policy: Default::default(),
         };
         let overlap = WorkdirSessionOperationRequest {
+            operation_ref: None,
             operation: WorkdirSessionOperation::ScopeRulesOverlap(
                 workdir::WorkdirScopeOverlapRequest {
                     left: overlap_rule.clone(),
@@ -3986,6 +4093,7 @@ mod tests {
         ));
 
         let grep = WorkdirSessionOperationRequest {
+            operation_ref: None,
             operation: WorkdirSessionOperation::Grep(GrepRequest {
                 pattern: "hello".into(),
                 path: WorkdirPath::new("hello.txt").unwrap(),

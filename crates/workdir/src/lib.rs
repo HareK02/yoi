@@ -1,11 +1,15 @@
 #![doc = include_str!("../README.md")]
 
 pub mod audit;
+pub mod authorization;
 pub mod checkout;
+pub mod diagnostic;
 pub use checkout::{
     CheckoutObservation, CheckoutOperation, CheckoutOutput, CheckoutRequest, CheckoutResult,
     CheckoutSearchOperation, CheckoutSearchRequest, CheckoutSearchResult,
 };
+mod capacity;
+pub use capacity::CheckedFilesystemCapacityRequest;
 mod command_host;
 pub use command_host::CommandHost;
 mod environment;
@@ -36,20 +40,22 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 pub use fs_operation::{
-    BoundedReadLimits, ContentHash, EditRequest, EditResult, EntryKind, FsPath as WorkdirPath,
+    BoundedReadLimits, CapacityCount, ContentHash, EditRequest, EditResult, EntryKind,
+    FilesystemCapacityRequest, FilesystemCapacityResult, FilesystemInodes, FsPath as WorkdirPath,
     GlobRequest, GlobResult, GrepOutputMode, GrepRequest, GrepResult, ListCursor, ListEntry,
     ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest, ReadResult,
     StatRequest, StatResult, WriteRequest, WriteResult,
 };
 pub use http::dispatch_workdir_session_operation;
 pub use local::{
-    ExternalWorkdirRoot, LocalWorkdirSession, SymlinkInfo, WorkdirSessionResource, direct_symlink,
-    first_symlink,
+    ExternalWorkdirRoot, LocalWorkdirSession, SymlinkInfo, WorkdirOperationResources,
+    WorkdirSessionResource, direct_symlink, first_symlink,
 };
 pub use operation::*;
 pub use router::{
     ExclusiveWorkdirOperation, ResolvedWorkdirSession, RoutedWorkdirSession,
-    WorkdirAttachmentAlias, WorkdirRouteError, WorkdirRouteErrorCode, WorkdirSessionRouter,
+    WorkdirAttachmentAlias, WorkdirAttachmentSessionOpener, WorkdirAttachmentSessionRequest,
+    WorkdirRouteError, WorkdirRouteErrorCode, WorkdirSessionRouter,
 };
 pub use scope::{
     ReadOnlyWorkdirSession, WorkdirScopeAuthorizationRequest, WorkdirScopeLease,
@@ -206,6 +212,19 @@ pub trait WorkdirSession: std::fmt::Debug + Send + Sync {
     fn workdir(&self) -> &Workdir;
     fn capabilities(&self) -> WorkdirSessionCapabilities;
 
+    /// Durable attachment lifetime, when the Host binds this handle to one.
+    /// This observation fences local route reuse; it does not grant operation authority.
+    fn attachment_connection_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// A Backend transport may be replaced only when all execution policy lives
+    /// with its retained Backend/provider source. Authority/lease wrappers must
+    /// not forward this marker: a connection ID alone cannot transfer policy.
+    fn backend_owned_attachment_connection(&self) -> Option<&str> {
+        None
+    }
+
     /// Describe the coordinates used by this session, not a caller's Profile
     /// or filesystem authority. Root-coordinate providers use the default;
     /// coordinate and authority wrappers must project their effective view.
@@ -268,6 +287,30 @@ pub trait WorkdirSession: std::fmt::Debug + Send + Sync {
             "checked checkout execution".into(),
         ))
     }
+    async fn filesystem_capacity(
+        &self,
+        _request: FilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        Err(WorkdirError::UnsupportedOperation(
+            "filesystem capacity".into(),
+        ))
+    }
+
+    /// Forward scope layers to the provider that pins and measures the target.
+    /// Legacy providers must not split authorization from measurement.
+    async fn checked_filesystem_capacity(
+        &self,
+        request: CheckedFilesystemCapacityRequest,
+    ) -> Result<FilesystemCapacityResult, WorkdirError> {
+        request.validate()?;
+        if !request.scope_layers.is_empty() {
+            return Err(WorkdirError::UnsupportedOperation(
+                "checked filesystem capacity".into(),
+            ));
+        }
+        self.filesystem_capacity(request.request).await
+    }
+
     async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError>;
     async fn read(&self, request: ReadRequest) -> Result<ReadResult, WorkdirError>;
     async fn read_bytes(
@@ -430,8 +473,22 @@ impl From<&str> for WorkdirDenial {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkdirFailureReason {
+    HostAuthorizationDenied,
+    HostAuthorizationUnavailable,
+    HostAuthorizationTransport,
+    HostAuthorizationResponseInvalid,
+    HostAuthorizationOutcomeUnknown,
+    HostAuthorizationRejected,
+    HostAuthorizationRequestFailed,
     SessionClosed,
+    AttachmentRevoked,
+    AttachmentAdmissionClosed,
     ProviderUnavailable,
+    ProviderBusy,
+    ProviderLockPoisoned,
+    ProviderCapacityReached,
+    ProviderIoFailed,
+    ProviderIoTimeout,
     ProviderGrantExpired,
     ProviderAdmissionClosed,
     ProviderDispatchRejected,
@@ -470,8 +527,22 @@ pub enum WorkdirFailureReason {
 impl WorkdirFailureReason {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::HostAuthorizationDenied => "host_authorization_denied",
+            Self::HostAuthorizationUnavailable => "host_authorization_unavailable",
+            Self::HostAuthorizationTransport => "host_authorization_transport",
+            Self::HostAuthorizationResponseInvalid => "host_authorization_response_invalid",
+            Self::HostAuthorizationOutcomeUnknown => "host_authorization_outcome_unknown",
+            Self::HostAuthorizationRejected => "host_authorization_rejected",
+            Self::HostAuthorizationRequestFailed => "host_authorization_request_failed",
             Self::SessionClosed => "session_closed",
+            Self::AttachmentRevoked => "attachment_revoked",
+            Self::AttachmentAdmissionClosed => "attachment_admission_closed",
             Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderBusy => "provider_busy",
+            Self::ProviderLockPoisoned => "provider_lock_poisoned",
+            Self::ProviderCapacityReached => "provider_capacity_reached",
+            Self::ProviderIoFailed => "provider_io_failed",
+            Self::ProviderIoTimeout => "provider_io_timeout",
             Self::ProviderGrantExpired => "provider_grant_expired",
             Self::ProviderAdmissionClosed => "provider_admission_closed",
             Self::ProviderDispatchRejected => "provider_dispatch_rejected",
@@ -512,8 +583,19 @@ impl WorkdirFailureReason {
     pub const fn stage(self) -> WorkdirFailureStage {
         use WorkdirFailureStage as Stage;
         match self {
-            Self::SessionClosed => Stage::Session,
-            Self::ProviderUnavailable => Stage::Provider,
+            Self::HostAuthorizationDenied
+            | Self::HostAuthorizationUnavailable
+            | Self::HostAuthorizationTransport
+            | Self::HostAuthorizationResponseInvalid
+            | Self::HostAuthorizationOutcomeUnknown
+            | Self::HostAuthorizationRejected
+            | Self::HostAuthorizationRequestFailed => Stage::HostAuthorization,
+            Self::SessionClosed | Self::AttachmentRevoked | Self::AttachmentAdmissionClosed => {
+                Stage::Session
+            }
+            Self::ProviderUnavailable | Self::ProviderCapacityReached => Stage::Provider,
+            Self::ProviderBusy | Self::ProviderLockPoisoned => Stage::ProviderLock,
+            Self::ProviderIoFailed | Self::ProviderIoTimeout => Stage::ProviderIo,
             Self::ProviderGrantExpired | Self::ProviderAdmissionClosed => Stage::ProviderAdmission,
             Self::ProviderDispatchRejected => Stage::ProviderDispatch,
             Self::ProviderResponseLost | Self::ProviderOperationTimeout => Stage::ProviderResponse,
@@ -551,8 +633,11 @@ impl WorkdirFailureReason {
 /// Internal operational boundary derived only from a bounded reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkdirFailureStage {
+    HostAuthorization,
     Session,
     Provider,
+    ProviderLock,
+    ProviderIo,
     ProviderAdmission,
     ProviderDispatch,
     ProviderResponse,
@@ -571,6 +656,8 @@ impl WorkdirFailureStage {
         match self {
             Self::Session => "session",
             Self::Provider => "provider",
+            Self::ProviderLock => "provider_lock",
+            Self::ProviderIo => "provider_io",
             Self::ProviderAdmission => "provider_admission",
             Self::ProviderDispatch => "provider_dispatch",
             Self::ProviderResponse => "provider_response",
@@ -581,6 +668,7 @@ impl WorkdirFailureStage {
             Self::ResponseValidation => "response_validation",
             Self::SessionOpen => "session_open",
             Self::AuthorizationPreparation => "authorization_preparation",
+            Self::HostAuthorization => "host_authorization",
             Self::Runtime => "runtime",
         }
     }
@@ -588,6 +676,18 @@ impl WorkdirFailureStage {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkdirError {
+    #[error("{source}")]
+    HostAuthorizationContext {
+        diagnostic: authorization::HostAuthorizationFailure,
+        #[source]
+        source: Box<WorkdirError>,
+    },
+    #[error("{source}")]
+    OperationContext {
+        operation_ref: diagnostic::OperationRef,
+        #[source]
+        source: Box<WorkdirError>,
+    },
     #[error("{source}")]
     FailureContext {
         reason: WorkdirFailureReason,
@@ -716,10 +816,41 @@ impl WorkdirError {
     /// and `denial_reason`: enrichment must not alter behavior or retry policy.
     pub fn classification_source(&self) -> &Self {
         let mut error = self;
-        while let Self::DenialContext { source, .. } | Self::FailureContext { source, .. } = error {
+        while let Self::DenialContext { source, .. }
+        | Self::FailureContext { source, .. }
+        | Self::OperationContext { source, .. }
+        | Self::HostAuthorizationContext { source, .. } = error
+        {
             error = source;
         }
         error
+    }
+
+    pub fn with_operation_ref(self, operation_ref: diagnostic::OperationRef) -> Self {
+        Self::OperationContext {
+            operation_ref,
+            source: Box::new(self),
+        }
+    }
+
+    pub fn operation_ref(&self) -> Option<diagnostic::OperationRef> {
+        match self {
+            Self::OperationContext { operation_ref, .. } => Some(*operation_ref),
+            Self::FailureContext { source, .. }
+            | Self::DenialContext { source, .. }
+            | Self::HostAuthorizationContext { source, .. } => source.operation_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn host_authorization(&self) -> Option<authorization::HostAuthorizationFailure> {
+        match self {
+            Self::HostAuthorizationContext { diagnostic, .. } => Some(*diagnostic),
+            Self::FailureContext { source, .. }
+            | Self::DenialContext { source, .. }
+            | Self::OperationContext { source, .. } => source.host_authorization(),
+            _ => None,
+        }
     }
 
     pub fn with_failure_reason(self, reason: WorkdirFailureReason) -> Self {
@@ -732,7 +863,9 @@ impl WorkdirError {
     pub fn failure_reason(&self) -> Option<WorkdirFailureReason> {
         match self {
             Self::FailureContext { reason, .. } => Some(*reason),
-            Self::DenialContext { source, .. } => source.failure_reason(),
+            Self::DenialContext { source, .. }
+            | Self::OperationContext { source, .. }
+            | Self::HostAuthorizationContext { source, .. } => source.failure_reason(),
             Self::SessionClosed => Some(WorkdirFailureReason::SessionClosed),
             Self::Unavailable(_) => Some(WorkdirFailureReason::ProviderUnavailable),
             _ => None,
@@ -752,7 +885,9 @@ impl WorkdirError {
         match self {
             Self::Denied(denial) => denial.reason,
             Self::DenialContext { reason, .. } => Some(*reason),
-            Self::FailureContext { source, .. } => source.denial_reason(),
+            Self::FailureContext { source, .. }
+            | Self::OperationContext { source, .. }
+            | Self::HostAuthorizationContext { source, .. } => source.denial_reason(),
             Self::OutOfScope(_) => Some(Reason::PathOutOfScope),
             Self::SymlinkOutOfScope { .. } => Some(Reason::SymlinkTargetOutOfScope),
             Self::ReadOnly(_) => Some(Reason::PathReadOnly),

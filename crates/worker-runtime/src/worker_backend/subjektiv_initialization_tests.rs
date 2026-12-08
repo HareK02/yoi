@@ -403,6 +403,10 @@ mod subjektiv_initialization_tests {
         if legacy_schema21 {
             let mut legacy_worker = saved_worker.clone();
             legacy_worker["schema_version"] = serde_json::json!(21);
+            legacy_worker
+                .as_object_mut()
+                .unwrap()
+                .remove("cancel_results");
             let legacy_request = legacy_worker["execution_state"]["execution"]["request"]
                 .as_object_mut()
                 .unwrap();

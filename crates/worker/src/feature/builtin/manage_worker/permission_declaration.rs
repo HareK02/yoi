@@ -47,6 +47,11 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
             sets: &["implementer", "work-coordination"],
         },
         BuiltinPermissionOperation {
+            key: "worker.workdir_connections",
+            description: "Operation capability only for managed Runtime Worker Workdir changes and status; Backend target control grants and current resource ceilings remain required.",
+            sets: &["implementer", "work-coordination"],
+        },
+        BuiltinPermissionOperation {
             key: "worker.restore",
             description: "Operation capability only; directional control grants and current lifecycle constraints remain required.",
             sets: &["implementer", "work-coordination"],

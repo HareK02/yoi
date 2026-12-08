@@ -184,12 +184,11 @@ async fn reflect_test_assignment_session(
     assert_ne!(journal_worker, worker);
     let input = subjektiv::journal::recording::JournalInput::decode(&job.request.input).unwrap();
     let canonical = subjektiv_journal::capture_input(api, attr, 0, 0, 48 * 1024).unwrap();
-    assert_eq!(input.capture.entries, canonical.entries);
+    assert!(input.capture.entries().eq(canonical.entries()));
     assert!(!input.selected_ranges.is_empty());
     let captured_text = input
         .capture
-        .entries
-        .iter()
+        .entries()
         .map(|entry| match &entry.body {
             session_store::capture::CaptureBody::CanonicalPublic { text, .. } => text.as_str(),
             _ => panic!("only actual canonical public material is eligible"),

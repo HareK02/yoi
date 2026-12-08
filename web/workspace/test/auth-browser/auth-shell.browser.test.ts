@@ -21,13 +21,7 @@ const login = async (page: Page) => {
   await page.getByRole("button", { name: "Log in with passkey", exact: true })
     .click();
 };
-const legacyLogin = async (page: Page) => {
-  await page.getByText("Use an older key with account ID", { exact: true })
-    .click();
-  await page.getByLabel("Account ID (handle)", { exact: true }).fill("alice");
-  await page.getByRole("button", { name: "Log in with older key", exact: true })
-    .click();
-};
+
 const register = async (page: Page) => {
   await page.getByLabel("Account ID (handle)", { exact: true }).fill("alice");
   await page.getByLabel("Display name", { exact: true }).fill("Alice");
@@ -506,105 +500,6 @@ Deno.test("standalone auth separates login, registration, own account and explic
             exact: true,
           }).waitFor();
           assertEquals(mutations, []);
-        }),
-    );
-    await t.step(
-      "explicit older-key login sends a handle, returns to device approval without approving",
-      () =>
-        isolated(browser!, async ({ page, go, mutations }) => {
-          await go("/login?returnTo=%2Flogin%2Fdevice%3Fuser_code%3DABCD-EFGH");
-          await legacyLogin(page);
-          await at(page, "/login/device?user_code=ABCD-EFGH");
-          await page.getByRole("button", {
-            name: "Approve device login",
-            exact: true,
-          }).waitFor();
-          assertEquals(
-            mutations.find((entry) =>
-              entry.path === "/api/auth/passkeys/login/options"
-            )?.keys,
-            ["browser_origin", "handle"],
-          );
-          assertEquals(count(mutations, "/api/auth/device-login/approve"), 0);
-          await page.getByRole("button", {
-            name: "Approve device login",
-            exact: true,
-          }).click();
-          await page.getByText(
-            "Device login approved. You can return to the CLI.",
-            { exact: true },
-          ).waitFor();
-        }),
-    );
-    await t.step(
-      "explicit compatibility does not require input for a later normal login",
-      () =>
-        isolated(browser!, async ({ page, go, mutations }) => {
-          await go("/login", "login-cancel");
-          await legacyLogin(page);
-          await page.getByRole("alert").waitFor();
-          assertEquals(
-            count(mutations, "/api/auth/passkeys/login/complete"),
-            0,
-          );
-          await login(page);
-          await page.getByRole("alert").waitFor();
-          assertEquals(
-            mutations.filter((entry) =>
-              entry.path === "/api/auth/passkeys/login/options"
-            ).map((entry) => entry.keys),
-            [
-              ["browser_origin", "handle"],
-              ["browser_origin"],
-            ],
-          );
-        }),
-    );
-    await t.step(
-      "pending older-key login blocks both forms and ignores late credentials after unmount",
-      () =>
-        isolated(browser!, async ({ page, go, mutations }) => {
-          await go("/login", "login-pending");
-          await legacyLogin(page);
-          await page.waitForFunction(() =>
-            typeof (window as unknown as { __authFixtureRelease?: unknown })
-              .__authFixtureRelease === "function"
-          );
-          for (const name of ["Log in with passkey", "Log in with older key"]) {
-            assertEquals(
-              await page.getByRole("button", { name, exact: true }).isEnabled(),
-              false,
-            );
-          }
-          await page.locator("form").evaluateAll((forms) => {
-            for (const form of forms) {
-              form.dispatchEvent(
-                new Event("submit", { bubbles: true, cancelable: true }),
-              );
-            }
-          });
-          assertEquals(count(mutations, "/api/auth/passkeys/login/options"), 1);
-          await page.getByRole("link", {
-            name: "Create a new account",
-            exact: true,
-          }).click();
-          await page.getByLabel("Display name", { exact: true }).waitFor();
-          await page.evaluate(() =>
-            (window as unknown as { __authFixtureRelease: () => void })
-              .__authFixtureRelease()
-          );
-          await page.evaluate(() =>
-            new Promise<void>((resolve) =>
-              requestAnimationFrame(() =>
-                requestAnimationFrame(() => resolve())
-              )
-            )
-          );
-          assertEquals(new URL(page.url()).pathname, "/register");
-          assertEquals(
-            count(mutations, "/api/auth/passkeys/login/complete"),
-            0,
-          );
         }),
     );
     await t.step(

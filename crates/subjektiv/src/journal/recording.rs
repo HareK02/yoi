@@ -5,7 +5,7 @@
 //! original canonical identity while streaming and return only the requested bounded fragment.
 
 use super::*;
-use session_store::capture::{CaptureBody, CaptureDto, CaptureLimits, RecordingCaptureSlice};
+use session_store::capture::{CaptureBody, CaptureLimits, RecordingCaptureSlice, SessionCapture};
 use sha2::{Digest, Sha256};
 
 /// A Job owns only this bounded original-body prefix. The initial content condition binds
@@ -21,7 +21,7 @@ pub struct JournalInput {
     pub initial_open_id: Option<String>,
     pub previous_fixed_end: Option<JournalSourcePointer>,
     pub selected_ranges: Vec<JournalSourceRange>,
-    pub capture: CaptureDto,
+    pub capture: SessionCapture,
 }
 
 impl JournalInput {
@@ -35,7 +35,7 @@ impl JournalInput {
     }
 
     /// Capture callback runs once for this immutable Job, never once per page. Its budget is
-    /// for the whole `RecordingCaptureSlice`, not just `CaptureDto` or canonical text. Fitting
+    /// for the whole `RecordingCaptureSlice`, not just `SessionCapture` or canonical text. Fitting
     /// uses only that captured value and measures the complete serialized input, including the
     /// initial Journal condition and ranges duplicated beside the capture's descriptors.
     /// A shortened input must be followed from its saved checkpoint, not the reader's `next`.
@@ -43,7 +43,7 @@ impl JournalInput {
         store: &SubjektivStore,
         host: &JournalHostContext,
         journal_id: &str,
-        capture_once: impl FnOnce(u64, u64, usize) -> JournalResult<CaptureDto>,
+        capture_once: impl FnOnce(u64, u64, usize) -> JournalResult<SessionCapture>,
     ) -> JournalResult<Self> {
         let (journal, open, previous_fixed_end) = store.database.try_with_connection(|tx| {
             super::store::check_host(store, tx, host, true)?;
@@ -61,13 +61,14 @@ impl JournalInput {
             initial_open_id: open.map(|e| e.id),
             previous_fixed_end,
             selected_ranges: Vec::new(),
-            capture: CaptureDto {
-                version: 1,
-                session_id: journal.source_session_id,
-                segment_id: "pending".into(),
-                view_entry_count: 0,
-                entries: Vec::new(),
-            },
+            capture: SessionCapture::from_entries(
+                journal.source_session_id,
+                "pending".to_owned(),
+                0,
+                Vec::new(),
+                CaptureLimits::default(),
+            )
+            .map_err(|e| invalid(&e.to_string()))?,
         };
         // The fixed Job envelope excludes the capture placeholder. A slice wraps the capture
         // with `next`; even `null` occupies bytes. Use that minimum wrapper here, leaving the
@@ -112,8 +113,7 @@ impl JournalInput {
         let original = self.capture.clone();
         let ranges = self.selected_ranges.clone();
         let mut high = original
-            .entries
-            .iter()
+            .entries()
             .take(MAX_JOURNAL_RANGES)
             .try_fold(0usize, |total, entry| match &entry.body {
                 CaptureBody::CanonicalPublic { text, .. } => total.checked_add(text.len()),
@@ -121,20 +121,20 @@ impl JournalInput {
             })
             .ok_or_else(|| invalid("recording input length overflow"))?;
         let mut low = 0;
-        // Search canonical prefix length, not a CaptureDto budget: a later entry's metadata
+        // Search canonical prefix length, not a SessionCapture budget: a later entry's metadata
         // may be larger than all earlier bodies. Subtracting that excess from a slice budget
         // can falsely reject an earlier prefix that fits. Serialized prefix size is monotone
         // even across scalar/entry boundaries, including decimal range-end growth.
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            self.select_prefix(&original, &ranges, mid);
+            self.select_prefix(&original, &ranges, mid)?;
             if serde_json::to_vec(self)?.len() <= job::MAX_JOB_INPUT_BYTES {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
-        self.select_prefix(&original, &ranges, low);
+        self.select_prefix(&original, &ranges, low)?;
         if self.selected_ranges.is_empty() {
             return Err(invalid("Journal envelope cannot fit one source scalar"));
         }
@@ -143,13 +143,13 @@ impl JournalInput {
 
     fn select_prefix(
         &mut self,
-        original: &CaptureDto,
+        original: &SessionCapture,
         ranges: &[JournalSourceRange],
         mut bytes: usize,
-    ) {
-        self.capture.entries.clear();
+    ) -> JournalResult<()> {
+        let mut entries = Vec::new();
         self.selected_ranges.clear();
-        for (entry, range) in original.entries.iter().zip(ranges).take(MAX_JOURNAL_RANGES) {
+        for (entry, range) in original.entries().zip(ranges).take(MAX_JOURNAL_RANGES) {
             let CaptureBody::CanonicalPublic { text, .. } = &entry.body else {
                 unreachable!("capture_ranges checked the body representation");
             };
@@ -166,13 +166,28 @@ impl JournalInput {
             }
             let mut range = range.clone();
             range.bytes.end = range.bytes.start + end as u64;
-            self.capture.entries.push(selected);
+            entries.push(selected);
             self.selected_ranges.push(range);
             if end < text.len() {
                 break;
             }
             bytes -= end;
         }
+        self.capture = SessionCapture::from_entries(
+            original.session_id().to_owned(),
+            original.segment_id().to_owned(),
+            original.view_entry_count(),
+            entries,
+            CaptureLimits {
+                // fit measures the complete Journal envelope after this trial.
+                max_bytes: usize::MAX,
+                max_entries: MAX_JOURNAL_RANGES,
+                max_text_bytes: usize::MAX,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| invalid(&e.to_string()))?;
+        Ok(())
     }
 
     pub fn decode(value: &serde_json::Value) -> JournalResult<Self> {
@@ -200,7 +215,7 @@ impl JournalInput {
             || input
                 .selected_ranges
                 .iter()
-                .any(|r| r.source.session_id != input.capture.session_id)
+                .any(|r| r.source.session_id != input.capture.session_id())
         {
             return Err(invalid("invalid Journal input identity or selection"));
         }
@@ -215,7 +230,7 @@ impl JournalInput {
     pub fn validate_generation(&self, generation: &JournalGeneration) -> JournalResult<()> {
         if generation.journal_id != self.journal_id
             || generation.initial_journal.subject_id != self.subject_id
-            || generation.initial_journal.source_session_id != self.capture.session_id
+            || generation.initial_journal.source_session_id != self.capture.session_id()
             || generation.initial_journal.state_token != self.initial_state_token
             || generation.initial_open.as_ref().map(|e| &e.id) != self.initial_open_id.as_ref()
             || generation.previous_fixed_end != self.previous_fixed_end
@@ -231,10 +246,10 @@ impl JournalInput {
 
 /// Converts the shared recording projection into Journal's coverage language without
 /// interpreting model text or constructing a second capture representation.
-pub fn capture_ranges(capture: &CaptureDto) -> JournalResult<Vec<JournalSourceRange>> {
+pub fn capture_ranges(capture: &SessionCapture) -> JournalResult<Vec<JournalSourceRange>> {
     use session_store::capture::CaptureBody;
     let mut ranges = Vec::new();
-    for entry in &capture.entries {
+    for entry in capture.entries() {
         let CaptureBody::CanonicalPublic {
             descriptor,
             byte_offset,
@@ -260,7 +275,7 @@ pub fn capture_ranges(capture: &CaptureDto) -> JournalResult<Vec<JournalSourceRa
             ));
         }
         let source = JournalSource {
-            session_id: capture.session_id.clone(),
+            session_id: capture.session_id().to_owned(),
             pointer: JournalSourcePointer {
                 segment_id: descriptor.identity.segment_id,
                 entry_ref: descriptor.identity.entry_ref.clone(),

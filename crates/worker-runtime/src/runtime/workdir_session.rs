@@ -1,169 +1,118 @@
-//! Retain a Runtime active-use reservation for a live provider session.
+//! Passive Runtime bindings with request-scoped admission.
 //!
-//! Cloned handles share the reservation. A successful provider close releases
-//! it even while closed handles remain; a failed or cancelled close retains it
-//! until a later successful close or the final wrapper is dropped. Dropping the
-//! wrapper does not close the provider or wait for outstanding commands, so
-//! callers must keep a session handle alive while using provider-owned work.
+//! Merely retaining a handle must not inhibit Workdir removal. Each provider call
+//! owns its Runtime admission guard until that call finishes, including cancellation.
+//! Providers separately retain command resources through execution and cleanup;
+//! polling retained output does not extend the command's filesystem lifetime.
 
-use super::WorkdirOperationGuard;
+use super::{RuntimeState, WorkdirOperationGuard};
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::broadcast;
 use workdir::{
-    CheckoutObservation, CheckoutRequest, CheckoutResult, CheckoutSearchRequest,
-    CheckoutSearchResult, CommandEvent, CommandHandle, CommandOutput, CommandOutputRequest,
-    CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult, GlobRequest,
-    GlobResult, GrepRequest, GrepResult, ListRequest, ListResult, ReadBytesRequest,
-    ReadBytesResult, ReadRequest, ReadResult, StatRequest, StatResult, Workdir, WorkdirError,
-    WorkdirPath, WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
+    CheckedFilesystemCapacityRequest, CheckoutObservation, CheckoutRequest, CheckoutResult,
+    CheckoutSearchRequest, CheckoutSearchResult, CommandEvent, CommandHandle, CommandOutput,
+    CommandOutputRequest, CommandRequest, CommandSnapshot, CommandStatus, EditRequest, EditResult,
+    FilesystemCapacityRequest, FilesystemCapacityResult, GlobRequest, GlobResult, GrepRequest,
+    GrepResult, ListRequest, ListResult, ReadBytesRequest, ReadBytesResult, ReadRequest,
+    ReadResult, StatRequest, StatResult, Workdir, WorkdirError, WorkdirPath,
+    WorkdirScopeAuthorizationRequest, WorkdirScopeOverlapRequest, WorkdirSession,
     WorkdirSessionCapabilities, WorkdirSessionHandle, WriteRequest, WriteResult,
 };
 
-pub(super) fn retain_operation(
+pub(super) fn scope_operations(
     session: WorkdirSessionHandle,
-    operation: WorkdirOperationGuard,
+    opening: WorkdirOperationGuard,
 ) -> WorkdirSessionHandle {
-    Arc::new(RetainedWorkdirSession {
+    let binding = OperationScopedWorkdirSession {
         inner: session,
-        operation: Mutex::new(Some(operation)),
-    })
+        state: opening.state.clone(),
+        ids: opening.ids.clone(),
+    };
+    // Opening was itself an admitted operation, not a lease for the handle's lifetime.
+    drop(opening);
+    Arc::new(binding)
 }
 
-struct RetainedWorkdirSession {
+struct OperationScopedWorkdirSession {
     inner: WorkdirSessionHandle,
-    operation: Mutex<Option<WorkdirOperationGuard>>,
+    state: Weak<Mutex<RuntimeState>>,
+    ids: Vec<String>,
 }
 
-impl std::fmt::Debug for RetainedWorkdirSession {
+impl OperationScopedWorkdirSession {
+    fn admit(&self) -> Result<WorkdirOperationGuard, WorkdirError> {
+        let unavailable = || {
+            WorkdirError::Unavailable("Runtime Workdir admission is unavailable".into())
+                .with_failure_reason(workdir::WorkdirFailureReason::RuntimeStateUnavailable)
+        };
+        let state = self.state.upgrade().ok_or_else(unavailable)?;
+        WorkdirOperationGuard::reserve(&state, self.ids.iter().map(String::as_str)).map_err(
+            |error| match error {
+                super::RuntimeError::WorkingDirectory(diagnostic)
+                    if diagnostic.reason
+                        == Some(workdir::management_failure::WorkdirManagementReason::CleanupResourceBusy) =>
+                {
+                    WorkdirError::Conflict("Workdir removal is in progress".into())
+                }
+                _ => unavailable(),
+            },
+        )
+    }
+}
+
+impl std::fmt::Debug for OperationScopedWorkdirSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Do not expose provider internals or reservation state containing host paths.
-        f.debug_struct("RetainedWorkdirSession")
+        f.debug_struct("OperationScopedWorkdirSession")
             .field("workdir", self.inner.workdir())
             .field("capabilities", &self.inner.capabilities())
             .finish_non_exhaustive()
     }
 }
 
-#[async_trait]
-impl WorkdirSession for RetainedWorkdirSession {
-    fn workdir(&self) -> &Workdir {
-        self.inner.workdir()
-    }
+macro_rules! scoped_operations {
+    ($($name:ident($request:ident: $input:ty) -> $output:ty;)*) => {
+        #[async_trait]
+        impl WorkdirSession for OperationScopedWorkdirSession {
+            fn workdir(&self) -> &Workdir { self.inner.workdir() }
+            fn capabilities(&self) -> WorkdirSessionCapabilities { self.inner.capabilities() }
+            fn environment(&self) -> workdir::WorkdirSessionEnvironment { self.inner.environment() }
 
-    fn capabilities(&self) -> WorkdirSessionCapabilities {
-        self.inner.capabilities()
-    }
+            $(async fn $name(&self, $request: $input) -> Result<$output, WorkdirError> {
+                let _operation = self.admit()?;
+                self.inner.$name($request).await
+            })*
 
-    fn environment(&self) -> workdir::WorkdirSessionEnvironment {
-        self.inner.environment()
-    }
+            fn subscribe_command_events(&self) -> Option<broadcast::Receiver<CommandEvent>> {
+                self.inner.subscribe_command_events()
+            }
+            fn command_snapshot(&self) -> Vec<CommandSnapshot> { self.inner.command_snapshot() }
 
-    async fn authorize_scope_path(
-        &self,
-        request: WorkdirScopeAuthorizationRequest,
-    ) -> Result<(), WorkdirError> {
-        self.inner.authorize_scope_path(request).await
-    }
+            async fn close(&self) -> Result<(), WorkdirError> {
+                self.inner.close().await
+            }
+        }
+    };
+}
 
-    async fn scope_rules_overlap(
-        &self,
-        request: WorkdirScopeOverlapRequest,
-    ) -> Result<bool, WorkdirError> {
-        self.inner.scope_rules_overlap(request).await
-    }
-
-    async fn checkout_search(
-        &self,
-        request: CheckoutSearchRequest,
-    ) -> Result<CheckoutSearchResult, WorkdirError> {
-        self.inner.checkout_search(request).await
-    }
-
-    async fn checkout_observe(
-        &self,
-        path: WorkdirPath,
-    ) -> Result<CheckoutObservation, WorkdirError> {
-        self.inner.checkout_observe(path).await
-    }
-
-    async fn checkout_execute(
-        &self,
-        request: CheckoutRequest,
-    ) -> Result<CheckoutResult, WorkdirError> {
-        self.inner.checkout_execute(request).await
-    }
-
-    async fn stat(&self, request: StatRequest) -> Result<StatResult, WorkdirError> {
-        self.inner.stat(request).await
-    }
-
-    async fn read(&self, request: ReadRequest) -> Result<ReadResult, WorkdirError> {
-        self.inner.read(request).await
-    }
-
-    async fn read_bytes(&self, request: ReadBytesRequest) -> Result<ReadBytesResult, WorkdirError> {
-        self.inner.read_bytes(request).await
-    }
-
-    async fn write(&self, request: WriteRequest) -> Result<WriteResult, WorkdirError> {
-        self.inner.write(request).await
-    }
-
-    async fn edit(&self, request: EditRequest) -> Result<EditResult, WorkdirError> {
-        self.inner.edit(request).await
-    }
-
-    async fn list(&self, request: ListRequest) -> Result<ListResult, WorkdirError> {
-        self.inner.list(request).await
-    }
-
-    async fn glob(&self, request: GlobRequest) -> Result<GlobResult, WorkdirError> {
-        self.inner.glob(request).await
-    }
-
-    async fn grep(&self, request: GrepRequest) -> Result<GrepResult, WorkdirError> {
-        self.inner.grep(request).await
-    }
-
-    async fn start_command(&self, request: CommandRequest) -> Result<CommandHandle, WorkdirError> {
-        self.inner.start_command(request).await
-    }
-
-    async fn command_status(&self, handle: CommandHandle) -> Result<CommandStatus, WorkdirError> {
-        self.inner.command_status(handle).await
-    }
-
-    async fn command_output(
-        &self,
-        request: CommandOutputRequest,
-    ) -> Result<CommandOutput, WorkdirError> {
-        self.inner.command_output(request).await
-    }
-
-    async fn cancel_command(&self, handle: CommandHandle) -> Result<(), WorkdirError> {
-        self.inner.cancel_command(handle).await
-    }
-
-    fn subscribe_command_events(&self) -> Option<broadcast::Receiver<CommandEvent>> {
-        self.inner.subscribe_command_events()
-    }
-
-    fn command_snapshot(&self) -> Vec<CommandSnapshot> {
-        self.inner.command_snapshot()
-    }
-
-    async fn close(&self) -> Result<(), WorkdirError> {
-        // Provider close must succeed before releasing the active-use reservation.
-        // No wrapper-local terminal checks may bypass the provider's own checks.
-        self.inner.close().await?;
-        let operation = self
-            .operation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        // Release outside the mutex: guard Drop may acquire Runtime state locks.
-        drop(operation);
-        Ok(())
-    }
+scoped_operations! {
+    authorize_scope_path(request: WorkdirScopeAuthorizationRequest) -> ();
+    scope_rules_overlap(request: WorkdirScopeOverlapRequest) -> bool;
+    checkout_search(request: CheckoutSearchRequest) -> CheckoutSearchResult;
+    checkout_observe(path: WorkdirPath) -> CheckoutObservation;
+    checkout_execute(request: CheckoutRequest) -> CheckoutResult;
+    filesystem_capacity(request: FilesystemCapacityRequest) -> FilesystemCapacityResult;
+    checked_filesystem_capacity(request: CheckedFilesystemCapacityRequest) -> FilesystemCapacityResult;
+    stat(request: StatRequest) -> StatResult;
+    read(request: ReadRequest) -> ReadResult;
+    read_bytes(request: ReadBytesRequest) -> ReadBytesResult;
+    write(request: WriteRequest) -> WriteResult;
+    edit(request: EditRequest) -> EditResult;
+    list(request: ListRequest) -> ListResult;
+    glob(request: GlobRequest) -> GlobResult;
+    grep(request: GrepRequest) -> GrepResult;
+    start_command(request: CommandRequest) -> CommandHandle;
+    command_status(handle: CommandHandle) -> CommandStatus;
+    command_output(request: CommandOutputRequest) -> CommandOutput;
+    cancel_command(handle: CommandHandle) -> ();
 }

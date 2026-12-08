@@ -15,7 +15,7 @@ use session_store::{FsStore, LoggedHistoryEntry};
 struct CaptureClient {
     steps: Arc<Mutex<VecDeque<(String, Value)>>>,
     responses: Arc<Mutex<Vec<Item>>>,
-    append_during_verification: Arc<Mutex<Option<(FsStore, SessionId, SegmentId)>>>,
+    append_during_verification: Arc<Mutex<Option<LogWriterHandle<FsStore>>>>,
     verifier_calls: Arc<AtomicUsize>,
     boundaries: Arc<Mutex<Vec<Value>>>,
 }
@@ -51,8 +51,8 @@ impl LlmClient for CaptureClient {
             // Appending after the first exploration result must not change this
             // verifier's already selected capture.
             if request.items.iter().any(Item::is_tool_result) {
-                if let Some((store, session, segment)) = self.append_during_verification.lock().unwrap().take() {
-                    store.append(session, segment, &input_record("LATE_COMMITTED_PROOF")).unwrap();
+                if let Some(writer) = self.append_during_verification.lock().unwrap().take() {
+                    writer.append_entry(input_record("LATE_COMMITTED_PROOF")).unwrap();
                 }
             }
             match self.steps.lock().unwrap().pop_front() {
@@ -151,6 +151,7 @@ allow = []
     )
     .await
     .unwrap();
+    worker.install_compaction_feature().unwrap();
     worker.ensure_segment_head().await.unwrap();
     *worker.flow_runtime_state.lock().unwrap() = Some(flow_state());
     let report = worker.install_runtime_flow_transition_feature().unwrap();
@@ -213,7 +214,7 @@ fn outputs(client: &CaptureClient, call: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn installed_flow_follows_compaction_and_freezes_adopted_committed_evidence() {
+async fn installed_flow_reads_over_portable_limit_after_compaction_and_freezes_adopted_evidence() {
     let root = tempfile::tempdir().unwrap();
     let store = FsStore::new(root.path()).unwrap();
     let client = CaptureClient::default();
@@ -235,6 +236,30 @@ async fn installed_flow_follows_compaction_and_freezes_adopted_committed_evidenc
             .await
             .unwrap();
     }
+    // Persist ordinary history through the production writer and retain it in
+    // the live Session before compaction. Avoid paste compaction in the input
+    // adapter: the retained evidence itself must exceed the old portable cap.
+    for index in 0..36 {
+        let entry = crate::session_history::test_logged_history_entry(Item::user_message(format!(
+            "long evidence {index}: {}",
+            "λ".repeat(256 * 1024)
+        )));
+        worker
+            .commit_entry(LogEntry::AnnotatedAssistantItem {
+                ts: 2,
+                entry: entry.clone(),
+            })
+            .unwrap();
+        worker
+            .session
+            .history_mut()
+            .push_entry(HistoryEntry::new(Item::from(entry.item), entry.metadata));
+    }
+    let long_capture = worker.self_session_reader().capture().unwrap();
+    assert!(matches!(
+        long_capture.encode(crate::session_capture::CaptureLimits::default()),
+        Err(crate::session_capture::CaptureError::ResourceLimit { .. })
+    ));
     let original = worker.segment_id();
     let compacted = worker.compact(0).await.unwrap();
     assert_ne!(original, compacted);
@@ -282,8 +307,7 @@ async fn installed_flow_follows_compaction_and_freezes_adopted_committed_evidenc
     )
     .to_string();
     worker.session.history_mut().push_entry(uncommitted);
-    *client.append_during_verification.lock().unwrap() =
-        Some((store.clone(), worker.session_id(), compacted));
+    *client.append_during_verification.lock().unwrap() = Some(worker.log_writer_handle());
     *client.steps.lock().unwrap() = VecDeque::from([
         search("CURRENT_SOURCE_PROOF"),
         read(&current_ref),
@@ -415,6 +439,62 @@ async fn missing_adoption_boundary_fails_before_supplying_a_verifier() {
     let restored = session_store::collect_state(&saved);
     assert_eq!(
         restored_flow_runtime_state(&restored.extensions)
+            .unwrap()
+            .unwrap()
+            .instance
+            .current_state
+            .as_str(),
+        "implement"
+    );
+}
+
+#[tokio::test]
+async fn oversized_origin_refusal_does_not_start_verifier_or_change_flow_state() {
+    let root = tempfile::tempdir().unwrap();
+    let store = FsStore::new(root.path()).unwrap();
+    let client = CaptureClient::default();
+    let worker = worker(store.clone(), client.clone()).await;
+    let metadata = session_store::HistoryInputMetadata::new(
+        session_store::HistoryInputUsePolicy {
+            recording_material: session_store::InputEvidenceUse::Exclude,
+            memory_evidence: session_store::InputEvidenceUse::Include,
+            observation: session_store::InputObservationUse::Readable,
+            compaction: session_store::InputCompactionUse::ReferenceInput,
+        },
+        None,
+        Some(session_store::PublicSystemItem {
+            kind: "fixture".into(),
+            body: "SAFE_PUBLIC".into(),
+            presentation: session_store::PublicSystemPresentation::Context,
+        }),
+    )
+    .unwrap();
+    let input = session_store::SystemInputEnvelope::new("PRIVATE_MODEL_BODY", metadata).unwrap();
+    let origin = WorkerHistoryProvenance::Provided {
+        producer: format!("SECRET_ORIGIN{}", "λ".repeat(4 * 1024 * 1024)),
+    };
+    let entry = session_store::LoggedSystemHistoryEntry::from_input(origin, None, input);
+    worker
+        .commit_entry(LogEntry::AnnotatedSystemItem {
+            ts: 1,
+            entry,
+            extensions: Vec::new(),
+        })
+        .unwrap();
+    let result = transition(&worker).await;
+    assert!(result["entered_state"].is_null());
+    assert_eq!(result["rejection"]["code"], "verifier_failed");
+    let message = result["rejection"]["message"].as_str().unwrap();
+    assert!(message.contains("dimension=metadata_bytes"), "{message}");
+    assert!(message.contains("phase=capture"));
+    assert!(!message.contains("SECRET_ORIGIN"));
+    assert!(!message.contains("PRIVATE_MODEL_BODY"));
+    assert_eq!(client.verifier_calls.load(Ordering::SeqCst), 0);
+    let saved = store
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    assert_eq!(
+        restored_flow_runtime_state(&session_store::collect_state(&saved).extensions)
             .unwrap()
             .unwrap()
             .instance

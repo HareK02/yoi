@@ -18,7 +18,8 @@ import type {
   TicketActionEligibility,
   TicketAssignmentPrincipal,
   TicketAssignmentRelease,
-  TicketAssignmentSummary,
+  TicketRelatedWorkerResponse,
+  TicketRelatedWorkersResponse,
   TicketAssignmentTracking,
   TicketAssignmentTrackingProjection,
   TicketCaseAction,
@@ -680,28 +681,6 @@ function parseTicketAssignmentPrincipal(
   throw new TicketBrowserContractError(`${label}.kind is invalid`);
 }
 
-function parseTicketAssignmentSummary(
-  value: unknown,
-  label: string,
-): TicketAssignmentSummary {
-  const item = object(value, label);
-  exact(item, [
-    "assignment_id",
-    "runtime_id",
-    "worker_id",
-    "worker_resource_key",
-  ], label);
-  return {
-    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
-    runtime_id: string(item.runtime_id, `${label}.runtime_id`),
-    worker_id: string(item.worker_id, `${label}.worker_id`),
-    worker_resource_key: optionalNullableString(
-      item.worker_resource_key,
-      `${label}.worker_resource_key`,
-    ),
-  };
-}
-
 function parseTicketRoleAssignmentSummary(
   value: unknown,
   label: string,
@@ -1254,7 +1233,7 @@ export function parseTicketDetail(value: unknown): TicketDetail {
     "created_by",
     "initial_post",
     "created_at",
-    "current_worker",
+    "related_workers",
     "event_count",
     "event_page",
     "events",
@@ -1293,6 +1272,8 @@ export function parseTicketDetail(value: unknown): TicketDetail {
       `${label}.parent_link has the wrong Ticket identity`,
     );
   }
+  const relatedWorkers = parseTicketRelatedWorkersResponse(item.related_workers, `${label}.related_workers`);
+  if (relatedWorkers.ticket_id !== item.id) throw new TicketBrowserContractError("Ticket detail.related_workers has the wrong Ticket identity");
   return {
     ...caseProjection(item, label),
     migration_origin: item.migration_origin === undefined ? undefined
@@ -1327,14 +1308,7 @@ export function parseTicketDetail(value: unknown): TicketDetail {
     created_by: optionalNullableString(item.created_by, `${label}.created_by`),
     initial_post: parseTicketEvent(item.initial_post, `${label}.initial_post`),
     created_at: optionalNullableString(item.created_at, `${label}.created_at`),
-    current_worker: item.current_worker === undefined
-      ? undefined
-      : item.current_worker === null
-      ? null
-      : parseTicketAssignmentSummary(
-        item.current_worker,
-        `${label}.current_worker`,
-      ),
+    related_workers: relatedWorkers,
     event_count: integer(item.event_count, `${label}.event_count`),
     event_page: parseQueryPage(item.event_page, `${label}.event_page`),
     events: array(item.events, `${label}.events`, parseTicketEvent),
@@ -1961,7 +1935,6 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
           "content_digest",
           "created_at",
           "current_closure",
-          "current_worker",
           "evidence",
           "id",
           "legacy_handoff",
@@ -2026,12 +1999,6 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
           current_closure: item.current_closure == null
             ? item.current_closure as null | undefined
             : parseClosure(item.current_closure, `${label}.current_closure`),
-          current_worker: item.current_worker == null
-            ? item.current_worker as null | undefined
-            : parseTicketAssignmentSummary(
-              item.current_worker,
-              `${label}.current_worker`,
-            ),
           evidence: parseTicketEvidenceSummary(
             item.evidence,
             `${label}.evidence`,
@@ -2075,5 +2042,94 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
         };
       },
     ),
+  };
+}
+
+export function parseTicketRelatedWorker(
+  value: unknown,
+  label = "Ticket related Worker",
+): TicketRelatedWorkerResponse {
+  const item = object(value, label);
+  exact(item, [
+    "workspace_id",
+    "ticket_id",
+    "record_id",
+    "runtime_id",
+    "worker_id",
+    "actor",
+    "at",
+    "provenance",
+    "worker_resource_key",
+  ], label);
+  const provenance = object(item.provenance, `${label}.provenance`);
+  let source: TicketRelatedWorkerResponse["provenance"];
+  if (provenance.kind === "added") {
+    exact(provenance, ["kind", "operation_key"], `${label}.provenance`);
+    source = {
+      kind: "added",
+      operation_key: string(
+        provenance.operation_key,
+        `${label}.provenance.operation_key`,
+      ),
+    };
+  } else if (provenance.kind === "legacy_assignment") {
+    exact(provenance, ["kind", "assignment_id", "role"], `${label}.provenance`);
+    const role = string(provenance.role, `${label}.provenance.role`);
+    source = {
+      kind: "legacy_assignment",
+      assignment_id: string(
+        provenance.assignment_id,
+        `${label}.provenance.assignment_id`,
+      ),
+      role,
+    };
+  } else {
+    throw new TicketBrowserContractError(`${label}.provenance.kind is invalid`);
+  }
+  const key = nullableString(
+    item.worker_resource_key,
+    `${label}.worker_resource_key`,
+  );
+  if (key !== null && !/^W-[0-9]+$/.test(key)) {
+    throw new TicketBrowserContractError(
+      `${label}.worker_resource_key must be canonical`,
+    );
+  }
+  return {
+    workspace_id: string(item.workspace_id, `${label}.workspace_id`),
+    ticket_id: string(item.ticket_id, `${label}.ticket_id`),
+    record_id: string(item.record_id, `${label}.record_id`),
+    runtime_id: string(item.runtime_id, `${label}.runtime_id`),
+    worker_id: string(item.worker_id, `${label}.worker_id`),
+    actor: string(item.actor, `${label}.actor`),
+    at: string(item.at, `${label}.at`),
+    provenance: source,
+    worker_resource_key: key,
+  };
+}
+
+export function parseTicketRelatedWorkersResponse(
+  value: unknown,
+  label = "Ticket related Workers",
+): TicketRelatedWorkersResponse {
+  const item = object(value, label);
+  exact(item, ["workspace_id", "ticket_id", "items", "next_cursor"], label);
+  const workspace_id = string(item.workspace_id, `${label}.workspace_id`);
+  const ticket_id = string(item.ticket_id, `${label}.ticket_id`);
+  const items = array(item.items, `${label}.items`, parseTicketRelatedWorker);
+  if (
+    items.some((record) =>
+      record.workspace_id !== workspace_id || record.ticket_id !== ticket_id
+    )
+  ) {
+    throw new TicketBrowserContractError(
+      `${label} has inconsistent record identities`,
+    );
+  }
+  return {
+    workspace_id,
+    ticket_id,
+    items,
+    next_cursor: nullableString(item.next_cursor, `${label}.next_cursor`),
   };
 }

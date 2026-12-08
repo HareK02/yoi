@@ -389,18 +389,32 @@ impl FailureTail {
 
 type Shape = BTreeMap<String, (String, String, Vec<String>)>;
 pub(super) fn current_reference() -> Result<Connection> {
+    reference_for(super::LATEST_SCHEMA_VERSION)
+}
+
+fn reference_for(current: i64) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     super::configure_sqlite(&conn)?;
-    ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
+    if current >= 151 {
+        ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
+    } else {
+        let tx = conn.unchecked_transaction()?;
+        ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
+            &tx,
+            ticket::HistoricalTicketSchemaTarget::PlanRetired17,
+        )
+        .map_err(invalid)?;
+        tx.commit()?;
+    }
     merge_request::migrate(&conn).map_err(invalid)?;
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
     let tx = conn.unchecked_transaction()?;
-    super::create_latest_workspace_schema(&tx)?;
+    super::create_workspace_schema_for_ticket(&tx, current >= 151)?;
     tx.commit()?;
     Ok(conn)
 }
 fn reference_shape(current: i64) -> Result<Shape> {
-    let conn = current_reference()?;
+    let conn = reference_for(current)?;
     if current < 150 {
         conn.execute_batch("DROP TABLE runtime_enrollments; DROP TABLE runtime_enrollment_clock;")?;
     }
@@ -490,7 +504,7 @@ fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
             return Err(invalid(format!("schema drift: {name}")));
         }
     }
-    ticket::verify_sqlite_ticket_schema(conn).map_err(invalid)?;
+    super::ticket_worker_separation::verify_ticket_boundary(conn, current >= 151)?;
     super::objective_retirement::verify_shape(conn, current)?;
     super::backend_job_current::verify(conn)?;
     Ok(())

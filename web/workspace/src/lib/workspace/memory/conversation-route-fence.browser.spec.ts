@@ -55,6 +55,7 @@ function page(subject: string, text: string): ChatMessagePage {
       id: `m-${subject}`,
       conversation_id: `c-${subject}`,
       sequence: 1,
+      created_at: "2026-11-01T05:30:00.000Z",
       sender: { kind: "subject", subject_id: subject },
       text,
       reply_to: null,
@@ -97,6 +98,7 @@ for (const status of [401, 403, 404]) {
         id: "user",
         conversation_id: attempt.conversationId,
         sequence: 1,
+      created_at: "2026-11-01T05:30:00.000Z",
         sender: { kind: "user", account_id: props.accountId },
         text: attempt.text,
         reply_to: null,
@@ -122,18 +124,19 @@ for (const changed of [{ subjectId: "other" }, { workspaceId: "other" }]) {
     let readingOld = false;
     transport.request.mockImplementation(async command => {
       if (command.kind === 'open') return { kind: 'opened', conversation: conversation(command.request.subject_id) };
-      if (command.kind !== 'subscribe') throw new Error('unexpected command');
+      if (command.kind === 'subscribe') return { kind: 'subscribed', subscription_id: 'new', selector: command.selector, page: { conversation: conversation(changed.subjectId ?? 's'), messages: [], has_more: false } };
+      if (command.kind !== 'history') throw new Error('unexpected command');
       if (first) {
         first = false; readingOld = true;
         return await new Promise(resolve => { release = resolve; });
       }
-      return { kind: 'subscribed', subscription_id: 'new', selector: command.selector, page: page(changed.subjectId ?? 's', 'current route public reply') };
+      return { kind: 'history', page: page(changed.subjectId ?? 's', 'current route public reply') };
     });
     const view = render(SubjectConversation, props);
     await waitFor(() => expect(readingOld).toBe(true));
     await view.rerender({ ...props, ...changed });
     await screen.findByText("current route public reply");
-    release({ kind: "subscribed", subscription_id: "old", selector: { subject_id: "s", conversation_id: "c-s", after_sequence: 0 }, page: page("s", "old route secret reply") });
+    release({ kind: "history", page: page("s", "old route secret reply") });
     await Promise.resolve();
     expect(screen.queryByText("old route secret reply")).toBeNull();
   });
@@ -145,6 +148,7 @@ test("authentication change while POST is in flight never clears the former Acco
   transport.request.mockImplementation(async command => {
     if (command.kind === 'open') return { kind: 'opened', conversation: conversation('s') };
     if (command.kind === 'post') { posted = true; return await new Promise(resolve => { release = resolve; }); }
+    if (command.kind === 'history') return { kind: 'history', page: { conversation: conversation('s'), messages: [], has_more: false } };
     if (command.kind !== 'subscribe') throw new Error('unexpected command');
     return { kind: 'subscribed', subscription_id: 'sub', selector: command.selector, page: { conversation: conversation('s'), messages: [], has_more: false } };
   });
@@ -160,6 +164,7 @@ test("authentication change while POST is in flight never clears the former Acco
       id: "user",
       conversation_id: attempt.conversationId,
       sequence: 1,
+      created_at: "2026-11-01T05:30:00.000Z",
       sender: { kind: "user", account_id: props.accountId },
       text: attempt.text,
       reply_to: null,
@@ -182,6 +187,7 @@ test('an unavailable initial socket stops loading and leaves explicit recovery a
   transport.status = 'closed';
   transport.request.mockImplementation(async command => {
     if (command.kind === 'open') return { kind: 'opened', conversation: conversation('s') };
+    if (command.kind === 'history') return { kind: 'history', page: page('s', 'recovered public reply') };
     if (command.kind === 'subscribe') return { kind: 'subscribed', subscription_id: 'recovered', selector: command.selector, page: page('s', 'recovered public reply') };
     throw new Error('unexpected command');
   });

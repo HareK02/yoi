@@ -6,7 +6,8 @@
 import { assert, assertEquals } from "@std/assert";
 import { dirname, fromFileUrl, join } from "@std/path";
 import { chromium, type Locator, type Page } from "playwright";
-import { journalFixture as fixture } from "./journal_browser_fixture.ts";
+import { journalBrowserFixture, journalFixture as fixture } from "./journal_browser_fixture.ts";
+import { failedJob, finalizingJob, notRequiredJob } from "../../../web/workspace/test/journal-recording-fixture.ts";
 import {
   assertMainOwnsVerticalScroll,
   assertNoPageWideOverflow,
@@ -777,5 +778,228 @@ Deno.test("Journal fixture UI keeps scoped navigation, bounded links and distinc
   } finally {
     server.kill("SIGTERM");
     await server.status;
+  }
+});
+
+Deno.test("latest retained recording Job stays distinct from result, source and Journal completion", async () => {
+  const output = join(root, "target/t854-web/browser");
+  await Deno.mkdir(output, { recursive: true });
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const server = new Deno.Command(Deno.execPath(), {
+    args: [
+      "run",
+      "--allow-net",
+      "--allow-read",
+      join(
+        root,
+        "tools/web-ux/browser-tests/memory_document_fixture_server.ts",
+      ),
+      String(port),
+      join(root, "web/workspace/build"),
+    ],
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  const errors: string[] = [];
+  const evidence: unknown[] = [];
+  const queries: unknown[] = [];
+  try {
+    await waitForServer(`${base}/health`);
+    const browser = await chromium.launch({ headless: true });
+    try {
+      for (const colorScheme of ["light", "dark"] as const) {
+        for (const width of [1440, 768, 390]) {
+          const context = await browser.newContext({
+            viewport: { width, height: 900 },
+            colorScheme,
+          });
+          const page = await context.newPage();
+          page.on("pageerror", (e) => errors.push(String(e)));
+          page.on("console", (m) => {
+            if (m.type() === "error") errors.push(m.text());
+          });
+          page.on("response", (r) => {
+            if (r.status() >= 400) errors.push(`${r.status()} ${r.url()}`);
+          });
+          page.on("requestfailed", (r) => {
+            if (r.failure()?.errorText !== "net::ERR_ABORTED") {
+              errors.push(String(r.failure()?.errorText));
+            }
+          });
+          for (
+            const [name, job] of [
+              ["finalizing", finalizingJob],
+              ["failed", failedJob],
+              ["not-required", notRequiredJob],
+              ["no-job", null],
+            ] as const
+          ) {
+            await page.route("**/journal-browser", async (route) => {
+              const query = route.request().postDataJSON();
+              queries.push(query);
+              assertEquals(query.action, "sessions");
+              const response = await journalBrowserFixture(
+                new Request("http://fixture/", {
+                  method: "POST",
+                  body: JSON.stringify(query),
+                }),
+                fixture.subjectId,
+              );
+              const envelope = await response.json();
+              envelope.value.items = [{
+                ...envelope.value.items[1],
+                recording_job: job,
+                input_handoff: {
+                  producer: "released",
+                  status: "admitted",
+                  cause: null,
+                },
+                unreflected_sources: true,
+              }];
+              envelope.value.next = null;
+              await route.fulfill({ json: envelope });
+            });
+            const response = await page.goto(
+              `${base}${journalPath}?view=sessions`,
+            );
+            await page.getByRole("heading", {
+              name: "最新の保持済み記録Job",
+              exact: true,
+            }).waitFor();
+            await page.getByText("記録待ち・未反映の原資料があります。", {
+              exact: true,
+            }).waitFor();
+            await page.getByText("元WorkerはSubjectから解放済みです。", {
+              exact: true,
+            }).waitFor();
+            assertEquals(
+              await page.getByText("元Workerは削除済みです。", { exact: true })
+                .count(),
+              0,
+            );
+            if (name === "finalizing") {
+              await page.getByText("受理済み（Job完了とは別）", { exact: true })
+                .waitFor();
+              await page.getByText("終了・資源解放処理中（未完了）", {
+                exact: true,
+              }).waitFor();
+              assertEquals(
+                await page.getByText("終了・資源解放済み", { exact: true })
+                  .count(),
+                0,
+              );
+            } else if (name === "failed") {
+              await page.getByText("timeout", { exact: true }).waitFor();
+              await page.getByText("execution_unconfirmed", { exact: true })
+                .waitFor();
+              await page.getByText("利用可能", { exact: true }).waitFor();
+            } else if (name === "not-required") {
+              await page.getByText("終了・資源解放済み", { exact: true })
+                .waitFor();
+              await page.getByText("不要（記録成功を意味しません）", {
+                exact: true,
+              }).waitFor();
+              assertEquals(
+                await page.getByText("適用済み", { exact: true }).count(),
+                0,
+              );
+            } else {
+              await page.getByText(
+                "保持済みJobの観測はありません。Journalの記録完了を示すものではありません。",
+                { exact: true },
+              ).waitFor();
+            }
+            assertEquals(
+              await page.locator(".recording-job button").count(),
+              0,
+            );
+            await assertNoPageWideOverflow(page);
+            await assertMainOwnsVerticalScroll(page);
+            const captureState = async (point: string) => {
+              const filename = `${name}-${width}-${colorScheme}-${point}.png`;
+              const bytes = await page.screenshot({
+                path: join(output, filename),
+              });
+              const sha256 = Array.from(
+                new Uint8Array(
+                  await crypto.subtle.digest(
+                    "SHA-256",
+                    new Uint8Array(bytes).buffer,
+                  ),
+                ),
+                (b) => b.toString(16).padStart(2, "0"),
+              ).join("");
+              evidence.push({
+                filename,
+                name,
+                width,
+                colorScheme,
+                point,
+                sha256,
+                status: response?.status(),
+                accessibility: await page.locator("main").ariaSnapshot(),
+                alerts: await page.getByRole("alert").allTextContents(),
+              });
+            };
+            await captureState("top");
+            if (job) {
+              const disclosure = page.locator(".recording-job summary");
+              await disclosure.focus();
+              await page.keyboard.press("Enter");
+              await page.getByText(job.job_id, { exact: true }).waitFor();
+              await page.getByText(job.attempt_id, { exact: true }).waitFor();
+              assertEquals(
+                await disclosure.evaluate((el) =>
+                  el === el.ownerDocument.activeElement
+                ),
+                true,
+              );
+              await page.locator(".session-list > li > details > summary")
+                .click();
+              await page.getByText(
+                "原資料は取得不能（存在・閲覧可否を確認できません）",
+                { exact: true },
+              ).waitFor();
+              assertEquals(
+                await page.getByText("元の会話は削除済み", { exact: true })
+                  .count(),
+                0,
+              );
+              await page.getByText(
+                "原資料は取得不能（存在・閲覧可否を確認できません）",
+                { exact: true },
+              ).scrollIntoViewIfNeeded();
+              await assertNoPageWideOverflow(page);
+              await captureState("details");
+            }
+            await page.unroute("**/journal-browser");
+          }
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+    assertEquals(errors, []);
+    assertEquals(queries.length, 24);
+  } finally {
+    server.kill("SIGTERM");
+    await server.status;
+    await server.stderr.cancel();
+    await Deno.writeTextFile(
+      join(output, "review-context.json"),
+      JSON.stringify(
+        {
+          scenario:
+            "synthetic latest retained Job -> production sessions parser and UI",
+          errors,
+          queries,
+          evidence,
+        },
+        null,
+        2,
+      ),
+    );
   }
 });

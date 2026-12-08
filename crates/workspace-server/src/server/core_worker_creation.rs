@@ -287,6 +287,7 @@ pub(super) fn persist_spawn_control(
                 "restore",
                 "remove",
                 "observe",
+                "workdir_connections",
             ]
             .into_iter()
             .map(str::to_string)

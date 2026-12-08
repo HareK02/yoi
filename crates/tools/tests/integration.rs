@@ -2023,7 +2023,15 @@ async fn exit_zero_with_incomplete_output_keeps_partial_bytes_and_safe_failure_i
             json!({"cwd":".","command":"printf partial; printf err >&2"}),
         )
         .await;
-        assert!(out.summary.ends_with("(output incomplete)"));
+        let (summary, correlation) = out
+            .summary
+            .rsplit_once(" Workdir Tool correlation: ")
+            .expect("registered Bash must expose its correlation");
+        assert!(summary.ends_with("(output incomplete)"));
+        serde_json::from_value::<workdir::diagnostic::OperationRef>(json!(
+            correlation.strip_suffix('.').unwrap()
+        ))
+        .expect("correlation must remain a canonical diagnostic reference");
         let body: serde_json::Value = serde_json::from_str(&out.content.unwrap()).unwrap();
         let metadata = &body["output"];
         assert_eq!(body["stdout_preview"], "partial");

@@ -1378,6 +1378,7 @@ where
                                 generation: frame_generation,
                                 operation_id,
                                 operation,
+                                source_policy,
                             } if frame_generation == generation => {
                                 if operations.len() >= 16 || operations.contains_key(operation_id.as_str()) {
                                     break 'provider Err("Backend exceeded External Workdir operation bounds".to_string().into());
@@ -1398,15 +1399,18 @@ where
                                     .spawn(move || {
                                         let outcome = std::panic::catch_unwind(
                                             std::panic::AssertUnwindSafe(|| {
-                                                runtime.block_on(execute_operation(
+                                                runtime.block_on(execute_policy_operation(
                                                     &guarded_session,
                                                     operation,
+                                                    source_policy.as_ref(),
                                                 ))
                                             }),
                                         )
                                         .unwrap_or_else(|_| ExternalWorkdirOperationOutcome::Failed {
                                             error: ExternalWorkdirOperationError::from_transport_error(
                                                 WorkdirTransportError {
+                                                    host_authorization: None,
+                                                    operation_ref: None,
                                                     failure_reason: None,
                                                     denial_reason: None,
                                                     code: workdir::http::WorkdirTransportErrorCode::Internal,
@@ -1520,6 +1524,35 @@ async fn cancel_completed_command(
         .await;
 }
 
+async fn execute_policy_operation(
+    session: &LocalWorkdirSession,
+    operation: workdir::http::WorkdirSessionOperation,
+    policy: Option<&workdir::http::ProviderWorkdirSourcePolicy>,
+) -> ExternalWorkdirOperationOutcome {
+    // Cancellation addresses an existing command in the same provider/generation;
+    // attenuating a later attachment must not strand that owner's cleanup.
+    if matches!(
+        &operation,
+        workdir::http::WorkdirSessionOperation::CommandCancel(_)
+    ) {
+        return execute_operation(session, operation).await;
+    }
+    let scoped = match policy
+        .map(|policy| session.with_source_policy(policy))
+        .transpose()
+    {
+        Ok(scoped) => scoped,
+        Err(error) => {
+            return ExternalWorkdirOperationOutcome::Failed {
+                error: ExternalWorkdirOperationError::from_transport_error(
+                    WorkdirTransportError::from_workdir_error(&error),
+                ),
+            };
+        }
+    };
+    execute_operation(scoped.as_ref().unwrap_or(session), operation).await
+}
+
 async fn execute_operation(
     session: &LocalWorkdirSession,
     operation: workdir::http::WorkdirSessionOperation,
@@ -1529,6 +1562,8 @@ async fn execute_operation(
             Ok(result) => ExternalWorkdirOperationOutcome::Completed { result },
             Err(message) => ExternalWorkdirOperationOutcome::Failed {
                 error: ExternalWorkdirOperationError::from_transport_error(WorkdirTransportError {
+                    host_authorization: None,
+                    operation_ref: None,
                     failure_reason: None,
                     denial_reason: None,
                     code: workdir::http::WorkdirTransportErrorCode::InvalidRequest,
@@ -1713,6 +1748,57 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn current_empty_policy_denies_new_commands_but_preserves_existing_owner_cancel() {
+        use workdir::http::{ProviderWorkdirSourcePolicy, WorkdirSessionOperation};
+        let directory = tempfile::tempdir().unwrap();
+        let session = LocalWorkdirSession::external_with_capabilities_pinned(
+            Workdir::new("policy-cleanup"),
+            ExternalWorkdirRoot::pin(directory.path()).unwrap(),
+            BoundedReadLimits::EXTERNAL_DEFAULT,
+            workdir::WorkdirSessionCapabilities::ALL,
+        )
+        .unwrap();
+        let request = workdir::CommandRequest {
+            start_id: "01900000-0000-7000-8000-000000000001".into(),
+            command: "sleep 30".into(),
+            timeout_secs: 5,
+            cwd: workdir::WorkdirPath::root(),
+            tool_call_id: None,
+            transport_byte_budget: workdir::MAX_COMMAND_TRANSPORT_BYTES,
+        };
+        let command = session.start_command(request.clone()).await.unwrap();
+        let empty = ProviderWorkdirSourcePolicy {
+            authority_id: "current-empty".into(),
+            allow: vec![],
+            deny: vec![],
+            capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
+        };
+        assert!(matches!(
+            execute_policy_operation(
+                &session,
+                WorkdirSessionOperation::CommandStart(request),
+                Some(&empty)
+            )
+            .await,
+            ExternalWorkdirOperationOutcome::Failed { .. }
+        ));
+        assert!(matches!(
+            execute_policy_operation(
+                &session,
+                WorkdirSessionOperation::CommandCancel(command),
+                Some(&empty)
+            )
+            .await,
+            ExternalWorkdirOperationOutcome::Completed { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -2439,6 +2525,8 @@ mod tests {
             cause: ShareCause::Workdir(WorkdirFailure::from_transport_error(
                 operation,
                 WorkdirTransportError {
+                    host_authorization: None,
+                    operation_ref: None,
                     code: workdir::http::WorkdirTransportErrorCode::OutcomeUnknown,
                     failure_reason: Some(workdir::WorkdirFailureReason::ProviderResponseLost),
                     denial_reason: None,

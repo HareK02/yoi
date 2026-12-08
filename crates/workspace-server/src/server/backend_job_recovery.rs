@@ -590,8 +590,12 @@ impl WorkspaceApi {
         handle.spawn(async move {
             let _lease = lease;
             if let Err(error) = api.run_backend_job_recovery(expected.clone()).await {
-                tracing::error!(job_id=%expected.job_id, attempt_id=%expected.attempt_id, %error,
-                    "Backend Job recovery stopped with retained execution/input; no replacement dispatched");
+                crate::backend_job::observation::observe(
+                    &expected.job_id,
+                    &expected.attempt_id,
+                    "recovery",
+                    &error,
+                );
             }
         });
     }
@@ -638,8 +642,12 @@ impl WorkspaceApi {
                 }
             }
             if let Err(error) = api.run_backend_job_cleanup(expected.clone()).await {
-                tracing::warn!(job_id=%expected.job_id, attempt_id=%expected.attempt_id, %error,
-                    "Job cleanup stopped; execution/input/resource fences remain retained");
+                crate::backend_job::observation::observe(
+                    &expected.job_id,
+                    &expected.attempt_id,
+                    "cleanup",
+                    &error,
+                );
                 #[cfg(test)]
                 api.backend_job_recovery.cleanup_stopped.notify_one();
             }
@@ -860,7 +868,12 @@ impl WorkspaceApi {
                     self.backend_job_recovery.pause(delay).await;
                 }
                 Err(error) if workspace_storage_failure(&error) => {
-                    tracing::warn!(attempt_id=%expected.attempt_id, %error, "Cleanup settlement budget exhausted; exact-owner storage probe only");
+                    crate::backend_job::observation::observe(
+                        &expected.job_id,
+                        &expected.attempt_id,
+                        "cleanup_settlement",
+                        &error,
+                    );
                     let mut delay = Duration::from_secs(1);
                     loop {
                         if self.backend_job_recovery.stopping.load(Ordering::Acquire) {
@@ -1008,8 +1021,12 @@ impl WorkspaceApi {
                             .await;
                         continue;
                     }
-                    tracing::warn!(job_id=%expected.job_id, attempt_id=%expected.attempt_id, %error,
-                        "Job settlement budget exhausted; owner now probes exact-attempt storage only");
+                    crate::backend_job::observation::observe(
+                        &expected.job_id,
+                        &expected.attempt_id,
+                        "job_settlement",
+                        &error,
+                    );
                     let mut delay = Duration::from_secs(1);
                     loop {
                         if self.backend_job_recovery.stopping.load(Ordering::Acquire) {
@@ -1709,14 +1726,21 @@ impl WorkspaceApi {
         else {
             return Ok(None);
         };
-        if !termination.feature_failures.is_empty()
-            || termination.scope
-                != worker_runtime::execution::WorkerExecutionTerminationScope::Controller
-            || termination.worker_ref.worker_id.to_string() != worker.worker_id
-            || !termination.submissions.iter().any(|submission| {
-                Some(&submission.submission_request_id) == attempt.runtime_run_id.as_ref()
-            })
-        {
+        let feature_failures = termination.feature_failures.len();
+        let controller_scope = termination.scope
+            == worker_runtime::execution::WorkerExecutionTerminationScope::Controller;
+        let worker_matches = termination.worker_ref.worker_id.to_string() == worker.worker_id;
+        let submission_matches = termination.submissions.iter().any(|submission| {
+            Some(&submission.submission_request_id) == attempt.runtime_run_id.as_ref()
+        });
+        if feature_failures != 0 || !controller_scope || !worker_matches || !submission_matches {
+            tracing::warn!(
+                event = "backend_job_termination_evidence_rejected",
+                job_id = %attempt.job_id, attempt_id = %attempt.attempt_id,
+                stage = "scope_termination", feature_failures, controller_scope,
+                worker_matches, submission_matches,
+                "Runtime receipt does not prove exact Controller/Feature/background termination"
+            );
             return Err(Error::RepositoryConflict(
                 "Runtime receipt does not prove exact Controller/Feature/background termination"
                     .into(),

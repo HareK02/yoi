@@ -48,8 +48,19 @@ control_causes! {
     InvalidWorkerIdentifier => ("invalid_worker_identifier", InvalidInput, "The Worker identifier is invalid; lookup was not performed."),
     RuntimeStopped => ("runtime_stopped", Dependency, "The Runtime is stopped and cannot perform the requested operation."),
     ExecutionUnavailable => ("execution_unavailable", Dependency, "The Worker's execution endpoint is unavailable."),
-    ExecutionFailed => ("execution_failed", Internal, "The Worker control operation failed; its retained domain result describes settlement and remaining work."),
-    ExecutionRejected => ("execution_rejected", Conflict, "The execution owner rejected the operation; consult its operation result for settlement."),
+    ExecutionFailed => ("execution_failed", Internal, "The Worker control operation failed."),
+    ExecutionRejected => ("execution_rejected", Conflict, "The execution owner rejected the operation."),
+    CommandControllerClosed => ("command_controller_closed", Dependency, "The Controller endpoint is closed; the command was not delivered."),
+    CommandSubjectReleaseReserved => ("command_subject_release_reserved", Conflict, "Subject release is reserved on this endpoint; the command was not delivered."),
+    CommandIdExhausted => ("command_id_exhausted", Conflict, "The Controller command ID space is exhausted; no command was issued."),
+    CommandInvalidState => ("command_invalid_state", Conflict, "The Controller rejected the command because its current state does not allow that command."),
+    CommandIdStale => ("command_id_stale", Conflict, "The Controller rejected a command ID outside its retained admission window; this does not establish the outcome of an earlier attempt."),
+    CommandConflict => ("command_conflict", Conflict, "The Controller rejected a command ID already bound to different command input."),
+    CommandAcknowledgementTimedOut => ("command_acknowledgement_timed_out", Unknown, "The Controller acknowledgement timed out; command admission and effects remain unconfirmed. Do not resend as a fresh command."),
+    CommandSendFailed => ("command_send_failed", Unknown, "The command send or observation failed without confirming Controller admission; effects remain unknown. Do not resend as a fresh command."),
+    CancelObservationStale => ("cancel_observation_stale", Conflict, "The Cancel observation is stale; the request was not accepted."),
+    CancelRequestConflict => ("cancel_request_conflict", Conflict, "The Cancel request identity is already bound to different input; use the original request to observe its result."),
+    CancelResultCapacity => ("cancel_result_capacity", Conflict, "The Worker cannot retain another Cancel result; existing evidence has not been evicted and no command was issued."),
     RestoreObservationStale => ("restore_observation_stale", Conflict, "The Restore observation is stale; the request was not accepted."),
     RestoreObservationConflict => ("restore_observation_conflict", Conflict, "The Restore observation conflicts with the current operation."),
     RestoreAdmissionBusy => ("restore_admission_busy", Conflict, "The Worker lifecycle is busy; Restore admission was not obtained."),
@@ -83,6 +94,30 @@ control_causes! {
     ResultUnavailable => ("result_unavailable", Unknown, "The Worker control result could not be observed; no operation outcome is confirmed."),
     UnsupportedOperation => ("unsupported_operation", InvalidInput, "The Runtime does not support the requested Worker control operation."),
     RemoteRejected => ("remote_rejected", Dependency, "The Runtime returned a rejection without a supported control cause."),
+}
+
+impl RuntimeControlCause {
+    /// Classify only Controller admission evidence, never diagnostics or operation settlement.
+    pub fn from_command_result(result: &crate::WorkerCommandResult) -> Option<Self> {
+        use crate::{
+            WorkerCommandDisposition as D, WorkerCommandObservationFailure as F,
+            WorkerCommandResult as R,
+        };
+        match result {
+            R::Acknowledged { acknowledgement } => match acknowledgement.disposition {
+                D::Accepted => None,
+                D::InvalidState => Some(Self::CommandInvalidState),
+                D::StaleCommandId => Some(Self::CommandIdStale),
+                D::Conflict => Some(Self::CommandConflict),
+            },
+            R::NotDelivered { .. } => Some(Self::ExecutionUnavailable),
+            R::Unconfirmed { reason, .. } => Some(match reason {
+                F::TimedOut => Self::CommandAcknowledgementTimedOut,
+                F::SendFailed => Self::CommandSendFailed,
+                F::Lagged | F::Closed => Self::ResultUnavailable,
+            }),
+        }
+    }
 }
 
 impl WireDetails for RuntimeControlCause {

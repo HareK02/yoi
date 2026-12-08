@@ -150,10 +150,24 @@ pub enum RuntimeStartupReason {
     ProviderFailed,
     AttributionFailed,
     FeatureFailed,
+    WorkspaceConnectionFailed,
+    ProfileSourceFailed,
+    ManifestResolveFailed,
+    FeatureBindingFailed,
+    PromptProjectionFailed,
+    SessionStoreFailed,
+    MetadataStoreFailed,
+    RuntimeLayoutFailed,
+    FeatureStorageFailed,
+    PluginFailed,
+    BackendJobBindingFailed,
+    FlowFeatureFailed,
+    WorkdirScopeFailed,
+    RetiredProfile,
 }
 
 impl RuntimeStartupCause {
-    fn public_explanation(&self) -> &'static str {
+    pub fn public_explanation(&self) -> &'static str {
         match self.reason {
             RuntimeStartupReason::StartupFailed => "Worker startup did not complete.",
             RuntimeStartupReason::SegmentEmpty => {
@@ -179,6 +193,46 @@ impl RuntimeStartupCause {
             RuntimeStartupReason::AttributionFailed => {
                 "Worker startup could not establish Session attribution."
             }
+            RuntimeStartupReason::WorkspaceConnectionFailed => {
+                "Worker startup could not establish its Workspace connection."
+            }
+            RuntimeStartupReason::ProfileSourceFailed => {
+                "Worker startup could not load its Profile source archive."
+            }
+            RuntimeStartupReason::ManifestResolveFailed => {
+                "Worker startup could not resolve its Profile manifest."
+            }
+            RuntimeStartupReason::FeatureBindingFailed => {
+                "Worker startup could not bind or validate Feature initialization."
+            }
+            RuntimeStartupReason::PromptProjectionFailed => {
+                "Worker startup could not resolve its Workspace Prompt projection."
+            }
+            RuntimeStartupReason::SessionStoreFailed => {
+                "Worker startup could not initialize its Session store."
+            }
+            RuntimeStartupReason::MetadataStoreFailed => {
+                "Worker startup could not initialize its metadata store."
+            }
+            RuntimeStartupReason::RuntimeLayoutFailed => {
+                "Worker startup could not prepare its Runtime storage layout."
+            }
+            RuntimeStartupReason::FeatureStorageFailed => {
+                "Worker startup could not allocate Feature storage."
+            }
+            RuntimeStartupReason::PluginFailed => {
+                "Worker startup could not prepare its Plugin execution plan."
+            }
+            RuntimeStartupReason::BackendJobBindingFailed => {
+                "Worker startup could not bind its Backend Job."
+            }
+            RuntimeStartupReason::FlowFeatureFailed => {
+                "Worker startup could not install its Flow transition Feature."
+            }
+            RuntimeStartupReason::WorkdirScopeFailed => {
+                "Worker startup could not capture its Workdir source policy."
+            }
+            RuntimeStartupReason::RetiredProfile => "Worker startup rejected a retired Profile.",
             RuntimeStartupReason::FeatureFailed => {
                 "Worker startup could not activate a required Feature."
             }

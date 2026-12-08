@@ -1,5 +1,5 @@
 //! Legacy descriptor reads backed by the common committed public replay.
-//! Recording capture uses the same replay, but freezes bodies into `capture::CaptureDto`.
+//! Recording capture uses the same replay, but freezes bounded public bodies into `capture::SessionCapture`.
 
 pub use crate::committed_replay::{
     PublicMaterialContent, PublicMaterialDescriptor, PublicMaterialError, PublicMaterialIdentity,

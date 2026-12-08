@@ -427,7 +427,9 @@ impl Fixture {
             }),
             Self::worker_headers(&link.worker),
             Json(WorkspaceWorkdirSessionOperationRequest {
+                operation_ref: None,
                 target_workdir: link.alias.clone(),
+                expected_connection_id: link.connection_id.clone(),
                 operation,
             }),
         )
@@ -1774,7 +1776,7 @@ async fn cancelled_attachment_open_is_drained_by_terminal_owner(remove: bool) {
     let fixture = Fixture::new().await;
     let worker = fixture.create_worker().await;
     *fixture.transport.open_fault.lock().unwrap() = Some(OpenFault::HoldAfterRuntimeOpen);
-    let attach = {
+    let mut attach = {
         let api = fixture.api().clone();
         let worker = worker.clone();
         let workdir_id = fixture.workdir_id.clone();
@@ -1793,12 +1795,13 @@ async fn cancelled_attachment_open_is_drained_by_terminal_owner(remove: bool) {
             .await
         })
     };
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        fixture.transport.opened.notified(),
-    )
-    .await
-    .unwrap();
+    tokio::select! {
+        result = &mut attach => panic!("attachment returned before the held Runtime OPEN: {result:?}"),
+        opened = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.transport.opened.notified(),
+        ) => opened.expect("attachment must reach the real Runtime OPEN before cancellation"),
+    }
     let opened = fixture.transport.runtime_opens.lock().unwrap()[0].clone();
     attach.abort();
     assert!(attach.await.unwrap_err().is_cancelled());

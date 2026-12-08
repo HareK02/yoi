@@ -79,7 +79,7 @@ fn rows(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
 }
 
 fn unaffected(conn: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
-    let mut statement = conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN ('ticket_schema_migrations','typed_ticket_orchestration_plans','typed_ticket_events') ORDER BY name").unwrap();
+    let mut statement = conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT IN ('ticket_schema_migrations','typed_ticket_orchestration_plans','typed_ticket_events','typed_ticket_related_workers') ORDER BY name").unwrap();
     let names = statement
         .query_map([], |r| r.get::<_, String>(0))
         .unwrap()
