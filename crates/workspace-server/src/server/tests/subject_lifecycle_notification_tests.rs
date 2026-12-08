@@ -192,6 +192,27 @@ pub(super) fn lifecycle_entries(
     (retained.identity.segment_id, entries)
 }
 
+pub(super) struct LifecycleInputFence {
+    pub(super) model_after: usize,
+    segment: String,
+    entries_after: usize,
+}
+
+pub(super) fn lifecycle_input_fence(
+    f: &ConnectedBody,
+    worker: &RuntimeWorkerRef,
+) -> LifecycleInputFence {
+    let (segment, entries) = lifecycle_entries(f, worker);
+    LifecycleInputFence {
+        model_after: f.inputs.len(),
+        segment,
+        entries_after: entries.len(),
+    }
+}
+
+// Log commits and Controller events travel on separate broadcast lanes. Their
+// arrival order is not an activation order: a TurnStart/Idle can arrive before
+// its UserMessage. Use events to wake a bounded reread of the canonical range.
 pub(super) async fn lifecycle_input_completed(
     f: &mut ConnectedBody,
     events: &mut tokio::sync::broadcast::Receiver<
@@ -199,52 +220,49 @@ pub(super) async fn lifecycle_input_completed(
     >,
     worker: &RuntimeWorkerRef,
     marker: &str,
-    after: usize,
+    fence: LifecycleInputFence,
     expected_kind: protocol::InvokeKind,
 ) -> String {
     tokio::time::timeout(DEADLINE, async {
         let worker_ref = worker_runtime::identity::WorkerRef::try_from(worker).unwrap();
-        let mut invoke = None;
-        let mut input = None;
-        let mut turn = None;
-        let mut ended = false;
+        let mut idle = false;
         loop {
             let event = events.recv().await.expect("bounded real Runtime observation");
             if event.worker_ref != worker_ref { continue; }
             match event.payload {
                 protocol::Event::Error { code, .. } => panic!("input turn failed: {code:?}"),
-                protocol::Event::InvokeStart { kind, .. } => {
-                    invoke = Some(kind);
-                }
-                event @ (protocol::Event::UserMessage { .. } | protocol::Event::SystemItem { .. }) => {
-                    let id = match event {
-                        protocol::Event::UserMessage { entry_id, segments } if expected_kind == protocol::InvokeKind::UserSend && segments.iter().any(|s| {
-                            matches!(s, protocol::Segment::Text { content } if content.contains(marker))
-                        }) => entry_id,
-                        protocol::Event::SystemItem { entry_id, item } if expected_kind == protocol::InvokeKind::Notify && item.to_string().contains(marker) => entry_id,
-                        _ => continue,
-                    }.expect("new input must have durable identity");
-                    assert_eq!(invoke, Some(expected_kind), "expected the matching activation kind");
-                    let (segment, entries) = lifecycle_entries(f, worker);
-                    let position = entries.iter().position(|entry| match entry {
-                        session_store::LogEntry::AnnotatedUserInput { history, .. } => history.iter().any(|entry| entry.metadata.entry_id.0 == id),
-                        session_store::LogEntry::AnnotatedSystemItem { entry, .. } => entry.metadata.entry_id.0 == id,
-                        _ => false,
-                    }).expect("observed input must be committed in the active segment");
-                    let history = session_store::collect_state(&entries[..=position]).history;
-                    let observed = f.inputs.activation(after, &segment, &history).await;
-                    assert!(observed.text().contains(marker));
-                    input = Some(observed.text());
-                }
-                protocol::Event::TurnStart { turn: current } if input.is_some() => turn = Some(current),
-                protocol::Event::TurnEnd { turn: current, .. } if turn == Some(current) => ended = true,
-                protocol::Event::WorkerState { snapshot } if ended && snapshot.state == protocol::WorkerState::Idle => {
-                    return input.expect("matching activation completed");
-                }
+                protocol::Event::WorkerState { snapshot } => idle = snapshot.state == protocol::WorkerState::Idle,
                 _ => {}
             }
+            let (segment, entries) = lifecycle_entries(f, worker);
+            assert_eq!(segment, fence.segment, "activation changed its segment");
+            let position = entries.iter().enumerate().skip(fence.entries_after).find_map(|(index, entry)| {
+                let matches = match entry {
+                    session_store::LogEntry::AnnotatedUserInput { segments, .. } if expected_kind == protocol::InvokeKind::UserSend => segments.iter().any(|s| matches!(s, protocol::Segment::Text { content } if content.contains(marker))),
+                    session_store::LogEntry::AnnotatedSystemItem { entry, .. } if expected_kind == protocol::InvokeKind::Notify => matches!(&entry.item, session_store::SystemItem::Notification { message, .. } if message.contains(marker)),
+                    _ => false,
+                };
+                matches.then_some(index)
+            });
+            let Some(position) = position else { continue; };
+            let trigger = entries[..position].iter().rev().find_map(|entry| match entry {
+                session_store::LogEntry::Invoke { trigger, .. } => Some(*trigger),
+                _ => None,
+            });
+            assert_eq!(trigger, Some(expected_kind));
+            let completed = entries[position + 1..].iter().take_while(|entry| !matches!(entry, session_store::LogEntry::Invoke { .. }))
+                .any(|entry| matches!(entry, session_store::LogEntry::RunCompleted { interrupted: false, .. }));
+            if !idle || !completed { continue; }
+            let mut history = session_store::collect_state(&entries[..=position]).history;
+            // These scripted models emit plain assistant text, not tool calls.
+            // Provider projection removes the durable assistant boundary marker.
+            history.retain(|item| !matches!(item, agen::llm_client::Item::AssistantResponseBoundary { .. }));
+            if let Some(input) = f.inputs.select_activation(fence.model_after, &segment, &history) {
+                assert!(input.text().contains(marker));
+                return input.text();
+            }
         }
-    }).await.expect("matching committed input/model request/terminal Idle before deadline")
+    }).await.expect("fresh canonical input, matching model request and completed Idle before deadline")
 }
 
 pub(super) async fn lifecycle_child_turn(
@@ -254,7 +272,7 @@ pub(super) async fn lifecycle_child_turn(
     marker: &str,
 ) {
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
-    let after = f.inputs.len();
+    let fence = lifecycle_input_fence(f, child);
     let (status, result) = connected_worker_request(
         &f.connected.backend_url,
         &f.connected.identity,
@@ -274,7 +292,7 @@ pub(super) async fn lifecycle_child_turn(
         &mut events,
         child,
         marker,
-        after,
+        fence,
         protocol::InvokeKind::UserSend,
     )
     .await;
@@ -287,7 +305,7 @@ pub(super) async fn lifecycle_body_turn(
     marker: &str,
 ) -> String {
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
-    let after = f.inputs.len();
+    let fence = lifecycle_input_fence(f, parent);
     let result = f
         .ok(
             "POST",
@@ -301,8 +319,8 @@ pub(super) async fn lifecycle_body_turn(
         &mut events,
         parent,
         marker,
-        after,
-        protocol::InvokeKind::UserSend,
+        fence,
+        protocol::InvokeKind::Notify,
     )
     .await
 }

@@ -7,6 +7,7 @@ use super::super::active_control::{
 };
 use super::super::lifecycle_notification::{
     LifecycleFailureFacts, lifecycle_child_turn, lifecycle_entries, lifecycle_input_completed,
+    lifecycle_input_fence,
 };
 use super::*;
 use crate::retention::WorkerRemovalPlanState;
@@ -370,7 +371,8 @@ async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusa
         );
         // Force the valid Notify-before-next-explicit-input schedule. The old
         // FIFO oracle would consume this request as a later child/body input.
-        let after_reply = f.inputs.len();
+        let reply_fence = lifecycle_input_fence(&f, &next);
+        let after_reply = reply_fence.model_after;
         let mut reply_events = f.connected.runtime.subscribe_worker_observation().unwrap();
         let (status, accepted) = connected_worker_request(
             &f.connected.backend_url, &f.connected.identity, child, "POST",
@@ -379,12 +381,20 @@ async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusa
         ).await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
         assert_eq!(accepted["disposition"], "accepted");
+        // Exact replay is a deliberate idempotency probe, not recovery/retry.
+        // Canonical inspection below must still find just one delivered item.
+        let (status, _) = connected_worker_request(
+            &f.connected.backend_url, &f.connected.identity, child, "POST",
+            &format!("{}/{}/{}/input", control_path(), next.runtime_id, next.worker_id),
+            &json!({"kind":"notify","content":format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}"),"submission_request_id":format!("old-parent-reply-{i}")})
+        ).await;
+        assert_eq!(status, StatusCode::OK);
         lifecycle_input_completed(
             &mut f,
             &mut reply_events,
             &next,
             &format!("REPLY_AFTER_OLD_PARENT_CLEANUP_REFUSAL_{i}"),
-            after_reply,
+            reply_fence,
             protocol::InvokeKind::Notify,
         )
         .await;

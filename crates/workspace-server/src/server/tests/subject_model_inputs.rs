@@ -89,31 +89,30 @@ impl ModelInputs {
         }
     }
 
-    pub(super) async fn matching(
+    pub(super) fn select_activation(
         &mut self,
         after: usize,
-        matches: impl Fn(&ModelInput) -> bool,
-    ) -> ModelInput {
-        loop {
-            let log = self.recorder.0.clone();
-            let changed = log.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let found = log
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .skip(after)
-                .find(|(_, input)| matches(input))
-                .map(|(index, input)| (index, input.clone()));
-            if let Some((index, input)) = found {
-                self.next = self.next.max(index + 1);
-                return input;
-            }
-            changed.await;
-        }
+        segment: &str,
+        history: &[Item],
+    ) -> Option<ModelInput> {
+        assert!(!history.is_empty());
+        let found = self
+            .recorder
+            .0
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .skip(after)
+            .find(|(_, input)| {
+                input.segment.as_deref() == Some(segment) && input.items.starts_with(history)
+            })
+            .map(|(index, input)| (index, input.clone()));
+        found.map(|(index, input)| {
+            self.next = self.next.max(index + 1);
+            input
+        })
     }
 
     pub(super) async fn activation(
@@ -122,14 +121,16 @@ impl ModelInputs {
         segment: &str,
         history: &[Item],
     ) -> ModelInput {
-        assert!(
-            !history.is_empty(),
-            "activation must have committed history"
-        );
-        self.matching(after, |input| {
-            input.segment.as_deref() == Some(segment) && input.items.starts_with(history)
-        })
-        .await
+        loop {
+            let log = self.recorder.0.clone();
+            let changed = log.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(input) = self.select_activation(after, segment, history) {
+                return input;
+            }
+            changed.await;
+        }
     }
 }
 
