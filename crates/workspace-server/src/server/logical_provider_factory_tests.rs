@@ -1368,7 +1368,11 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
             }), "connection evidence must survive physical retirement");
         }
         chrono::DateTime::parse_from_rfc3339(&retired_at).unwrap();
+        let response_json = response.clone();
         let response: Value = serde_json::from_str(&response).unwrap();
+        let mut immutable_response = response.clone();
+        immutable_response.as_object_mut().unwrap().remove("connection_observations");
+        let mut observations = response["connection_observations"].as_array().unwrap().clone();
         assert_eq!(response["grant_id"], grant.grant_id);
         assert_eq!(response["working_directory_id"], grant.working_directory_id);
         assert_eq!(response["status"], "expired");
@@ -1389,6 +1393,10 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert_eq!(f.read(&next).await.0, StatusCode::CONFLICT, "old connection cannot borrow the replacement share");
         let non_creator = seed_test_api_token(f.api.store.as_ref(), "cleanup-history-reader");
         seed_test_workspace_member(&f.api, "cleanup-history-reader").await;
+        // Deterministically deliver an old socket's diagnostic after retirement
+        // and re-share. It may supplement history, never rewrite the snapshot.
+        assert!(f.api.store.record_external_workdir_connection_observation(&terminal, terminal.generation,
+            server_api::ExternalWorkdirConnectionClosedReason::PeerClosed, None, &Utc::now().to_rfc3339()).unwrap());
         for method in ["GET", "DELETE", "DELETE"] {
             let path = format!("/api/w/{TEST_WORKSPACE_ID}/external-workdir-grants/{}", grant.grant_id);
             let (status, body) = public_request(&f.api, Request::builder()
@@ -1396,13 +1404,28 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
                 .header("authorization", format!("Bearer {}", f.owner_token))
                 .body(Body::empty()).unwrap()).await;
             assert_eq!(status, StatusCode::OK, "archived {method}: {body}");
-            assert_eq!(body, response, "archived response must remain terminal history");
+            let mut immutable = body.clone();
+            immutable.as_object_mut().unwrap().remove("connection_observations");
+            assert_eq!(immutable, immutable_response, "archived authority/result fields remain frozen");
+            let current = body["connection_observations"].as_array().unwrap();
+            for observation in &observations {
+                assert!(current.contains(observation), "late history must retain earlier observations");
+            }
+            assert!(current.iter().any(|item| item["closed_reason"] == "peer_closed"
+                && item["grant_generation"] == terminal.generation
+                && item["connection_generation"] == terminal.generation));
+            observations = current.clone();
             let (status, denied) = public_request(&f.api, Request::builder()
                 .method(method).uri(&path)
                 .header("authorization", format!("Bearer {non_creator}"))
                 .body(Body::empty()).unwrap()).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "archive remains creator-only: {denied}");
         }
+        let persisted_response: String = f.api.config_store.with_conn(|conn| {
+            Ok(conn.query_row("SELECT response_json FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2",
+                rusqlite::params![TEST_WORKSPACE_ID, grant.grant_id], |row| row.get(0))?)
+        }).unwrap();
+        assert_eq!(persisted_response, response_json, "late diagnostics do not rewrite the retirement snapshot");
         assert_eq!(f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap().operation(), settled.operation());
         assert_eq!(external_workdir_cleanup_reconciliation_count(&grant.working_directory_id), 1);
         assert_eq!(f.inspect().await.connection, Some(replacement_connection.clone()));
