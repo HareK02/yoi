@@ -1,38 +1,97 @@
-//! `Read` tool — read a text file with offset/limit, return line-numbered output.
+//! Source-owned line reads; retained Bash output never enters Workdir routing.
 
 use std::sync::Arc;
 
+use crate::bash_output::BashOutputView;
 use agen::tool::{Tool, ToolDefinition, ToolError, ToolMeta, ToolOutput};
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ToolsError;
 use crate::tracker::Tracker;
 use workdir::{WorkdirPath, WorkdirSessionHandle, WorkdirSessionRouter};
 
-const DESCRIPTION: &str = "Read a text file from a Workdir attachment selected by its Worker-local alias. \
-Supports offset/limit for large files. Returns line-numbered output (1-based). \
-Directories cannot be read. The file must be read before Write or Edit can \
-modify it. \
-When exactly one Workdir is attached, target_workdir may be omitted.";
+const DESCRIPTION: &str = "Read bounded, line-numbered text. Pass stdout_source or stderr_source returned by Bash unchanged as source to read Worker-owned ephemeral output without a Workdir. Output references expire under retention/quota limits and current parent/child visibility; they are not persistent files or grants. For a Workdir file use source={kind:workdir,target_workdir,file_path}, or legacy target_workdir+file_path. Never mix source with legacy fields. Exactly one attachment permits omitting its alias. Directories cannot be read. Workdir files must be read before Write or Edit. Offset is zero-based; limit counts lines. Output pages cap at 2000 lines and 64 KiB.";
 
 const DEFAULT_LIMIT: usize = 2000;
 const PROVIDER_BYTE_LIMIT: usize = 256 * 1024;
+const OUTPUT_BYTE_LIMIT: usize = 64 * 1024;
 
+/// A coordinate, not a grant: the owning service checks each read.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadSource {
+    Workdir {
+        /// Worker-local attachment alias; optional only with one attachment.
+        #[serde(default)]
+        target_workdir: Option<String>,
+        /// Text file to read; directories are not supported.
+        file_path: String,
+    },
+    BashOutput {
+        output_id: String,
+        stream: workdir::CommandStream,
+    },
+}
+
+// Closed alternatives reject mixed selectors (including explicitly null fields).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct ReadParams {
-    /// Worker-local alias of the Workdir attachment to use.
-    #[serde(default)]
-    pub target_workdir: Option<String>,
-    /// Text file to read; directories are not supported.
-    pub file_path: String,
-    #[serde(flatten)]
-    pub read: fs_operation::text::LineReadArgs,
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum ReadParams {
+    Source {
+        source: ReadSource,
+        /// Zero-based line offset; omitted/null means zero.
+        #[serde(default)]
+        offset: Option<usize>,
+        /// Maximum lines; omitted/null uses the frontend default.
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Legacy {
+        /// Worker-local alias of the Workdir attachment to use.
+        #[serde(default)]
+        target_workdir: Option<String>,
+        /// Text file to read; directories are not supported.
+        file_path: String,
+        /// Zero-based line offset; omitted/null means zero.
+        #[serde(default)]
+        offset: Option<usize>,
+        /// Maximum lines; omitted/null uses the frontend default.
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+}
+
+impl ReadParams {
+    fn into_parts(self) -> (ReadSource, fs_operation::text::LineReadArgs) {
+        let (source, offset, limit) = match self {
+            Self::Source {
+                source,
+                offset,
+                limit,
+            } => (source, offset, limit),
+            Self::Legacy {
+                target_workdir,
+                file_path,
+                offset,
+                limit,
+            } => (
+                ReadSource::Workdir {
+                    target_workdir,
+                    file_path,
+                },
+                offset,
+                limit,
+            ),
+        };
+        (source, fs_operation::text::LineReadArgs { offset, limit })
+    }
 }
 
 pub(crate) struct ReadTool {
     router: Arc<WorkdirSessionRouter>,
     tracker: Tracker,
+    output: Option<BashOutputView>,
 }
 
 #[async_trait]
@@ -43,34 +102,70 @@ impl Tool for ReadTool {
         _ctx: agen::tool::ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let params: ReadParams = crate::error::decode_file_input(input_json, "Read")?;
-        let selected = crate::routing::resolve_session(
-            &self.router,
-            params.target_workdir.as_deref(),
-            workdir::WorkdirSessionCapability::Read,
-        )?;
-        let tracker = self
-            .tracker
-            .scoped_attachment(&selected.alias, selected.generation);
-        Ok(execute_read(
-            crate::file_target::FileTarget {
-                session: selected.session,
-                path: WorkdirPath::new_scoped(&params.file_path).map_err(ToolsError::from)?,
-                validator: None,
-            },
-            tracker,
-            params,
-        )
-        .await?
-        .output)
+        let (source, read) = params.into_parts();
+        match source {
+            ReadSource::BashOutput { output_id, stream } => {
+                let output = self.output.as_ref().ok_or_else(|| {
+                    ToolError::ExecutionFailed(
+                        "Bash output reading is not available in this context".into(),
+                    )
+                })?;
+                let (offset, limit) = read.range(DEFAULT_LIMIT);
+                let (text, more) = output
+                    .line_window(&output_id, stream, offset, limit)
+                    .ok_or_else(|| {
+                        ToolError::ExecutionFailed(
+                            "Bash output not found, expired or not visible under current authority"
+                                .into(),
+                        )
+                    })?
+                    .map_err(ToolError::ExecutionFailed)?;
+                // Reuse the WIP reader's bounded owner lookup; never record a file observation.
+                let rendered =
+                    fs_operation::text::render_numbered(&text, offset, 0, more, OUTPUT_BYTE_LIMIT);
+                Ok(ToolOutput {
+                    summary: format!(
+                        "Read {} line(s) from Bash output {output_id}/{stream:?} (bounded page)",
+                        rendered.line_count
+                    ),
+                    content: Some(rendered.body),
+                    attachments: vec![],
+                })
+            }
+            ReadSource::Workdir {
+                target_workdir,
+                file_path,
+            } => {
+                let selected = crate::routing::resolve_session(
+                    &self.router,
+                    target_workdir.as_deref(),
+                    workdir::WorkdirSessionCapability::Read,
+                )?;
+                let tracker = self
+                    .tracker
+                    .scoped_attachment(&selected.alias, selected.generation);
+                Ok(execute_read(
+                    crate::file_target::FileTarget {
+                        session: selected.session,
+                        path: WorkdirPath::new_scoped(&file_path).map_err(ToolsError::from)?,
+                        validator: None,
+                    },
+                    tracker,
+                    read,
+                )
+                .await?
+                .output)
+            }
+        }
     }
 }
 
 pub(crate) async fn execute_read(
     target: crate::file_target::FileTarget,
     tracker: Tracker,
-    params: ReadParams,
+    read: fs_operation::text::LineReadArgs,
 ) -> Result<crate::checkout::CheckoutToolOutput, crate::WorkdirToolError> {
-    let (offset, limit) = params.read.range(DEFAULT_LIMIT);
+    let (offset, limit) = read.range(DEFAULT_LIMIT);
     let path = &target.path;
     tracing::debug!(path = %path, offset, limit, "Read");
     let (result, validator) = target.read(offset, limit, PROVIDER_BYTE_LIMIT).await?;
@@ -134,15 +229,51 @@ pub fn read_tool(session: WorkdirSessionHandle, tracker: Tracker) -> ToolDefinit
 }
 
 pub fn routed_read_tool(router: Arc<WorkdirSessionRouter>, tracker: Tracker) -> ToolDefinition {
+    read_definition(router, tracker, None)
+}
+
+pub fn routed_read_tool_with_output(
+    router: Arc<WorkdirSessionRouter>,
+    tracker: Tracker,
+    output: BashOutputView,
+) -> ToolDefinition {
+    read_definition(router, tracker, Some(output))
+}
+
+// Provider Tool contracts require an object root with discoverable properties.
+// Retain the derived closed alternatives as constraints; exposing their union
+// at the root does not relax mixed-selector rejection.
+fn input_schema() -> serde_json::Value {
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(ReadParams)).expect("Read schema serialization");
+    let mut properties = serde_json::Map::new();
+    for variant in schema["anyOf"].as_array().expect("Read input alternatives") {
+        properties.extend(
+            variant["properties"]
+                .as_object()
+                .expect("Read object alternative")
+                .clone(),
+        );
+    }
+    schema["type"] = serde_json::json!("object");
+    schema["properties"] = serde_json::Value::Object(properties);
+    schema
+}
+
+fn read_definition(
+    router: Arc<WorkdirSessionRouter>,
+    tracker: Tracker,
+    output: Option<BashOutputView>,
+) -> ToolDefinition {
     Arc::new(move || {
-        let schema = schemars::schema_for!(ReadParams);
-        let schema_value = serde_json::to_value(schema).unwrap_or(serde_json::json!({}));
+        let schema_value = input_schema();
         let meta = ToolMeta::new("Read")
             .description(DESCRIPTION)
             .input_schema(schema_value);
         let tool: Arc<dyn Tool> = Arc::new(ReadTool {
             router: router.clone(),
             tracker: tracker.clone(),
+            output: output.clone(),
         });
         (meta, crate::workdir_audit::with_receipts(tool))
     })
@@ -267,5 +398,129 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn read_schema_and_decoder_reject_mixed_and_malformed_sources() {
+        let schema = input_schema();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let source =
+            serde_json::json!({"kind":"bash_output","output_id":"retained","stream":"stdout"});
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({"source":null,"file_path":"a"}),
+            serde_json::json!({"source":source,"target_workdir":null}),
+            serde_json::json!({"source":source,"file_path":null}),
+            serde_json::json!({"source":source,"file_path":"a"}),
+            serde_json::json!({"source":{"kind":"bash_output","output_id":"retained","stream":"order"}}),
+            serde_json::json!({"source":{"kind":"bash_output","output_id":"retained","stream":"stdout","file_path":"a"}}),
+            serde_json::json!({"source":{"kind":"workdir","file_path":"a","output_id":"retained"}}),
+            serde_json::json!({"source":source,"offset":-1}),
+            serde_json::json!({"source":source,"limit":1.5}),
+        ] {
+            assert!(!validator.is_valid(&input), "schema accepted {input}");
+            assert!(
+                crate::error::decode_file_input::<ReadParams>(&input.to_string(), "Read").is_err(),
+                "decoder accepted {input}"
+            );
+        }
+        for raw in [
+            r#"{"file_path":"a","file_path":"b"}"#,
+            r#"{"source":{"kind":"bash_output","output_id":"a","output_id":"b","stream":"stdout"}}"#,
+        ] {
+            assert!(crate::error::decode_file_input::<ReadParams>(raw, "Read").is_err());
+        }
+        for input in [
+            serde_json::json!({"file_path":"a","target_workdir":null,"offset":null,"limit":null}),
+            serde_json::json!({"source":{"kind":"workdir","file_path":"a"}}),
+            serde_json::json!({"source":source,"offset":0,"limit":0}),
+        ] {
+            assert!(validator.is_valid(&input), "schema rejected {input}");
+            assert!(
+                crate::error::decode_file_input::<ReadParams>(&input.to_string(), "Read").is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_read_reuses_owner_page_and_render_bounds_without_attachments() {
+        let view = BashOutputView::new();
+        let mut writer = view.begin().unwrap();
+        writer.append(
+            workdir::CommandStream::Stdout,
+            "x\n".repeat(2001).as_bytes(),
+        );
+        writer.append(workdir::CommandStream::Stderr, &vec![0xff; 32 * 1024]);
+        let metadata = writer.finish(crate::bash_output::OutputTerminal {
+            status: None,
+            exit_code: None,
+            process_failure: None,
+            signal: None,
+            resource_outcome: None,
+            output_collection: None,
+            transport_complete: false,
+        });
+        let (_, tool) = routed_read_tool_with_output(
+            Arc::new(WorkdirSessionRouter::new()),
+            Tracker::new(),
+            view.clone(),
+        )();
+        let source = ReadSource::BashOutput {
+            output_id: metadata.id.clone(),
+            stream: workdir::CommandStream::Stdout,
+        };
+        let input = serde_json::json!({"source":source,"limit":usize::MAX});
+        let result = tool
+            .execute(&input.to_string(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(result.content.unwrap().lines().count(), 2000);
+        let input = serde_json::json!({"source":source,"offset":2000,"limit":1});
+        let result = tool
+            .execute(&input.to_string(), Default::default())
+            .await
+            .unwrap();
+        assert!(result.content.unwrap().contains("2001\tx"));
+        let source = ReadSource::BashOutput {
+            output_id: metadata.id.clone(),
+            stream: workdir::CommandStream::Stderr,
+        };
+        let result = tool
+            .execute(
+                &serde_json::json!({"source":source}).to_string(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let body = result.content.unwrap();
+        assert!(body.len() <= OUTPUT_BYTE_LIMIT);
+        assert!(body.contains("[truncated at rendered output byte limit]"));
+        let mut long = view.begin().unwrap();
+        long.append(
+            workdir::CommandStream::Stdout,
+            &vec![b'x'; OUTPUT_BYTE_LIMIT + 1],
+        );
+        let metadata = long.finish(crate::bash_output::OutputTerminal {
+            status: None,
+            exit_code: None,
+            process_failure: None,
+            signal: None,
+            resource_outcome: None,
+            output_collection: None,
+            transport_complete: false,
+        });
+        let source = ReadSource::BashOutput {
+            output_id: metadata.id,
+            stream: workdir::CommandStream::Stdout,
+        };
+        let err = tool
+            .execute(
+                &serde_json::json!({"source":source}).to_string(),
+                Default::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::ExecutionFailed(_)));
+        assert!(err.to_string().contains("64 KiB"));
     }
 }
