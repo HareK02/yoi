@@ -167,34 +167,6 @@ pub(super) async fn lifecycle_child_turn(
     child: &RuntimeWorkerRef,
     marker: &str,
 ) {
-    let api = &f.connected.api;
-    if !api
-        .runtime_subscription_broker
-        .runtime_ids()
-        .iter()
-        .any(|id| id == CONNECTED_RUNTIME)
-    {
-        let binding = api
-            .store
-            .get_workspace_runtime_binding(TEST_WORKSPACE_ID, CONNECTED_RUNTIME)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut config = remote_runtime_config_from_binding(&binding).unwrap();
-        config.strict_public_egress = false;
-        config.workspace_authorization = Some(crate::hosts::WorkspaceRuntimeAuthorization::new(
-            api.store.clone(),
-            api.signing_identities.clone(),
-            f.connected.backend_url.clone(),
-            binding,
-        ));
-        api.runtime_subscription_broker
-            .register_remote_runtime(config);
-        api.worker_projection
-            .attach_runtime(&api.runtime_subscription_broker, CONNECTED_RUNTIME)
-            .await
-            .unwrap();
-    }
     let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
     let (status, result) = connected_worker_request(
         &f.connected.backend_url,
