@@ -1,6 +1,6 @@
 {
   "schema": "source-fixed technical coverage observation, not execution authority",
-  "at": "2026-12-08T19:44:55.779Z",
+  "at": "2026-12-08T20:04:59.086Z",
   "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
   "tree": "abb44bfed0db5e4b7cc66bfc99c9fe3266d3df76",
   "unit": "Rust test target (kind distinguishes lib/bin); workspace doctest command; Web unit/component command; UX command; tool command. Shards/retries are not units.",
@@ -8,9 +8,9 @@
   "counts": {
     "Rust": {
       "N": 136,
-      "R": 0,
-      "P": 6,
-      "U": 130
+      "R": 7,
+      "P": 7,
+      "U": 122
     },
     "DOC": {
       "N": 1,
@@ -39,16 +39,16 @@
   },
   "total": {
     "N": 141,
-    "R": 0,
-    "P": 7,
-    "U": 134
+    "R": 7,
+    "P": 8,
+    "U": 126
   },
   "wholeDisposition": {
-    "noChangeNeeded": 0,
+    "noChangeNeeded": 3,
     "adoptedFix": 0,
-    "fixRequiredRemaining": 0
+    "fixRequiredRemaining": 4
   },
-  "wholeDispositionUnknown": 141,
+  "wholeDispositionUnknown": 134,
   "localDispositionCounts": {
     "adopted_subset": 5,
     "priority_deferred_subset": 1,
@@ -264,6 +264,32 @@
         "tools/test.ts:rustDocTestCommand"
       ],
       "reason": "46 Doc-tests所有とinclude/compile_fail/no_run対応、compile準備境界の修復はあるが、全doctest効率見直し完了の根拠ではない。"
+    },
+    "bh": {
+      "references": [
+        "docs/report/t922-test-landscape/efficiency-pilot-bh-3308.md"
+      ],
+      "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+      "selectionAt": "2026-12-08T19:52:18.201Z",
+      "fixedIds": [
+        "merge-request/store[test]",
+        "ticket/migration[test]",
+        "yoi-plugin-runtime/executor[test]",
+        "ticket/posts[test]",
+        "yoi-plugin-pdk/template[test]",
+        "workspace-drive/catalog_authority[test]",
+        "workspace-drive/storage[test]",
+        "yoi-plugin-runtime/ticket_component[test]"
+      ],
+      "registeredSelected": 120,
+      "wholeReviewedTargets": 7,
+      "wholeReviewedRegisteredNames": 64,
+      "partialTargets": 1,
+      "partialReviewedCases": 14,
+      "readStart": "2026-12-08T19:52:18.201Z",
+      "semanticReadEnded": null,
+      "readTimeNote": "Individual read/authoring time was not separately clocked; report gives approximate read-stage elapsed time and final result gives total elapsed.",
+      "method": "Full registered case group reading for 7 targets, fixture/helper and production caller-to-result checks; details and ranges in report. No execution."
     }
   },
   "rows": [
@@ -615,13 +641,45 @@
       "registeredNamesIncludingIgnored": 24,
       "inventoryBinaryIndex": 21,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全24群とguestレビュー済み。同6種private/nested resource bytes/package生成12→6候補。12拒否/両limit/fresh/admission0保持、別Engine間CompiledTool共有禁止。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全24群とguestレビュー済み。同6種private/nested resource bytes/package生成12→6候補。12拒否/両limit/fresh/admission0保持、別Engine間CompiledTool共有禁止。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/plugin-runtime/tests/executor.rs",
+            "sha256": "f447307a50e4e5655a49a963b9c0446515ed7c68774262e7f3e3782b8c210466",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/tests/guest/src/lib.rs",
+            "sha256": "779dd2964c2c369e15cf712b60a8499dd0814a690b4a6c8915920c3ca5c2702e",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/executor.rs",
+            "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/sandbox.rs",
+            "sha256": "72be153f870a282c2c54d54c84da4f1988981e73b3535ecf6324ca2502862ab3",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "yoi-plugin-runtime/ticket_component[test]",
@@ -631,13 +689,50 @@
       "registeredNamesIncludingIgnored": 2,
       "inventoryBinaryIndex": 22,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全2群・7scenarioとguestレビュー済み。不変な同一Engine/compiled pair2→1候補、Owner/receipt/Store/contextはfresh。epoch共有影響の並列検証が必要。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全2群・7scenarioとguestレビュー済み。不変な同一Engine/compiled pair2→1候補、Owner/receipt/Store/contextはfresh。epoch共有影響の並列検証が必要。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/plugin-runtime/tests/ticket_component.rs",
+            "sha256": "13c860ed75b64ef048e789cf17a255195306e4291c3c9ffdb8b5bc171e62afd9",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/tests/ticket-guest/src/lib.rs",
+            "sha256": "bef38f827ce1a6c13fd2f2daf43d0ff7839fe6457fd012d74123c0f84bd2c5d8",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/executor.rs",
+            "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/executor/ticket.rs",
+            "sha256": "f2776726e1f4a96f1a74cebef2ae769953a739c6eabfecbbc304035d730d6e7e",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/owner.rs",
+            "sha256": "fedd290c90b50a60c47c1e26a91341be3ecd5a082ba94e7f12899cc56de8db1c",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "yoi-plugin-runtime/yoi_plugin_runtime[lib]",
@@ -1337,13 +1432,50 @@
       "registeredNamesIncludingIgnored": 9,
       "inventoryBinaryIndex": 66,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全9群（nested content_changes含む）レビュー済み。verifier専用11破損行のTicket作成をschema専用独立fixtureへ狭める候補。編集/host capture/rollbackの接続は保持。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全9群（nested content_changes含む）レビュー済み。verifier専用11破損行のTicket作成をschema専用独立fixtureへ狭める候補。編集/host capture/rollbackの接続は保持。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/ticket/tests/posts.rs",
+            "sha256": "d20b5174c6b5c1d38a3096024c44ffbb5b8e45d388672287d4e62eb3eb919171",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/tests/posts/content_changes.rs",
+            "sha256": "070f3dcbf5b7c6dda8935b54d33c84dd1f9687d3dfd1587e23943cb5668ff02d",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/lib.rs",
+            "sha256": "0be8eef4ce5dfaf0045d830f69b2bac6c5612cc26bdf51e8ffd62b643b5020cb",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/content_changes.rs",
+            "sha256": "1ac0e13cede4d959de7670de08073f83c5e87f5a7abf31230485f2c37938be4a",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/sqlite_schema.rs",
+            "sha256": "e87c28b6a7986929ffa28d7e9a118412204e4559d4e3c7ffd1e8dab911da9f27",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "workdir/fs_denial_origins[test]",
@@ -1417,13 +1549,50 @@
       "registeredNamesIncludingIgnored": 56,
       "inventoryBinaryIndex": 71,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "P",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "14/56caseとfixtureの部分読取。store本体の残りとmigrations/ownership/publication/helper全体の効率要否は未確定。20反復の機械的削減は不採用。",
+      "wholeDisposition": null,
+      "semanticReview": {
+        "review": "BH",
+        "scope": "14/56 cases; partial target",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": null,
+        "reason": "14/56caseとfixtureの部分読取。store本体の残りとmigrations/ownership/publication/helper全体の効率要否は未確定。20反復の機械的削減は不採用。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/merge-request/tests/store.rs",
+            "sha256": "0823b77e55740b365f4bad969279c23d1876d1f5de6ab32c703de9e50661c5fa",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/comments.rs",
+            "sha256": "ca5ada64f4b0b22e9ada76fea1a23dd408e7b2bec1792d2d975946dde890eb40",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/query.rs",
+            "sha256": "f43f197e6d455eb5068726f0547d5279595375f3e99e08c7f0815da556e89cfb",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/lifecycle.rs",
+            "sha256": "26321759d168220f19fbac88090a3ff0935bcc964e9a761eff8a1e6c804bb18b",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/integration.rs",
+            "sha256": "4872286ff4cc835909fac05a3e9de9452150f51b4967955d156b11185b8a5624",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "job/contract[test]",
@@ -1449,13 +1618,40 @@
       "registeredNamesIncludingIgnored": 5,
       "inventoryBinaryIndex": 73,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全5群レビュー済み。2種類の実Rust buildは別world/import保証、各一回。WIT/manifest/依存は最小、固定待機なし。現範囲で変更不要（静的）。",
+      "wholeDisposition": "noChangeNeeded",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "noChangeNeeded",
+        "reason": "全5群レビュー済み。2種類の実Rust buildは別world/import保証、各一回。WIT/manifest/依存は最小、固定待機なし。現範囲で変更不要（静的）。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/plugin-pdk/tests/template.rs",
+            "sha256": "e839697eafcbcc8f2d3ddbf3bcb935889594dd251959d22365028d0136cb25c4",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "resources/plugin/templates/rust-component-tool/src/lib.rs",
+            "sha256": "c035d9c694d90f3c4cd65bf2902d731154707f4256508cf441f313ba257f54ad",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "resources/plugin/templates/rust-component-https/src/lib.rs",
+            "sha256": "d8cd219cd7726c4f30cb07d80b8f4909a4098150594cda609b565c770c0d3480",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "ticket/case[test]",
@@ -1545,13 +1741,35 @@
       "registeredNamesIncludingIgnored": 6,
       "inventoryBinaryIndex": 79,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全6群レビュー済み。不変fresh比較schema構築3→1が候補。3世代/値/receipt/制約/rollback/reopenは保持。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全6群レビュー済み。不変fresh比較schema構築3→1が候補。3世代/値/receipt/制約/rollback/reopenは保持。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/ticket/tests/migration.rs",
+            "sha256": "0638c49263e71234fe6cd86fc65f70f0bd469f484d51e0f5c9f0ed71ba07dee6",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/sqlite_schema.rs",
+            "sha256": "e87c28b6a7986929ffa28d7e9a118412204e4559d4e3c7ffd1e8dab911da9f27",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "agen/engine_state_test[test]",
@@ -1689,13 +1907,40 @@
       "registeredNamesIncludingIgnored": 13,
       "inventoryBinaryIndex": 88,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全13群レビュー済み。2接続競合/Barrierと小入力、16MiB+1は実上限負例、restart/backup/blob/CAS/ABAは別故障。固定sleepなし。現範囲で変更不要（静的）。",
+      "wholeDisposition": "noChangeNeeded",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "noChangeNeeded",
+        "reason": "全13群レビュー済み。2接続競合/Barrierと小入力、16MiB+1は実上限負例、restart/backup/blob/CAS/ABAは別故障。固定sleepなし。現範囲で変更不要（静的）。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/workspace-drive/tests/storage.rs",
+            "sha256": "cd471ca3cda4f340974e3436efd720ab7f67cbb3ad70f9decb10dc0218cf0677",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/workspace-drive/src/lib.rs",
+            "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/workspace-drive/src/blob.rs",
+            "sha256": "9e79f5da36e437d2361cf43db53ab7ce344298e0185f6be646a97d78ee744e1d",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "merge-request/evidence[test]",
@@ -1737,13 +1982,35 @@
       "registeredNamesIncludingIgnored": 5,
       "inventoryBinaryIndex": 91,
       "executionPartitions": 1,
-      "status": "U",
+      "status": "R",
       "evidenceKeys": [
         "inventory",
-        "artifacts"
+        "artifacts",
+        "bh"
       ],
       "localDisposition": "unverified",
-      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+      "remaining": "全5群レビュー済み。missing/別DB/同UUID物理コピーとcommit/rollback leaseを各独立実DBで守る。1row seed/try_lock/hook、固定待機なし。現範囲で変更不要（静的）。",
+      "wholeDisposition": "noChangeNeeded",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "noChangeNeeded",
+        "reason": "全5群レビュー済み。missing/別DB/同UUID物理コピーとcommit/rollback leaseを各独立実DBで守る。1row seed/try_lock/hook、固定待機なし。現範囲で変更不要（静的）。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/workspace-drive/tests/catalog_authority.rs",
+            "sha256": "987e95d8b012c12b804af3f4393a299ab3aeee89fed124f1b2ea727fb17e4f8c",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/workspace-drive/src/lib.rs",
+            "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
     },
     {
       "id": "feature-permissions/wire_contract[test]",
@@ -2705,6 +2972,24 @@
       "savedResult": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/004-tools-unit.result.json",
       "localDisposition": "preserve_negative_wait_subset",
       "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    }
+  ],
+  "history": [
+    {
+      "stage": "BG",
+      "commit": "815d0dbcbae3f46706bf3b5b6c4f58d91a062a1a",
+      "path": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "total": {
+        "N": 141,
+        "R": 0,
+        "P": 7,
+        "U": 134
+      },
+      "wholeDisposition": {
+        "noChangeNeeded": 0,
+        "adoptedFix": 0,
+        "fixRequiredRemaining": 0
+      }
     }
   ]
 }
