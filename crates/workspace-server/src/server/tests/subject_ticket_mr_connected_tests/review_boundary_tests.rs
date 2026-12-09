@@ -97,7 +97,9 @@ impl BoundaryModel {
             if emit {
                 self.base
                     .finished
-                    .send(json!({"mr":observed,"diagnosed":self.diagnosed.load(Ordering::SeqCst)}))
+                    .send(Ok(
+                        json!({"mr":observed,"diagnosed":self.diagnosed.load(Ordering::SeqCst)}),
+                    ))
                     .await
                     .unwrap();
             }
@@ -312,15 +314,18 @@ impl agen::llm_client::LlmClient for BoundaryModel {
         request: agen::llm_client::Request,
     ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
     {
-        let events = if let Some(input) = marker(&request, ATTEMPT_REVIEWER) {
-            self.reviewer(&request, &input)
-        } else if let Some(input) = marker(&request, ATTEMPT_CODER) {
-            self.coder(&request, &input).await
-        } else if let Some(input) = marker(&request, ATTEMPT_BODY) {
-            self.base.body(&request, &input)
-        } else {
-            done()
-        };
+        let events = report_model_panic(&self.base.finished, async {
+            if let Some(input) = marker(&request, ATTEMPT_REVIEWER) {
+                self.reviewer(&request, &input)
+            } else if let Some(input) = marker(&request, ATTEMPT_CODER) {
+                self.coder(&request, &input).await
+            } else if let Some(input) = marker(&request, ATTEMPT_BODY) {
+                self.base.body(&request, &input)
+            } else {
+                done()
+            }
+        })
+        .await;
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
 }
@@ -419,7 +424,12 @@ async fn run_boundary(boundary: Boundary) {
     .await;
     let store = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
     if boundary.mutation() {
-        let (mr_id, release) = tokio::time::timeout(LIMIT, pending_mutation.recv())
+        let (mr_id, release) = tokio::time::timeout(LIMIT, async {
+            tokio::select! {
+                mutation = pending_mutation.recv() => mutation,
+                result = completion.recv() => panic!("scripted model ended before Review POST: {result:?}"),
+            }
+        })
             .await
             .expect("real Review POST reaches the scheduling boundary")
             .unwrap();
@@ -492,7 +502,8 @@ async fn run_boundary(boundary: Boundary) {
     let report = tokio::time::timeout(LIMIT, completion.recv())
         .await
         .expect("actual child finishes after reconciliation within the existing bound")
-        .unwrap();
+        .unwrap()
+        .unwrap_or_else(|message| panic!("scripted model failed: {message}"));
     let mr = &report["mr"];
     assert_known_source(mr);
     let mr_id = mr["merge_request_id"].as_str().unwrap();

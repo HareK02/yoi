@@ -1,6 +1,9 @@
 //! Connected review-attempt regressions. Only model choices are scripted; Subject
 //! delegation, public Tools, signed Host/Runtime transport, trusted child binding,
 //! router, SQLite and isolated Git publication use the existing production harness.
+//! The shared harness explicitly chooses a portable unconfined command Host for
+//! its materializer; both Runtime provider paths retain that policy. These tests
+//! exercise review authority, not required-isolation enforcement or OOM containment.
 //! These normal library tests require the shared restore-test environment. HTTP
 //! response replacement and snapshot races are isolated in the boundary child;
 //! a real rejecting Git hook separates publication failure from a saved approval.
@@ -102,7 +105,7 @@ fn rejected_attempt(request: &agen::llm_client::Request, id: &str) -> Option<Val
 #[derive(Clone)]
 struct AttemptModel {
     reject_publication: bool,
-    finished: tokio::sync::mpsc::Sender<Value>,
+    finished: tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
     emitted: Arc<Mutex<bool>>,
 }
 
@@ -218,7 +221,7 @@ impl AttemptModel {
                 emit
             };
             if emit {
-                self.finished.send(final_mr).await.unwrap();
+                self.finished.send(Ok(final_mr)).await.unwrap();
             }
             return done();
         }
@@ -437,6 +440,44 @@ impl AttemptModel {
     }
 }
 
+// Relay a scripted-model assertion to the owning test before preserving the
+// original unwind. Runtime/server Drop cleanup remains the existing harness path.
+async fn report_model_panic(
+    finished: &tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
+    run: impl std::future::Future<Output = Vec<Event>>,
+) -> Vec<Event> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(events) => events,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    panic
+                        .downcast_ref::<&str>()
+                        .map(|value| (*value).to_owned())
+                })
+                .unwrap_or_else(|| "non-string scripted-model panic".to_owned());
+            let _ = finished.try_send(Err(message));
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+#[tokio::test]
+async fn scripted_model_panic_reaches_owner_and_preserves_task_failure() {
+    let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        report_model_panic(&finished, async { panic!("scripted assertion failed") }).await
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    assert_eq!(
+        completion.try_recv().unwrap().unwrap_err(),
+        "scripted assertion failed"
+    );
+}
+
 #[async_trait::async_trait]
 impl agen::llm_client::LlmClient for AttemptModel {
     fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
@@ -448,15 +489,18 @@ impl agen::llm_client::LlmClient for AttemptModel {
         request: agen::llm_client::Request,
     ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
     {
-        let events = if let Some(input) = marker(&request, ATTEMPT_REVIEWER) {
-            self.reviewer(&request, &input)
-        } else if let Some(input) = marker(&request, ATTEMPT_CODER) {
-            self.coder(&request, &input).await
-        } else if let Some(input) = marker(&request, ATTEMPT_BODY) {
-            self.body(&request, &input)
-        } else {
-            done()
-        };
+        let events = report_model_panic(&self.finished, async {
+            if let Some(input) = marker(&request, ATTEMPT_REVIEWER) {
+                self.reviewer(&request, &input)
+            } else if let Some(input) = marker(&request, ATTEMPT_CODER) {
+                self.coder(&request, &input).await
+            } else if let Some(input) = marker(&request, ATTEMPT_BODY) {
+                self.body(&request, &input)
+            } else {
+                done()
+            }
+        })
+        .await;
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
 }
@@ -663,7 +707,8 @@ async fn run_attempts(reject_publication: bool, move_target: bool) {
     let final_mr = tokio::time::timeout(LIMIT, completion.recv())
         .await
         .expect("real child review attempts finish within the existing fixture bound")
-        .expect("scripted Coder reconciles canonical review records");
+        .expect("scripted Coder reconciles canonical review records")
+        .unwrap_or_else(|message| panic!("scripted model failed: {message}"));
     let mr_id = final_mr["merge_request_id"].as_str().unwrap();
     let store = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
     let settled = tokio::time::timeout(LIMIT, async {
