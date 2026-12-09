@@ -1,5 +1,253 @@
 {
   "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "boFollowup": {
+    "source": "081e41bc370bdbcef916f06682ba7f349a6824aa",
+    "basis": "Apply bmFollowup then these exact20 U-to-R overrides and the separate posts disposition update. Static meaning review is not runtime success or integration approval. Original BI/BM snapshots below preserved.",
+    "total": {
+      "N": 143,
+      "R": 31,
+      "P": 4,
+      "U": 108
+    },
+    "counts": {
+      "Rust": {
+        "N": 138,
+        "R": 30,
+        "P": 4,
+        "U": 104
+      },
+      "DOC": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "Web": {
+        "N": 2,
+        "R": 0,
+        "P": 0,
+        "U": 2
+      },
+      "UX": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "TOOL": {
+        "N": 1,
+        "R": 1,
+        "P": 0,
+        "U": 0
+      }
+    },
+    "wholeDisposition": {
+      "noChangeNeeded": 23,
+      "improvementCandidatesRemaining": 7,
+      "validatedImplementationCandidates": 1,
+      "adoptedAtRecording": 0
+    },
+    "publication": "C1 implementation and local validation complete at record time; independent review and target publication tracked by the linked BO MR, not claimed by this snapshot.",
+    "evidence": "../develop-integration-bi.md#bo追補posts-verifier専用fixtureの縮小2026-12-09",
+    "workdirEvidence": "target/t921-bo-20261209/{meaning-workdir,meaning-history}/{RESULT.md,evidence.json}; coverage-parent-audit.json; audit-final.json; related-final.json. Local evidence is not guaranteed readable from another clone.",
+    "rowOverrides": [
+      {
+        "id": "workdir/remote_denial_reasons[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 3,
+        "testPath": "crates/workdir/tests/remote_denial_reasons.rs",
+        "sha256": "63afab261017e9aadf82d384a33ad5d1fb2c21de22315fe9d3b51cd25b78fbba",
+        "reason": "コード/diagnosticをprovider free textから推定しない。変更系の応答喪失を未実行・安全retry扱いにしない。host path/body/tokenをerror/wireへ出さない。"
+      },
+      {
+        "id": "workdir/remote_close[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 9,
+        "testPath": "crates/workdir/tests/remote_close.rs",
+        "sha256": "13e7304b26fb5c0fcbf041187ba7fbf744698e62727123bd697468b3d244748e",
+        "reason": "取消やunknownをclose成功へしない。実openのID以外をDELETEしない。確認前のwaiter終了、live sweep、重複open/DELETEを許さない。"
+      },
+      {
+        "id": "workdir/list_pagination[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/workdir/tests/list_pagination.rs",
+        "sha256": "e560cb3afd736284667638dede27869d63c61e18531474ecd883f3572686ed98",
+        "reason": "scopeやRead capabilityをcursorで拡張しない。cwd二重prefix、空読みからsecretへのfallback、終端cursor喪失、wire上限超過を許さない。"
+      },
+      {
+        "id": "workdir/denial_reasons[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/workdir/tests/denial_reasons.rs",
+        "sha256": "fcbdfca81788b19a1727cebc9626e40afd17c8b030192b5928b686ef129bc321",
+        "reason": "provider側resolve不能で権限拡大しない。child write leaseを別診断へ潰さない。readonlyやCommand拒否を通過させない。秘密textをwireに戻さない。容量defaultをambient local観測で代替しない。"
+      },
+      {
+        "id": "workdir/command_denial_diagnostics[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/workdir/tests/command_denial_diagnostics.rs",
+        "sha256": "270e5a4e6b17ebe857d2089fc476104591baa5b29df7e076b2d8c98671a4713b",
+        "reason": "typed diagnostics追加でUnknownとUnavailableを混同しない。cleanup uncertain時は書込lease解放不可。cancel Okだけではterminal成立扱いしない。閉鎖後新操作は不可。"
+      },
+      {
+        "id": "workdir/fs_denial_origins[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 7,
+        "testPath": "crates/workdir/tests/fs_denial_origins.rs",
+        "sha256": "2e424552161ff79b3653e9ee764050db2f6e7847307ee5e7967709f15983a45e",
+        "reason": "textからOS由来を捏造しない。FsError変換でmarker/errnoを失わない。認可拒否で親dir副作用を残さない。wireへsecret/hostpathを出さない。"
+      },
+      {
+        "id": "workdir/failure_diagnostics[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 4,
+        "testPath": "crates/workdir/tests/failure_diagnostics.rs",
+        "sha256": "df9959b6dc01cd6e4dae8b14bc920060050561d8c4e47b40e35d3c7425a4f0fe",
+        "reason": "provider-authored text/paths/credentialsを診断にしない。文字列http_timeoutからtyped causeを推定しない。nested contextでもOutcomeUnknownをUnavailableへ変えない。"
+      },
+      {
+        "id": "workdir/filesystem_capacity[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/workdir/tests/filesystem_capacity.rs",
+        "sha256": "e4efa080accae8122b6055fb0b6e4c08d85792089ff58730a345ff5f42cd3e17",
+        "reason": "Read-only/commandなしでも観測可能だがscope権限の代用にしない。authorization後もpin時に検査。detach/closed後観測不可。Symlink置換でoutside測定しない。"
+      },
+      {
+        "id": "workdir/remote_capacity[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/workdir/tests/remote_capacity.rs",
+        "sha256": "b16d951bd2463eb065546ffa0d89288d919e780448fb82dd6e8ef51798388baf",
+        "reason": "normalとcheckedを同一variant扱いしない。provider errorsをlocal sampleで隠さない。失効scope/closed/target mismatchを成功にしない。secret provider pathを返さない。"
+      },
+      {
+        "id": "fs-operation/list_pagination[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/fs-operation/tests/list_pagination.rs",
+        "sha256": "a80b5b7fe6e0f6a78c5d2f23dc3efaa9db6eef4ebc868cf403aa39b4eca8b7df",
+        "reason": "権限外entry/非enumerable subtreeを出さない。full pageでcancel検査やscanを早期終了しない。bytebound evictionでtailを失わない。cursor不要存続を保証するがsnapshot保証へ拡張しない。"
+      },
+      {
+        "id": "session-store/session_test[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 11,
+        "testPath": "crates/session-store/tests/session_test.rs",
+        "sha256": "7f4e526c7a32f06bb515d5fefd90af5afc9c7ff243c6aef298a9323cad2be456",
+        "reason": "Small independent scenario vectors, fresh TempDir/Engine/history. No fixed wait, internal build, oversized corpus or demonstrated removable repeated invariant preparation. Pure collect_state rules cannot replace run-to-log connection."
+      },
+      {
+        "id": "session-store/fs_store_test[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 14,
+        "testPath": "crates/session-store/tests/fs_store_test.rs",
+        "sha256": "622bc0360f419f36b7ef564f389a22dcfc10320980f6264b932d5d3d8667a433",
+        "reason": "1000 reads and 50 old/new write pairs exercise atomic visibility, not gratuitous oversized content. A real fixed 2ms wait separates generated UUID times for listing; deterministic ordered valid IDs could avoid that wait. Do not simply delete the wait and assume generation order."
+      },
+      {
+        "id": "session-store/capture_contract[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 14,
+        "testPath": "crates/session-store/tests/capture_contract.rs",
+        "sha256": "32e14dda9a1db4b46bf10e8921ad6f093f3c69f7136a86d3d197bc9dc10c6f03",
+        "reason": "Limit tests mostly lower budgets rather than allocate huge data. Raw repeat300/400 with 17-byte reads and escaped repeat500/1400-byte slices create many pages. Smaller guaranteed multi-page corpus may suffice; repeated foreign-cursor checks are not proven waste or unconditionally safe to remove."
+      },
+      {
+        "id": "content-history/contracts[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 14,
+        "testPath": "crates/content-history/tests/contracts.rs",
+        "sha256": "bf6b4e782954af2bc85dac35154402e3cdfede3fffa28890a77559fd3b14146d",
+        "reason": "Nine compact vectors and all-prefix truncation loops represent independent boundaries. 258-depth fixture intentionally crosses hard recursion cap; not arbitrary stress. No fixed waits/internal build or justified fixture reduction."
+      },
+      {
+        "id": "content-history-adapters/contracts[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 12,
+        "testPath": "crates/content-history-adapters/tests/contracts.rs",
+        "sha256": "41115b51633849e0c47521bf6800cc7eff340b691540a0fb93cad171e23a45c1",
+        "reason": "Most preparations are distinct mutation baselines. In ticket_roundtrip, edited document is prepared for root and again inside each object reader request; same immutable map can be prepared once per case without caching restore success."
+      },
+      {
+        "id": "content-history-store/transactions[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 10,
+        "testPath": "crates/content-history-store/tests/transactions.rs",
+        "sha256": "9479c3ff33de625b9c834e4a3d7319cda7a2411096d282676c1dbbd50e2bc6d0",
+        "reason": "Small graphs/fresh schema justified. Error caught then caller commits is a distinct private-savepoint guarantee. Sharing mutable databases or replacing transaction/CAS with pure hash checks invalid; no fixed wait/oversize/redundant setup demonstrated."
+      },
+      {
+        "id": "job/contract[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 11,
+        "testPath": "crates/job/tests/contract.rs",
+        "sha256": "7c7a20b9e45a527e5b53d24017a6b7b932d30a6e0c0d776e51f9559bde280c88",
+        "reason": "Named byte-limit fixtures are intentional boundaries. MAX_JOB_INPUT_BYTES-2 versus -1 includes JSON quotes; multibyte failure detail checks bytes not chars. Do not shrink/copy success-cache. Enum/field mutation loops distinct; no fixed wait/internal build."
+      },
+      {
+        "id": "ticket/case[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 19,
+        "testPath": "crates/ticket/tests/case.rs",
+        "sha256": "1b00026cdf22d6ed56deee8a18911d17f48d2cc595fbcc84457a92e2d6419daf",
+        "reason": "Fresh DBs and two-thread races proportionate. 1024-byte custom reason versus 1026-byte Japanese rejection is an exact boundary. 32k Markdown explanation is deliberate nontruncation/no-small-cap positive plus replay, not automatically safe to reduce. No fixed waits/internal build."
+      },
+      {
+        "id": "merge-request/evidence[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 9,
+        "testPath": "crates/merge-request/tests/evidence.rs",
+        "sha256": "58bae2e590349c88f8f77d25098eb47c584edfa821bf0843c4f1960b9d2d0f6d",
+        "reason": "Two linked MRs minimum for set attestation; sequence2/3/4 straddles ordering. Independent cloned mutations preserve isolation. No wait/large corpus/internal build or removable real connection."
+      },
+      {
+        "id": "runtime-api/lifecycle_contract[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 4,
+        "testPath": "crates/runtime-api/tests/lifecycle_contract.rs",
+        "sha256": "685da1a640fa2b52c6e2c4eb017addf821b67d747c3e724a2d0a309001b63518",
+        "reason": "One tiny fresh JSON, eight variants and three sequence boundaries. WorkerDetail alias plus summary intentionally pins public names; not reason to delete future compatibility boundary. No wait/oversize/shared mutable fixture."
+      }
+    ],
+    "postsDispositionUpdate": {
+      "id": "ticket/posts[test]",
+      "status": "R",
+      "disposition": "validated_implementation_candidate",
+      "implementedOptimization": "C1",
+      "codePatchSha256": "f458ce7f6210db8db778f48ae803f838ada866c4ddb1f0ff915d67059d6508c5",
+      "reason": "Independent real SQLite schema/history fixture only; all11 mutations and positive controls maintained, normal posts ABBA and related negative tests pass. Publication not asserted here."
+    },
+    "giantPartialPreserved": [
+      "yoi-workspace-server/yoi_workspace_server[lib]",
+      "worker-runtime/worker_runtime[lib]",
+      "standalone/standalone[lib]",
+      "workdir/workdir[lib]"
+    ],
+    "reuse": "Previous R11 meaning scopes unchanged except posts C1 re-evaluated. No production/dependency/feature/runner/generated/init change; denominator143 retained (old141 plus two Workdir capacity targets). No new all-root; optional tests excluded."
+  },
   "bmFollowup": {
     "source": "044475ae5e71f5a1de779631ba1be293219e9bc1",
     "tree": "f4909391dfb4e50c1b1446ce876286766aab5eb4",

@@ -108,3 +108,56 @@ BIのWeb unit990/component973 pass（生成build除外、10.543/7.836秒）は�
 ### 最終検証・全体受入との区別
 
 96a取込後のServer再準備・競合解消回帰/Web確認、完全sourceのfresh独立レビューと保存publicationはこの記録時点では未完で、後続MRの証拠で追う。d13のServer passを無条件に転用しない。通常標準はRust全target＋doctest＋Web unit/component＋UX＋TOOLだが、BMは明示指示により**新しいroot全体runなし**。Server/Runtimeの非選択、doctest/UX、任意E2E/browser/real-systemd、Web生成整合/typecheck/新描画の目視はこの実行範囲の成功に含めない。最新通常全体失敗0・全時間内訳・全143suite意味レビュー完了を主張しない。sourceを固定した全体比較は今回なく、BC/BIと対象・負荷・cacheが異なるため全体の速度差や回帰有無をそれらから認定しない。
+
+## BO追補：posts verifier専用fixtureの縮小（2026-12-09）
+
+**C1は正常対照と全11破損を保ち、posts単体の反復測定で短縮した。全体速度・最終全体失敗0は今回未検証。** 基点は採用済み `081e41bc370bdbcef916f06682ba7f349a6824aa` / tree `80d185c44597daa0694777760a9300d7252da199`。BO専用branch `work/t921-bo-fixture-pilot-20261209` を使い、completed BN MR/source branchは変更しない。比較したコード差分SHA256は `f458ce7f6210db8db778f48ae803f838ada866c4ddb1f0ff915d67059d6508c5`、その後の文書追補はこのtest sourceを変えない。
+
+### 意味レビュー20suiteの増分
+
+**親のidentity・重複・根拠照合後、N143/R31/P4/U108（21.68%、残112）。** 基点R11/P4/U128から、以前Uだった20suiteだけをRへ移した。通常分母の増減0、旧141からのWorkdir capacity 2追加という対応を維持する。巨大Server/Runtime/Standalone/Workdir libの4 P、DOC/Web/UX等の未読範囲を小targetの判断で完了へ上げない。[既存143行のboFollowup](inventory/review-coverage-bi.json)へ元BI/BM snapshotを残して20行とpostsの処置差分を追補した。
+
+| 新規に全体判断した既存ID（全て `[test]`） | 静的case数 | 要否判断の要点 |
+|---|---:|---|
+| workdir/remote_denial_reasons / remote_close | 3 / 9 | 前者は同設定client構築48→3の未測定候補。後者は認可前後・取消・close確認・retained identityの別接続を維持 |
+| workdir/list_pagination / denial_reasons / command_denial_diagnostics | 5 / 6 / 2 | cursor座標/権限、拒否由来、unknown時write lease保持を別責務として維持 |
+| workdir/fs_denial_origins / failure_diagnostics | 7 / 4 | 純粋な診断変換と実descriptor/親作成前拒否を分離済み。秘密排除を維持 |
+| workdir/filesystem_capacity / remote_capacity | 5 / 6 | 実pin/fstatvfsとHTTP往復の役割を維持。fresh値をcacheしない |
+| fs-operation/list_pagination | 6 | 3509小fileは1MiB byte eviction/late key/満杯後取消の境界。単なる大入力として削らない |
+| session-store/session_test / fs_store_test | 11 / 14 | Engine→実ログ→restore/forkを維持。fs側listingの2ms待機は順序付きUUID fixtureへの未測定候補、atomic reader/writer反復は残す |
+| session-store/capture_contract | 14 | pureな実capture契約。複数ページを必ず跨ぐcorpus縮小は候補だがUTF-8/escape/毎ページ予算/offset/foreign拒否を保つ必要 |
+| content-history/contracts / content-history-adapters/contracts | 14 / 12 | canonical bytes・全prefix拒否・258深さhard cap維持。adapterのreader内同一prepareだけtest-local一回化候補 |
+| content-history-store/transactions / ticket/case | 10 / 19 | 実SQLite/savepoint・二接続CAS/ABA・再open・scope/権限/rollbackを維持、共有mutable DBやpure serdeへ置換しない |
+| job/contract / merge-request/evidence / runtime-api/lifecycle_contract | 11 / 9 / 4 | 既に安価なpure wire/identity/保存evidence規則。byte±1、二MR集合/sequence、lifecycle/observation defaultを維持 |
+
+両pilotは全20suiteの本文・主要helper、製品caller→結果と負例、過大入力/固定待機/重複/不変準備/pure分離の要否を読んだ。新規内訳は変更不要16・未測定候補4、実装0。親は元U・20 ID排他、全171静的宣言名の対応、参照79fileの基点/現hashを照合した。static case数はbinary登録名やpass件数ではない。読取は02:21台から02:39台までの45分上限内で終了し、個別の専有工数は未分離。子の全体判断根拠と未読製品範囲は同Workdir `meaning-{workdir,history}/{RESULT.md,evidence.json}`、親の `coverage-parent-audit.json` に保存した。
+
+R内は変更不要23・未実装候補残7・C1実装/局所検証済み1。記録時点の新規反映0であり、C1の独立承認/反映はBO MRの後続証拠で追う。C1は以前からRだったpostsの候補を実装したもので、新規R20へ重複加算しない。新4候補も必須修理や速度成果ではない。2ms待機の小効果、pure prepareの小規模さ、client pool共有とcorpus縮小の追加隔離確認費を踏まえ、今回は反復効果を確認したC1を優先し、未測定案を2件目へ水増ししない。
+
+### 保証・方式と選択
+
+`posts/content_changes.rs` のverifier専用caseだけ、Ticket作成・initial post・outboxを含むfile-backed fixtureから、各破損で独立した実SQLite in-memory接続へ変更した。各接続でFKを有効にし、製品migrationの完了と正常verifyを確認してから破損する。8 DDL入力は元文字列の出現が厳密に1回、3履歴入力は作用行数1をassertし、全11入力でverifyとmigrationの拒否を維持した。fixtureの準備失敗だけで常時陰性になることを正常対照で防ぐ。schema/履歴を読む製品callerの責務は `sqlite_schema.rs::verify_ticket_schema_shape` / `collect_content_change_diagnostics` で、Ticket値・file永続化をこのcaseの保証と取り違えない。
+
+他8caseと主fixtureはbyte不変。実DBの編集/CAS、fact actor、noop検証、capture失敗時のatomic rollback、異Workspace FKとimmutable triggerはposts全体に残る。共有mutable DB、成功結果cache、assert削除、skip/ignore増加、固定sleep・timeout延長なし。migrationの保持世代や製品機構は変更しない。C2は前節の不採用を維持し、同実験を反復していない。C3は旧全target約0.189秒という歴史参考と追加準備/作用範囲から低優先とし、今回実装・現速度確認なし。C1を1件目として選び、効果未測定の案を2件目の成果へ足さない。
+
+### 同条件の比較と費用
+
+Linux x86_64、rustc1.99.1/Cargo1.99.0/Deno2.9.8、既debug profile（opt0/line-tables-only）・通常feature union・target/cache、compile jobs1/両wrapper空を維持。標準 `prepareTestIsolation` / `execute` の軽量時間・raw/result保存を両側で使用した。AはBNの成功Cargo receiptがfreshと確認した基点のposts executableの独立inodeコピー（約19.4MB、SHA256 `72539ed9b2d706a41d0d770ca55a93d96890417fba22071929844816ccb679b0`）。Bは同unit再build（SHA256 `336fe4f6ad94da22fabbc653020bdcfcb412ce36ab63010a603d689972e31f70`）。別target/cacheの複製ではない。通常workspace graphに対し、posts rootと再帰closure全215unitのtarget/profile/platform/mode/features/依存edge同一性を照合した。実buildは既package選択unionに `--test posts --no-run --message-format=json -v` を指定し、190 artifact中189fresh、唯一nonfreshはposts。Server test-unitを再buildしていない。
+
+| 範囲・順序 | A秒 | B秒 | 結果と限界 |
+|---|---|---|---|
+| verifier exact、serial、2×ABBA | 1.210 / 1.156 / 4.514 / 0.557 | 0.289 / 0.292 / 0.283 / 0.285 | 全8回pass、範囲非重複。Aの大きい変動を含み、平均差84.56%を安定した一般改善率とはしない |
+| posts全9名、serial、ABBA | 2.443 / 2.445 | 1.728 / 1.733 | 各回9pass、平均2.444→1.730秒（局所29.20%） |
+| posts全9名、通常args `[]`、ABBA | 1.622 / 2.030 | 0.802 / 0.880 | 各回9pass、平均1.826→0.841秒（局所53.95%、各n2） |
+
+最後の行は小targetの通常libtest並列/default captureと同じargs、同じ標準isolation/軽量計測を通す。ただしtop-level逐次比較であり、jobs12の全root競合は再現しない。全て既cacheを使ったwarm/mixed条件で、完全cold比較ではない。逐次と通常並列の差やAの変動原因は分離しておらず、削除した準備の内訳秒も計測していない。全体critical pathへの効果は未測定。
+
+必要posts準備1.946秒は本体から分離する。通常postsの局所平均差0.985秒なら準備費だけの回収は約2回、保守的なserial差0.714秒なら約3回が目安だが、一般保証や全体差引きではない。root check0.483秒・fmt6.870秒・命名0.374秒・diff0.005秒は全exit0、準備/check合計9.678秒。check内buildと検査本体は未分離。基点artifactを再利用してbaseline再buildは0。
+
+### 回帰・原証拠・未実行
+
+比較前baseline2回・2×ABBA・候補全体/焦点各1・全9名serial/通常ABBAは計20command、92pass（A42/B50、unique9）、fail/ignored/timeout/cancel0。全9名の両binary listingは一致、欠落・重複0。別途、変更されない通常互換artifactを新規実行してmigration全6名6pass、Ticket `sqlite_schema::` 全12名12pass（他124名は非選択）。世代保持・履歴/DDL drift・requestでの非修復・host rollback/retry・並行migrationを確認した。旧BM passの単なる転記ではない。
+
+同Workdir `target/t921-bo-20261209/` に `baseline-artifact.json`、`posts-unit-comparison.json`、`posts-build-final.json`、各 `*.task.json` / `*.result.json` / stdout / stderr、`c1-{baseline,abba,final}-final.json`、`posts-{whole,normal}-final.json`、`related-final.json`、`code-checks-final.json`、`audit-final.json` とpatchを保持する。exact argv/env/timeout・binary hash・到達名と結果をsourceへ対応させる。`measure.ts`のpatch hash `a2da10e8…` はGit出力末尾改行をtrimした値で、raw出力を使うbuild/whole/normalの `f458ce7f…` と同一差分である。原証拠はWorkdir限定で、任意cloneからの可読は約束しない。
+
+標準対象は通常Rust全target＋doctest＋Web unit/component＋UX＋TOOL。BOの新実行は上記posts・migration・schema負例とcheck類だけで、新all-rootは明示指示に従い未実行。Server/Runtime非選択群・他Rust target、doctest、Web/UX/TOOL本体、任意E2E/browser/real-systemdを今回の成功に含めない。製品/manifest/lock/依存/feature/生成物/runner/共有initは変えておらず、これらの不変範囲の既証拠を再利用判断の参考とするが、新source全体の実行成功とは呼ばない。旧BK終端不明は不明のまま保持し、旧BM timeoutやBN linker失敗をこの局所passで消さない。
