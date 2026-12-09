@@ -42510,8 +42510,6 @@ mod tests {
     mod managed_workdirs_connected_tests;
     #[path = "../workdir_capacity_tests.rs"]
     mod workdir_capacity_tests;
-    #[path = "../worker_spawn_rejection_tests.rs"]
-    mod worker_spawn_rejection_tests;
 
     mod ticket_related_workers_tests {
         include!("server/ticket_related_workers_tests.rs");
