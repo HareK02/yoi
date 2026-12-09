@@ -1463,8 +1463,8 @@ fn validate_operation_contracts(
                 let schema = problem.get("schema").ok_or_else(|| {
                     GenerationError::invalid("missing startup Problem Details schema")
                 })?;
-                require_schema_ref(schema, "StartupProblemDetails", operation.operation_id)?;
-                roots.insert("StartupProblemDetails".to_owned());
+                require_schema_ref(schema, "WorkerCreateProblemDetails", operation.operation_id)?;
+                roots.insert("WorkerCreateProblemDetails".to_owned());
             } else if !successes.contains_key(status.as_str()) {
                 collect_problem_error_schema(response, operation.operation_id, &mut roots)?;
             }

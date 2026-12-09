@@ -12458,6 +12458,7 @@
               "stop_terminated_persistence_outcome_unknown",
               "stop_terminated_cleanup_failed",
               "create_request_conflict",
+              "spawn_workdir_missing",
               "invalid_request",
               "workspace_binding_mismatch",
               "configuration_unavailable",
@@ -13553,6 +13554,7 @@
           "stop_terminated_persistence_outcome_unknown",
           "stop_terminated_cleanup_failed",
           "create_request_conflict",
+          "spawn_workdir_missing",
           "invalid_request",
           "workspace_binding_mismatch",
           "configuration_unavailable",
@@ -16092,288 +16094,6 @@
           "outcome_unknown"
         ],
         "type": "string"
-      },
-      "StartupProblemDetails": {
-        "description": "Public generator/reader DTO. Deserialization does not grant disclosure authority.",
-        "properties": {
-          "detail": {
-            "maxLength": 2048,
-            "minLength": 1,
-            "type": "string"
-          },
-          "instance": {
-            "maxLength": 2048,
-            "type": "string"
-          },
-          "status": {
-            "format": "uint16",
-            "maximum": 599,
-            "minimum": 400,
-            "type": "integer"
-          },
-          "title": {
-            "maxLength": 2048,
-            "minLength": 1,
-            "type": "string"
-          },
-          "type": {
-            "maxLength": 2048,
-            "type": "string"
-          },
-          "yoi_failure": {
-            "oneOf": [
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/SessionRegistrationCause"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "session_registration",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/RuntimeStartupCause"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "worker_startup",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/WorkdirFailureDetails"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "workdir",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/StartupBoundaryCause"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "startup_boundary",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "yoi_startup": {
-            "$ref": "#/components/schemas/StartupProblemFacts"
-          }
-        },
-        "required": [
-          "type",
-          "title",
-          "status",
-          "detail",
-          "instance",
-          "yoi_failure",
-          "yoi_startup"
-        ],
-        "type": "object"
       },
       "StartupProblemFacts": {
         "additionalProperties": false,
@@ -22805,6 +22525,7 @@
               "stop_terminated_persistence_outcome_unknown",
               "stop_terminated_cleanup_failed",
               "create_request_conflict",
+              "spawn_workdir_missing",
               "invalid_request",
               "workspace_binding_mismatch",
               "configuration_unavailable",
@@ -23443,6 +23164,333 @@
             "required": [
               "kind",
               "command"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkerCreateProblemDetails": {
+        "oneOf": [
+          {
+            "description": "Public generator/reader DTO. Deserialization does not grant disclosure authority.",
+            "properties": {
+              "detail": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "instance": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 599,
+                "minimum": 400,
+                "type": "integer"
+              },
+              "title": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "yoi_failure": {
+                "oneOf": [
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/SessionRegistrationCause"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "session_registration",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/RuntimeStartupCause"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "worker_startup",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/WorkdirFailureDetails"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "workdir",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/StartupBoundaryCause"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "startup_boundary",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "yoi_startup": {
+                "$ref": "#/components/schemas/StartupProblemFacts"
+              }
+            },
+            "required": [
+              "type",
+              "title",
+              "status",
+              "detail",
+              "instance",
+              "yoi_failure",
+              "yoi_startup"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "instance": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 599,
+                "minimum": 400,
+                "type": "integer"
+              },
+              "title": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "yoi_failure": {
+                "$ref": "#/components/schemas/FailureEnvelope_RepositoryProblemCauseSchema"
+              }
+            },
+            "required": [
+              "type",
+              "title",
+              "status",
+              "detail",
+              "instance",
+              "yoi_failure"
             ],
             "type": "object"
           }
@@ -26834,7 +26882,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:a945b07cb7a30fd3dd9ce5a765dd570fad922f54c69a0ddcc3847d9a72e3ffac"
+    "x-yoi-source-digest": "sha256:5ce9ac239c195a397cbf028b14617234c4e396e9e76416266b2509c5d9c42467"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -55863,7 +55911,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55878,7 +55926,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55893,7 +55941,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55908,7 +55956,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55923,7 +55971,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55938,7 +55986,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55953,7 +56001,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55968,7 +56016,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55983,7 +56031,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57657,7 +57705,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57672,7 +57720,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57687,7 +57735,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57702,7 +57750,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57717,7 +57765,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57732,7 +57780,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57747,7 +57795,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57762,7 +57810,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57777,7 +57825,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
