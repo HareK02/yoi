@@ -4,15 +4,20 @@
 use super::*;
 use ticket::{TicketConversationComment, TicketConversationPrincipal};
 
-async fn response(api: &WorkspaceApi, request: Request<Body>, expected: StatusCode) -> Value {
+async fn response_body(api: &WorkspaceApi, request: Request<Body>, expected: StatusCode) -> String {
     let result = build_router(api.clone()).oneshot(request).await.unwrap();
     let status = result.status();
     let body = to_bytes(result.into_body(), 2 * 1024 * 1024).await.unwrap();
     assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+async fn response(api: &WorkspaceApi, request: Request<Body>, expected: StatusCode) -> Value {
+    let body = response_body(api, request, expected).await;
     if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&body).unwrap()
+        serde_json::from_str(&body).unwrap()
     }
 }
 
@@ -124,23 +129,25 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
         last = reply["event_ref"].as_str().unwrap().to_owned();
     }
     let member = json!({"operation_key":"member-reply","body":"User follow-up","mentions":[{"kind":"subject","subject_id":alpha}],"reply_to":last});
-    let reply = response(
+    let reply_body = response_body(
         &api,
-        human(&member_token, "POST", &path, member),
+        human(&member_token, "POST", &path, member.clone()),
         StatusCode::OK,
     )
     .await;
+    let reply: Value = serde_json::from_str(&reply_body).unwrap();
     assert_eq!(
         reply["author"],
         json!({"kind":"user","account_id":"account-conversation-member"})
     );
     let members_path = path.replace("conversation-comments", "conversation-members");
-    let members = response(
+    let members_body = response_body(
         &api,
         human(&member_token, "GET", &members_path, Value::Null),
         StatusCode::OK,
     )
     .await;
+    let members: Value = serde_json::from_str(&members_body).unwrap();
     assert_eq!(members["candidates"].as_array().unwrap().len(), 4);
     let candidates_path = path.replace("conversation-comments", "conversation-candidates");
     let candidates = response(
@@ -172,25 +179,27 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
         "/api/w/{TEST_WORKSPACE_ID}/tickets/{}",
         reply["ticket_id"].as_str().unwrap()
     );
-    let detail = response(
+    let detail_body = response_body(
         &api,
         human(&member_token, "GET", &detail_path, Value::Null),
         StatusCode::OK,
     )
     .await;
     let feed_path = format!("/api/w/{TEST_WORKSPACE_ID}/ticket-mentions");
-    let owner_feed = response(
+    let owner_feed_body = response_body(
         &api,
         human(&owner_token, "GET", &feed_path, Value::Null),
         StatusCode::OK,
     )
     .await;
-    let member_feed = response(
+    let member_feed_body = response_body(
         &api,
         human(&member_token, "GET", &feed_path, Value::Null),
         StatusCode::OK,
     )
     .await;
+    let owner_feed: Value = serde_json::from_str(&owner_feed_body).unwrap();
+    let member_feed: Value = serde_json::from_str(&member_feed_body).unwrap();
     assert_eq!(
         owner_feed["items"].as_array().unwrap().len(),
         2,
@@ -203,9 +212,85 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
     );
     assert_eq!(member_feed["items"][0]["event_ref"], post["event_ref"]);
     assert_eq!(owner_feed["items"][0]["event_ref"], last);
+    let owner_page = response(
+        &api,
+        human(
+            &owner_token,
+            "GET",
+            &format!("{feed_path}?limit=1"),
+            Value::Null,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("cursor", owner_page["next_cursor"].as_str().unwrap());
+    response(
+        &api,
+        human(
+            &member_token,
+            "GET",
+            &format!("{feed_path}?{}", query.finish()),
+            Value::Null,
+        ),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let membership_path = format!("/api/w/{TEST_WORKSPACE_ID}/members");
+    let membership = response(
+        &api,
+        human(&owner_token, "GET", &membership_path, Value::Null),
+        StatusCode::OK,
+    )
+    .await;
+    let member_row = membership["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["account_id"] == "account-conversation-member")
+        .unwrap();
+    response(
+        &api,
+        human(
+            &owner_token,
+            "DELETE",
+            &format!("{membership_path}/account-conversation-member"),
+            json!({"operation_key":"revoke-conversation-member", "expected_membership_key":member_row["membership_key"]}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(execution.take_inputs().len(), 1);
+    response(
+        &api,
+        human(&member_token, "GET", &feed_path, Value::Null),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    response(
+        &api,
+        human(&member_token, "POST", &path, member),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(
+        execution.take_inputs().is_empty(),
+        "revoked replay cannot resend"
+    );
+    // Only public bodies from this isolated fixture cross into the Web consumer:
+    // no request headers, account credentials, Runtime bindings or DB paths.
     println!(
         "T947_CONVERSATION_CONTRACT={}",
-        json!({"detail":detail,"members":members,"receipt":reply,"owner_feed":owner_feed,"member_feed":member_feed,"expected_reply_to":last})
+        json!({
+            "workspace_id": TEST_WORKSPACE_ID,
+            "detail": detail_body,
+            "members": members_body,
+            "receipt": reply_body,
+            "owner_feed": owner_feed_body,
+            "member_feed": member_feed_body,
+            "expected_reply_to": last,
+            "expected_member_notice": post["event_ref"],
+        })
     );
 }
 
@@ -233,12 +318,13 @@ async fn conversation_rejects_spoofing_foreign_recipients_and_revoked_source_wit
     let base = json!({"operation_key":"fixed-conversation","body":"original input","mentions":[{"kind":"subject","subject_id":subject}],"reply_to":null});
     let mut spoof = base.clone();
     spoof["author"] = json!({"kind":"subject","subject_id":subject});
-    response(
+    let rejected = response_body(
         &api,
         human(&token, "POST", &path, spoof),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
+    assert!(rejected.contains("unknown field `author`"));
     let mut foreign = base.clone();
     foreign["mentions"] = json!([{"kind":"user","account_id":"account-conversation-outsider"}]);
     response(
