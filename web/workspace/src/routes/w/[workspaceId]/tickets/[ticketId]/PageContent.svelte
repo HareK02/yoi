@@ -40,7 +40,7 @@
   import type { PageData as RouteData } from "./$types";
   import type { ResolvedPageData } from "#lib/workspace/navigation/deferred.ts";
 
-  type PageData = ResolvedPageData<RouteData>;
+  type PageData = Pick<ResolvedPageData<RouteData>, "workspaceId" | "ticketId" | "ticket" | "repositories" | "postRef">;
 
   type EditableTicketTarget = {
     repository_key: string;

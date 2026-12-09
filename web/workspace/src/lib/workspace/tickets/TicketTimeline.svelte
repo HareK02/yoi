@@ -23,20 +23,20 @@
   let focusRef = $state<string | null>(null);
   let root: HTMLDivElement;
   let active = true;
-  let revision = 0;
+  let currentRead: { path: string } | null = null;
   let seenTicket = initial;
   const gaps = $derived(historyGaps(events));
   const conversation = new Set(["comment", "plan", "decision", "implementation_report", "assignment_answer"]);
   const link = (ref: string) => `?post=${encodeURIComponent(ref)}`;
   const anchor = (ref: string) => `ticket-post-${encodeURIComponent(ref)}`;
-  onDestroy(() => { active = false; revision += 1; });
+  onDestroy(() => { active = false; currentRead = null; });
 
   $effect(() => {
     const incoming = ticket;
     untrack(() => {
       if (incoming === seenTicket) return;
       seenTicket = incoming;
-      revision += 1;
+      currentRead = null;
       reading = false;
       initialPost = incoming.initial_post;
       events = mergeHistory(events, incoming.events);
@@ -61,59 +61,62 @@
     if (busy || !ref.trim()) return;
     const existing = [initialPost, ...events, ...referenced].find(post => post.event_ref === ref);
     if (existing) { focusRef = ref; await reveal(ref); return; }
-    const token = ++revision;
+    const request = { path };
+    currentRead = request;
     reading = true;
     error = null;
     try {
       // 単独postのsequenceを履歴rangeへ混ぜない。隣接履歴未取得の投稿として示す。
       const post = await load({ ...initialPost, event_ref: ref });
-      if (!active || token !== revision) return;
+      if (!active || request !== currentRead) return;
       if (post.event_ref !== ref) throw new Error("The requested post reference did not match.");
       referenced = [...referenced, post];
       focusRef = ref;
       await reveal(ref);
     } catch (cause) {
-      if (active && token === revision) error = String(cause);
+      if (active && request === currentRead) error = String(cause);
     } finally {
-      if (active && token === revision) reading = false;
+      if (active && request === currentRead) reading = false;
     }
   }
 
   async function older(before: number): Promise<void> {
     if (reading || busy) return;
-    const token = ++revision;
+    const request = { path };
+    currentRead = request;
     reading = true;
     error = null;
     try {
-      const page = await readHistoryPage(path, before);
-      if (!active || token !== revision) return;
+      const page = await readHistoryPage(request.path, before);
+      if (!active || request !== currentRead) return;
       if (page.id !== ticket.id) throw new Error("History belongs to a different Ticket.");
       events = mergeHistory(events, page.events);
     } catch (cause) {
-      if (active && token === revision) error = String(cause);
+      if (active && request === currentRead) error = String(cause);
     } finally {
-      if (active && token === revision) reading = false;
+      if (active && request === currentRead) reading = false;
     }
   }
 
   async function refresh(): Promise<void> {
     if (reading || busy) return;
-    const token = ++revision;
+    const request = { path };
+    currentRead = request;
     reading = true;
     error = null;
     try {
       const pages = await refreshHistory(historyRefreshCursors(events), before => readHistoryPage(path, before));
       const currentReferences: TicketEventDetail[] = [];
       for (const post of referenced) currentReferences.push(await load(post));
-      if (!active || token !== revision) return;
+      if (!active || request !== currentRead) return;
       if (pages.some(page => page.id !== ticket.id)) throw new Error("History belongs to a different Ticket.");
       events = pages.reduce((retained, page) => mergeHistory(retained, page.events), events);
       initialPost = pages.at(-1)!.initial_post;
       referenced = currentReferences;
     } catch (cause) {
-      if (active && token === revision) error = `Thread refresh failed; previously loaded history is retained. ${String(cause)}`;
+      if (active && request === currentRead) error = `Thread refresh failed; previously loaded history is retained. ${String(cause)}`;
     } finally {
-      if (active && token === revision) reading = false;
+      if (active && request === currentRead) reading = false;
     }
   }
 
