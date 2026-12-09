@@ -32,6 +32,8 @@ struct BoundaryModel {
     boundary: Boundary,
     linked_ticket: Arc<Mutex<Option<String>>>,
     diagnosed: Arc<AtomicBool>,
+    reconciliation_pending: Arc<AtomicBool>,
+    correction_ready: Arc<AtomicBool>,
 }
 impl BoundaryModel {
     fn stop_for_diagnosis(&self) -> Vec<Event> {
@@ -221,7 +223,12 @@ impl BoundaryModel {
             "the public Tool must require reconciliation, not imply no save: {output}"
         );
         assert!(!output.contains("FixtureReplyUnavailable"));
-        let Some((read_error, _)) = tool_result(request, "boundary-reconciled") else {
+        let Some((read_error, read_output)) = tool_result(request, "boundary-reconciled") else {
+            self.reconciliation_pending.store(true, Ordering::SeqCst);
+            eprintln!(
+                "boundary={:?} public submit result: {output}",
+                self.boundary
+            );
             return call(
                 request,
                 "boundary-reconciled",
@@ -229,7 +236,16 @@ impl BoundaryModel {
                 json!({"merge_request_id":mr_id,"view":"detail","limit":50}),
             );
         };
+        self.reconciliation_pending.store(false, Ordering::SeqCst);
         if read_error {
+            assert_eq!(self.boundary, Boundary::AfterSaveReadUnavailable);
+            assert!(
+                read_output.contains("HTTP 503") && read_output.contains("FixtureReadUnavailable")
+            );
+            eprintln!(
+                "boundary={:?} public reconciliation result: {read_output}",
+                self.boundary
+            );
             // A transport error is not evidence of NotSaved or Consumed. Stop
             // with an explicit diagnostic fact; no correction or new request.
             assert!(tool_result(request, "boundary-correction").is_none());
@@ -249,6 +265,7 @@ impl BoundaryModel {
                 ReviewSnapshotState::Current,
                 ReviewNextAction::RequestFreshReview,
             ) => {
+                assert_eq!(self.boundary, Boundary::AfterSave);
                 let reviews = events_of(&reconciled, "review");
                 assert_eq!(reviews.len(), 1);
                 assert_saved(
@@ -271,7 +288,9 @@ impl BoundaryModel {
                 ReviewSnapshotState::Current,
                 ReviewNextAction::CorrectInputOrContinueReview,
             ) => {
+                assert_eq!(self.boundary, Boundary::BeforeSave);
                 assert_issued(&reconciled, requested);
+                self.correction_ready.store(true, Ordering::SeqCst);
                 let Some(corrected) = success(request, "boundary-correction") else {
                     // Resubmit only after the authoritative read proved both no
                     // verdict and a current, issued capability for this request.
@@ -368,6 +387,9 @@ async fn run_boundary(boundary: Boundary) {
     let read_replaced = Arc::new(AtomicBool::new(false));
     let diagnosed = Arc::new(AtomicBool::new(false));
     let linked_ticket = Arc::new(Mutex::new(None));
+    let reconciliation_pending = Arc::new(AtomicBool::new(false));
+    let correction_ready = Arc::new(AtomicBool::new(false));
+    let fault_path = Arc::new(Mutex::new(None::<String>));
     let model = BoundaryModel {
         base: AttemptModel {
             reject_publication: true,
@@ -377,16 +399,23 @@ async fn run_boundary(boundary: Boundary) {
         boundary,
         linked_ticket: linked_ticket.clone(),
         diagnosed: diagnosed.clone(),
+        reconciliation_pending: reconciliation_pending.clone(),
+        correction_ready: correction_ready.clone(),
     };
     let layer_count = post_count.clone();
     let layer_replaced = replaced.clone();
     let layer_read = read_replaced.clone();
+    let layer_pending = reconciliation_pending.clone();
+    let layer_ready = correction_ready.clone();
     let h = ConnectedWorkerHarness::start_with_layer(model, move |router| {
         router.layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
             let count = layer_count.clone();
             let replaced = layer_replaced.clone();
             let read_replaced = layer_read.clone();
             let mutation = mutation.clone();
+            let pending = layer_pending.clone();
+            let ready = layer_ready.clone();
+            let fault_path = fault_path.clone();
             async move {
                 let path = request.uri().path().to_owned();
                 let review_post = request.method() == axum::http::Method::POST
@@ -394,7 +423,8 @@ async fn run_boundary(boundary: Boundary) {
                     && path.ends_with("/reviews");
                 if boundary == Boundary::AfterSaveReadUnavailable
                     && request.method() == axum::http::Method::GET
-                    && path.contains("/merge-requests/")
+                    && pending.load(Ordering::SeqCst)
+                    && fault_path.lock().unwrap().as_deref() == Some(path.as_str())
                     && replaced.load(Ordering::SeqCst)
                     && !read_replaced.swap(true, Ordering::SeqCst)
                 {
@@ -402,7 +432,14 @@ async fn run_boundary(boundary: Boundary) {
                 }
                 if !review_post { return next.run(request).await; }
                 let index = count.fetch_add(1, Ordering::SeqCst);
-                if index != 0 { return next.run(request).await; }
+                if index != 0 {
+                    if boundary == Boundary::BeforeSave {
+                        assert_eq!(index, 1, "only the reconciled correction may submit again");
+                        assert!(ready.load(Ordering::SeqCst), "no second POST before the model observed NotSaved/Issued/Current");
+                    }
+                    return next.run(request).await;
+                }
+                *fault_path.lock().unwrap() = Some(path.strip_suffix("/reviews").unwrap().to_owned());
                 if boundary.mutation() {
                     let mr_id = path.strip_suffix("/reviews").unwrap().rsplit('/').next().unwrap().to_owned();
                     let (release, resume) = tokio::sync::oneshot::channel();
@@ -640,6 +677,18 @@ async fn run_boundary(boundary: Boundary) {
         assert_eq!(
             report["diagnosed"],
             boundary == Boundary::AfterSaveReadUnavailable
+        );
+        assert_eq!(
+            correction_ready.load(Ordering::SeqCst),
+            boundary == Boundary::BeforeSave
+        );
+        assert!(!reconciliation_pending.load(Ordering::SeqCst));
+        eprintln!(
+            "boundary={boundary:?} verified: verdicts={} grant={grant} posts={} correction_after_reconciliation={} read_fault={} no_publication=true",
+            reviews.len(),
+            post_count.load(Ordering::SeqCst),
+            correction_ready.load(Ordering::SeqCst),
+            read_replaced.load(Ordering::SeqCst)
         );
         assert_eq!(
             read_replaced.load(Ordering::SeqCst),
