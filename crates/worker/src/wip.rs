@@ -400,6 +400,15 @@ pub trait WipSubtreeProvider: Send + Sync {
     /// looking up a mutable ancestor after resolving the target. Self-scoped
     /// publishers can use `WipPublication::self_scoped` on their pinned snapshot.
     async fn publication(&self, path: &str) -> Result<Option<WipPublication>, ProtocolError>;
+    /// Admit a call before observing its target. Providers with passive lifetime
+    /// identity must reject stale observations here, then publish from the same
+    /// selected lifetime. Passing this fence never replaces live authorization.
+    async fn publication_for_call(
+        &self,
+        target: &wip_protocol::Target,
+    ) -> Result<Option<WipPublication>, ProtocolError> {
+        self.publication(&target.path).await
+    }
     /// Routing hint for target-qualified local Interface names in an ancestor
     /// scope. This grants no authority: Host re-resolves one coherent current
     /// publication, checks the exact reference, and forbids escaping this owner.
@@ -1386,9 +1395,21 @@ impl WipHost {
     }
 
     async fn publication_live(&self, path: &str) -> Result<Option<WipPublication>, ProtocolError> {
+        self.publication_live_for_call(path, None).await
+    }
+
+    async fn publication_live_for_call(
+        &self,
+        path: &str,
+        target: Option<&wip_protocol::Target>,
+    ) -> Result<Option<WipPublication>, ProtocolError> {
         wip_protocol::validate_path(path).map_err(|_| unpublished_path_error(path))?;
         if let Some(mount) = self.subtree(path) {
-            let Some(mut publication) = mount.provider.publication(path).await? else {
+            let publication = match target {
+                Some(target) => mount.provider.publication_for_call(target).await?,
+                None => mount.provider.publication(path).await?,
+            };
+            let Some(mut publication) = publication else {
                 return Ok(None);
             };
             let projection = &publication.projection;
@@ -1451,8 +1472,9 @@ impl WipHost {
         &self,
         path: &str,
         reference: &InterfaceReference,
+        target: Option<&wip_protocol::Target>,
     ) -> Result<Option<WipPublication>, ProtocolError> {
-        let Some(mut owner) = self.publication_live(path).await? else {
+        let Some(mut owner) = self.publication_live_for_call(path, target).await? else {
             return Ok(None);
         };
         if crate::file_operation::select(&mut owner.projection, reference) {
@@ -1521,7 +1543,7 @@ impl WipHost {
             reference.scope.clone()
         };
         if let Some(publication) = self
-            .publication_for_interface_live(&target, reference)
+            .publication_for_interface_live(&target, reference, None)
             .await?
             && publication.projection.interface == *reference
             && let Some(scope) = publication.scope
@@ -1960,7 +1982,11 @@ impl WipHost {
             ))
         })?;
         let projection = self
-            .publication_for_interface_live(&request.target.path, &request.interface.reference)
+            .publication_for_interface_live(
+                &request.target.path,
+                &request.interface.reference,
+                Some(&request.target),
+            )
             .await
             .map_err(WipOperationError::Protocol)?
             .ok_or_else(|| {
@@ -2650,7 +2676,11 @@ impl WipRuntime {
         };
         let projection = match self
             .host
-            .publication_for_interface_live(&metadata.target.path, &metadata.interface.reference)
+            .publication_for_interface_live(
+                &metadata.target.path,
+                &metadata.interface.reference,
+                Some(&metadata.target),
+            )
             .await
         {
             Ok(Some(projection)) => projection,

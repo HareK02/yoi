@@ -45,6 +45,8 @@ use crate::wip::{
 const ROOT: &str = "/checkouts";
 const MAX_NODES: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(30);
+const VALIDATOR_FORMAT: &[u8] = b"checkout:v1:";
+const DIGEST_LEN: usize = 32;
 
 /// Return a stable, injective attachment-local entrance, never a host path.
 pub fn checkout_root(alias: &str) -> String {
@@ -101,6 +103,35 @@ impl Provider {
         }
         Some((decode_identity(slug)?, WorkdirPath::new(tail).ok()?))
     }
+    fn lifetime_stamp(
+        &self,
+        alias: &str,
+        generation: u64,
+        workdir: &str,
+        target: &WorkdirPath,
+    ) -> [u8; DIGEST_LEN] {
+        let mut hash = Sha256::new();
+        for value in [
+            self.incarnation.as_bytes(),
+            alias.as_bytes(),
+            &generation.to_be_bytes(),
+            workdir.as_bytes(),
+            target.as_str().as_bytes(),
+        ] {
+            hash.update(value.len().to_be_bytes());
+            hash.update(value);
+        }
+        hash.finalize().into()
+    }
+    // Reject-only identity: neither decoding nor matching this envelope grants
+    // observation authority. Full provider-state comparison still follows live auth.
+    fn admits_lifetime(validator: Option<&[u8]>, stamp: &[u8; DIGEST_LEN]) -> bool {
+        validator.is_some_and(|bytes| {
+            bytes.len() == VALIDATOR_FORMAT.len() + 2 * DIGEST_LEN
+                && bytes.starts_with(VALIDATOR_FORMAT)
+                && &bytes[VALIDATOR_FORMAT.len()..VALIDATOR_FORMAT.len() + DIGEST_LEN] == stamp
+        })
+    }
     fn wrap_validator(
         &self,
         alias: &str,
@@ -123,7 +154,11 @@ impl Provider {
             hash.update(value.len().to_be_bytes());
             hash.update(value);
         }
-        hash.finalize().to_vec()
+        let mut validator = Vec::with_capacity(VALIDATOR_FORMAT.len() + 2 * DIGEST_LEN);
+        validator.extend_from_slice(VALIDATOR_FORMAT);
+        validator.extend_from_slice(&self.lifetime_stamp(alias, generation, workdir, target));
+        validator.extend_from_slice(&hash.finalize());
+        validator
     }
     fn collection(self: &Arc<Self>) -> WipProjection {
         let mut state = Sha256::new();
@@ -185,11 +220,15 @@ impl Provider {
         }
     }
     async fn node(self: &Arc<Self>, path: &str) -> Result<Option<WipProjection>, ProtocolError> {
-        Ok(self.publication_inner(path).await?.map(|p| p.projection))
+        Ok(self
+            .publication_inner(path, None)
+            .await?
+            .map(|p| p.projection))
     }
     async fn publication_inner(
         self: &Arc<Self>,
         path: &str,
+        expected: Option<&wip_protocol::Target>,
     ) -> Result<Option<WipPublication>, ProtocolError> {
         if !self.enabled {
             return Ok(None);
@@ -203,6 +242,20 @@ impl Provider {
         let Ok(selected) = self.router.resolve(Some(&alias)) else {
             return Ok(None);
         };
+        let workdir = selected.session.workdir().id().as_str().to_owned();
+        if let Some(expected) = expected
+            && !Self::admits_lifetime(
+                expected.validator.as_deref(),
+                &self.lifetime_stamp(&alias, selected.generation, &workdir, &target),
+            )
+        {
+            return Err(error(
+                ProtocolErrorCode::ValidatorMismatch,
+                "checkout lifetime is stale or unavailable; inspect the target again",
+            ));
+        }
+        // Keep this routed handle across authorization/observation. Resolving the
+        // alias again for observation could transfer admission to its replacement.
         let observation = match selected.session.checkout_observe(target.clone()).await {
             Ok(o) => o,
             Err(failure) => {
@@ -228,7 +281,15 @@ impl Provider {
         if !matches!(observation.kind, EntryKind::File | EntryKind::Directory) {
             return Ok(None);
         }
-        let workdir = selected.session.workdir().id().as_str().to_owned();
+        if !self.router.resolve(Some(&alias)).is_ok_and(|current| {
+            current.generation == selected.generation
+                && current.session.workdir().id().as_str() == workdir
+        }) {
+            return Err(error(
+                ProtocolErrorCode::ValidatorMismatch,
+                "attachment changed during checkout observation",
+            ));
+        }
         let projection = self.entry_projection(
             path,
             &alias,
@@ -310,9 +371,12 @@ impl Provider {
     }
 }
 
-#[async_trait]
-impl WipSubtreeProvider for Arc<Provider> {
-    async fn publication(&self, path: &str) -> Result<Option<WipPublication>, ProtocolError> {
+impl Provider {
+    async fn bounded_publication(
+        self: &Arc<Self>,
+        path: &str,
+        expected: Option<&wip_protocol::Target>,
+    ) -> Result<Option<WipPublication>, ProtocolError> {
         let _permit = tokio::time::timeout(self.deadline, self.permits.acquire())
             .await
             .map_err(|_| {
@@ -322,7 +386,7 @@ impl WipSubtreeProvider for Arc<Provider> {
                 )
             })?
             .map_err(|_| error(ProtocolErrorCode::Internal, "checkout unavailable"))?;
-        tokio::time::timeout(self.deadline, self.publication_inner(path))
+        tokio::time::timeout(self.deadline, self.publication_inner(path, expected))
             .await
             .map_err(|_| {
                 error(
@@ -330,6 +394,19 @@ impl WipSubtreeProvider for Arc<Provider> {
                     "checkout observation deadline",
                 )
             })?
+    }
+}
+
+#[async_trait]
+impl WipSubtreeProvider for Arc<Provider> {
+    async fn publication(&self, path: &str) -> Result<Option<WipPublication>, ProtocolError> {
+        self.bounded_publication(path, None).await
+    }
+    async fn publication_for_call(
+        &self,
+        target: &wip_protocol::Target,
+    ) -> Result<Option<WipPublication>, ProtocolError> {
+        self.bounded_publication(&target.path, Some(target)).await
     }
     async fn children(&self, path: &str) -> Result<Vec<String>, ProtocolError> {
         let _permit = tokio::time::timeout(self.deadline, self.permits.acquire())

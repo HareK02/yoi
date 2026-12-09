@@ -1,4 +1,5 @@
-//! Count actual content execution separately from live observation/authorization checks.
+//! Count checkout observation and read execution entries separately from live authorization.
+//! This wrapper surrounds the authorized Local session; entries do not prove metadata or byte access.
 use super::ContentClient;
 use std::sync::{Arc, atomic::Ordering};
 use workdir::*;
@@ -63,6 +64,9 @@ impl WorkdirSession for CountedSession {
         self.inner.checkout_search(r).await
     }
     async fn checkout_observe(&self, r: WorkdirPath) -> Result<CheckoutObservation, WorkdirError> {
+        self.client
+            .content_observations
+            .fetch_add(1, Ordering::SeqCst);
         self.inner.checkout_observe(r).await
     }
     async fn checkout_execute(&self, r: CheckoutRequest) -> Result<CheckoutResult, WorkdirError> {
