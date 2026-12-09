@@ -14,6 +14,8 @@
 //! Approval wakes production publication against the Coder's isolated temp clone.
 //! No Subject completion call or model-side target push drives the positive path.
 use super::*;
+#[path = "subject_ticket_mr_connected_tests/review_attempt_tests.rs"]
+mod review_attempt_tests;
 use std::time::Duration;
 
 const BODY: &str = "mr-connected-body:";
@@ -1046,13 +1048,14 @@ impl FullModel {
                 ));
             };
             let rendered = read["entries"][0]["text"].as_str().unwrap();
-            let retained: Value =
+            let retained: server_api::ReviewSubmissionResponse =
                 serde_json::from_str(rendered.split_once("\ncontent: ").unwrap().1).unwrap();
             let mr = success(request, "integration-verdict").unwrap();
             let mut canonical = event(&mr, "review").clone();
             canonical.as_object_mut().unwrap().remove("kind");
             assert_eq!(
-                retained, canonical,
+                serde_json::to_value(&retained.review).unwrap(),
+                canonical,
                 "committed child verdict matches the exact integrated source"
             );
             return Some(call(
@@ -1102,7 +1105,10 @@ impl FullModel {
             ));
         }
         if let Some(mr) = success(request, "integration-source") {
-            assert_ne!(mr["source"]["ref"], original["source"]["ref"]);
+            assert_ne!(
+                mr["source"]["ref"],
+                original["source"]["ref"]
+            );
             assert_ne!(
                 mr["summary"]["review_status"], "approved",
                 "old approval cannot transfer to merged source"
@@ -1342,12 +1348,12 @@ impl FullModel {
             // sufficient evidence and the capture is not claimed untruncated.
             let rendered = read["entries"][0]["text"].as_str().unwrap();
             let content = rendered.split_once("\ncontent: ").unwrap().1;
-            let retained: Value =
+            let retained: server_api::ReviewSubmissionResponse =
                 serde_json::from_str(content).expect("complete retained verdict JSON");
             let mr = success(request, "full-coder-verdict").unwrap();
             let mut canonical = event(&mr, "review").clone();
             canonical.as_object_mut().unwrap().remove("kind");
-            assert_eq!(retained, canonical);
+            assert_eq!(serde_json::to_value(&retained.review).unwrap(), canonical);
             let list = success(request, "full-coder-reviewer-list").unwrap();
             let child = list["items"]
                 .as_array()

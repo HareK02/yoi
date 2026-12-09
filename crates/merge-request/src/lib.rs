@@ -20,6 +20,8 @@ const DOMAIN_TABLES: [&str; 5] = [
     "merge_request_reviewer_child_sessions",
 ];
 
+mod review_attempt;
+pub use review_attempt::*;
 mod lifecycle;
 pub use lifecycle::*;
 mod ownership;
@@ -29,12 +31,14 @@ pub use publication::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub enum ReviewDecision {
     Approve,
     RequestChanges,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub enum FindingSeverity {
     Blocker,
     Major,
@@ -667,6 +671,8 @@ pub enum MergeRequestError {
     Conflict(String),
     #[error("Merge Request unauthorized: {0}")]
     Unauthorized(String),
+    #[error("Merge Request review attempt rejected; inspect review_attempt before further action")]
+    ReviewAttemptRejected(Box<ReviewAttemptStatus>),
     #[error("Merge Request is not ready: {0}")]
     NotReady(String),
     #[error("Merge Request validation failed: {0}")]
@@ -1002,6 +1008,21 @@ impl MergeRequestStore {
             )
             .optional()?;
         let Some((ws, mr, req, subject, rr, rw)) = g else {
+            let ws: Option<String> = t.query_row(
+                "SELECT workspace_id FROM merge_request_review_grants WHERE capability_token=?1 AND merge_request_id=?2 AND EXISTS (SELECT 1 FROM merge_request_ticket_relations rel WHERE rel.workspace_id=merge_request_review_grants.workspace_id AND rel.merge_request_id=?2 AND rel.ticket_id=?3)",
+                params![i.capability_token, i.merge_request_id, i.ticket_id], |r| r.get(0),
+            ).optional()?;
+            if let Some(ws) = ws {
+                if let Some(status) = review_attempt::capability_status(
+                    &t,
+                    &ws,
+                    &i.merge_request_id,
+                    &i.capability_token,
+                    None,
+                )? {
+                    return Err(MergeRequestError::ReviewAttemptRejected(Box::new(status)));
+                }
+            }
             return Err(MergeRequestError::Unauthorized(
                 "review grant invalid".into(),
             ));
@@ -1034,10 +1055,13 @@ impl MergeRequestStore {
             };
             insert_event(&t, &ws, &mr, "review_cancelled", &e, i.now, None)?;
             t.execute("UPDATE merge_request_review_grants SET status='revoked',revoked_at=?2 WHERE capability_token=?1",params![i.capability_token,i.now.to_rfc3339()])?;
+            let status =
+                review_attempt::capability_status(&t, &ws, &mr, &i.capability_token, None)?
+                    .ok_or_else(|| {
+                        MergeRequestError::Corrupt("cancelled review grant missing".into())
+                    })?;
             t.commit()?;
-            return Err(MergeRequestError::Conflict(
-                "selector_from moved; review cancelled".into(),
-            ));
+            return Err(MergeRequestError::ReviewAttemptRejected(Box::new(status)));
         }
         let e = ReviewEvent {
             event_id: Uuid::now_v7().to_string(),

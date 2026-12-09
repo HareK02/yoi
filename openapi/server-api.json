@@ -4946,6 +4946,17 @@
           "repository_key": {
             "type": "string"
           },
+          "review_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewAttemptStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest persisted request/grant/verdict observation, independent of publication."
+          },
           "selector_from": {
             "type": [
               "string",
@@ -12215,6 +12226,17 @@
           },
           "message": {
             "type": "string"
+          },
+          "review_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewAttemptStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Non-secret status only for a verified bound review attempt."
           }
         },
         "required": [
@@ -13005,6 +13027,39 @@
         },
         "type": "object"
       },
+      "ReviewAttemptStatus": {
+        "additionalProperties": false,
+        "description": "A non-secret observation of one request, not a grant or submit replay receipt.\nPublication has its own evidence; a saved verdict never proves publication.",
+        "properties": {
+          "grant": {
+            "$ref": "#/components/schemas/ReviewGrantState"
+          },
+          "next_action": {
+            "$ref": "#/components/schemas/ReviewNextAction"
+          },
+          "request_event_id": {
+            "type": "string"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/ReviewSnapshotState"
+          },
+          "subject_ref": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ReviewVerdictState"
+          }
+        },
+        "required": [
+          "request_event_id",
+          "subject_ref",
+          "verdict",
+          "grant",
+          "snapshot",
+          "next_action"
+        ],
+        "type": "object"
+      },
       "ReviewDecision": {
         "enum": [
           "approve",
@@ -13108,6 +13163,83 @@
           "body"
         ],
         "type": "object"
+      },
+      "ReviewGrantState": {
+        "enum": [
+          "issued",
+          "consumed",
+          "revoked",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ReviewNextAction": {
+        "enum": [
+          "correct_input_or_continue_review",
+          "request_fresh_review",
+          "do_not_resubmit",
+          "stop_and_diagnose"
+        ],
+        "type": "string"
+      },
+      "ReviewSnapshotState": {
+        "enum": [
+          "current",
+          "changed",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ReviewVerdictState": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "decision": {
+                "$ref": "#/components/schemas/ReviewDecision"
+              },
+              "event_id": {
+                "type": "string"
+              },
+              "state": {
+                "const": "saved",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "event_id",
+              "decision"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "not_saved",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "RevokeRuntimeTrustKeyRequest": {
         "additionalProperties": false,
@@ -26688,7 +26820,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:1703a301d428b21100052ce6b7cdfa7df1690b07d8f6d3d44cca261cd3e9b9dc"
+    "x-yoi-source-digest": "sha256:e71533e5b3d13e1e81f37b41a8bf2622b8db32926cd7ea67e5b98e08ccaa1d81"
   },
   "openapi": "3.1.0",
   "paths": {
