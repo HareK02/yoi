@@ -8,6 +8,7 @@
 
 use super::*;
 mod cleanup_failure;
+mod network;
 mod notification_recovery;
 mod pending_recovery;
 mod stopped_subtree;
