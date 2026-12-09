@@ -217,6 +217,65 @@ impl ParentGeneration {
     }
 }
 
+#[tokio::test]
+async fn retained_review_spawn_does_not_reissue_or_reconstruct_receipt_bearing_input() {
+    let fixture = PersistenceFixture::new();
+    let mut parent = fixture.open();
+    let client = Arc::new(DriveAllowingParentClient {
+        review_registration_response: Some(Ok((200, r#"{"request_event_id":"saved-request"}"#))),
+        ..Default::default()
+    });
+    parent.tool.workspace_context = crate::worker::WorkerWorkspaceContext::with_client(
+        Some(WorkspaceId::new("workspace-test").unwrap()),
+        client.clone(),
+    );
+    let input = json!({
+        "name": "child", "task": FIRST_INPUT, "profile": "builtin:reviewer", "command": true,
+        "scope": [{"target_workdir": "checkout", "target": ".", "permission": "write"}],
+        "review": {"ticket_id": "T1", "merge_request_id": "MR1"},
+    })
+    .to_string();
+    let first = parent
+        .tool
+        .execute(
+            &input,
+            agen::tool::ToolExecutionContext::direct().with_logical_call_id("review-spawn"),
+        )
+        .await
+        .unwrap();
+    assert!(first.content.unwrap().contains("saved-request"));
+    let record = parent.registry.get_internal("child").unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, record.session.wait_until_idle())
+        .await
+        .unwrap();
+    drop(record);
+    let before = committed(&parent);
+    let repeated = parent
+        .tool
+        .execute(
+            &input,
+            agen::tool::ToolExecutionContext::direct().with_logical_call_id("review-spawn"),
+        )
+        .await
+        .unwrap();
+    assert!(repeated.summary.contains("review input not resent"));
+    let content: Value = serde_json::from_str(&repeated.content.unwrap()).unwrap();
+    assert!(content["review_request"]["request_event_id"].is_null());
+    assert_eq!(fixture.calls(), 1);
+    assert_eq!(committed(&parent), before);
+    assert_eq!(
+        client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path.ends_with("/review-capabilities"))
+            .count(),
+        1
+    );
+    parent.shutdown().await;
+}
+
 #[derive(Debug, PartialEq)]
 struct CommittedChild {
     child_id: uuid::Uuid,

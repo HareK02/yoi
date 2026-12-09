@@ -118,6 +118,9 @@ pub struct RepositoryApiError {
     /// Closed Host proof diagnostics; no proof, raw claims or store causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
+    /// Non-secret status only for a verified bound review attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_attempt: Option<ReviewAttemptStatus>,
     #[serde(skip)]
     repository: Option<repository_failure::RepositoryFailureDetails>,
     #[serde(skip)]
@@ -220,6 +223,7 @@ impl RepositoryApiError {
             message: message.into(),
             diagnostics,
             authorization: None,
+            review_attempt: None,
             repository: None,
             repository_problem: None,
             failure: None,
@@ -658,6 +662,8 @@ impl_openapi_schema!(
     RegisterReviewerChildSessionRequest,
     RepairMergeRequestSelectorRequest,
     ReviewEvent,
+    ReviewSubmissionResponse,
+    ReviewRequestReceipt,
     ReviewRevokedEvent,
     RevokeMergeRequestReviewRequest,
     SetTicketRoleAssignmentRequest,
@@ -4184,21 +4190,21 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[body] request: RegisterReviewerChildSessionRequest,
     ) -> Result<(), RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/merge-requests/{id}/review-capabilities", status = 204, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
+    #[post("/api/w/{workspace_id}/merge-requests/{id}/review-capabilities", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
     async fn merge_request_review_capability_register(
         &self,
         #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] id: String,
         #[body] request: RegisterMergeRequestReviewCapabilityRequest,
-    ) -> Result<(), RepositoryApiError>;
+    ) -> Result<ReviewRequestReceipt, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/merge-requests/{id}/reviews", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
     async fn merge_request_review_submit(
         &self,
         #[path] workspace_id: String,
         #[path] id: String,
         #[body] request: SubmitMergeRequestReviewRequest,
-    ) -> Result<ReviewEvent, RepositoryApiError>;
+    ) -> Result<ReviewSubmissionResponse, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/merge-requests/{id}/reviews/revoke", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
     async fn merge_request_review_revoke(
         &self,
@@ -9588,23 +9594,10 @@ impl From<merge_request::MergeRequestState> for MergeRequestState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewDecision {
-    Approve,
-    RequestChanges,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FindingSeverity {
-    Blocker,
-    Major,
-    Minor,
-    Note,
-}
+pub use merge_request::{
+    FindingSeverity, ReviewAttemptStatus, ReviewDecision, ReviewGrantState, ReviewNextAction,
+    ReviewSnapshotState, ReviewVerdictState,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -9672,6 +9665,37 @@ merge_request_event!(ReviewEvent {
     findings: Vec<ReviewFinding>,
     reviewer: MergeRequestWorkerIdentity,
 });
+/// Non-secret reference from a successful Host-bound request registration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRequestReceipt {
+    pub request_event_id: String,
+}
+
+/// A committed verdict and separate publication observation, not an exact-replay receipt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct ReviewSubmissionResponse {
+    #[serde(flatten)]
+    pub review: ReviewEvent,
+    pub review_attempt: ReviewAttemptStatus,
+    pub publication: ReviewPublicationState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReviewPublicationState {
+    NotRequested,
+    Completed {
+        merge_event_id: String,
+    },
+    /// No completion was confirmed here. Read the MR and its failure comments;
+    /// do not infer failure, retry publication, or submit the verdict again.
+    Unconfirmed,
+}
+
 merge_request_event!(ReviewRevokedEvent {
     review_event_id: String,
     subject_ref: String,
@@ -9921,6 +9945,8 @@ pub struct MergeRequestDetailResponse {
     pub linked_tickets: Vec<MergeRequestLinkedTicketResponse>,
     pub view: MergeRequestReadView,
     pub summary: MergeRequestStatusSummary,
+    /// Latest persisted request/grant/verdict observation, independent of publication.
+    pub review_attempt: Option<ReviewAttemptStatus>,
     /// Current assignment, including its CAS operation ID, independent of the thread page.
     /// Null means never assigned; a released assignment retains its operation ID and null Worker.
     pub worker_assignment: Option<MergeRequestWorkerAssignedEvent>,
@@ -15332,6 +15358,29 @@ mod tests {
             normalize(&expected),
             "regenerate legacy Server API TypeScript types and format the generated file",
         );
+    }
+
+    #[test]
+    fn review_submission_wire_preserves_verdict_and_separate_publication_observation() {
+        let response = serde_json::json!({
+            "event_id":"verdict", "sequence":2, "created_at":"2026-12-09T00:00:00Z",
+            "request_event_id":"request", "subject_ref":"source",
+            "ticket_content_digest":"digest", "ticket_merge_request_subjects":[],
+            "decision":"approve", "body":"independent judgment", "findings":[],
+            "reviewer":{"runtime_id":"runtime","worker_id":"reviewer"},
+            "review_attempt":{"request_event_id":"request", "subject_ref":"source",
+                "verdict":{"state":"saved","event_id":"verdict","decision":"approve"},
+                "grant":"consumed", "snapshot":"unknown", "next_action":"do_not_resubmit"},
+            "publication":{"state":"unconfirmed"}
+        });
+        let typed: ReviewSubmissionResponse = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&typed).unwrap(), response);
+        assert_eq!(typed.review.event_id, "verdict");
+        assert_eq!(typed.publication, ReviewPublicationState::Unconfirmed);
+        assert!(matches!(
+            typed.review_attempt.verdict,
+            ReviewVerdictState::Saved { .. }
+        ));
     }
 
     #[test]

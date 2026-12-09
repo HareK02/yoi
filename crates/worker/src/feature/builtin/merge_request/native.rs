@@ -188,7 +188,7 @@ pub(super) fn contract(kind: Kind) -> Contract {
         ),
         Kind::Review => (
             "review",
-            "Record an injected Reviewer's decision on this exact MR. decision is required. Omit body/findings for empty defaults; finding severity/body are required, optional code/path/line use null/value unions, and a present line is 0..4294967295. Backend validates candidate freshness; approve triggers automatic publication when current permissions and target conditions permit. Model inputs never carry a capability.",
+            "Record an injected Reviewer's decision on this exact MR. decision is required. Omit body/findings for empty defaults; finding severity/body are required, optional code/path/line use null/value unions, and a present line is 0..4294967295. Backend validates candidate freshness; approve triggers automatic publication when current permissions and target conditions permit. Model inputs never carry a capability. A saved approve or request_changes consumes the grant; evidence-only reconsideration at unchanged source/requirements needs a fresh formal MR-bound Reviewer launch, not an empty commit. Ordinary input, restore and Flow start do not renew it. After input rejection correct the same attempt only when saved records confirm not_saved/issued and a current complete snapshot. Reconcile unknown responses by request event before any further submit; saved means do not resubmit, unknown means stop and diagnose. Verdict persistence is separate from publication and submit has no exact-replay guarantee.",
             vec![
                 field(
                     "decision",

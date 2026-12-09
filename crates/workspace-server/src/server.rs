@@ -45,6 +45,7 @@ mod mr_publication;
 mod mr_source;
 mod provider_source_environment;
 mod provider_source_policy;
+mod review_status;
 mod service_authority;
 mod session_registration;
 mod subject_authorization;
@@ -14001,8 +14002,8 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         id: String,
         request: server_api::RegisterMergeRequestReviewCapabilityRequest,
-    ) -> std::result::Result<(), server_api::RepositoryApiError> {
-        scoped_register_merge_request_review_capability(
+    ) -> std::result::Result<server_api::ReviewRequestReceipt, server_api::RepositoryApiError> {
+        let Json(response) = scoped_register_merge_request_review_capability(
             State(self.workspace_api()?.clone()),
             contract_request_headers(&context)?,
             AxumPath((workspace_id, id)),
@@ -14010,7 +14011,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        Ok(())
+        Ok(response)
     }
 
     async fn merge_request_review_submit(
@@ -14018,7 +14019,8 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         id: String,
         request: server_api::SubmitMergeRequestReviewRequest,
-    ) -> std::result::Result<server_api::ReviewEvent, server_api::RepositoryApiError> {
+    ) -> std::result::Result<server_api::ReviewSubmissionResponse, server_api::RepositoryApiError>
+    {
         let Json(response) = scoped_submit_merge_request_review(
             State(self.workspace_api()?.clone()),
             AxumPath((workspace_id, id)),
@@ -20994,14 +20996,8 @@ fn internal_review_decision(decision: server_api::ReviewDecision) -> merge_reque
 }
 
 fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::ReviewFinding {
-    let severity = match finding.severity {
-        merge_request::FindingSeverity::Blocker => server_api::FindingSeverity::Blocker,
-        merge_request::FindingSeverity::Major => server_api::FindingSeverity::Major,
-        merge_request::FindingSeverity::Minor => server_api::FindingSeverity::Minor,
-        merge_request::FindingSeverity::Note => server_api::FindingSeverity::Note,
-    };
     server_api::ReviewFinding {
-        severity,
+        severity: finding.severity,
         code: finding.code,
         path: finding.path,
         line: finding.line,
@@ -21010,14 +21006,8 @@ fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::R
 }
 
 fn internal_review_finding(finding: server_api::ReviewFinding) -> merge_request::ReviewFinding {
-    let severity = match finding.severity {
-        server_api::FindingSeverity::Blocker => merge_request::FindingSeverity::Blocker,
-        server_api::FindingSeverity::Major => merge_request::FindingSeverity::Major,
-        server_api::FindingSeverity::Minor => merge_request::FindingSeverity::Minor,
-        server_api::FindingSeverity::Note => merge_request::FindingSeverity::Note,
-    };
     merge_request::ReviewFinding {
-        severity,
+        severity: finding.severity,
         code: finding.code,
         path: finding.path,
         line: finding.line,
@@ -21771,6 +21761,26 @@ async fn scoped_show_merge_request(
                     review: report.review.map(public_review_event),
                 },
             );
+            let current_snapshot = source
+                .resolved_ref
+                .as_ref()
+                .filter(|_| source.status == "known")
+                .and_then(|subject| {
+                    review_status::current_snapshot(
+                        &api,
+                        &store,
+                        &workspace_id,
+                        ticket_id,
+                        subject.clone(),
+                    )
+                    .ok()
+                });
+            let review_attempt = store.review_attempt_status(
+                &workspace_id,
+                &merge_request_id,
+                None,
+                current_snapshot.as_ref(),
+            )?;
             let event_page = project_merge_request_thread(&mut mr, &query);
             let linked_tickets = mr
                 .ticket_ids
@@ -21797,6 +21807,7 @@ async fn scoped_show_merge_request(
                 worker_assignment,
                 worker_resource_key,
                 event_page,
+                review_attempt,
             }))
         })
         .await
@@ -21931,7 +21942,7 @@ async fn scoped_register_merge_request_review_capability(
     headers: HeaderMap,
     AxumPath((workspace_id, merge_request_id)): AxumPath<(String, String)>,
     Json(input): Json<server_api::RegisterMergeRequestReviewCapabilityRequest>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<server_api::ReviewRequestReceipt>> {
     api.host_executors
         .host()?
         .run(move || {
@@ -21982,39 +21993,18 @@ async fn scoped_register_merge_request_review_capability(
                     .into());
                 }
             };
-            let mut ticket_merge_request_subjects = Vec::new();
-            for linked in store.list_for_ticket(&workspace_id, &ticket_id)? {
-                let linked_subject_ref = if linked.state.is_completed() {
-                    merged_result_source_ref(&linked)?
-                } else {
-                    let linked_selector = linked.selector_from.as_deref().ok_or_else(|| {
-                        Error::InvalidInput(format!(
-                            "Merge Request `{}` selector_from requires repair",
-                            linked.merge_request_id
-                        ))
-                    })?;
-                    let (_, linked_worker) =
-                        current_mr_worker(&store, &workspace_id, &linked.merge_request_id)?;
-                    observe_published_source_ref(
-                        &api,
-                        &workspace_id,
-                        &linked_worker.runtime_id,
-                        &linked.repository_id,
-                        linked_selector,
-                    )?
-                    .resolved_ref
-                };
-                ticket_merge_request_subjects.push(merge_request::MergeRequestReviewSubject {
-                    merge_request_id: linked.merge_request_id,
-                    subject_ref: linked_subject_ref,
-                });
-            }
-            let ticket_content_digest = api.authority.ticket(&ticket_id)?.content_digest;
-            store.request_review(merge_request::RequestMergeRequestReview {
+            let snapshot = review_status::current_snapshot(
+                &api,
+                &store,
+                &workspace_id,
+                &ticket_id,
+                subject_ref.clone(),
+            )?;
+            let requested = store.request_review(merge_request::RequestMergeRequestReview {
                 merge_request_id,
                 ticket_id,
-                ticket_content_digest,
-                ticket_merge_request_subjects,
+                ticket_content_digest: snapshot.ticket_content_digest,
+                ticket_merge_request_subjects: snapshot.ticket_merge_request_subjects,
                 subject_ref,
                 child_session_id: input.child_session_id,
                 capability_token: input.capability_token,
@@ -22027,7 +22017,9 @@ async fn scoped_register_merge_request_review_capability(
                 },
                 now: Utc::now(),
             })?;
-            Ok(StatusCode::NO_CONTENT)
+            Ok(Json(server_api::ReviewRequestReceipt {
+                request_event_id: requested.request_event.event_id,
+            }))
         })
         .await
 }
@@ -22036,12 +22028,24 @@ async fn scoped_submit_merge_request_review(
     State(api): State<WorkspaceApi>,
     AxumPath((workspace_id, merge_request_id)): AxumPath<(String, String)>,
     Json(input): Json<server_api::SubmitMergeRequestReviewRequest>,
-) -> ApiResult<Json<server_api::ReviewEvent>> {
+) -> ApiResult<Json<server_api::ReviewSubmissionResponse>> {
     api.host_executors
         .host()?
         .run(move || {
             let workspace_id = parse_workspace_id(&workspace_id)?;
             let store = merge_request_store(&api, &workspace_id)?;
+            if let Some(status) = store.review_capability_status(
+                &workspace_id,
+                &merge_request_id,
+                &input.capability_token,
+                None,
+            )? {
+                if status.grant != merge_request::ReviewGrantState::Issued
+                    || status.verdict != merge_request::ReviewVerdictState::NotSaved
+                {
+                    return Err(review_status::rejection(status));
+                }
+            }
             let review_authorization =
                 store.authorize_review_submission(&merge_request_id, &input.capability_token)?;
             if review_authorization.workspace_id != workspace_id
@@ -22082,6 +22086,27 @@ async fn scoped_submit_merge_request_review(
                     .into());
                 }
             };
+            let snapshot = review_status::current_snapshot(
+                &api,
+                &store,
+                &workspace_id,
+                &ticket_id,
+                current_subject_ref.clone(),
+            )?;
+            if let Some(status) = store.review_capability_status(
+                &workspace_id,
+                &merge_request_id,
+                &input.capability_token,
+                Some(&snapshot),
+            )? {
+                // Source movement uses the Store's existing cancel/revoke transaction.
+                // Requirements/linked-snapshot movement needs a fresh formal request too.
+                if status.snapshot == merge_request::ReviewSnapshotState::Changed
+                    && status.subject_ref == current_subject_ref
+                {
+                    return Err(review_status::rejection(status));
+                }
+            }
             let decision = internal_review_decision(input.decision);
             let findings = input
                 .findings
@@ -22098,14 +22123,13 @@ async fn scoped_submit_merge_request_review(
                 findings,
                 now: Utc::now(),
             })?;
-            let publication = if event.decision == merge_request::ReviewDecision::Approve {
-                mr_publication::advance(&api, &merge_request_id)
-            } else {
-                Ok(())
-            };
-            drop(enqueue_ticket_notification_recovery(&api));
-            publication?;
-            Ok(Json(public_review_event(event)))
+            Ok(Json(review_status::submission_response(
+                &api,
+                &store,
+                &workspace_id,
+                &merge_request_id,
+                event,
+            )?))
         })
         .await
 }
@@ -41960,7 +41984,13 @@ impl ApiError {
             .session_registration_cause
             .map(|cause| cause.to_string())
             .unwrap_or_else(|| api_error_response_message(&self.error));
-        let response = server_api::RepositoryApiError::new(
+        let review_attempt = match &self.error {
+            Error::MergeRequest(merge_request::MergeRequestError::ReviewAttemptRejected(
+                status,
+            )) => Some(status.as_ref().clone()),
+            _ => None,
+        };
+        let mut response = server_api::RepositoryApiError::new(
             status.as_u16(),
             match self.error {
                 Error::RestoreObservationConflict => "restore_observation_conflict",
@@ -41972,6 +42002,7 @@ impl ApiError {
             message,
             working_directory_diagnostics(self.diagnostics),
         );
+        response.review_attempt = review_attempt;
         let response = match control {
             Some(cause) => response.with_control(cause).with_command(command),
             None => response,
@@ -42274,6 +42305,22 @@ impl IntoResponse for ApiError {
             )
             .with_control(cause);
             let mut response = runtime_api::server_support::http_error_response(status, error);
+            response.extensions_mut().insert(log);
+            return response;
+        }
+        if let Error::MergeRequest(merge_request::MergeRequestError::ReviewAttemptRejected(
+            attempt,
+        )) = &self.error
+        {
+            let mut response = (
+                status,
+                Json(serde_json::json!({
+                    "error": "Conflict", "message": response_message,
+                    "review_attempt": attempt,
+                    "diagnostics": self.diagnostics,
+                })),
+            )
+                .into_response();
             response.extensions_mut().insert(log);
             return response;
         }
