@@ -1105,7 +1105,10 @@ impl FullModel {
             ));
         }
         if let Some(mr) = success(request, "integration-source") {
-            assert_ne!(mr["source"]["ref"], original["source"]["ref"]);
+            assert_ne!(
+                mr["source"]["ref"],
+                original["source"]["ref"]
+            );
             assert_ne!(
                 mr["summary"]["review_status"], "approved",
                 "old approval cannot transfer to merged source"
