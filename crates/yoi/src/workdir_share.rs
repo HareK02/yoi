@@ -1761,6 +1761,8 @@ mod tests {
             BoundedReadLimits::EXTERNAL_DEFAULT,
             workdir::WorkdirSessionCapabilities::ALL,
         )
+        .unwrap()
+        .with_command_host(workdir::CommandHost::unconfined())
         .unwrap();
         let request = workdir::CommandRequest {
             start_id: "01900000-0000-7000-8000-000000000001".into(),

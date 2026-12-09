@@ -169,7 +169,9 @@ async fn bound_registered_tools_preserve_denial_and_authority_failure_before_pro
         local: LocalWorkdirSession::new(
             manifest::Scope::writable(root.path()).unwrap(),
             root.path().into(),
-        ),
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
         starts: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
     });
@@ -410,7 +412,9 @@ async fn signed_registered_bash_distinguishes_policy_denial_and_store_unavailabi
         local: LocalWorkdirSession::new(
             manifest::Scope::writable(root.path()).unwrap(),
             root.path().into(),
-        ),
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
         starts: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
     });
