@@ -10,6 +10,8 @@
 
 [develop取込候補と検証未到達](develop-integration-bi.md)に、新候補の静的143対象（R5/P10/U128）、BH判断の再利用/差戻し、限定検証と未反映を記録した。[143行](inventory/review-coverage-bi.json)は元のBI観測を保持し、BM/BO/BP追補を同じ表へ適用する。BOは採用済み081eを基点に20suiteを全体判断し、R31/P4/U108（21.68%、残112）となった。posts fixtureのC1実装・局所比較と未実行範囲は[BO追補](develop-integration-bi.md#bo追補posts-verifier専用fixtureの縮小2026-12-09)を参照する。[BP追補](develop-integration-bi.md#bp追補787bの通常準備未到達と意味レビュー2026-12-09)は787bの通常準備未完（標準本体未起動）と、元U32suiteの26R/6P判断を分けて残す。BP後はR57/P10/U76（39.86%、残86）、新最適化実装0。意味レビュー率を速度・最終全体成功・反映率にしない。
 
+[BQ追補](develop-integration-bi.md#bq追補df5dの標準全体失敗と32対象の意味レビュー2026-12-09)ではdf5d（code787b）の通常rootが817.343秒で終端し、143対象/430実行単位中388pass・42fail、Rust76case失敗を確認した。準備544.760秒は別費用。32 IDの意味判断を追補し**R81/P11/U51（56.64%、残62）**、新実装採用0。未検証修理15pathは原patch/hashで保全・記録sourceから分離し、全体失敗0やServer内部phase説明の未達、局所launcher拒否を保持する。文書のreview/反映と製品pass・権限許可を混同しない。
+
 ## event12の4領域返却と候補root（2026-11-29追補）
 
 **以下が今回の追加到達であり、下のb079表の「未確認」はこの範囲だけ更新する。** A–Dはb079既存raw/codeの有限診断、候補最終rootはacaf20aeb/tree1ab9f1daの別実行である。固定ID/チェック分母は変更せず、各報告の全表・全名は複写しない。target内の一次資料はローカル限定で、Git公開/別clone可読とは扱わない。

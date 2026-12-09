@@ -236,3 +236,80 @@ BPのnonfresh 15を共有意味field（source/kind/name/features/mode・profile�
 5. **BP-E3/E4／execution:C3/C4（同じR1）**：startupの54入力の不変fixture準備、depth1000→17の案。全codec組合せは維持し、旧suite約48msと小さい静的差から低優先。旧config-source C3とは別ID。
 
 C3（旧config-source、旧約0.189秒）、W1/H1–H3、旧Plugin2候補は未測定/未採用のまま。初回外側buildの高速化や失敗を0化する処置と混ぜず、今回測れなかった全体critical pathに対する順位を創作しない。既BO C1の局所効果と必要保証は維持し、新候補を実装採用数へ足さない。
+
+## BQ追補：df5dの標準全体失敗と32対象の意味レビュー（2026-12-09）
+
+**通常143対象は全て到達・終端したが、標準rootは失敗した。修理候補はコンパイル前の局所launcher拒否で未検証のまま保全・分離し、この追補は記録だけである。** 固定sourceは `df5d131e8509ea3c4f40c0b844d850f29c49f8e6` / tree `464d028b5134b4fe0f585ad914d5704e0d3788d5`。787bとの差は既存文書3ファイルだけ。BQ記録候補も製品/test・manifest/lock・依存・runner/shared init・生成物を変えず、元の実失敗を成功へ付け替えない。
+
+### 1回の通常準備と唯一の標準root
+
+AGENTSから到達する検証規則、`deno.json` と `tools/test.ts` に従い、既target/cache、通常workspace feature union/profile（Server opt1を含む）、compile1・両Rust wrapper空、標準isolation/軽量記録、`deno task test --jobs 12`を使用した。Linux x86_64、rustc1.99.1/Cargo1.99.0/Deno2.9.8は継承条件であり、全Hostの無負荷・完全warmを主張しない。jobs12はtop-level上限で、Server/Worker/WorkerRuntime shardは1 test thread、他の大きいRust shardは2。任意E2E/browser/systemd/UI操作は通常分母に入れず未実行。RAMは未観測、`/proc/meminfo`再読と監視wrapperは全経路で使用しなかった。
+
+| 実到達と成否 | 実秒・件数 |
+|---|---|
+| 新BQの通常no-run準備1回 | 03:57:24.779–04:06:29.547Z、**544.760225413秒、exit0/build-finished true**。894 artifact＝828fresh＋66nonfresh、138 test executable。BP未完Worker libtestも完成 |
+| 唯一の通常root | 04:07:13.738–04:20:51.126Z、外側launch817.388秒、runner **817.343470779秒、exit1**。内部buildは894/894fresh、138 listing成功 |
+| 通常論理対象 | Rust138＋DOC1/Web2/UX1/TOOL1＝**143**、missing/extra/duplicate0。旧141からのWorkdir2追加を維持 |
+| 実行単位 | Rust425 shard＋他5＝**430、388pass/42fail**。timeout/cancel/signal/unfinished各0。140 IDはexit0のみ、3 IDに失敗 |
+| Rust実case終端 | **8754pass/76fail/58ignored/0measured＝8888名**。binary-qualified selectionと終端名の欠落・重複0。空target7は成功receiptであり追加caseではない |
+| 全通常領域のcase集計 | **10793pass/76fail/79ignored/0measured＝10948**。実行単位・論理ID・静的宣言とは別の分母 |
+
+filtered-outの反復483965件と、Standaloneの自己起動子の重複出力はcase数へ加えない。全430実行・138列挙・2準備の570 receipt triplet＋inventory/summary＝1712ファイルを親が再hash照合し、430 receiptと8888選択/終端名を照合した。138の保存features/profileは準備と一致する。準備時binary内容hashは保存されておらず、size/inode/切捨てミリ秒mtimeの継続だけからSHA一致を主張しない。
+
+### wall、各leg、Serverと未分類
+
+| 重複しないrunner区間 | 秒 |
+|---|---:|
+| metadata | 0.036228002 |
+| 通常Rust build | 0.423227059 |
+| Rust全列挙wall | 0.839001162 |
+| DOC Cargo compile準備 | 0.321678944 |
+| execution（並列scheduler/finalizationを含む） | 815.685182705 |
+| 上記以外のrunner残差 | 0.038152907 |
+| **root wall** | **817.343470779** |
+
+外側準備＋rootは**1362.103696192秒**。root内のbuild/DOC準備を再加算せず、準備時間を速度改善へ混ぜない。並列taskのprocess経過秒和9692.111034949（DOC準備を一度除くと9691.789356005）はwallやCPU秒ではない。外側launchとrunnerの約44.529ms差、各境界clockの丸めをDB/lockへ割り当てない。
+
+| leg | receipt秒 | pass/fail/ignored |
+|---|---:|---:|
+| DOC | 24.452843335（別clockのbody24.132713379、compile準備0.321678944） | 13/0/21 |
+| Web unit | 35.597894037 | 990/0/0 |
+| Web component | 9.910370798 | 975/0/0、77file |
+| UX unit | 5.506802418 | 26/0/0 |
+| TOOL | 13.901899174 | 35/0/0 |
+
+これらは互いに並列で加算不可。DOC独立clockの和の約1.549msずれも保持する。Webのtransform集計をreceiptの加算可能な内訳にしない。
+
+主Server libは153 shard、147pass/6fail、2395pass/6fail/47ignored、**8481.322774078 process経過秒**。遅い上位shardは46/124/94/36/107で、それぞれ115.810/114.175/112.822/100.769/94.782秒、各16選択caseである。原ログにcase別開始終了・fixture/DB/内部build/待機/cleanup markerはなく、**個々のcase秒や上位case順位、内部phase帰属は未分類**。各混合shardを代表1caseへ帰属させない。receipt mtime−経過秒によるServer envelope約763.610秒、最後のServer到着後約52.060秒はfile到着の推定で、spawn/critical pathの実測ではない。
+
+比較は旧BC3308のwall952.566753秒・141 ID/8564 Rust名/412 shard/417passと並べられるが、BQは143 ID/8888名/425 Rust shardで失敗経路を含む。増324名（Workdir新2targetの11＋既target313）を原表へ対応した。source/closure/負荷・混合cache/選択/結果が異なるため、差135.223秒を同条件の全体速度改善と認定しない。旧F833.154秒・AN745.199秒も旧source値のまま。BPの初回Cargo終端unknown、後続721.013954秒timeout124・保守費用805.086954秒、BK終端unknownはBQの成功準備で上書きしない。
+
+### 失敗診断、未検証修理と権限拒否の限定
+
+| 元の失敗群 | 意図・原因と今回の到達 |
+|---|---|
+| Server6case（6 failed shard） | migration152導入後の古い終点/保持151 fixture・receipt検査5件、明示purge inventoryのreceipt表欠落1件。保持世代/移行機構を変えず修理案を作成。cascadeにより元から消える表なので、元ログだけでデータ漏洩を認定しない |
+| Worker66case（34 failed shard） | 独立診断はinventory順序6/read-only2/catalog3/related page9/lifetime conflict1/diagnostic wrapper1、認可media/typed verdict不整合42、parent typed1、未解決read sequence1の10機構。先行14fixture対応に親の8原失敗対応を加えた**22case向け候補**を作成したがpass未認定。**残44は未修理** |
+| Server API4case（2 failed shard） | 現生成元に対する3 TS provenance digestとpermission OpenAPI artifactの陳腐化。保存された正確な通常example binaryで4生成commandは全exit0・計0.108465309秒。生成成功はlibrary-test成功ではない |
+
+Workerの認可fixture42行のうちTicket14行には、fixture修正後にも型付き拒否→文字列→OutcomeUnknownへ劣化し得る静的経路がある。これは先行の別14fixture対応や追加14失敗ではない。typed cause、拒否前のno-observation/dispatch、live revocation、detach/cleanup保証は変更せず、この製品経路は未修理。W66の認可counter7対6も機械的変更で解消しない。全76caseの原log/固定source宣言・panic座標、仕様/意図/最小対処案は同Workdirのroot/Worker診断にある。旧55行の現名/後継4名対応は54行pass・F25（purge inventory）1行failで、旧失敗解消完了や新76失敗の免責にはしない。
+
+04:46の自作 `repair-compile.ts` 起動は、read/write/run/envだけのargvで`sys uid`を欠落させ、`prepareTestIsolation` → `tools/test.ts:586`の`process.getuid()`でNotCapableとなった。**Cargo/task保存/execute未到達、修理compile/test0**。標準taskの実argvには`--allow-sys=uid`があるが、定義や過去root成功は現在grant/再開許可ではない。5分read-only照合で、対象はtarget配下namespaceの所有者/symlink拒否に必要なcheckであり、meminfo監視とは別と確認した。Host全体禁止・長時間command API不可とも断定しない。指示によりsys追加、別入口/runtime/actor、guard除去、同launcher再送、新compileを行わず停止を維持した。
+
+修理15path/28155bytesは固定df5dに対する `dirty-repair-preserved.patch`（SHA256 `76912085b64352c6558a30df05238ed4bea6ee96e1cddefceb82bdd29c3c5537`）に保全した。現dirtyとの差の完全一致・逆適用checkを確認して記録sourceから分離し、clean/fixed codeと前方再適用checkを確認した。未検証修理はこの文書候補に含めず、独立review/採用/全体pass0化は未達。正規修理検証の再開は現在の明示停止下では行えない。root生成のConfigTreeSnapshot.ts format差も元bytes/patch/hashを保存後、HEADと完全一致へ戻した。生成check60passはroot全体成功ではない。
+
+### 32 IDの意味レビュー
+
+**N143/R57/P10/U76 → R81/P11/U51（56.64%、全体判断残62）**。exact32 IDは重複0、旧U26から24R/1P/1U、既P6は全てP維持。新Rは変更不要21・候補持ち3、実装/測定/新規採用0。R合計は変更不要64・候補持ち16・既BO採用1。全case群/主helper/製品callerと拒否/結果、実接続の必要性・過大さを判断した静的件数で、実pass/保証全域監査とは異なる。[同じinventoryのbqFollowup](inventory/review-coverage-bi.json)に32 IDの元/新状態、理由、root hashと具体未閉鎖部を追補し、BI/BM/BO/BP snapshotを保持した。
+
+- execution側16：worker_events/service_contract_architecture/server_config_cli、MCP stdio、agen transport_retry/response_completion/engine_state/image_recovery/callback/annotated_historyの**10R**。Standalone host/subjektiv/jobs・Worker compact/controllerの既5Pとagen parallelの新Pは未閉鎖caller/lease/store/settlementを明示して維持。
+- contracts側16：Feature permissions3、error-contract、builtin catalog、PDK3、config-source-wasm、plugin-plan、Flow、Memory、Secrets、Subjektiv APIの**14R**。Manifestは定数の部分読取のみでU維持、Server API libは191宣言/38file mapを全体判断へ換算せずP維持。
+- 親は保存RunCompleted・両RESULTを実読し、source/helper223pathの固定df5d Git object/current hash一致、592静的宣言座標、旧状態・分母を照合。宣言数はfeature登録/実行数ではない。MCPの実子/pipes・Secretsの実temp store、権限Hostのfresh registry、PDKの実WIT生成/ABIをpure fakeや共有mutable fixtureへ置換しない。
+
+候補の優先は**主Serverの実測costが支配するが内部帰属未分類**という範囲まで。BP-OC1のServer API canonical graph重複準備は未実装/未測定、異なるexecutable間で不変cacheを共有できるとはしない。MCP BQ-M1は通知/応答のbounded fenceへ正待ち50ms×2を移す静的案で、samplingのstdin順序や実子のexitを保つ必要がある。BQ-M2はEOF shutdownと古いfixture内assertの親への伝播の静的不一致で、未再現のまま別途診断する。agen BQ-A1/A2はUTF8 cap+1とusage observerによる20ms正待ち置換、Flow BQ-F1は不変definition準備だけの再利用という低優先案。Flowのone-Met＋Indeterminateと説明の静的不一致/負例不足も未再現・未修理であり、速度修理へ混入しない。旧BP byte縮小/Controller fence・C3/W1/H1–H3/Plugin候補も未測定採用なし、BM C2不採用は維持。文字数やliteral sleepを節約実秒へ変換しない。
+
+### 証拠と記録候補の確認範囲
+
+原証拠は同Workdir `target/t921-bq-20261209/` の `preflight.json`、`prepare-{task,final}.json` とraw、`root-location.json`/`root-launch.txt`、`root.stdout`/`root.stderr`、`root-audit/{RESULT.md,evidence.json}`、`legacy55-result-join-v2.json`、`meaning-{execution,contracts}/{RESULT.md,evidence.json}`、`parent-evidence-audit.json`、`worker-diagnosis/{RESULT.md,evidence.json}`、`server-repair/`/`worker-repair/`/`api-repair/`、`repair-compile-launch.stderr`、`repair-separation.json`、保全patchにある。root実receiptは `root-location.json` が示す通常 `target/normal-tests/` に保持。ローカル限定で任意cloneからの可読を約束しない。存在しない `repair-compile-final.json`/回帰finalを実行証拠にしない。
+
+この記録候補は文書3fileだけなので、固定df5dの通常失敗runは**当時の条件の再利用**であり新実行ではない。旧root check/formatも履歴のまま、今回は再実行していない。新規確認は原raw/receipt/source/hash・意味集計と文書JSON/リンク/命名/差分の整合だけで、修理codeへ流用しない。新root/check/compile/局所test、任意E2E・UI描画変更/目視、新最適化実装はない。完全sourceの独立NO FLOW reviewと保存publicationはMRで追い、記録の承認を製品passや権限の事後許可と混同しない。T-921の全体失敗0、Server内部時間説明、全143意味レビューは引き続き未達である。

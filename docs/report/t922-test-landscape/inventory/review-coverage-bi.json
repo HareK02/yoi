@@ -1,5 +1,570 @@
 {
   "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "bqFollowup": {
+    "source": "df5d131e8509ea3c4f40c0b844d850f29c49f8e6",
+    "tree": "464d028b5134b4fe0f585ad914d5704e0d3788d5",
+    "basis": "BI/BM/BO/BPを保持し、これらexact32 IDだけを順に適用する。旧U26→24R/1P/1U、既P6はP。静的意味判断であってtest pass/保証全域監査/修理採用ではない。",
+    "total": {
+      "N": 143,
+      "R": 81,
+      "P": 11,
+      "U": 51
+    },
+    "counts": {
+      "Rust": {
+        "N": 138,
+        "R": 80,
+        "P": 11,
+        "U": 47
+      },
+      "DOC": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "Web": {
+        "N": 2,
+        "R": 0,
+        "P": 0,
+        "U": 2
+      },
+      "UX": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "TOOL": {
+        "N": 1,
+        "R": 1,
+        "P": 0,
+        "U": 0
+      }
+    },
+    "wholeDisposition": {
+      "noChangeNeeded": 64,
+      "improvementCandidatesRemaining": 16,
+      "validatedImplementationCandidates": 1,
+      "adoptedAtRecording": 1,
+      "newlyImplementedOrAdoptedInBQ": 0
+    },
+    "measurement": {
+      "standardCommand": "deno task test --jobs 12",
+      "wallSeconds": 817.343470779,
+      "executionSeconds": 815.685182705,
+      "outerPreparationSeconds": 544.760225413,
+      "logicalIds": 143,
+      "rustBinaries": 138,
+      "executionTasks": 430,
+      "passedTasks": 388,
+      "failedTasks": 42,
+      "rustCases": {
+        "passed": 8754,
+        "failed": 76,
+        "ignored": 58
+      },
+      "timedOut": 0,
+      "cancelled": 0,
+      "unfinished": 0,
+      "ram": "unobserved",
+      "internalPhaseAttribution": "Serverのcase/DB/fixture/build/wait/cleanup別秒は未分類。並列process秒をwallへ加算しない。"
+    },
+    "repair": {
+      "status": "未検証修理を完全保全して記録sourceから分離。Cargo未到達、compile/test0、採用0。",
+      "base": "df5d131e8509ea3c4f40c0b844d850f29c49f8e6",
+      "patch": "target/t921-bq-20261209/dirty-repair-preserved.patch",
+      "sha256": "76912085b64352c6558a30df05238ed4bea6ee96e1cddefceb82bdd29c3c5537",
+      "paths": 15,
+      "originalFailedCaseTargets": {
+        "server": 6,
+        "worker": 22,
+        "serverApi": 4
+      },
+      "unrepairedWorkerCases": 44
+    },
+    "evidence": "../develop-integration-bi.md#bq追補df5dの標準全体失敗と32対象の意味レビュー2026-12-09",
+    "workdirEvidence": "target/t921-bq-20261209/root-audit/{RESULT.md,evidence.json}; meaning-{execution,contracts}/{RESULT.md,evidence.json}; parent-evidence-audit.json; repair-separation.json. 原証拠は同Workdir限定。",
+    "rowOverrides": [
+      {
+        "id": "standalone/host[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 13,
+        "testPath": "crates/standalone/tests/host.rs",
+        "sha256": "73f7e478387b3cc5fd6b5466540d5705790fd6291702c3e6121c4390d33625e8",
+        "reason": "Headless local Host actually runs typed text/tool traffic, persists/restores history/tasks/notifications/cwd/scope and preserves local authority. Startup/restore must fail closed on store failure, occupied scope, invalid profile, missing cwd, incomplete/new metadata, concurrent or unproven-stale lease and retired memory policy.",
+        "necessaryConnection": "Keep actual Host/Client/Read path and Unix relay/restore assertions. Pure metadata/lease unit tests cannot establish protocol history or authority admission. No live provider, workspace Server or TUI is required.",
+        "remainingGap": [
+          "All suite case groups and inline helpers read; no unread test-body group is being hidden. Whole-suite R withheld: StandaloneWorkerStore lease proof/recovery, memory migration and all Host start/finalization/shutdown failure branches are not exhaustively crosschecked (crates/standalone/src/store.rs:1-1191; crates/standalone/src/host.rs:146-532,678-808). No safe whole-suite simplification conclusion."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "standalone/subjektiv[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 9,
+        "testPath": "crates/standalone/tests/subjektiv.rs",
+        "sha256": "160cefd191e0bea8f0c092dac856abca803ca28a54941bd2d7bac1155577ec60",
+        "reason": "Explicit Subject selection is durable across Workers. Unselected enabled features are inert; disabled/replaced storage scope rejects. Remember stages committed sources, real generic Jobs consolidate memory/surface, extraction uses committed sources, and post-apply transport loss must not reapply effects. Kernel lease excludes a second process and recovers after abnormal exit.",
+        "necessaryConnection": "Retain real Subject catalog reopen, actual staging/apply/surface persistence and process lease. A fake mutex or pure candidate transform cannot prove cross-process exclusion or committed-memory survival. No live LLM/network service needed.",
+        "remainingGap": [
+          "All test bodies and script helper groups read. Whole R withheld: not every Subject authority/admission/extract/consolidation result-recovery branch has been followed through production (crates/standalone/src/subjektiv.rs:1-2037 and its admission/authority/journal modules). The helper-heavy model script must not be treated as production proof by itself."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "standalone/jobs[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 10,
+        "testPath": "crates/standalone/tests/jobs.rs",
+        "sha256": "839ee20e77964f1161d5f4bb30550d0ea56846ae1c7f9089aea0293513a5ba8b",
+        "reason": "Host-owned result Jobs are separate from dialog; exact request replay does not reexecute; reserved results resume same attempt on restore. Capacity/cancel/wait ownership, explicit bounded retries, timeout failure, cleanup evidence, profile rejection and process-loss indeterminacy remain distinct.",
+        "necessaryConnection": "Retain real wait/cancel ownership, durable attempt identity, cleanup receipts and self-process loss. A fabricated failed row cannot prove process-loss behavior; prose is not SubmitJobResult. No live model or nested Cargo build is needed.",
+        "remainingGap": [
+          "All suite cases/inline helpers, including ignored child entry, reviewed. Whole R withheld: production start/admission/terminal-error ownership and all JobStore attempt/cleanup transitions not exhaustively reviewed (crates/standalone/src/jobs.rs:560-841,935-1068; crates/standalone/src/job_store.rs:1-2842). No claim that its real one-second timeout is removable."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/compact_events_test[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [
+          "BP-C1"
+        ],
+        "staticCases": 36,
+        "testPath": "crates/worker/tests/compact_events_test.rs",
+        "sha256": "f62a45b673ea77fae66fe3b3833bf23d61764bd815562b53521a0e60386d39f7",
+        "reason": "Compaction lifecycle/progress/metrics match actual pre-run, request-threshold, manual/cancel/error/resume paths. Active-segment CAS/drift and failed activation preserve durable history; inherited summaries/protected journal provenance and reference/retained metadata remain intact. Hard input/output limits reject before unsafe request/activation; diagnostics survive internal compactor cleanup.",
+        "necessaryConnection": "Keep parent-to-internal-compactor-to-store/request/metrics wiring and fault-injected segment commit. Pure input summarization cannot prove CAS, lifecycle ordering, persisted diagnostic or source-append fencing.",
+        "remainingGap": [
+          "All root case groups and included diagnostics tests/helpers read. Whole R withheld: full compaction input/activation/CAS/protected-input and Controller ordering paths are not exhaustively traced (crates/worker/src/compact/input.rs:1-498; crates/worker/src/worker.rs:8983-9270). C1 is an isolated static lead, not whole-suite approval, implementation, measured speed or adopted reduction."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/controller_test[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 63,
+        "testPath": "crates/worker/tests/controller_test.rs",
+        "sha256": "c124a087b577f72bdaeb174f078fb3a8f34dc7211ad48099bcc9de84d353e544",
+        "reason": "Controller owns admission, state transitions, durable submit/notify receipts, pause/resume/cancel/rollback, command snapshots/ownership/lag, profile-feature tool surfaces and Subject Job input supply fences. Shutdown closes admission before terminal confirmation; peer/discovery operations must not implicitly start or grant Workers.",
+        "necessaryConnection": "Keep actual Controller admission/event/state behavior and Workdir command ownership. Pure state helpers cannot prove ordering, observer cleanup, durable queue receipts or provider-lag snapshot refresh. Preserve final supply-boundary revocation checks for both Journal and consolidation Jobs.",
+        "remainingGap": [
+          "All 60 root test declarations/case groups plus included supply/environment helper tests reviewed. Whole R withheld: full running/paused/notification/maintenance/command-event production state machine not exhaustively audited (crates/worker/src/controller.rs:2398-5426). Exact settlement fence for every removable wait is unproved; a fixed sleep list is not a removal proof."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/worker_events_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 1,
+        "testPath": "crates/worker/tests/worker_events_test.rs",
+        "sha256": "f43b99b98b2f782ea4fdc39e40baac12f4c48436425904a0aea11069acba8539",
+        "reason": "Errored summary contains the specific Internal SubWorker name and failure message; not a lifecycle-state or authorization proof.",
+        "necessaryConnection": "Pure typed WorkerEvent -> production render_event -> string assertions. Starting a child would add no meaning to this one rendering case.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/service_contract_architecture_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/worker/tests/service_contract_architecture_test.rs",
+        "sha256": "22a6f2d3f13186df98ca783dc89dbf333990fd14d5e7f133ad7d96c073b151e2",
+        "reason": "Representative neutral-contract and consumer source inputs are visited syntactically for forbidden provider namespaces, including grouped/renamed imports and qualified type/expression paths.",
+        "necessaryConnection": "Source architecture guard: include_str inputs -> syn parse -> visitor -> dependency vector. No Worker/store/live provider needed.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "yoi-workspace-server/server_config_cli[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/workspace-server/tests/server_config_cli.rs",
+        "sha256": "0b4ee0012ab2c0511d70ecdcd4370617ab28a772c1dfc810d7d344d5127ea274",
+        "reason": "Missing default/explicit host config fails startup before storage creation; generated browser example remains inactive and reinitialization never overwrites it.",
+        "necessaryConnection": "Real product executable in isolated HOME/config/data trees; fixture owns output files, kill-on-drop and bounded wait/reap. Preserve actual subprocess CLI dispatch and fs absence/byte-equality observations, not a mocked loader.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "mcp/stdio_lifecycle[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": [
+          "BQ-M1",
+          "BQ-M2"
+        ],
+        "staticCases": 14,
+        "testPath": "crates/mcp/tests/stdio_lifecycle.rs",
+        "sha256": "7a06669a232329461f5c358b574104466b2116a50b4fe558418a7330f8d87dd4",
+        "reason": "Stdio lifecycle initializes, bounds pagination/diagnostics, preserves normal/tool-error/protocol-error distinctions, refuses unsupported sampling, and reaps uncooperative children; timed-out partial write closes before reuse.",
+        "necessaryConnection": "Real test-owned MCP mock executable, JSON-RPC pipes and production client/child cleanup; no live external MCP or compiler launch necessary during test body.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/parallel_execution_test[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 48,
+        "testPath": "crates/agen/tests/parallel_execution_test.rs",
+        "sha256": "ec5ae6e24e09fbd6cd1779eae9a2b2ce206a52a24613ed51d37757489535304f",
+        "reason": "Tail cases preserve owned tool terminalization, cancellation/pause deadlines, natural safe boundaries, typed execution failures, atomic UTF8 content limits and commit-before-publication/restart-no-reexecution. Whole root not certified here.",
+        "necessaryConnection": "Scripted model -> real Engine dispatch/owned Tool -> history observer -> publication -> next request/serialized restore. Keep actual synchronization and side-effect counters.",
+        "remainingGap": [
+          "Root1-3200 remains unread or uncertified in reconstructable BQ ledger. Engine early/normal admission, result finalization, retry and interruption ranges were substantially expanded, but that cannot replace reading missing full case/helper groups. Whole-suite meaning/efficiency conclusion remains P; no no-change claim for unclosed cases."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/transport_retry_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 4,
+        "testPath": "crates/agen/tests/transport_retry_test.rs",
+        "sha256": "d4c4ec7cdc68a67f1ba6498f6dd7edf8948245d263049d62a5fddf6ab56bb6f2",
+        "reason": "HTTP transport sends exactly one request and preserves status/Retry-After; SSE parse error is a stream item and never internally reopens. Retry policy belongs to Engine.",
+        "necessaryConnection": "Real local wiremock HTTP connection -> production HttpTransport<DummyScheme>::stream -> status or SSE error and received-request counts. Dummy parser is intentionally minimal; no live provider.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/response_completion_compatibility_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 13,
+        "testPath": "crates/agen/tests/response_completion_compatibility_test.rs",
+        "sha256": "3b4f4de150cad334f7085c7bd7cd8e85a441b7c59db476a6ae376893d7b63474",
+        "reason": "Production SSE adapters accept response-complete clean EOF without continuation; overload retry shares budget, preserves committed output and never replays side effects after early execution.",
+        "necessaryConnection": "Scripted raw frames or production-decoded Events -> real Engine -> requests/history/tool counters. No HTTP needed to prove decoder-to-Engine routing in these cases.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/engine_state_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": [
+          "BQ-A1",
+          "BQ-A2"
+        ],
+        "staticCases": 28,
+        "testPath": "crates/agen/tests/engine_state_test.rs",
+        "sha256": "a7277921de5f1b5c8f89fa8096e04b01b0a0d43ffd3928468a3fa2f91f0fde57",
+        "reason": "Mutable/Locked transitions preserve configuration/history, durable append errors prevent effects, typed interceptor/terminal-observer failure retains original exit, and logical-run budgets survive pause/yield/resume.",
+        "necessaryConnection": "Real Engine and History with scripted client/interceptors/counting tool. Fake persistence callback deliberately tests gate ordering, not DB durability.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/image_recovery_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 18,
+        "testPath": "crates/agen/tests/image_recovery_test.rs",
+        "sha256": "c7d72b89af47eb0e9bd2433b6a36fc8df7808dd747fd3aea8ecae0d803400777",
+        "reason": "Image recovery selects largest pixels not file size, keeps pairing, commits before rewrite/resend, bounds candidate exhaustion and refuses post-output/tool replay or untrusted diagnostic retry authority.",
+        "necessaryConnection": "40-byte PNG-header fixtures, scripted HTTP/SSE/provider errors, production Engine+Responses decoder and callback/side-effect observations. Keep actual decoder for malformed/error fields.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/callback_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 8,
+        "testPath": "crates/agen/tests/callback_test.rs",
+        "sha256": "0cf0f5270b210beebf04969976bdb5b225a5d3fb8be2a321a21a6e7309648729",
+        "reason": "Closure callbacks preserve delta/stop/call/turn/result/usage/retry events; output-limited content matches saved history, next request and publication without body leaks or warning callbacks.",
+        "necessaryConnection": "Scripted streams and real Engine timeline/result limits; run-scoped tracing subscriber and simple tools. No global logging/real provider/store required.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/annotated_history_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 4,
+        "testPath": "crates/agen/tests/annotated_history_test.rs",
+        "sha256": "74fb7c8a5289ffe018a40b96b5e9a5dc9ec2bcc7cfba89e54cfe6094888ca4bb",
+        "reason": "History pairs host annotations with Items, preserves lifecycle identity, rejects uncommitted appends and retains pairing during truncate/replacement.",
+        "necessaryConnection": "Real annotated Engine/History and observing interceptor; annotation callback is commit seam, not proof of a database.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "feature-permissions/wire_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 8,
+        "testPath": "crates/feature-permissions/tests/wire_contract.rs",
+        "sha256": "69d5ed18ca30372f593fb40fc55aa8b48adb0d13aa1f2e98cfc373ba5d453c6c",
+        "reason": "JSON/TOML exact wire shapes/identifiers/missing and unknown authority/payload rejection; tiny independent fresh mutations.",
+        "necessaryConnection": "Public Serde codecs only, not Host resolution or operation authorization.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "feature-permissions/resolution[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 19,
+        "testPath": "crates/feature-permissions/tests/resolution.rs",
+        "sha256": "919552734172e72a0a67d58042f1aaec7292ae34d942487f2ebb3ce40cfa2ade",
+        "reason": "All19 API histories and helpers: atomic graph/set/feature updates, foreign/retired handles, provenance, stale results, exclusion precedence, frozen child/Job exact ceilings/revocation. Tiny fresh Host graphs.",
+        "necessaryConnection": "Production in-memory registry/resolve/allows/delegation/Job semantics, not authenticated loader/path/provider/execution.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "feature-permissions/generated_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 1,
+        "testPath": "crates/feature-permissions/tests/generated_contract.rs",
+        "sha256": "00cebd46e4ba5139cf0e15b81597d9c2c08cae75d5148b89e052e58c274267cb",
+        "reason": "Actual saved Web TS artifact vs current production typescript(); single generation/freshness obligation.",
+        "necessaryConnection": "Generated text byte contract, not typechecking/runtime validation.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "error-contract/contracts[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 32,
+        "testPath": "crates/error-contract/tests/contracts.rs",
+        "sha256": "bcb8b3a50a51c413ed03f6ed7ad5fad7ee739f263c8584bdb573677a99b3fca2",
+        "reason": "All32 bodies/shared domains: facts→projection→codec/RFC/compatibility, audience current disclosure/source preservation, exact resource budgets, duplicate original JSON, opaque/corrupt distinction, classification/URI grammar, one-shot fallback. Inputs are minimal limit/overflow boundaries.",
+        "necessaryConnection": "Production codecs/projection with fixture policy/effects, not real auth/storage/HTTP/cleanup/audit/delivery.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "builtin-source/catalog[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 3,
+        "testPath": "crates/builtin-source/tests/catalog.rs",
+        "sha256": "9bc6c8328857d9d6d5427130088fd0f5b3fd9ad525c728799b033708ba35ac95",
+        "reason": "Closed real catalog/source/import metadata, per-root DFS cycles and async-chat base edge; tiny graph not excessive.",
+        "necessaryConnection": "Metadata/digest/import graph only, not every DCDL policy semantics/launch/authority.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "yoi-plugin-pdk/wit_bindgen_probe[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 1,
+        "testPath": "crates/plugin-pdk/tests/wit_bindgen_probe.rs",
+        "sha256": "2a2a186c0c3c4a35b884ee8acf9559768b3d8c3e652ffd51a4c855ed4a8830b1",
+        "reason": "Actual generated Tool world and production adapter output/error arms; one tiny test.",
+        "necessaryConnection": "Generated/direct Guest glue, not component instantiation or imported Host calls.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "yoi-plugin-pdk/ticket_bindgen_probe[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/plugin-pdk/tests/ticket_bindgen_probe.rs",
+        "sha256": "ff7de85f2e04ff08173d0942b53940f7e0a42ad28428acb25a069c603eebefd3",
+        "reason": "Actual additive-world Tool ABI and exact older WIT bytes/world identity; distinct compile/contract guards.",
+        "necessaryConnection": "No Ticket resource call or authorization; compile connection not executed by pilot.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "yoi-plugin-pdk/service_bindings[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/plugin-pdk/tests/service_bindings.rs",
+        "sha256": "1939ffde91674acd0bd128e127b8738ef4f71a16d92fa86357cb2fb8ec9d59e0",
+        "reason": "Production lifecycle error mapping/stop success plus exact pins; RetryAfter(20) is an uninvoked return stub, not wait.",
+        "necessaryConnection": "on_event not invoked; no scheduler/retry/ack/real component/Host guarantees.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "config-source-wasm/config_source_wasm[cdylib+rlib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 3,
+        "testPath": "crates/config-source-wasm/src/lib.rs",
+        "sha256": "3cddec256836a1e3cdb57b489374be9214f2def3f2252d1b4fced8f105f4f01d",
+        "reason": "All3 helpers/tests: applied content/restore diagnostics, non-ASCII completion/read-only builtin, unknown builtin vs positive same-suffix Workspace relative import. Two entries necessary, not bulk input.",
+        "necessaryConnection": "Rust/shared LS/parser/import/diagnostic path, not browser-WASM/JS exports/serialization execution.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "plugin-plan/plugin_plan[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 9,
+        "testPath": "crates/plugin-plan/src/lib.rs",
+        "sha256": "e25f1e4ed275a5d1a2faaebbb518b7e76acd22dab279d5371a8fc86e391eadb1",
+        "reason": "All9 cases and constructors: exact persisted wire/fingerprint, metadata matching/revocation, malformed/canonical/provenance/duplicate/129 overflow, grant/surface/binding and additive Ticket/Service limits. Tiny pure inputs.",
+        "necessaryConnection": "Projection/canonical pin model, not trusted catalog admission/current authorization/component execution.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "manifest/manifest[lib]",
+        "previousStatus": "U",
+        "status": "U",
+        "disposition": "unreviewed",
+        "candidateIds": [],
+        "staticCases": null,
+        "testPath": "crates/manifest/src/lib.rs",
+        "sha256": "909b94ddfb5722bf1af2665b50f4d8fddc31825f88e5b6f0794400bb308f3486",
+        "reason": "Only Cargo manifest and plugin.rs:1–35,361–390 constants read. All other bodies/helpers unclosed; remains U.",
+        "necessaryConnection": "No suite-wide semantic/efficiency judgment from scans.",
+        "remainingGap": [
+          "Manifestはplugin定数の部分読取だけ。全test body/helper/その他製品経路は未見直し。"
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "flow/flow[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": [
+          "BQ-F1"
+        ],
+        "staticCases": 25,
+        "testPath": "crates/flow/src/lib.rs",
+        "sha256": "98e20ca6f9f0c3fc5ea65fa48496dc4401c30ee3564e45aae61387f2d0247b2f",
+        "reason": "All25 bodies/helpers/compiler/coordinator/selector/recipe/observation paths: real typed graph/reject/identity/restore/pinning with scripted verifier. BQ-F1 immutable definition preparation; FS1 separate static mismatch.",
+        "necessaryConnection": "No natural-language verifier judgment/MR publication/domain authority/side effect guarantee.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "memory/memory[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 5,
+        "testPath": "crates/memory/src/lib.rs",
+        "sha256": "ef8067e3e2f2cc055c28ba7d1ccee348ee61df67ab716b1c4d7a8f75a6992305",
+        "reason": "All5 cases/all7 modules: schema2 staging, taxonomy, source/evidence record preservation, optional historical origin fingerprint and availability without body. Tiny pure DTO/constructor work.",
+        "necessaryConnection": "No actual Memory persistence/isolation/consolidation/pointer commitment/Subject authority.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "secrets/secrets[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 5,
+        "testPath": "crates/secrets/src/lib.rs",
+        "sha256": "1aa9b45b8d20b2d97e439556cbe3bd745bcb9c6de4903bd93c6c4454ac1822d3",
+        "reason": "All5 cases/helper/whole library: real TempDir set/sync/rename/get/list/delete, persisted tamper/wrong key/Debug/plaintext and128+1 invalid IDs. Keep fresh stores/real I/O.",
+        "necessaryConnection": "Obfuscation/integrity wire/store checks when run, not strong keychain/crypto guarantee/lost-update serialization/memory erasure.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "subjektiv-api/subjektiv_api[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 13,
+        "testPath": "crates/subjektiv-api/src/lib.rs",
+        "sha256": "26b7611bb6b682060c6e310382ba2bad9ea2a397d122de4943f836d105330556",
+        "reason": "All13 declarations including conditional TS case: claimed identities/unknown fields, required-null/counters/schema, sparse/older cursors, byte/Unicode limits, initialization; normalized artifact freshness. Tiny bounded inputs.",
+        "necessaryConnection": "Wire/schema/validate/text freshness only, not real HTTP/WebSocket/storage/Notify/model processing/current authority.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "server-api/server_api[lib]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial_with_existing_candidate",
+        "candidateIds": [
+          "BP-OC1"
+        ],
+        "staticCases": 191,
+        "testPath": "crates/server-api/src/lib.rs",
+        "sha256": "8cee8c740601e1143b1190becb71ed9b10d729957ae7c479519be9f080b61343",
+        "reason": "Root test bodies and exact BP TypeScript helper gaps covered; other module and root product/DTO complements unclosed.111 root/helper declarations is not111 passes or111 fully closed caller paths.",
+        "necessaryConnection": "DTO/schema/metadata/generator/checked-in text contracts; no executed authority/cryptographic/live-network/persistence/actual process guarantee.",
+        "remainingGap": [
+          "Server API libは既38sourcefile mapと局所191宣言のみ、全case/caller結果・拒否経路は未閉鎖。"
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      }
+    ],
+    "reuse": "記録候補は文書だけ。固定df5d/code787bの実失敗runと不変sourceの静的判断を再利用し、局所launcher拒否や新修理へ旧passを流用しない。新candidate/reflection/approvalはMR証拠を参照。"
+  },
   "bpFollowup": {
     "source": "787baad6b5b39c6c48722fb964820e8506677053",
     "tree": "c620c10ed2670825839a0fb3f99f2f5703696d1a",
