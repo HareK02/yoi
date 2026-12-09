@@ -211,10 +211,16 @@ impl BoundaryModel {
         }
 
         let (is_error, output) = tool_result(request, "boundary-submit").unwrap();
+        // The production adapter deliberately withholds arbitrary 5xx bodies:
+        // dispatch happened, but the reply cannot prove whether a verdict saved.
         assert!(
-            is_error && output.contains("HTTP 503"),
-            "the public Tool observes the replaced response"
+            is_error
+                && output.contains("Review submission outcome is unknown after dispatch.")
+                && output.contains("Reconcile ShowMergeRequest")
+                && output.contains("This submit has no exact-replay guarantee"),
+            "the public Tool must require reconciliation, not imply no save: {output}"
         );
+        assert!(!output.contains("FixtureReplyUnavailable"));
         let Some((read_error, _)) = tool_result(request, "boundary-reconciled") else {
             return call(
                 request,
