@@ -7367,6 +7367,7 @@ dependencies = [
  "dotenv",
  "error-contract",
  "feature-permissions",
+ "feature-storage",
  "flow",
  "fs-operation",
  "fs4",

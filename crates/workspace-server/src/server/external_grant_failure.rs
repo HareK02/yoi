@@ -367,13 +367,22 @@ pub(super) fn connection_observations(
     api: &WorkspaceApi,
     grant: &ExternalWorkdirGrantRecord,
 ) -> Vec<server_api::ExternalWorkdirConnectionObservation> {
+    connection_observations_for(api, &grant.workspace_id, &grant.grant_id, grant.generation)
+}
+
+pub(super) fn connection_observations_for(
+    api: &WorkspaceApi,
+    workspace: &str,
+    grant: &str,
+    generation: u64,
+) -> Vec<server_api::ExternalWorkdirConnectionObservation> {
     match api
         .store
-        .external_workdir_connection_observations(&grant.workspace_id, &grant.grant_id)
+        .external_workdir_connection_observations(workspace, grant)
     {
         Ok(observations) => observations
             .into_iter()
-            .filter(|observation| observation.grant_generation == grant.generation)
+            .filter(|observation| observation.grant_generation == generation)
             .map(
                 |observation| server_api::ExternalWorkdirConnectionObservation {
                     grant_generation: observation.grant_generation,
@@ -384,8 +393,8 @@ pub(super) fn connection_observations(
             )
             .collect(),
         Err(error) => vec![server_api::ExternalWorkdirConnectionObservation {
-            grant_generation: grant.generation,
-            connection_generation: grant.generation,
+            grant_generation: generation,
+            connection_generation: generation,
             closed_reason: None,
             failures: connection_stored(&connection_error(
                 error,

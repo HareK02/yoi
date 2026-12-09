@@ -8,6 +8,9 @@ use worker_runtime::execution::{
 };
 use worker_runtime::identity::{WorkerId, WorkerRef};
 
+#[path = "worker_projection_reopen_tests.rs"]
+mod projection_reopen;
+
 #[derive(Debug)]
 struct TestExecutionBackend;
 

@@ -118,6 +118,14 @@ impl WorkspaceClient for InternalChildWorkspaceClient {
         self.inner.authorize_operation_scope(operation, resource)
     }
 
+    fn authorize_network_operation(
+        &self,
+        operation: &str,
+        url: &str,
+    ) -> Result<(), WorkspaceClientError> {
+        self.inner.authorize_network_operation(operation, url)
+    }
+
     fn authorize_feature_activation(&self, feature: &str) -> Result<(), WorkspaceClientError> {
         self.inner.authorize_feature_activation(feature)
     }
@@ -305,6 +313,146 @@ mod tests {
             path: path.into(),
             body: Some(vec![0, 128, 255]),
             max_response_bytes: 17,
+        }
+    }
+
+    #[test]
+    fn internal_children_preserve_explicit_standalone_network_authority() {
+        let parent = WorkerWorkspaceContext::local_filesystem(None);
+        let child = restrict_internal_child_drive(parent.clone());
+        for (operation, url) in [
+            (
+                "web.search",
+                "https://api.search.brave.com/res/v1/web/search",
+            ),
+            ("web.fetch", "https://example.com/page?key=value%20here"),
+        ] {
+            parent
+                .client()
+                .authorize_network_operation(operation, url)
+                .unwrap();
+            child
+                .client()
+                .authorize_network_operation(operation, url)
+                .unwrap();
+        }
+        assert!(child.workspace_id().is_none());
+    }
+
+    #[derive(Debug)]
+    struct NetworkAuthority {
+        outcome: Mutex<Option<workdir::authorization::HostAuthorizationFailure>>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl WorkspaceClient for NetworkAuthority {
+        fn workspace_id(&self) -> Option<&str> {
+            Some("ws")
+        }
+        fn kind(&self) -> &str {
+            "network-authority"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn authorize_operation(
+            &self,
+            _: &str,
+            _: &server_api::authorization::PermissionResource,
+        ) -> Result<(), WorkspaceClientError> {
+            panic!("network authority must not fall back to generic authorization")
+        }
+        fn authorize_network_operation(
+            &self,
+            operation: &str,
+            url: &str,
+        ) -> Result<(), WorkspaceClientError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((operation.into(), url.into()));
+            match *self.outcome.lock().unwrap() {
+                None => Ok(()),
+                Some(failure) => Err(WorkspaceClientError::AuthorizationFailed(failure)),
+            }
+        }
+        fn execute(&self, _: WorkspaceRequest) -> Result<WorkspaceResponse, WorkspaceClientError> {
+            panic!("network hook must not perform a Workspace request through the wrapper")
+        }
+    }
+
+    #[test]
+    fn internal_children_forward_exact_network_checks_and_live_failures() {
+        use workdir::authorization::{
+            HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+            HostAuthorizationReason as R,
+        };
+        let parent = Arc::new(NetworkAuthority {
+            outcome: Mutex::new(None),
+            calls: Mutex::default(),
+        });
+        let child = InternalChildWorkspaceClient::new(parent.clone());
+        for outcome in [
+            None,
+            Some(F::local(C::Denied, R::HostDenied)),
+            Some(F::local(C::Denied, R::Expired)),
+            Some(F::local(C::Denied, R::InvalidSignature)),
+            Some(F::local(C::Unavailable, R::HostUnavailable)),
+            Some(F::local(C::OutcomeUnknown, R::OutcomeUnknown)),
+        ] {
+            *parent.outcome.lock().unwrap() = outcome;
+            for (operation, url) in [
+                ("web.search", "https://provider.example/search?lang=ja%2DJP"),
+                ("web.fetch", "https://example.com/a%2Fb?q=1#part"),
+            ] {
+                let direct = parent.authorize_network_operation(operation, url);
+                let forwarded = child.authorize_network_operation(operation, url);
+                match (outcome, &forwarded) {
+                    (None, Ok(())) => {}
+                    (Some(expected), Err(WorkspaceClientError::AuthorizationFailed(actual))) => {
+                        assert_eq!(&expected, actual)
+                    }
+                    _ => panic!("network outcome changed: {outcome:?} -> {forwarded:?}"),
+                }
+                assert_eq!(
+                    direct.map_err(|e| e.to_string()),
+                    forwarded.map_err(|e| e.to_string())
+                );
+                let calls = parent.calls.lock().unwrap();
+                assert_eq!(
+                    &calls[calls.len() - 2..],
+                    &[
+                        (operation.into(), url.into()),
+                        (operation.into(), url.into())
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn internal_children_do_not_turn_unknown_or_disconnected_contexts_into_standalone() {
+        use crate::worker::{WorkspaceId, marker_workspace_client};
+        let id = WorkspaceId::new("ws").unwrap();
+        for parent in [
+            WorkerWorkspaceContext::with_client(None, marker_workspace_client(None, "unknown")),
+            WorkerWorkspaceContext::unavailable(Some(id.clone()), "disconnected"),
+            WorkerWorkspaceContext::local_filesystem(Some(id)),
+        ] {
+            let child = restrict_internal_child_drive(parent.clone());
+            for operation in ["web.search", "web.fetch"] {
+                let direct = parent
+                    .client()
+                    .authorize_network_operation(operation, "https://example.com/");
+                let forwarded = child
+                    .client()
+                    .authorize_network_operation(operation, "https://example.com/");
+                assert!(direct.is_err());
+                assert_eq!(
+                    direct.map_err(|e| e.to_string()),
+                    forwarded.map_err(|e| e.to_string())
+                );
+            }
         }
     }
 

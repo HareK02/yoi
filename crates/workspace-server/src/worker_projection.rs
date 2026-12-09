@@ -344,7 +344,8 @@ impl WorkerProjectionService {
             .await
     }
 
-    pub fn seed_observation(
+    #[cfg(test)]
+    pub(crate) fn seed_observation(
         &self,
         runtime_id: &str,
         worker: &protocol::subscription::SubscriptionWorker,

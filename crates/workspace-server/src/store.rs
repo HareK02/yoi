@@ -182,11 +182,13 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 151;
+const LATEST_SCHEMA_VERSION: i64 = 152;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
 pub(crate) mod external_workdir_owner;
+#[path = "store/external_workdir_retirement.rs"]
+pub(crate) mod external_workdir_retirement;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
 #[path = "store/managed_workdirs.rs"]
@@ -431,6 +433,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 151,
         name: ticket_worker_separation::MIGRATION_NAME,
         apply: ticket_worker_separation::migrate,
+    },
+    Migration {
+        version: 152,
+        name: external_workdir_retirement::MIGRATION_NAME,
+        apply: external_workdir_retirement::migrate,
     },
 ];
 
@@ -1920,6 +1927,13 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
     ) -> Result<BackendJobReservation>;
     fn get_backend_job(&self, workspace_id: &str, job_id: &str)
     -> Result<Option<BackendJobRecord>>;
+    /// Latest retained Journal Job and current attempt from one read snapshot.
+    /// Observation does not execute recovery or attest full Journal coverage.
+    fn latest_backend_journal_job(
+        &self,
+        workspace_id: &str,
+        journal_id: &str,
+    ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>>;
     /// Pending Jobs and terminal Jobs with unfinished Worker cleanup
     /// retain their resource. This is a query, not an independent lock ledger.
     fn find_active_backend_job_for_resource(
@@ -2836,6 +2850,18 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<ExternalWorkdirGrantRecord>>;
+    fn is_retired_external_workdir(&self, workspace: &str, workdir: &str) -> Result<bool>;
+    fn completed_external_workdir_receipt(
+        &self,
+        workspace: &str,
+        grant: &str,
+    ) -> Result<Option<(String, server_api::ExternalWorkdirGrantResponse)>>;
+    fn retire_external_workdir_registration(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        response: &server_api::ExternalWorkdirGrantResponse,
+        now: &str,
+    ) -> Result<bool>;
     fn external_workdir_cleanup_observation(
         &self,
         workspace_id: &str,
@@ -2846,6 +2872,17 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         grant_id: &str,
     ) -> Result<Option<crate::grant_cleanup_operation::LoadedCleanupOperation>>;
+    fn external_workdir_legacy_completed(
+        &self,
+        workspace: &str,
+        grant: &str,
+    ) -> Result<Option<crate::grant_cleanup_operation::LoadedLegacyCleanup>>;
+    fn begin_external_workdir_legacy_observation(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedLegacyCleanup,
+        request: &crate::grant_cleanup_operation::CleanupRequest,
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation>;
     fn external_workdir_cleanup_intent(
         &self,
         workspace_id: &str,
@@ -8202,6 +8239,45 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         self.with_conn(|conn| read_backend_job(conn, workspace_id, job_id))
     }
 
+    fn latest_backend_journal_job(
+        &self,
+        workspace_id: &str,
+        journal_id: &str,
+    ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+        self.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT job_id FROM backend_jobs WHERE workspace_id=?1 AND resource_key=?2
+                 AND json_extract(request_json,'$.grants.subjektiv_journal.journal_id')=?3
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                    params![
+                        workspace_id,
+                        crate::backend_job::journal_serialization_key(journal_id),
+                        journal_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let observed = id
+                .map(|id| {
+                    let job = read_backend_job(&tx, workspace_id, &id)?
+                        .ok_or_else(|| Error::Store("Observed Journal Job disappeared".into()))?;
+                    let current = read_backend_job_attempt(
+                        &tx,
+                        workspace_id,
+                        &id,
+                        &attempt_id(&id, job.current_attempt),
+                    )?
+                    .ok_or_else(|| Error::Store("Observed Journal attempt missing".into()))?;
+                    Ok::<_, Error>((job, current))
+                })
+                .transpose()?;
+            tx.commit()?;
+            Ok(observed)
+        })
+    }
+
     fn find_active_backend_job_for_resource(
         &self,
         workspace_id: &str,
@@ -11417,6 +11493,24 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn is_retired_external_workdir(&self, workspace: &str, workdir: &str) -> Result<bool> {
+        self.with_conn(|conn| Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND workdir_id=?2)", params![workspace,workdir], |row| row.get(0))?))
+    }
+    fn completed_external_workdir_receipt(
+        &self,
+        workspace: &str,
+        grant: &str,
+    ) -> Result<Option<(String, server_api::ExternalWorkdirGrantResponse)>> {
+        self.completed_external_workdir_receipt_impl(workspace, grant)
+    }
+    fn retire_external_workdir_registration(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedCleanupOperation,
+        response: &server_api::ExternalWorkdirGrantResponse,
+        now: &str,
+    ) -> Result<bool> {
+        self.retire_external_workdir_registration_impl(expected, response, now)
+    }
     fn external_workdir_cleanup_observation(
         &self,
         workspace_id: &str,
@@ -11424,7 +11518,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
     ) -> Result<(String, Vec<protocol::background_failure::StoredFailure>)> {
         self.with_conn(|conn| {
             let (state, raw): (String, Option<String>) = conn.query_row(
-                "SELECT cleanup_state, cleanup_error FROM external_workdir_grants WHERE workspace_id = ?1 AND grant_id = ?2",
+                "SELECT cleanup_state, cleanup_error FROM external_workdir_grants WHERE workspace_id = ?1 AND grant_id = ?2 UNION ALL SELECT 'completed',cleanup_document FROM external_workdir_cleanup_receipts WHERE workspace_id=?1 AND grant_id=?2",
                 params![workspace_id, grant_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
@@ -11443,6 +11537,25 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         grant_id: &str,
     ) -> Result<Option<crate::grant_cleanup_operation::LoadedCleanupOperation>> {
         self.with_conn(|conn| crate::grant_cleanup_operation::read(conn, workspace_id, grant_id))
+    }
+    fn external_workdir_legacy_completed(
+        &self,
+        workspace: &str,
+        grant: &str,
+    ) -> Result<Option<crate::grant_cleanup_operation::LoadedLegacyCleanup>> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::read_legacy_completed(conn, workspace, grant)
+        })
+    }
+    fn begin_external_workdir_legacy_observation(
+        &self,
+        expected: &crate::grant_cleanup_operation::LoadedLegacyCleanup,
+        request: &crate::grant_cleanup_operation::CleanupRequest,
+        now: &str,
+    ) -> Result<crate::grant_cleanup_operation::LoadedCleanupOperation> {
+        self.with_conn(|conn| {
+            crate::grant_cleanup_operation::begin_legacy_observation(conn, expected, request, now)
+        })
     }
     fn external_workdir_cleanup_intent(
         &self,
@@ -11738,7 +11851,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                      FROM external_workdir_grants grant
                      WHERE grant.workspace_id = ?1
                        AND grant.status IN ('revoked', 'expired')
-                       AND grant.cleanup_state IN ('pending', 'retry_required')
+                       AND grant.cleanup_state IN ('pending', 'retry_required', 'completed')
                      ORDER BY grant.workdir_id",
                 )?;
                 statement
@@ -15251,6 +15364,7 @@ fn create_workspace_schema_for_ticket(conn: &Connection, current_ticket: bool) -
     }
     conn.execute_batch(objective_retirement::SCHEMA)?;
     conn.execute_batch(external_workdir_owner::SCHEMA)?;
+    conn.execute_batch(external_workdir_retirement::SCHEMA)?;
     Ok(())
 }
 
@@ -16808,6 +16922,7 @@ mod tests {
     }
 
     include!("store/external_workdir_owner_tests.rs");
+    include!("store/external_workdir_retirement_tests.rs");
 
     // Store component coverage: real schema, grant fencing, link lifetimes and
     // transactions. SQL only seeds identity and injects competing writes/faults;
@@ -18226,6 +18341,7 @@ mod tests {
                 (149, external_workdir_owner::MIGRATION_NAME),
                 (150, runtime_enrollment_store::MIGRATION_NAME),
                 (151, ticket_worker_separation::MIGRATION_NAME),
+                (152, external_workdir_retirement::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18637,6 +18753,9 @@ mod tests {
         }
         if version >= 150 {
             runtime_enrollment_store::migrate(&conn).unwrap();
+        }
+        if version >= 151 {
+            ticket_worker_separation::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

@@ -895,16 +895,32 @@ pub(crate) fn test_subject_authorization_response(
         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(input.target, BoundAuthorizationTarget::Subject {});
     let granted = allowed.contains(&input.operation.as_str());
+    let body = if granted {
+        serde_json::json!({
+            "scope": {"kind": "subject", "workspace_id": workspace_id, "subject_id": "subject-fixture"}
+        })
+        .to_string()
+    } else {
+        // A status or arbitrary message alone is not a typed Host denial.
+        use workdir::authorization::{
+            HostAuthorizationClassification, HostAuthorizationFailure, HostAuthorizationReason,
+        };
+        let mut error = server_api::RepositoryApiError::new(
+            403,
+            "forbidden",
+            "operation not granted by Subject fixture",
+            vec![],
+        );
+        error.authorization = Some(HostAuthorizationFailure::local(
+            HostAuthorizationClassification::Denied,
+            HostAuthorizationReason::HostDenied,
+        ));
+        serde_json::to_string(&error).unwrap()
+    };
     Some(crate::worker::WorkspaceResponse {
-        content_type: None,
+        content_type: Some("application/json".into()),
         status: if granted { 200 } else { 403 },
-        body: if granted {
-            serde_json::json!({
-                "scope": {"kind": "subject", "workspace_id": workspace_id, "subject_id": "subject-fixture"}
-            }).to_string()
-        } else {
-            serde_json::json!({"message": "operation not granted by Subject fixture"}).to_string()
-        },
+        body,
     })
 }
 

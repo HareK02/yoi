@@ -1,17 +1,18 @@
 //! Coordinates editing and publication of resident context generated from confirmed Memory.
 //!
-//! Budget checks cover the whole request, including the system prompt, JSON input representation,
+//! Request budget checks cover the whole request, including the system prompt, JSON input representation,
 //! and tool schemas, not just source material. Each LLM request repeats the check to account for
 //! history growth in correction turns. This estimate excludes provider-specific HTTP representations;
 //! it is neither a billing-token measurement nor a strict guarantee of model limits.
 //!
-//! Edit counts, execution time, and source refetches after publication conflicts are bounded.
+//! Source refetches after publication conflicts are bounded.
 //! Cancellation and background generations are rechecked before publication; the Host decides final
 //! source freshness and persistence. Active Memory whose material exceeds the budget must not yield
 //! successful empty generation. Generation failure does not undo confirmed Memory or applied candidates.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::time::Duration;
 
 use agen::EngineError;
@@ -48,9 +49,7 @@ use crate::worker::{WorkerError, WorkerFilesystemAuthority, WorkerWorkspaceConte
 use manifest::WorkerManifest;
 
 const TASK_NAME: &str = "subjektiv-memory-surface";
-const TASK_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_GENERATION_ATTEMPTS: usize = 2;
-const EDITOR_MAX_TURNS: u32 = 3;
 const EDITOR_QUESTION: &str = "この主体が次の作業を始める際、毎回思い出しておくべきことは何か。継続的な制約、判断の前提、未解決事項、再発を避けたい教訓を、指定予算内でまとめる。";
 
 #[derive(Clone)]
@@ -223,13 +222,9 @@ impl FeatureModule for SubjektivSurfaceLifecycleFeature {
     }
 
     fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
-        let declaration = BackgroundTaskDeclaration::worker_managed(
-            TASK_NAME,
-            "Generate and publish a current subject Memory surface from bounded confirmed changes.",
-        );
-        let mut spec = BackgroundTaskSpec::single_flight(declaration, TASK_TIMEOUT);
-        spec.trigger = BackgroundTaskTrigger::RunCommitted;
-        context.background_tasks().register(spec, self.task.clone())
+        context
+            .background_tasks()
+            .register(SubjektivSurfaceLifecycleTask::spec(), self.task.clone())
     }
 }
 
@@ -272,6 +267,16 @@ impl FeatureBackgroundTask for SubjektivSurfaceLifecycleTask {
 }
 
 impl SubjektivSurfaceLifecycleTask {
+    fn spec() -> BackgroundTaskSpec {
+        let declaration = BackgroundTaskDeclaration::worker_managed(
+            TASK_NAME,
+            "Generate and publish a current subject Memory surface from bounded confirmed changes.",
+        );
+        let mut spec = BackgroundTaskSpec::single_flight_without_timeout(declaration);
+        spec.trigger = BackgroundTaskTrigger::RunCommitted;
+        spec
+    }
+
     async fn generate(
         &self,
         context: Option<&BackgroundTaskContext>,
@@ -324,14 +329,9 @@ impl SubjektivSurfaceLifecycleTask {
             let points = if generation.materials.is_empty() {
                 Vec::new()
             } else {
-                match tokio::time::timeout(
-                    TASK_TIMEOUT,
-                    self.edit_surface(&generation, cancellation.clone()),
-                )
-                .await
-                {
-                    Ok(Ok(points)) => points,
-                    Ok(Err(failure)) => {
+                match self.edit_surface(&generation, cancellation.clone()).await {
+                    Ok(points) => points,
+                    Err(failure) => {
                         if cancellation.is_cancelled() {
                             return Err(HookError::new(
                                 HookErrorCategory::Cancelled,
@@ -344,19 +344,6 @@ impl SubjektivSurfaceLifecycleTask {
                                 &generation,
                                 failure.reason_code,
                                 &failure.diagnostic,
-                                context.is_none(),
-                            )
-                            .await;
-                    }
-                    Err(error) => {
-                        return self
-                            .record_failure(
-                                &generation,
-                                "editor_timeout",
-                                &format!(
-                                    "surface editor timed out after {} seconds: {error}",
-                                    TASK_TIMEOUT.as_secs()
-                                ),
                                 context.is_none(),
                             )
                             .await;
@@ -429,15 +416,9 @@ impl SubjektivSurfaceLifecycleTask {
             MemorySurfaceOutputState::new(editor_materials, generation.body_token_budget);
         let features = FeatureRegistryBuilder::new()
             .with_module(MemorySurfaceOutputFeature::new(output_state.clone()));
-        let cancellation_observer = cancellation.clone();
-        let cancel_observer = move |sender: tokio::sync::mpsc::Sender<()>| {
-            tokio::spawn(async move {
-                cancellation_observer.cancelled().await;
-                let _ = sender.send(()).await;
-            });
-        };
+        let (control_sender, control_receiver) = tokio::sync::oneshot::channel();
         let failure_diagnostic = Arc::new(Mutex::new(None));
-        let result = run_internal_worker_with_cancel_sender(
+        let execution = run_internal_worker_with_cancel_sender(
             InternalWorkerSpec {
                 identity: InternalWorkerIdentity {
                     kind: "subjektiv-memory-surface",
@@ -456,7 +437,7 @@ impl SubjektivSurfaceLifecycleTask {
                 system_prompt,
                 input,
                 cache_key: None,
-                max_turns: Some(EDITOR_MAX_TURNS),
+                max_turns: None,
                 engine_configurator: None,
                 features,
                 required_tools: &["SubmitMemorySurface"],
@@ -467,22 +448,37 @@ impl SubjektivSurfaceLifecycleTask {
                     workdir_session: None,
                 },
             },
-            cancel_observer,
-        )
-        .await;
-        if let Err(error) = result {
+            move |sender| {
+                let _ = control_sender.send(sender);
+            },
+        );
+        tokio::pin!(execution);
+        // Poll cancellation in the owning call, never in a detached observer task.
+        // After forwarding it, keep polling Worker through its normal terminal cleanup.
+        let cancellation_control = async {
+            if let Ok(sender) = control_receiver.await {
+                cancellation.cancelled().await;
+                let _ = sender.send(()).await;
+            }
+        };
+        let result = tokio::select! {
+            result = &mut execution => result,
+            () = cancellation_control => execution.await,
+        };
+        let result = result.map_err(|error| {
             let (reason_code, diagnostic) = failure_diagnostic
                 .lock()
                 .unwrap()
                 .take()
                 .unwrap_or_else(|| ("editor_failed", safe_worker_diagnostic(&error.source)));
             let message = format!("surface editor Internal Worker failed: {}", error.source);
-            return Err(SurfaceEditorFailure {
+            SurfaceEditorFailure {
                 error: HookError::new(HookErrorCategory::Internal, message),
                 reason_code,
                 diagnostic,
-            });
-        }
+            }
+        })?;
+        require_finished_editor(result.lifecycle)?;
         output_state
             .submitted()
             .ok_or_else(|| {
@@ -534,6 +530,25 @@ impl SubjektivSurfaceLifecycleTask {
             "memory_fingerprint": failure.memory_fingerprint, "reason_code": reason_code,
         }))
     }
+}
+
+fn require_finished_editor(lifecycle: crate::WorkerRunResult) -> Result<(), SurfaceEditorFailure> {
+    use crate::WorkerRunResult;
+    let category = match lifecycle {
+        WorkerRunResult::Finished => return Ok(()),
+        WorkerRunResult::Paused => "paused",
+        WorkerRunResult::Cancelled => "cancelled",
+        WorkerRunResult::RolledBack => "rolled_back",
+        WorkerRunResult::LimitReached => "limit_reached",
+        WorkerRunResult::Interrupted { .. } => "interrupted",
+    };
+    Err(SurfaceEditorFailure::editor(
+        HookError::new(
+            HookErrorCategory::Internal,
+            "surface editor did not finish normally",
+        ),
+        format!("stage=editor_terminal category={category}"),
+    ))
 }
 
 fn bounded_editor_input(
@@ -738,7 +753,7 @@ fn safe_worker_diagnostic(error: &WorkerError) -> String {
                     if message == "internal Worker reached its turn limit" =>
                 {
                     return format!(
-                        "stage=editor_engine category=max_turns internal Worker reached its turn limit (max_turns={EDITOR_MAX_TURNS})"
+                        "stage=editor_engine category=max_turns internal Worker reached its turn limit"
                     );
                 }
                 EngineError::Aborted(_) => "aborted",
@@ -799,6 +814,8 @@ fn surface_hook_error(error: SubjektivHostError) -> HookError {
 
 #[cfg(test)]
 mod tests {
+    mod execution_tests;
+    mod persistence_tests;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1139,12 +1156,8 @@ permission = "write"
     }
 
     async fn run_task(task: SubjektivSurfaceLifecycleTask) {
-        let declaration = BackgroundTaskDeclaration::worker_managed(
-            TASK_NAME,
-            "surface lifecycle integration test",
-        );
-        let mut spec = BackgroundTaskSpec::single_flight(declaration, Duration::from_secs(5));
-        spec.trigger = BackgroundTaskTrigger::RunCommitted;
+        let spec = SubjektivSurfaceLifecycleTask::spec();
+        assert_eq!(spec.timeout_ms, None);
         let mut builder = FeatureBackgroundTaskRegistryBuilder::default();
         builder
             .register(FeatureId::builtin("surface-lifecycle-test"), spec, task)
@@ -1301,55 +1314,22 @@ permission = "write"
         }
     }
 
-    #[derive(Clone)]
-    struct IncompleteSurfaceEditorClient {
-        reach_turn_limit: bool,
-    }
-
-    #[async_trait]
-    impl LlmClient for IncompleteSurfaceEditorClient {
-        fn clone_boxed(&self) -> Box<dyn LlmClient> {
-            Box::new(self.clone())
-        }
-
-        async fn stream(
-            &self,
-            request: Request,
-        ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, ClientError>> + Send>>, ClientError>
-        {
-            // Repeated tool turns reach max_turns; plain text finishes without structured output.
-            SurfaceEditorClient {
-                calls: Arc::new(AtomicUsize::new(if self.reach_turn_limit { 0 } else { 1 })),
-            }
-            .stream(request)
-            .await
-        }
-    }
-
     #[tokio::test]
-    async fn actual_local_editor_failures_keep_useful_messages() {
-        for (reach_turn_limit, category, message) in [
-            (true, "max_turns", "internal Worker reached its turn limit"),
-            (
-                false,
-                "missing_output",
-                "surface editor finished without valid structured output",
-            ),
-        ] {
-            let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
-            *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
-            let mut task = test_task(workspace.clone(), Arc::new(AtomicUsize::new(0)));
-            task.client = Box::new(IncompleteSurfaceEditorClient { reach_turn_limit });
-            let outcome = task
-                .generate(None, BackgroundTaskCancellation::default(), None)
-                .await
-                .unwrap();
-            assert_eq!(outcome["reason_code"], "editor_failed");
-            let details = workspace.failure_details.lock().unwrap();
-            let detail = details[0].as_deref().unwrap();
-            assert!(detail.contains(&format!("category={category}")), "{detail}");
-            assert!(detail.contains(message));
-        }
+    async fn finishing_without_output_records_failure() {
+        let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
+        *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
+        let outcome = test_task(workspace.clone(), Arc::new(AtomicUsize::new(1)))
+            .generate(None, BackgroundTaskCancellation::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome["reason_code"], "editor_failed");
+        assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            workspace.failure_details.lock().unwrap()[0]
+                .as_deref()
+                .unwrap()
+                .contains("category=missing_output")
+        );
     }
 
     #[tokio::test]
@@ -1442,7 +1422,7 @@ permission = "write"
             "internal Worker reached its turn limit".into(),
         )));
         assert!(limit.contains("category=max_turns"));
-        assert!(limit.contains("max_turns=3"));
+        assert!(!limit.contains("max_turns="));
     }
 
     #[test]
@@ -1868,31 +1848,6 @@ permission = "write"
             self.0.notify_one();
             Ok(Box::pin(futures::stream::pending()))
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn editor_timeout_sends_diagnostic_only_in_failure_request() {
-        let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
-        *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let mut task = test_task(workspace.clone(), Arc::new(AtomicUsize::new(0)));
-        task.client = Box::new(PendingSurfaceEditorClient(entered.clone()));
-        let running = tokio::spawn(async move {
-            task.generate(None, BackgroundTaskCancellation::default(), None)
-                .await
-        });
-        entered.notified().await;
-        tokio::time::advance(TASK_TIMEOUT).await;
-        let outcome = running.await.unwrap().unwrap();
-        assert_eq!(outcome["reason_code"], "editor_timeout");
-        assert!(outcome.get("detail").is_none());
-        assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            workspace.failure_details.lock().unwrap().as_slice(),
-            &[Some(
-                "surface editor timed out after 300 seconds: deadline has elapsed".into()
-            )]
-        );
     }
 
     #[tokio::test]
