@@ -50,11 +50,10 @@ impl WorkspaceClient for Client {
             if self.auth_denied.load(std::sync::atomic::Ordering::SeqCst)
                 || self.denied_resource.lock().unwrap().as_ref() == Some(&input.resource)
             {
-                return Ok(WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: 403,
-                    body: "{}".into(),
-                });
+                return Ok(crate::worker::test_host_authorization_response(
+                    403,
+                    String::new(),
+                ));
             }
             return Ok(WorkspaceResponse {
                 content_type: Some("application/json".into()),

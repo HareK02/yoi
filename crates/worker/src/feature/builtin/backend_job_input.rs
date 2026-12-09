@@ -113,11 +113,7 @@ mod tests {
                 server_api::authorization::BoundAuthorizationTarget::Subject {}
             );
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(WorkspaceResponse {
-                content_type: None,
-                status: if self.allowed.load(Ordering::SeqCst) { 200 } else { 403 },
-                body: r#"{"scope":{"kind":"subject","workspace_id":"workspace","subject_id":"bound-subject"}}"#.into(),
-            })
+            Ok(crate::worker::test_host_authorization_response(if self.allowed.load(Ordering::SeqCst) { 200 } else { 403 }, r#"{"scope":{"kind":"subject","workspace_id":"workspace","subject_id":"bound-subject"}}"#.into()))
         }
     }
 
@@ -157,7 +153,12 @@ mod tests {
                 ));
                 host.allowed.store(false, Ordering::SeqCst);
                 let rejected = hooks.pre_llm_request[0].call(&context).await.unwrap_err();
-                assert!(rejected.source.diagnostic.contains("403"));
+                assert!(
+                    rejected
+                        .source
+                        .diagnostic
+                        .contains("host_authorization_denied")
+                );
                 assert_eq!(rejected.policy, crate::hook::HookFailurePolicy::FailClosed);
             }
             assert_eq!(host.calls.load(Ordering::SeqCst), 4);

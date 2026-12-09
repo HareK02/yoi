@@ -2108,15 +2108,14 @@ mod tests {
             if request.path.ends_with("/authorization/check") {
                 let auth = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 self.authorizations.lock().unwrap().push(auth);
-                return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(crate::worker::test_host_authorization_response(
+                    if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
                         403
                     } else {
                         200
                     },
-                    body: r#"{"scope":null}"#.into(),
-                });
+                    r#"{"scope":null}"#.into(),
+                ));
             }
             if request.path.ends_with("/authorization/bound-check") {
                 let auth = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();

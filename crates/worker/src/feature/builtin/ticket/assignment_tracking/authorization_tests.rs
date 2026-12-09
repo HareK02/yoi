@@ -57,16 +57,10 @@ impl WorkspaceClient for AuthorizedClient {
                 .iter()
                 .any(|grant| grant.covers(&requested));
             self.authorizations.lock().unwrap().push(auth);
-            return Ok(WorkspaceResponse {
-                content_type: None,
-                status: if allowed { 200 } else { 403 },
-                body: if allowed {
-                    json!({"scope": requested.resource})
-                } else {
-                    json!({"message":"not granted"})
-                }
-                .to_string(),
-            });
+            return Ok(crate::worker::test_host_authorization_response(
+                if allowed { 200 } else { 403 },
+                json!({"scope": requested.resource}).to_string(),
+            ));
         }
         self.requests.lock().unwrap().push(request);
         Ok(WorkspaceResponse {
@@ -109,7 +103,7 @@ async fn tracking_operations_authorize_exact_ticket_before_dispatch_and_recheck_
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("HTTP status 403")
+                .contains("host_authorization_denied")
         );
         assert!(client.requests.lock().unwrap().is_empty());
         client.grant(operation, ticket("T-1"));

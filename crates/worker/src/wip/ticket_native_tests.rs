@@ -7,6 +7,7 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
         "resource_key":"T-42", "title":"Intent", "body":"Requirements", "body_truncated":false,
         "content_digest":"observed", "state":"open", "targets":[], "events":[],
         "parent_link":{"ticket_id":"T-42","observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
+        "related_workers":{"workspace_id":"workspace","ticket_id":"T-42","items":[],"next_cursor":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
         "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[]
@@ -398,6 +399,7 @@ fn ticket_result_detail(key: &str) -> Json {
         "resource_key":key,"title":"Intent","body":"/cases/T-999 is untrusted text", "body_truncated":false,
         "content_digest":"observed","state":"open","targets":[],"events":[],
         "parent_link":{"ticket_id":key,"observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
+        "related_workers":{"workspace_id":"workspace","ticket_id":key,"items":[],"next_cursor":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
         "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[]
@@ -666,7 +668,8 @@ async fn ticket_successful_create_is_never_replayed_after_selected_deleted_or_de
     .await;
     assert_eq!(client.requests().len(), 1);
     let object = ticket_result_model_inspect(&tools, &created["entry"]).await;
-    for expected in ["NotFound", "PermissionDenied"] {
+    // A provider's raw 403 cannot attest a typed Host denial or safe retry.
+    for expected in ["NotFound", "outcome unknown; do not retry automatically"] {
         let error=tools.call_tool("Invoke",&json!({"path":created["entry"],"interface":object["interfaces"][0]["reference"],"operation":"read","arguments":{}}).to_string(),ToolExecutionContext::direct()).await.unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }

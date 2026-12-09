@@ -235,7 +235,7 @@ mod authorization_tests {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("HTTP status 403")
+                    .contains("host_authorization_denied")
             );
             assert!(client.requests.lock().unwrap().is_empty());
             for resource in &resources {
@@ -345,7 +345,7 @@ mod authorization_tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("HTTP status 403")
+                .contains("host_authorization_denied")
         );
         assert!(client.requests.lock().unwrap().is_empty());
         let output = tool
@@ -391,7 +391,7 @@ mod authorization_tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("HTTP status 403")
+                .contains("host_authorization_denied")
         );
         assert!(matches!(
             handler

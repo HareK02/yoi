@@ -1113,15 +1113,10 @@ mod tests {
             request: WorkspaceRequest,
         ) -> Result<crate::WorkspaceResponse, crate::WorkspaceClientError> {
             self.requests.lock().unwrap().push(request);
-            Ok(crate::WorkspaceResponse {
-                content_type: None,
-                status: self.status,
-                body: if self.status == 200 {
-                    r#"{"scope":null}"#.into()
-                } else {
-                    r#"{"message":"test rejection"}"#.into()
-                },
-            })
+            Ok(crate::worker::test_host_authorization_response(
+                self.status,
+                r#"{"scope":null}"#.into(),
+            ))
         }
     }
 

@@ -1217,11 +1217,7 @@ mod tests {
                     _ => panic!("unexpected bound target"),
                 };
                 self.bound_authorizations.lock().unwrap().push(auth);
-                return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if self.denied.load(std::sync::atomic::Ordering::SeqCst) { 403 } else { 200 },
-                    body: json!({"scope":{"kind":"workdir_attachment", "workspace_id":"workspace/test", "connection_id":connection_id}}).to_string(),
-                });
+                return Ok(crate::worker::test_host_authorization_response(if self.denied.load(std::sync::atomic::Ordering::SeqCst) { 403 } else { 200 }, json!({"scope":{"kind":"workdir_attachment", "workspace_id":"workspace/test", "connection_id":connection_id}}).to_string()));
             }
             if request.path.ends_with("/authorization/check") {
                 let auth = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
@@ -2021,21 +2017,22 @@ mod tests {
             session.capabilities(),
             WorkdirSessionCapabilities::READ_ONLY
         );
+        let error = session
+            .checkout_execute(workdir::CheckoutRequest {
+                target: workdir::WorkdirPath::root(),
+                validator: vec![1],
+                operation: workdir::CheckoutOperation::Create {
+                    path: workdir::WorkdirPath::new("new.txt").unwrap(),
+                    content: b"denied".to_vec(),
+                },
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(
-            session
-                .checkout_execute(workdir::CheckoutRequest {
-                    target: workdir::WorkdirPath::root(),
-                    validator: vec![1],
-                    operation: workdir::CheckoutOperation::Create {
-                        path: workdir::WorkdirPath::new("new.txt").unwrap(),
-                        content: b"denied".to_vec(),
-                    },
-                })
-                .await,
-            Err(WorkdirError::Unsupported(
-                workdir::WorkdirSessionCapability::Write
-            ))
+            error.classification_source(),
+            WorkdirError::Unsupported(workdir::WorkdirSessionCapability::Write)
         ));
+        assert!(error.operation_ref().is_some());
         assert_eq!(
             client.requests().len(),
             1,

@@ -232,12 +232,12 @@ impl WorkspaceClient for BoundClient {
             let job_id = match source_event_id.as_str() {
                 "backend-job-notification:hash-A" | "legacy-A" => "Job-A",
                 "backend-job-notification:hash-B" | "legacy-B" | "mr-event:legacy-B:e" => "Job-B",
-                _ => return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: 403,
-                    body: json!({"message":"Notification source is unavailable or not authorized"})
-                        .to_string(),
-                }),
+                _ => {
+                    return Ok(crate::worker::test_host_authorization_response(
+                        403,
+                        String::new(),
+                    ));
+                }
             };
             request.path = "/api/w/workspace/authorization/check".into();
             request.body = Some(

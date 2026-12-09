@@ -949,11 +949,10 @@ mod tests {
                     serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 self.authorizations.lock().unwrap().push(input.clone());
                 if self.auth_denied.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(WorkspaceResponse {
-                        content_type: None,
-                        status: 403,
-                        body: "{}".into(),
-                    });
+                    return Ok(crate::worker::test_host_authorization_response(
+                        403,
+                        String::new(),
+                    ));
                 }
                 return Ok(WorkspaceResponse {
                     content_type: None,

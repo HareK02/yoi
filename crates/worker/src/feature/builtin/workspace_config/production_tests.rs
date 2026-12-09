@@ -214,11 +214,7 @@ impl WorkspaceClient for Router {
                 }
             });
             return Ok(if status != 200 {
-                WorkspaceResponse {
-                    content_type: None,
-                    status,
-                    body: "{}".into(),
-                }
+                crate::worker::test_host_authorization_response(status, String::new())
             } else {
                 let resource = scope
                     .flatten()

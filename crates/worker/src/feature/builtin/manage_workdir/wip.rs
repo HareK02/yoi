@@ -1226,21 +1226,23 @@ pub(crate) mod tests {
                     _ => panic!("unexpected bound target"),
                 };
                 state.bound_authorizations.push(auth);
-                return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if state.authorization_denied { 403 } else if connection.is_none() { 409 } else { 200 },
-                    body: json!({"scope":{"kind":"workdir_attachment", "workspace_id":"test-workspace", "connection_id":connection.unwrap_or_default()}}).to_string(),
-                });
+                if !state.authorization_denied && connection.is_none() {
+                    return Ok(WorkspaceResponse {
+                        content_type: Some("application/json".into()),
+                        status: 409,
+                        body: json!({"error":"stale_attachment", "message":"Attachment lifetime is stale", "diagnostics":[]}).to_string(),
+                    });
+                }
+                return Ok(crate::worker::test_host_authorization_response(if state.authorization_denied { 403 } else { 200 }, json!({"scope":{"kind":"workdir_attachment", "workspace_id":"test-workspace", "connection_id":connection.unwrap_or_default()}}).to_string()));
             }
             if request.path.ends_with("/authorization/check") {
                 state
                     .authorizations
                     .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
-                return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if state.authorization_denied { 403 } else { 200 },
-                    body: r#"{"scope":null}"#.into(),
-                });
+                return Ok(crate::worker::test_host_authorization_response(
+                    if state.authorization_denied { 403 } else { 200 },
+                    r#"{"scope":null}"#.into(),
+                ));
             }
             state.requests.push(request.clone());
             if request.method == WorkspaceRequestMethod::Post
