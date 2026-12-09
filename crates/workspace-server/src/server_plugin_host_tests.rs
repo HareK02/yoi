@@ -561,6 +561,7 @@ impl Fixture {
                 "plugin_data_cells",
                 "plugin_data_receipts",
                 "plugin_data_purges",
+                "plugin_service_consumers",
                 "plugin_service_released_proofs",
             ]
             .contains(&table)

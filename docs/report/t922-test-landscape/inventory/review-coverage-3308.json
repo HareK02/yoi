@@ -1,0 +1,2995 @@
+{
+  "schema": "source-fixed technical coverage observation, not execution authority",
+  "at": "2026-12-08T20:04:59.086Z",
+  "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+  "tree": "abb44bfed0db5e4b7cc66bfc99c9fe3266d3df76",
+  "unit": "Rust test target (kind distinguishes lib/bin); workspace doctest command; Web unit/component command; UX command; tool command. Shards/retries are not units.",
+  "wholeReviewRule": "R requires suite全体について過大入力/不要反復/固定待機/重複接続/書き方の判断根拠。局所改善/全件pass/共有fixture/優先順位判断だけはRにしない。",
+  "counts": {
+    "Rust": {
+      "N": 136,
+      "R": 7,
+      "P": 7,
+      "U": 122
+    },
+    "DOC": {
+      "N": 1,
+      "R": 0,
+      "P": 0,
+      "U": 1
+    },
+    "Web": {
+      "N": 2,
+      "R": 0,
+      "P": 0,
+      "U": 2
+    },
+    "UX": {
+      "N": 1,
+      "R": 0,
+      "P": 0,
+      "U": 1
+    },
+    "TOOL": {
+      "N": 1,
+      "R": 0,
+      "P": 1,
+      "U": 0
+    }
+  },
+  "total": {
+    "N": 141,
+    "R": 7,
+    "P": 8,
+    "U": 126
+  },
+  "wholeDisposition": {
+    "noChangeNeeded": 3,
+    "adoptedFix": 0,
+    "fixRequiredRemaining": 4
+  },
+  "wholeDispositionUnknown": 134,
+  "localDispositionCounts": {
+    "adopted_subset": 5,
+    "priority_deferred_subset": 1,
+    "preserve_negative_wait_subset": 1
+  },
+  "supplement": {
+    "rustPartitions": 412,
+    "registeredRustNamesIncludingIgnored": 8564,
+    "emptyRustTargets": 7,
+    "doctestOwners": 46,
+    "normalManifestCount": 46,
+    "smallNonemptyRustTargets": 114,
+    "largeRustTargets": 15,
+    "configSourceUnchangedSince114249f1": true
+  },
+  "optional": {
+    "includedInNormalDenominator": false,
+    "e2eStaticTargets": [
+      {
+        "name": "auth_passkeys",
+        "source": "tests/e2e/tests/auth_passkeys.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "panel",
+        "source": "tests/e2e/tests/panel.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "rewind",
+        "source": "tests/e2e/tests/rewind.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "runtime_enrollment",
+        "source": "tests/e2e/tests/runtime_enrollment.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "configuration_cli",
+        "source": "tests/e2e/tests/configuration_cli.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "command_isolation",
+        "source": "tests/e2e/tests/command_isolation.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "subject_restart",
+        "source": "tests/e2e/tests/subject_restart.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "worker_environment",
+        "source": "tests/e2e/tests/worker_environment.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "sub_worker_host_restart",
+        "source": "tests/e2e/tests/sub_worker_host_restart.rs",
+        "requiredFeatures": [
+          "e2e"
+        ],
+        "status": "U"
+      },
+      {
+        "name": "worker_restore",
+        "source": "tests/e2e/tests/worker_restore.rs",
+        "requiredFeatures": [
+          "e2e",
+          "fixture-support"
+        ],
+        "status": "U"
+      }
+    ],
+    "notEnumerated": "全任意browser/manual/live/systemd/feature/platform構成および任意試験の実binary/実case集合は今回未列挙。10はCargo宣言target数、全任意suite数ではない。"
+  },
+  "evidence": {
+    "inventory": {
+      "path": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/inventory.json",
+      "sha256": "43881db58b7e5da5ab1e754056efe476fdb918b8039b3cf8175ffcffef2d818d",
+      "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294"
+    },
+    "artifacts": {
+      "path": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/build.stdout",
+      "sha256": "8d1283285ba492ca56560c996f9cec28940b4c5b46b7b79a5f27ebace6f28f40"
+    },
+    "metadata": {
+      "path": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/metadata.stdout",
+      "sha256": "f02bec6398112e834298fd637426dd4c1d881fcb4374be20124ef30aed46d82a"
+    },
+    "audit": {
+      "path": "target/t921-bc-root-20261208/audit-final.json",
+      "sha256": "112938465bf0aaa8fb30289858b0054759b70c152c30ad1ef5717c470fa808e9"
+    },
+    "server": {
+      "references": [
+        "docs/report/t921-structure-accounting-20261201.md",
+        "docs/report/t921-seed-matrix-20261201.md",
+        "docs/report/t921-service-transport-factor-20261201.md",
+        "docs/report/test-cost-2026-11.md#journal-入力の過剰反復を減らす"
+      ],
+      "adopted": [
+        "053f0e8337a9891835aa05fbd71ced4ffa91e39b",
+        "ed2eae3b45bd3a34e98b66d295645984ec80d7d8",
+        "6210459d4bce432de595adf32f3dc5f0ffc3f3a2",
+        "bb11d093e714c186508a797e2c98b5ad92d28585",
+        "c6ee2522b75c9fdd3e6901d519493304e74702b3",
+        "0a683769d429a0c078b33de0f8c1b700cb718cc0"
+      ],
+      "reason": "独立SQLite template/owner-only seed、Service transport×condition 92→72、Journal入力/待機、Chat反復の局所縮小。2338名全体の効率見直しではない。",
+      "disposition": "adopted_subset"
+    },
+    "runtime": {
+      "references": [
+        "docs/report/t921-archive-seed-20261201.md",
+        "docs/report/t921-runtime-cleanup-wait-20261201.md",
+        "T-921 linked MR 01a23697-0ef9-7642-a851-4aeafb5e1a59"
+      ],
+      "adopted": [
+        "c4d51b1f94f57939f2c1322a39b6a3cb6490f5c9",
+        "fdd3a0b19b207f67420fc71aba4838154f0ece36",
+        "bba738983e01a29f543c0865c62448f41c64e167"
+      ],
+      "reason": "257MiB archive準備、実cleanup到達後のtest-local待機、lost-Submit-ACK反復の局所見直し。Runtime全893名は未完。ACの製品JSON batchingだけで全体完了にしない。",
+      "disposition": "adopted_subset"
+    },
+    "standalone": {
+      "references": [
+        "docs/report/test-cost-2026-11.md#実busyと待機時間を分離",
+        "crates/standalone/src/subjektiv/tests.rs:381-424"
+      ],
+      "adopted": [],
+      "reason": "実Busyのwriter/typed refusal/復旧を残し、fixture busy_timeout ZERO＋paused時計へ縮小した旧採用部分が現sourceにも存在。202名全体は未完。",
+      "disposition": "adopted_subset",
+      "adoptionEvidence": "既存reportの採用状態＋現source静的照合。旧局所の時間を3308の性能値にしない。"
+    },
+    "workdir": {
+      "references": [
+        "docs/report/t922-test-landscape/rust.md#t921次有限区間-r-g06の実測とstreaming待機の置換",
+        "crates/workdir/src/local.rs"
+      ],
+      "adopted": [
+        "2c814f350"
+      ],
+      "reason": "stream consumerがprefixとRunningを観測後にgate解放し固定待機を除去。取消500ms陰性保証は維持。190名全体ではない。",
+      "disposition": "adopted_subset"
+    },
+    "service": {
+      "references": [
+        "docs/report/t922-test-landscape/rust-service-fixture.md:15-23,29-34",
+        "crates/plugin-runtime/tests/service_component.rs"
+      ],
+      "adopted": [
+        "cd0d58bf70ed43508c56bbd08377f4fa8db0b33b"
+      ],
+      "reason": "固定guestの6反復compileをprocess内1pairへ。MANIFEST/start-section/metadata異常入力は独立準備、取消後fresh Hostを維持。9名の実行成功・共有fixture改善を全体の書き方見直し完了にはしない。",
+      "disposition": "adopted_subset"
+    },
+    "config": {
+      "references": [
+        "docs/report/test-cost-2026-11.md:560-586",
+        "crates/config-source"
+      ],
+      "adopted": [],
+      "reason": "全60件の旧0.189秒/最長0.0424秒からparser入力表の縮小を初手にしない判断。優先保留≠全体変更不要。114249f1以後のcrate source差0を今回確認。",
+      "disposition": "priority_deferred_subset"
+    },
+    "tool": {
+      "references": [
+        "docs/report/t922-test-landscape/build-runner.md#未把握の箱",
+        "tools/test.test.ts:1020-1120"
+      ],
+      "adopted": [],
+      "reason": "4秒timeout/2秒TERM→KILLの実子回収負例を根拠なく削減しない局所判断。現sourceの呼出し→timeout/KILL/回収assertまで今回再接続。新設の8名を含む35名全体の変更不要ではない。",
+      "disposition": "preserve_negative_wait_subset",
+      "newConfirmation": "現sourceで該当2負例を再接続した静的確認。新test/計測なし。"
+    },
+    "web": {
+      "references": [
+        "docs/report/t922-test-landscape/web.md:3-9,55-59"
+      ],
+      "reason": "設定/cache案の棄却・fixture追随・測定はあるが、今回求める全suiteの過大入力/不要反復/書き方の完了根拠として採らない。"
+    },
+    "doc": {
+      "references": [
+        "docs/report/t922-test-landscape/rust.md",
+        "tools/test.ts:rustDocTestCommand"
+      ],
+      "reason": "46 Doc-tests所有とinclude/compile_fail/no_run対応、compile準備境界の修復はあるが、全doctest効率見直し完了の根拠ではない。"
+    },
+    "bh": {
+      "references": [
+        "docs/report/t922-test-landscape/efficiency-pilot-bh-3308.md"
+      ],
+      "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+      "selectionAt": "2026-12-08T19:52:18.201Z",
+      "fixedIds": [
+        "merge-request/store[test]",
+        "ticket/migration[test]",
+        "yoi-plugin-runtime/executor[test]",
+        "ticket/posts[test]",
+        "yoi-plugin-pdk/template[test]",
+        "workspace-drive/catalog_authority[test]",
+        "workspace-drive/storage[test]",
+        "yoi-plugin-runtime/ticket_component[test]"
+      ],
+      "registeredSelected": 120,
+      "wholeReviewedTargets": 7,
+      "wholeReviewedRegisteredNames": 64,
+      "partialTargets": 1,
+      "partialReviewedCases": 14,
+      "readStart": "2026-12-08T19:52:18.201Z",
+      "semanticReadEnded": null,
+      "readTimeNote": "Individual read/authoring time was not separately clocked; report gives approximate read-stage elapsed time and final result gives total elapsed.",
+      "method": "Full registered case group reading for 7 targets, fixture/helper and production caller-to-result checks; details and ranges in report. No execution."
+    }
+  },
+  "rows": [
+    {
+      "id": "yoi-workspace-server/yoi_workspace_server[lib]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/src/lib.rs",
+      "manifest": "crates/workspace-server/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2338,
+      "inventoryBinaryIndex": 0,
+      "executionPartitions": 147,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "server"
+      ],
+      "localDisposition": "adopted_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/worker_runtime[lib]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/lib.rs",
+      "manifest": "crates/worker-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 893,
+      "inventoryBinaryIndex": 1,
+      "executionPartitions": 25,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "runtime"
+      ],
+      "localDisposition": "adopted_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/worker[lib]",
+      "domain": "Rust",
+      "target": "crates/worker/src/lib.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1593,
+      "inventoryBinaryIndex": 2,
+      "executionPartitions": 45,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/worker-runtime[bin]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/worker_runtime_bin.rs",
+      "manifest": "crates/worker-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 27,
+      "inventoryBinaryIndex": 3,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/yoi-runtime[bin]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/main.rs",
+      "manifest": "crates/worker-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 27,
+      "inventoryBinaryIndex": 4,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi/yoi[bin]",
+      "domain": "Rust",
+      "target": "crates/yoi/src/main.rs",
+      "manifest": "crates/yoi/Cargo.toml",
+      "registeredNamesIncludingIgnored": 149,
+      "inventoryBinaryIndex": 5,
+      "executionPartitions": 5,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/standalone[lib]",
+      "domain": "Rust",
+      "target": "crates/standalone/src/lib.rs",
+      "manifest": "crates/standalone/Cargo.toml",
+      "registeredNamesIncludingIgnored": 202,
+      "inventoryBinaryIndex": 6,
+      "executionPartitions": 6,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "standalone"
+      ],
+      "localDisposition": "adopted_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/host[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/host.rs",
+      "manifest": "crates/standalone/Cargo.toml",
+      "registeredNamesIncludingIgnored": 13,
+      "inventoryBinaryIndex": 7,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/subjektiv[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/subjektiv.rs",
+      "manifest": "crates/standalone/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 8,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/selected_subscription[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/selected_subscription.rs",
+      "manifest": "crates/standalone/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 9,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/jobs[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/jobs.rs",
+      "manifest": "crates/standalone/Cargo.toml",
+      "registeredNamesIncludingIgnored": 10,
+      "inventoryBinaryIndex": 10,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/compact_events_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/compact_events_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 34,
+      "inventoryBinaryIndex": 11,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/controller_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/controller_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 63,
+      "inventoryBinaryIndex": 12,
+      "executionPartitions": 2,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-workspace-server/yoi-server[bin]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/src/main.rs",
+      "manifest": "crates/workspace-server/Cargo.toml",
+      "registeredNamesIncludingIgnored": 14,
+      "inventoryBinaryIndex": 13,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tui/tui[lib]",
+      "domain": "Rust",
+      "target": "crates/tui/src/lib.rs",
+      "manifest": "crates/tui/Cargo.toml",
+      "registeredNamesIncludingIgnored": 365,
+      "inventoryBinaryIndex": 14,
+      "executionPartitions": 11,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/session_metrics_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/session_metrics_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 15,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/feature_invocation_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/feature_invocation_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 13,
+      "inventoryBinaryIndex": 16,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/failure_results[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/failure_results.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 3,
+      "inventoryBinaryIndex": 17,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/system_prompt_template_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/system_prompt_template_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 10,
+      "inventoryBinaryIndex": 18,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/restore_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/restore_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 19,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-runtime/service_component[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/service_component.rs",
+      "manifest": "crates/plugin-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 20,
+      "executionPartitions": 1,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "service"
+      ],
+      "localDisposition": "adopted_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-runtime/executor[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/executor.rs",
+      "manifest": "crates/plugin-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 24,
+      "inventoryBinaryIndex": 21,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全24群とguestレビュー済み。同6種private/nested resource bytes/package生成12→6候補。12拒否/両limit/fresh/admission0保持、別Engine間CompiledTool共有禁止。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全24群とguestレビュー済み。同6種private/nested resource bytes/package生成12→6候補。12拒否/両limit/fresh/admission0保持、別Engine間CompiledTool共有禁止。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/plugin-runtime/tests/executor.rs",
+            "sha256": "f447307a50e4e5655a49a963b9c0446515ed7c68774262e7f3e3782b8c210466",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/tests/guest/src/lib.rs",
+            "sha256": "779dd2964c2c369e15cf712b60a8499dd0814a690b4a6c8915920c3ca5c2702e",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/executor.rs",
+            "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/sandbox.rs",
+            "sha256": "72be153f870a282c2c54d54c84da4f1988981e73b3535ecf6324ca2502862ab3",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "yoi-plugin-runtime/ticket_component[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/ticket_component.rs",
+      "manifest": "crates/plugin-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 22,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全2群・7scenarioとguestレビュー済み。不変な同一Engine/compiled pair2→1候補、Owner/receipt/Store/contextはfresh。epoch共有影響の並列検証が必要。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全2群・7scenarioとguestレビュー済み。不変な同一Engine/compiled pair2→1候補、Owner/receipt/Store/contextはfresh。epoch共有影響の並列検証が必要。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/plugin-runtime/tests/ticket_component.rs",
+            "sha256": "13c860ed75b64ef048e789cf17a255195306e4291c3c9ffdb8b5bc171e62afd9",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/tests/ticket-guest/src/lib.rs",
+            "sha256": "bef38f827ce1a6c13fd2f2daf43d0ff7839fe6457fd012d74123c0f84bd2c5d8",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/executor.rs",
+            "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/executor/ticket.rs",
+            "sha256": "f2776726e1f4a96f1a74cebef2ae769953a739c6eabfecbbc304035d730d6e7e",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/plugin-runtime/src/owner.rs",
+            "sha256": "fedd290c90b50a60c47c1e26a91341be3ecd5a082ba94e7f12899cc56de8db1c",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "yoi-plugin-runtime/yoi_plugin_runtime[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/src/lib.rs",
+      "manifest": "crates/plugin-runtime/Cargo.toml",
+      "registeredNamesIncludingIgnored": 27,
+      "inventoryBinaryIndex": 23,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "client/client[lib]",
+      "domain": "Rust",
+      "target": "crates/client/src/lib.rs",
+      "manifest": "crates/client/Cargo.toml",
+      "registeredNamesIncludingIgnored": 58,
+      "inventoryBinaryIndex": 24,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/server_api[lib]",
+      "domain": "Rust",
+      "target": "crates/server-api/src/lib.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 172,
+      "inventoryBinaryIndex": 25,
+      "executionPartitions": 5,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/internal_subworker_restore_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/internal_subworker_restore_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 26,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/tools[lib]",
+      "domain": "Rust",
+      "target": "crates/tools/src/lib.rs",
+      "manifest": "crates/tools/Cargo.toml",
+      "registeredNamesIncludingIgnored": 125,
+      "inventoryBinaryIndex": 27,
+      "executionPartitions": 4,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/workdir[lib]",
+      "domain": "Rust",
+      "target": "crates/workdir/src/lib.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 190,
+      "inventoryBinaryIndex": 28,
+      "executionPartitions": 6,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "workdir"
+      ],
+      "localDisposition": "adopted_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/worker_create_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/worker_create_contract.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 29,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "manifest/manifest[lib]",
+      "domain": "Rust",
+      "target": "crates/manifest/src/lib.rs",
+      "manifest": "crates/manifest/Cargo.toml",
+      "registeredNamesIncludingIgnored": 253,
+      "inventoryBinaryIndex": 30,
+      "executionPartitions": 8,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/worker_events_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/worker_events_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 31,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi/yoi[lib]",
+      "domain": "Rust",
+      "target": "crates/yoi/src/lib.rs",
+      "manifest": "crates/yoi/Cargo.toml",
+      "registeredNamesIncludingIgnored": 49,
+      "inventoryBinaryIndex": 32,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "subjektiv/subjektiv[lib]",
+      "domain": "Rust",
+      "target": "crates/subjektiv/src/lib.rs",
+      "manifest": "crates/subjektiv/Cargo.toml",
+      "registeredNamesIncludingIgnored": 185,
+      "inventoryBinaryIndex": 33,
+      "executionPartitions": 6,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/integration[test]",
+      "domain": "Rust",
+      "target": "crates/tools/tests/integration.rs",
+      "manifest": "crates/tools/Cargo.toml",
+      "registeredNamesIncludingIgnored": 44,
+      "inventoryBinaryIndex": 34,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/runtime_api[lib]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/src/lib.rs",
+      "manifest": "crates/runtime-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 20,
+      "inventoryBinaryIndex": 35,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/merge_request_lifecycle_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/merge_request_lifecycle_contract.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 36,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/runtime_enrollment_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/runtime_enrollment_contract.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 8,
+      "inventoryBinaryIndex": 37,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_http[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_http.rs",
+      "manifest": "crates/runtime-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 6,
+      "inventoryBinaryIndex": 38,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/subject_delete_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/subject_delete_contract.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 39,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/agen[lib]",
+      "domain": "Rust",
+      "target": "crates/agen/src/lib.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 228,
+      "inventoryBinaryIndex": 40,
+      "executionPartitions": 7,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/remote_denial_reasons[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_denial_reasons.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 3,
+      "inventoryBinaryIndex": 41,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/remote_close[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_close.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 42,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/edge_cases[test]",
+      "domain": "Rust",
+      "target": "crates/tools/tests/edge_cases.rs",
+      "manifest": "crates/tools/Cargo.toml",
+      "registeredNamesIncludingIgnored": 10,
+      "inventoryBinaryIndex": 43,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "client/backend_workspace[test]",
+      "domain": "Rust",
+      "target": "crates/client/tests/backend_workspace.rs",
+      "manifest": "crates/client/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 44,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/list_pagination[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/list_pagination.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 45,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/error_schema_identity[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/error_schema_identity.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 46,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/ticket_subject_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/ticket_subject_contract.rs",
+      "manifest": "crates/server-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 47,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/denial_reasons[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/denial_reasons.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 48,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/command_denial_diagnostics[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/command_denial_diagnostics.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 49,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/session_store[lib]",
+      "domain": "Rust",
+      "target": "crates/session-store/src/lib.rs",
+      "manifest": "crates/session-store/Cargo.toml",
+      "registeredNamesIncludingIgnored": 247,
+      "inventoryBinaryIndex": 50,
+      "executionPartitions": 7,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-source/config_source[lib]",
+      "domain": "Rust",
+      "target": "crates/config-source/src/lib.rs",
+      "manifest": "crates/config-source/Cargo.toml",
+      "registeredNamesIncludingIgnored": 60,
+      "inventoryBinaryIndex": 51,
+      "executionPartitions": 1,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "config"
+      ],
+      "localDisposition": "priority_deferred_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/parallel_execution_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/parallel_execution_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 48,
+      "inventoryBinaryIndex": 52,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_contract[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_contract.rs",
+      "manifest": "crates/runtime-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 17,
+      "inventoryBinaryIndex": 53,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/http_adapters[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/http_adapters.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 54,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/ticket[lib]",
+      "domain": "Rust",
+      "target": "crates/ticket/src/lib.rs",
+      "manifest": "crates/ticket/Cargo.toml",
+      "registeredNamesIncludingIgnored": 124,
+      "inventoryBinaryIndex": 55,
+      "executionPartitions": 4,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/transport_retry_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/transport_retry_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 56,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_storage[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_storage.rs",
+      "manifest": "crates/runtime-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 8,
+      "inventoryBinaryIndex": 57,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/error_hooks[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/error_hooks.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 58,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/lifecycle_contract[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/lifecycle_contract.rs",
+      "manifest": "crates/runtime-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 59,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "protocol/protocol[lib]",
+      "domain": "Rust",
+      "target": "crates/protocol/src/lib.rs",
+      "manifest": "crates/protocol/Cargo.toml",
+      "registeredNamesIncludingIgnored": 110,
+      "inventoryBinaryIndex": 60,
+      "executionPartitions": 4,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/binary_responses[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/binary_responses.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 61,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/session_test[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/session_test.rs",
+      "manifest": "crates/session-store/Cargo.toml",
+      "registeredNamesIncludingIgnored": 11,
+      "inventoryBinaryIndex": 62,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "mcp/stdio_lifecycle[test]",
+      "domain": "Rust",
+      "target": "crates/mcp/tests/stdio_lifecycle.rs",
+      "manifest": "crates/mcp/Cargo.toml",
+      "registeredNamesIncludingIgnored": 14,
+      "inventoryBinaryIndex": 63,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/fs_store_test[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/fs_store_test.rs",
+      "manifest": "crates/session-store/Cargo.toml",
+      "registeredNamesIncludingIgnored": 14,
+      "inventoryBinaryIndex": 64,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "mcp/mcp[lib]",
+      "domain": "Rust",
+      "target": "crates/mcp/src/lib.rs",
+      "manifest": "crates/mcp/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 65,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/posts[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/posts.rs",
+      "manifest": "crates/ticket/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 66,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全9群（nested content_changes含む）レビュー済み。verifier専用11破損行のTicket作成をschema専用独立fixtureへ狭める候補。編集/host capture/rollbackの接続は保持。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全9群（nested content_changes含む）レビュー済み。verifier専用11破損行のTicket作成をschema専用独立fixtureへ狭める候補。編集/host capture/rollbackの接続は保持。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/ticket/tests/posts.rs",
+            "sha256": "d20b5174c6b5c1d38a3096024c44ffbb5b8e45d388672287d4e62eb3eb919171",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/tests/posts/content_changes.rs",
+            "sha256": "070f3dcbf5b7c6dda8935b54d33c84dd1f9687d3dfd1587e23943cb5668ff02d",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/lib.rs",
+            "sha256": "0be8eef4ce5dfaf0045d830f69b2bac6c5612cc26bdf51e8ffd62b643b5020cb",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/content_changes.rs",
+            "sha256": "1ac0e13cede4d959de7670de08073f83c5e87f5a7abf31230485f2c37938be4a",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/sqlite_schema.rs",
+            "sha256": "e87c28b6a7986929ffa28d7e9a118412204e4559d4e3c7ffd1e8dab911da9f27",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "workdir/fs_denial_origins[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/fs_denial_origins.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 7,
+      "inventoryBinaryIndex": 67,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-metrics/session_metrics[lib]",
+      "domain": "Rust",
+      "target": "crates/session-metrics/src/lib.rs",
+      "manifest": "crates/session-metrics/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 68,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/failure_diagnostics[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/failure_diagnostics.rs",
+      "manifest": "crates/workdir/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 69,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "plugin-plan/plugin_plan[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-plan/src/lib.rs",
+      "manifest": "crates/plugin-plan/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 70,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "merge-request/store[test]",
+      "domain": "Rust",
+      "target": "crates/merge-request/tests/store.rs",
+      "manifest": "crates/merge-request/Cargo.toml",
+      "registeredNamesIncludingIgnored": 56,
+      "inventoryBinaryIndex": 71,
+      "executionPartitions": 1,
+      "status": "P",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "14/56caseとfixtureの部分読取。store本体の残りとmigrations/ownership/publication/helper全体の効率要否は未確定。20反復の機械的削減は不採用。",
+      "wholeDisposition": null,
+      "semanticReview": {
+        "review": "BH",
+        "scope": "14/56 cases; partial target",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": null,
+        "reason": "14/56caseとfixtureの部分読取。store本体の残りとmigrations/ownership/publication/helper全体の効率要否は未確定。20反復の機械的削減は不採用。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/merge-request/tests/store.rs",
+            "sha256": "0823b77e55740b365f4bad969279c23d1876d1f5de6ab32c703de9e50661c5fa",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/comments.rs",
+            "sha256": "ca5ada64f4b0b22e9ada76fea1a23dd408e7b2bec1792d2d975946dde890eb40",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/query.rs",
+            "sha256": "f43f197e6d455eb5068726f0547d5279595375f3e99e08c7f0815da556e89cfb",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/lifecycle.rs",
+            "sha256": "26321759d168220f19fbac88090a3ff0935bcc964e9a761eff8a1e6c804bb18b",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/merge-request/tests/store/integration.rs",
+            "sha256": "4872286ff4cc835909fac05a3e9de9452150f51b4967955d156b11185b8a5624",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "job/contract[test]",
+      "domain": "Rust",
+      "target": "crates/job/tests/contract.rs",
+      "manifest": "crates/job/Cargo.toml",
+      "registeredNamesIncludingIgnored": 11,
+      "inventoryBinaryIndex": 72,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/template[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/template.rs",
+      "manifest": "crates/plugin-pdk/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 73,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全5群レビュー済み。2種類の実Rust buildは別world/import保証、各一回。WIT/manifest/依存は最小、固定待機なし。現範囲で変更不要（静的）。",
+      "wholeDisposition": "noChangeNeeded",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "noChangeNeeded",
+        "reason": "全5群レビュー済み。2種類の実Rust buildは別world/import保証、各一回。WIT/manifest/依存は最小、固定待機なし。現範囲で変更不要（静的）。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/plugin-pdk/tests/template.rs",
+            "sha256": "e839697eafcbcc8f2d3ddbf3bcb935889594dd251959d22365028d0136cb25c4",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "resources/plugin/templates/rust-component-tool/src/lib.rs",
+            "sha256": "c035d9c694d90f3c4cd65bf2902d731154707f4256508cf441f313ba257f54ad",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "resources/plugin/templates/rust-component-https/src/lib.rs",
+            "sha256": "d8cd219cd7726c4f30cb07d80b8f4909a4098150594cda609b565c770c0d3480",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "ticket/case[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/case.rs",
+      "manifest": "crates/ticket/Cargo.toml",
+      "registeredNamesIncludingIgnored": 19,
+      "inventoryBinaryIndex": 74,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/capture_contract[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/capture_contract.rs",
+      "manifest": "crates/session-store/Cargo.toml",
+      "registeredNamesIncludingIgnored": 10,
+      "inventoryBinaryIndex": 75,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/response_completion_compatibility_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/response_completion_compatibility_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 13,
+      "inventoryBinaryIndex": 76,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/api_macros[lib]",
+      "domain": "Rust",
+      "target": "crates/api-macros/src/lib.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 3,
+      "inventoryBinaryIndex": 77,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "fs-operation/fs_operation[lib]",
+      "domain": "Rust",
+      "target": "crates/fs-operation/src/lib.rs",
+      "manifest": "crates/fs-operation/Cargo.toml",
+      "registeredNamesIncludingIgnored": 59,
+      "inventoryBinaryIndex": 78,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/migration[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/migration.rs",
+      "manifest": "crates/ticket/Cargo.toml",
+      "registeredNamesIncludingIgnored": 6,
+      "inventoryBinaryIndex": 79,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全6群レビュー済み。不変fresh比較schema構築3→1が候補。3世代/値/receipt/制約/rollback/reopenは保持。未実装/効果未測定。",
+      "wholeDisposition": "fixRequiredRemaining",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "fixRequiredRemaining",
+        "reason": "全6群レビュー済み。不変fresh比較schema構築3→1が候補。3世代/値/receipt/制約/rollback/reopenは保持。未実装/効果未測定。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/ticket/tests/migration.rs",
+            "sha256": "0638c49263e71234fe6cd86fc65f70f0bd469f484d51e0f5c9f0ed71ba07dee6",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/ticket/src/sqlite_schema.rs",
+            "sha256": "e87c28b6a7986929ffa28d7e9a118412204e4559d4e3c7ffd1e8dab911da9f27",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "agen/engine_state_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/engine_state_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 28,
+      "inventoryBinaryIndex": 80,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/workspace_drive[lib]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/src/lib.rs",
+      "manifest": "crates/workspace-drive/Cargo.toml",
+      "registeredNamesIncludingIgnored": 53,
+      "inventoryBinaryIndex": 81,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/image_recovery_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/image_recovery_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 18,
+      "inventoryBinaryIndex": 82,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/callback_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/callback_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 8,
+      "inventoryBinaryIndex": 83,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/annotated_history_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/annotated_history_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 84,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/reasoning_round_trip_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/reasoning_round_trip_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 85,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "merge-request/merge_request[lib]",
+      "domain": "Rust",
+      "target": "crates/merge-request/src/lib.rs",
+      "manifest": "crates/merge-request/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 86,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/engine_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/engine_fixtures.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 6,
+      "inventoryBinaryIndex": 87,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/storage[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/tests/storage.rs",
+      "manifest": "crates/workspace-drive/Cargo.toml",
+      "registeredNamesIncludingIgnored": 13,
+      "inventoryBinaryIndex": 88,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全13群レビュー済み。2接続競合/Barrierと小入力、16MiB+1は実上限負例、restart/backup/blob/CAS/ABAは別故障。固定sleepなし。現範囲で変更不要（静的）。",
+      "wholeDisposition": "noChangeNeeded",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "noChangeNeeded",
+        "reason": "全13群レビュー済み。2接続競合/Barrierと小入力、16MiB+1は実上限負例、restart/backup/blob/CAS/ABAは別故障。固定sleepなし。現範囲で変更不要（静的）。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/workspace-drive/tests/storage.rs",
+            "sha256": "cd471ca3cda4f340974e3436efd720ab7f67cbb3ad70f9decb10dc0218cf0677",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/workspace-drive/src/lib.rs",
+            "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/workspace-drive/src/blob.rs",
+            "sha256": "9e79f5da36e437d2361cf43db53ab7ce344298e0185f6be646a97d78ee744e1d",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "merge-request/evidence[test]",
+      "domain": "Rust",
+      "target": "crates/merge-request/tests/evidence.rs",
+      "manifest": "crates/merge-request/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 89,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/openapi[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/openapi.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 6,
+      "inventoryBinaryIndex": 90,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/catalog_authority[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/tests/catalog_authority.rs",
+      "manifest": "crates/workspace-drive/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 91,
+      "executionPartitions": 1,
+      "status": "R",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts",
+        "bh"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "全5群レビュー済み。missing/別DB/同UUID物理コピーとcommit/rollback leaseを各独立実DBで守る。1row seed/try_lock/hook、固定待機なし。現範囲で変更不要（静的）。",
+      "wholeDisposition": "noChangeNeeded",
+      "semanticReview": {
+        "review": "BH",
+        "scope": "all registered case groups and relevant helpers",
+        "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+        "disposition": "noChangeNeeded",
+        "reason": "全5群レビュー済み。missing/別DB/同UUID物理コピーとcommit/rollback leaseを各独立実DBで守る。1row seed/try_lock/hook、固定待機なし。現範囲で変更不要（静的）。",
+        "validation": "Static semantic reading only; no build/test/performance run; no implementation/adoption",
+        "files": [
+          {
+            "path": "crates/workspace-drive/tests/catalog_authority.rs",
+            "sha256": "987e95d8b012c12b804af3f4393a299ab3aeee89fed124f1b2ea727fb17e4f8c",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          },
+          {
+            "path": "crates/workspace-drive/src/lib.rs",
+            "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5",
+            "note": "File identity; read ranges and contract judgments are in the BH report. Hash does not imply every product-source line was reviewed."
+          }
+        ]
+      }
+    },
+    {
+      "id": "feature-permissions/wire_contract[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/wire_contract.rs",
+      "manifest": "crates/feature-permissions/Cargo.toml",
+      "registeredNamesIncludingIgnored": 8,
+      "inventoryBinaryIndex": 92,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-storage/feature_storage[lib]",
+      "domain": "Rust",
+      "target": "crates/feature-storage/src/lib.rs",
+      "manifest": "crates/feature-storage/Cargo.toml",
+      "registeredNamesIncludingIgnored": 60,
+      "inventoryBinaryIndex": 93,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "flow/flow[lib]",
+      "domain": "Rust",
+      "target": "crates/flow/src/lib.rs",
+      "manifest": "crates/flow/Cargo.toml",
+      "registeredNamesIncludingIgnored": 25,
+      "inventoryBinaryIndex": 94,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-source-wasm/config_source_wasm[cdylib+rlib]",
+      "domain": "Rust",
+      "target": "crates/config-source-wasm/src/lib.rs",
+      "manifest": "crates/config-source-wasm/Cargo.toml",
+      "registeredNamesIncludingIgnored": 3,
+      "inventoryBinaryIndex": 95,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/tool_macro_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/tool_macro_test.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 9,
+      "inventoryBinaryIndex": 96,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/error_metadata[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/error_metadata.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 97,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/resolution[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/resolution.rs",
+      "manifest": "crates/feature-permissions/Cargo.toml",
+      "registeredNamesIncludingIgnored": 19,
+      "inventoryBinaryIndex": 98,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/compile_fail[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/compile_fail.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 99,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/compile_fail[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/compile_fail.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 100,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-adapters/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/content-history-adapters/tests/contracts.rs",
+      "manifest": "crates/content-history-adapters/Cargo.toml",
+      "registeredNamesIncludingIgnored": 12,
+      "inventoryBinaryIndex": 101,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/anthropic_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/anthropic_fixtures.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 102,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/gemini_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/gemini_fixtures.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 103,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/ollama_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/ollama_fixtures.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 104,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/openai_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/openai_fixtures.rs",
+      "manifest": "crates/agen/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 105,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-store/transactions[test]",
+      "domain": "Rust",
+      "target": "crates/content-history-store/tests/transactions.rs",
+      "manifest": "crates/content-history-store/Cargo.toml",
+      "registeredNamesIncludingIgnored": 10,
+      "inventoryBinaryIndex": 106,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "error-contract/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/error-contract/tests/contracts.rs",
+      "manifest": "crates/error-contract/Cargo.toml",
+      "registeredNamesIncludingIgnored": 32,
+      "inventoryBinaryIndex": 107,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-analytics/session_analytics[lib]",
+      "domain": "Rust",
+      "target": "crates/session-analytics/src/lib.rs",
+      "manifest": "crates/session-analytics/Cargo.toml",
+      "registeredNamesIncludingIgnored": 12,
+      "inventoryBinaryIndex": 108,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/service_contract_architecture_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/service_contract_architecture_test.rs",
+      "manifest": "crates/worker/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 109,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "subjektiv-api/subjektiv_api[lib]",
+      "domain": "Rust",
+      "target": "crates/subjektiv-api/src/lib.rs",
+      "manifest": "crates/subjektiv-api/Cargo.toml",
+      "registeredNamesIncludingIgnored": 10,
+      "inventoryBinaryIndex": 110,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen-macros/agen_macros[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/agen-macros/src/lib.rs",
+      "manifest": "crates/agen-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 111,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-schema-derive/config_schema_derive[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/config-schema-derive/src/lib.rs",
+      "manifest": "crates/config-schema-derive/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 112,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/generated_contract[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/generated_contract.rs",
+      "manifest": "crates/feature-permissions/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 113,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-workspace-server/server_config_cli[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/tests/server_config_cli.rs",
+      "manifest": "crates/workspace-server/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 114,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/content-history/tests/contracts.rs",
+      "manifest": "crates/content-history/Cargo.toml",
+      "registeredNamesIncludingIgnored": 14,
+      "inventoryBinaryIndex": 115,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "memory/memory[lib]",
+      "domain": "Rust",
+      "target": "crates/memory/src/lib.rs",
+      "manifest": "crates/memory/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 116,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "fs-operation/list_pagination[test]",
+      "domain": "Rust",
+      "target": "crates/fs-operation/tests/list_pagination.rs",
+      "manifest": "crates/fs-operation/Cargo.toml",
+      "registeredNamesIncludingIgnored": 6,
+      "inventoryBinaryIndex": 117,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "secrets/secrets[lib]",
+      "domain": "Rust",
+      "target": "crates/secrets/src/lib.rs",
+      "manifest": "crates/secrets/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 118,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/yoi_plugin_pdk[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/src/lib.rs",
+      "manifest": "crates/plugin-pdk/Cargo.toml",
+      "registeredNamesIncludingIgnored": 4,
+      "inventoryBinaryIndex": 119,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "builtin-source/catalog[test]",
+      "domain": "Rust",
+      "target": "crates/builtin-source/tests/catalog.rs",
+      "manifest": "crates/builtin-source/Cargo.toml",
+      "registeredNamesIncludingIgnored": 3,
+      "inventoryBinaryIndex": 120,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/wit_bindgen_probe[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/wit_bindgen_probe.rs",
+      "manifest": "crates/plugin-pdk/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 121,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/ticket_bindgen_probe[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/ticket_bindgen_probe.rs",
+      "manifest": "crates/plugin-pdk/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 122,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "builtin-source/builtin_source[lib]",
+      "domain": "Rust",
+      "target": "crates/builtin-source/src/lib.rs",
+      "manifest": "crates/builtin-source/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 123,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "lint-common/lint_common[lib]",
+      "domain": "Rust",
+      "target": "crates/lint-common/src/lib.rs",
+      "manifest": "crates/lint-common/Cargo.toml",
+      "registeredNamesIncludingIgnored": 8,
+      "inventoryBinaryIndex": 124,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/renamed_dependency[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/renamed_dependency.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 125,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "project-record/project_record[lib]",
+      "domain": "Rust",
+      "target": "crates/project-record/src/lib.rs",
+      "manifest": "crates/project-record/Cargo.toml",
+      "registeredNamesIncludingIgnored": 5,
+      "inventoryBinaryIndex": 126,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/service_bindings[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/service_bindings.rs",
+      "manifest": "crates/plugin-pdk/Cargo.toml",
+      "registeredNamesIncludingIgnored": 2,
+      "inventoryBinaryIndex": 127,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/expansion[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/expansion.rs",
+      "manifest": "crates/api-macros/Cargo.toml",
+      "registeredNamesIncludingIgnored": 1,
+      "inventoryBinaryIndex": 128,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-adapters/content_history_adapters[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history-adapters/src/lib.rs",
+      "manifest": "crates/content-history-adapters/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 129,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-store/content_history_store[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history-store/src/lib.rs",
+      "manifest": "crates/content-history-store/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 130,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/feature_permissions[lib]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/src/lib.rs",
+      "manifest": "crates/feature-permissions/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 131,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history/content_history[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history/src/lib.rs",
+      "manifest": "crates/content-history/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 132,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "error-contract/error_contract[lib]",
+      "domain": "Rust",
+      "target": "crates/error-contract/src/lib.rs",
+      "manifest": "crates/error-contract/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 133,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "job/job[lib]",
+      "domain": "Rust",
+      "target": "crates/job/src/lib.rs",
+      "manifest": "crates/job/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 134,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros-impl/api_macros_impl[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/api-macros-impl/src/lib.rs",
+      "manifest": "crates/api-macros-impl/Cargo.toml",
+      "registeredNamesIncludingIgnored": 0,
+      "inventoryBinaryIndex": 135,
+      "executionPartitions": 1,
+      "status": "U",
+      "evidenceKeys": [
+        "inventory",
+        "artifacts"
+      ],
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "rust/doctests",
+      "domain": "DOC",
+      "status": "U",
+      "selection": "tools/test.ts:960-995",
+      "selectedFiles": [],
+      "evidenceKeys": [
+        "doc",
+        "audit"
+      ],
+      "savedResult": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/000-rust-doctests.result.json",
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web/unit",
+      "domain": "Web",
+      "status": "U",
+      "selection": "tools/test.ts:960-995",
+      "selectedFiles": [
+        "web/workspace/src/lib/workspace/feature-permissions.test.ts",
+        "web/workspace/tests/workspace-model.test.ts",
+        "web/workspace/tests/repository-api.test.ts",
+        "web/workspace/tests/workspace-catalog.test.ts",
+        "web/workspace/tests/profile-api.test.ts",
+        "web/workspace/tests/skill-api.test.ts",
+        "web/workspace/tests/tooltip-contract.test.ts",
+        "web/workspace/tests/bevel-contract.test.ts",
+        "web/workspace/tests/bevel-line-contract.test.ts",
+        "web/workspace/tests/typography-contract.test.ts",
+        "web/workspace/src/lib/workspace/navigation/deferred.test.ts",
+        "web/workspace/src/lib/workspace/auth/model.test.ts",
+        "web/workspace/src/lib/workspace/auth/login.test.ts",
+        "web/workspace/src/lib/workspace/auth/routes.test.ts",
+        "web/workspace/src/lib/workspace/auth/hosting.test.ts",
+        "web/workspace/src/lib/workspace/auth/hosting-enrollment.test.ts",
+        "web/workspace/src/lib/workspace/auth/activation.test.ts",
+        "web/workspace/src/lib/workspace/auth/addition-code.test.ts",
+        "web/workspace/src/lib/workspace/auth/hosting-accounts.test.ts",
+        "web/workspace/src/lib/workspace/protocol-validator.test.ts",
+        "web/workspace/tests/auth-api.test.ts",
+        "web/workspace/src/lib/workspace/api/http.test.ts",
+        "web/workspace/src/lib/workspace/failure/receive.test.ts",
+        "web/workspace/src/lib/workspace/failure/domains.test.ts",
+        "web/workspace/src/lib/workspace/api/workers.test.ts",
+        "web/workspace/src/lib/workspace/api/ticket-browser.test.ts",
+        "web/workspace/src/lib/workspace/api/ticket-case.test.ts",
+        "web/workspace/src/lib/workspace/api/ticket-operations.test.ts",
+        "web/workspace/src/lib/workspace/header/breadcrumb-model.test.ts",
+        "web/workspace/src/lib/workspace/subjektiv/routes.test.ts",
+        "web/workspace/src/lib/workspace/console/chat-submit.test.ts",
+        "web/workspace/src/lib/workspace/console/composer-delivery.test.ts",
+        "web/workspace/test/composer-history.test.ts",
+        "web/workspace/tests/composer-paste.test.ts",
+        "web/workspace/src/lib/workspace/console/composer-command.test.ts",
+        "web/workspace/src/lib/workspace/console/composer-draft.test.ts",
+        "web/workspace/src/lib/workspace/console/composer-completion.test.ts",
+        "web/workspace/src/lib/workspace/console/composer-invocation.test.ts",
+        "web/workspace/src/lib/workspace/console/file-completions.test.ts",
+        "web/workspace/test/console/ansi.test.ts",
+        "web/workspace/src/lib/workspace/console/history.test.ts",
+        "web/workspace/src/lib/workspace/console/model.test.ts",
+        "web/workspace/src/lib/workspace/console/alert-order.test.ts",
+        "web/workspace/src/lib/workspace/console/turn-navigation.test.ts",
+        "web/workspace/src/lib/workspace/console/run-status.test.ts",
+        "web/workspace/src/lib/workspace/companion/api.test.ts",
+        "web/workspace/tests/workdir-api.test.ts",
+        "web/workspace/src/lib/workspace/settings/workdir-checkout.test.ts",
+        "web/workspace/tests/workdir-removal.test.ts",
+        "web/workspace/tests/workdir-permissions.test.ts",
+        "web/workspace/src/lib/workspace/console/tasks.test.ts",
+        "web/workspace/test/ticket-detail-route-reuse.test.ts",
+        "web/workspace/test/spa-shell.test.ts",
+        "web/workspace/test/objective-pages.test.ts",
+        "web/workspace/test/repositories/ui.test.ts",
+        "web/workspace/src/lib/workspace/console/worker-console.ui.test.ts",
+        "web/workspace/src/lib/workspace/settings/model.test.ts",
+        "web/workspace/tests/runtime-connection.test.ts",
+        "web/workspace/tests/runtime-enrollments.test.ts",
+        "web/workspace/tests/runtime-management.test.ts",
+        "web/workspace/tests/runtime-management-source.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/override-stack.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/route-ownership.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/workers.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/workspace-switcher.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/worker-subscription.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/worker-workdir-meta.test.ts",
+        "web/workspace/src/lib/workspace/sidebar/worker-launch.test.ts",
+        "web/workspace/src/lib/workspace/workers/worker-launch.test.ts",
+        "web/workspace/tests/runtime-workers.test.ts",
+        "web/workspace/test/sidebar/worker-actions.test.ts",
+        "web/workspace/src/lib/workspace/tickets/merge-request-resources.test.ts",
+        "web/workspace/src/lib/workspace/tickets/ticket-panel.test.ts",
+        "web/workspace/src/lib/workspace/tickets/ticket-search.test.ts",
+        "web/workspace/src/lib/workspace/api/merge-requests.test.ts",
+        "web/workspace/src/lib/workspace/merge-request-status.test.ts",
+        "web/workspace/test/merge-request-status.test.ts",
+        "web/workspace/test/config-source/decodal-grammar.test.ts",
+        "web/workspace/test/config-source/editor-state.test.ts",
+        "web/workspace/test/config-source/fixed-schema-wrapper.test.ts",
+        "web/workspace/test/config-source/toolchain.test.ts",
+        "web/workspace/test/config-source/wasm-parity.test.ts",
+        "web/workspace/test/config-source/api.test.ts",
+        "web/workspace/test/config-source/adoption-api.test.ts",
+        "web/workspace/tests/memory-api.test.ts",
+        "web/workspace/src/lib/workspace/memory/permissions.test.ts",
+        "web/workspace/src/lib/workspace/memory/subject-body.test.ts",
+        "web/workspace/src/lib/workspace/memory/conversation-attempt.test.ts",
+        "web/workspace/src/lib/workspace/memory/conversation-api.test.ts",
+        "web/workspace/src/lib/workspace/memory/conversation-messaging.test.ts",
+        "web/workspace/tests/subject-delete.test.ts",
+        "web/workspace/tests/journal-api.test.ts",
+        "web/workspace/test/repository-access/api.test.ts",
+        "web/workspace/test/repository-access/error.test.ts",
+        "web/workspace/test/repository-access/loader.test.ts",
+        "web/workspace/test/repository-access/model.test.ts",
+        "web/workspace/test/repository-access/structure.test.ts",
+        "web/workspace/test/repository-ssh-connection-ui.test.ts",
+        "web/workspace/src/lib/workspace/drive/api.test.ts",
+        "web/workspace/src/lib/workspace/drive/controller.test.ts",
+        "web/workspace/src/lib/workspace/drive-ui/policy.test.ts",
+        "web/workspace/src/lib/workspace/api/ticket-parent.test.ts",
+        "web/workspace/src/lib/workspace/tickets/ticket-parent-controller.test.ts",
+        "web/workspace/src/lib/workspace/workers/startup-failure.test.ts",
+        "web/workspace/test/worker-startup-backend-contract.test.ts"
+      ],
+      "evidenceKeys": [
+        "web",
+        "audit"
+      ],
+      "savedResult": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/001-web-unit.result.json",
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web/component",
+      "domain": "Web",
+      "status": "U",
+      "selection": "tools/test.ts:960-995",
+      "selectedFiles": [
+        "web/workspace/src/lib/workspace/auth/page-session.browser.spec.ts",
+        "web/workspace/src/lib/workspace/auth/passkey-results.browser.spec.ts",
+        "web/workspace/src/lib/workspace/auth/session-boundary.browser.spec.ts",
+        "web/workspace/src/lib/workspace/auth/session-state.browser.spec.ts",
+        "web/workspace/src/lib/workspace/auth/session.browser.spec.ts",
+        "web/workspace/src/lib/workspace/composer/composer-draft.browser.spec.ts",
+        "web/workspace/src/lib/workspace/config-source/ConfigSourceEditor.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/ComposerInput.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/ConsoleAttachmentImage.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/ConsoleLineItem.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/ConsoleTasks.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/ConsoleTurnNavigation.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/RichMarkdown.browser.spec.ts",
+        "web/workspace/src/lib/workspace/console/WorkerContextStatus.browser.spec.ts",
+        "web/workspace/src/lib/workspace/drive-grants/WorkerDriveGrants.browser.spec.ts",
+        "web/workspace/src/lib/workspace/drive-ui/DriveDocument.browser.spec.ts",
+        "web/workspace/src/lib/workspace/drive-ui/DrivePage.browser.spec.ts",
+        "web/workspace/src/lib/workspace/failure/FailureNotice.browser.spec.ts",
+        "web/workspace/src/lib/workspace/markdown/DocumentMarkdown.browser.spec.ts",
+        "web/workspace/src/lib/workspace/memory/SubjectBody.browser.spec.ts",
+        "web/workspace/src/lib/workspace/memory/SubjectConversation.browser.spec.ts",
+        "web/workspace/src/lib/workspace/memory/SubjectPermissions.browser.spec.ts",
+        "web/workspace/src/lib/workspace/memory/conversation-route-fence.browser.spec.ts",
+        "web/workspace/src/lib/workspace/memory/conversation-ui.browser.spec.ts",
+        "web/workspace/src/lib/workspace/multiplexer.browser.spec.ts",
+        "web/workspace/src/lib/workspace/navigation/deferred-page.browser.spec.ts",
+        "web/workspace/src/lib/workspace/navigation/observe-deferred.browser.spec.ts",
+        "web/workspace/src/lib/workspace/navigation/refresh.browser.spec.ts",
+        "web/workspace/src/lib/workspace/settings/DecodalSourceEditor.browser.spec.ts",
+        "web/workspace/src/lib/workspace/settings/Members.browser.spec.ts",
+        "web/workspace/src/lib/workspace/settings/PendingRuntimeEnrollments.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/chrome-overrides.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/hosting-navigation.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/sidebar-navigation.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/swipe-sidebar.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/worker-restore-store.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/worker-stop.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/worker-subscription.browser.spec.ts",
+        "web/workspace/src/lib/workspace/sidebar/workspace-switcher.browser.spec.ts",
+        "web/workspace/src/lib/workspace/subjektiv/navigation.browser.spec.ts",
+        "web/workspace/src/lib/workspace/tickets/TicketHandling.browser.spec.ts",
+        "web/workspace/src/lib/workspace/tickets/TicketHierarchy.browser.spec.ts",
+        "web/workspace/src/lib/workspace/tickets/TicketPost.browser.spec.ts",
+        "web/workspace/src/lib/workspace/tickets/ticket-operations.browser.spec.ts",
+        "web/workspace/src/routes/account/account.browser.spec.ts",
+        "web/workspace/src/routes/activate/activation.browser.spec.ts",
+        "web/workspace/src/routes/entry.browser.spec.ts",
+        "web/workspace/src/routes/hosting/accounts/accounts.browser.spec.ts",
+        "web/workspace/src/routes/hosting/settings/settings.browser.spec.ts",
+        "web/workspace/src/routes/hosting/setup/hosting-setup.browser.spec.ts",
+        "web/workspace/src/routes/sidebar-fold.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/home.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/merge-requests/merge-requests.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/objectives/[objectiveId]/legacy.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/settings/repository-access/repository-access.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/settings/runtimes/runtime-enrollment.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/settings/settings.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/subjektiv/[subjectId]/chat/route-integration.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/subjektiv/journal-page.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/subjektiv/memory-page.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/subjektiv/original-source.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/tickets/[ticketId]/ticket-comments.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/tickets/ticket-list.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/console/console-display.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workers/[workerRef]/worker-error.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workers/new/empty-workspace.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workers/workers-page.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workers/workers-restore-integration.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workspace-error.browser.spec.ts",
+        "web/workspace/src/routes/w/[workspaceId]/workspace-layout-lifecycle.browser.spec.ts",
+        "web/workspace/src/routes/workspace-catalog.browser.spec.ts"
+      ],
+      "evidenceKeys": [
+        "web",
+        "audit"
+      ],
+      "savedResult": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/002-web-component.result.json",
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web-ux/unit",
+      "domain": "UX",
+      "status": "U",
+      "selection": "tools/test.ts:960-995",
+      "selectedFiles": [
+        "tools/web-ux/tests/auth_state_test.ts",
+        "tools/web-ux/tests/cli_test.ts",
+        "tools/web-ux/tests/lifecycle_test.ts",
+        "tools/web-ux/tests/scenario_test.ts",
+        "tools/web-ux/tests/subject_permissions_fixture_test.ts"
+      ],
+      "evidenceKeys": [
+        "web",
+        "audit"
+      ],
+      "savedResult": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/003-web-ux-unit.result.json",
+      "localDisposition": "unverified",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/unit",
+      "domain": "TOOL",
+      "status": "P",
+      "selection": "tools/test.ts:960-995",
+      "selectedFiles": [
+        "tools/test.test.ts",
+        "tools/check-state-contract-names.test.ts"
+      ],
+      "evidenceKeys": [
+        "tool",
+        "audit"
+      ],
+      "savedResult": "target/normal-tests/2026-12-08T18-01-14.103Z-dd02c247-1f20-4658-ac16-8f116f4d0139/004-tools-unit.result.json",
+      "localDisposition": "preserve_negative_wait_subset",
+      "remaining": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    }
+  ],
+  "history": [
+    {
+      "stage": "BG",
+      "commit": "815d0dbcbae3f46706bf3b5b6c4f58d91a062a1a",
+      "path": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "total": {
+        "N": 141,
+        "R": 0,
+        "P": 7,
+        "U": 134
+      },
+      "wholeDisposition": {
+        "noChangeNeeded": 0,
+        "adoptedFix": 0,
+        "fixRequiredRemaining": 0
+      }
+    }
+  ]
+}

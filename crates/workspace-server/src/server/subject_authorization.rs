@@ -767,6 +767,18 @@ fn job_permissions_with_policy(
         ]
     };
     let authority = WorkerAuthorityView::from(api);
+    // Only native admission supplies a registry. Its write guard and query-only
+    // Host writer reservation hold declarations and materialized source fixed
+    // throughout this loop, so the configured overlay can be rebuilt once.
+    // Keep it local to this call; ordinary callers must still resolve live state
+    // through `allows`, and later admissions must rebuild after authority changes.
+    let reserved_host = registry
+        .map(|registry| {
+            api.config_store
+                .configured_permission_host(api.workspace_id(), registry.host())
+                .map(|host| (registry, host))
+        })
+        .transpose()?;
     let mut permissions = Vec::new();
     for operation in operations {
         let permission = ScopedPermission {
@@ -776,10 +788,16 @@ fn job_permissions_with_policy(
                 subject_id: subject_id.clone(),
             },
         };
-        if match registry {
-            Some(registry) => {
-                policy.allows_in_registry(&authority, &permission, false, subject_id, registry)?
-            }
+        if match &reserved_host {
+            Some((registry, host)) => policy.allows_with(
+                &authority,
+                &permission,
+                false,
+                subject_id,
+                |operation, assignment| {
+                    key_allowed_with_host(api.workspace_id(), registry, host, operation, assignment)
+                },
+            )?,
             None => policy.allows(&authority, &permission, false, subject_id)?,
         } {
             permissions.push(permission);

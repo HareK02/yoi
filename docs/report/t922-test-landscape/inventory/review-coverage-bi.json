@@ -1,0 +1,3033 @@
+{
+  "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "bqFollowup": {
+    "source": "df5d131e8509ea3c4f40c0b844d850f29c49f8e6",
+    "tree": "464d028b5134b4fe0f585ad914d5704e0d3788d5",
+    "basis": "BI/BM/BO/BPを保持し、これらexact32 IDだけを順に適用する。旧U26→24R/1P/1U、既P6はP。静的意味判断であってtest pass/保証全域監査/修理採用ではない。",
+    "total": {
+      "N": 143,
+      "R": 81,
+      "P": 11,
+      "U": 51
+    },
+    "counts": {
+      "Rust": {
+        "N": 138,
+        "R": 80,
+        "P": 11,
+        "U": 47
+      },
+      "DOC": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "Web": {
+        "N": 2,
+        "R": 0,
+        "P": 0,
+        "U": 2
+      },
+      "UX": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "TOOL": {
+        "N": 1,
+        "R": 1,
+        "P": 0,
+        "U": 0
+      }
+    },
+    "wholeDisposition": {
+      "noChangeNeeded": 64,
+      "improvementCandidatesRemaining": 16,
+      "validatedImplementationCandidates": 1,
+      "adoptedAtRecording": 1,
+      "newlyImplementedOrAdoptedInBQ": 0
+    },
+    "measurement": {
+      "standardCommand": "deno task test --jobs 12",
+      "wallSeconds": 817.343470779,
+      "executionSeconds": 815.685182705,
+      "outerPreparationSeconds": 544.760225413,
+      "logicalIds": 143,
+      "rustBinaries": 138,
+      "executionTasks": 430,
+      "passedTasks": 388,
+      "failedTasks": 42,
+      "rustCases": {
+        "passed": 8754,
+        "failed": 76,
+        "ignored": 58
+      },
+      "timedOut": 0,
+      "cancelled": 0,
+      "unfinished": 0,
+      "ram": "unobserved",
+      "internalPhaseAttribution": "Serverのcase/DB/fixture/build/wait/cleanup別秒は未分類。並列process秒をwallへ加算しない。"
+    },
+    "repair": {
+      "status": "未検証修理を完全保全して記録sourceから分離。Cargo未到達、compile/test0、採用0。",
+      "base": "df5d131e8509ea3c4f40c0b844d850f29c49f8e6",
+      "patch": "target/t921-bq-20261209/dirty-repair-preserved.patch",
+      "sha256": "76912085b64352c6558a30df05238ed4bea6ee96e1cddefceb82bdd29c3c5537",
+      "paths": 15,
+      "originalFailedCaseTargets": {
+        "server": 6,
+        "worker": 22,
+        "serverApi": 4
+      },
+      "unrepairedWorkerCases": 44
+    },
+    "evidence": "../develop-integration-bi.md#bq追補df5dの標準全体失敗と32対象の意味レビュー2026-12-09",
+    "workdirEvidence": "target/t921-bq-20261209/root-audit/{RESULT.md,evidence.json}; meaning-{execution,contracts}/{RESULT.md,evidence.json}; parent-evidence-audit.json; repair-separation.json. 原証拠は同Workdir限定。",
+    "rowOverrides": [
+      {
+        "id": "standalone/host[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 13,
+        "testPath": "crates/standalone/tests/host.rs",
+        "sha256": "73f7e478387b3cc5fd6b5466540d5705790fd6291702c3e6121c4390d33625e8",
+        "reason": "Headless local Host actually runs typed text/tool traffic, persists/restores history/tasks/notifications/cwd/scope and preserves local authority. Startup/restore must fail closed on store failure, occupied scope, invalid profile, missing cwd, incomplete/new metadata, concurrent or unproven-stale lease and retired memory policy.",
+        "necessaryConnection": "Keep actual Host/Client/Read path and Unix relay/restore assertions. Pure metadata/lease unit tests cannot establish protocol history or authority admission. No live provider, workspace Server or TUI is required.",
+        "remainingGap": [
+          "All suite case groups and inline helpers read; no unread test-body group is being hidden. Whole-suite R withheld: StandaloneWorkerStore lease proof/recovery, memory migration and all Host start/finalization/shutdown failure branches are not exhaustively crosschecked (crates/standalone/src/store.rs:1-1191; crates/standalone/src/host.rs:146-532,678-808). No safe whole-suite simplification conclusion."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "standalone/subjektiv[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 9,
+        "testPath": "crates/standalone/tests/subjektiv.rs",
+        "sha256": "160cefd191e0bea8f0c092dac856abca803ca28a54941bd2d7bac1155577ec60",
+        "reason": "Explicit Subject selection is durable across Workers. Unselected enabled features are inert; disabled/replaced storage scope rejects. Remember stages committed sources, real generic Jobs consolidate memory/surface, extraction uses committed sources, and post-apply transport loss must not reapply effects. Kernel lease excludes a second process and recovers after abnormal exit.",
+        "necessaryConnection": "Retain real Subject catalog reopen, actual staging/apply/surface persistence and process lease. A fake mutex or pure candidate transform cannot prove cross-process exclusion or committed-memory survival. No live LLM/network service needed.",
+        "remainingGap": [
+          "All test bodies and script helper groups read. Whole R withheld: not every Subject authority/admission/extract/consolidation result-recovery branch has been followed through production (crates/standalone/src/subjektiv.rs:1-2037 and its admission/authority/journal modules). The helper-heavy model script must not be treated as production proof by itself."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "standalone/jobs[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 10,
+        "testPath": "crates/standalone/tests/jobs.rs",
+        "sha256": "839ee20e77964f1161d5f4bb30550d0ea56846ae1c7f9089aea0293513a5ba8b",
+        "reason": "Host-owned result Jobs are separate from dialog; exact request replay does not reexecute; reserved results resume same attempt on restore. Capacity/cancel/wait ownership, explicit bounded retries, timeout failure, cleanup evidence, profile rejection and process-loss indeterminacy remain distinct.",
+        "necessaryConnection": "Retain real wait/cancel ownership, durable attempt identity, cleanup receipts and self-process loss. A fabricated failed row cannot prove process-loss behavior; prose is not SubmitJobResult. No live model or nested Cargo build is needed.",
+        "remainingGap": [
+          "All suite cases/inline helpers, including ignored child entry, reviewed. Whole R withheld: production start/admission/terminal-error ownership and all JobStore attempt/cleanup transitions not exhaustively reviewed (crates/standalone/src/jobs.rs:560-841,935-1068; crates/standalone/src/job_store.rs:1-2842). No claim that its real one-second timeout is removable."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/compact_events_test[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [
+          "BP-C1"
+        ],
+        "staticCases": 36,
+        "testPath": "crates/worker/tests/compact_events_test.rs",
+        "sha256": "f62a45b673ea77fae66fe3b3833bf23d61764bd815562b53521a0e60386d39f7",
+        "reason": "Compaction lifecycle/progress/metrics match actual pre-run, request-threshold, manual/cancel/error/resume paths. Active-segment CAS/drift and failed activation preserve durable history; inherited summaries/protected journal provenance and reference/retained metadata remain intact. Hard input/output limits reject before unsafe request/activation; diagnostics survive internal compactor cleanup.",
+        "necessaryConnection": "Keep parent-to-internal-compactor-to-store/request/metrics wiring and fault-injected segment commit. Pure input summarization cannot prove CAS, lifecycle ordering, persisted diagnostic or source-append fencing.",
+        "remainingGap": [
+          "All root case groups and included diagnostics tests/helpers read. Whole R withheld: full compaction input/activation/CAS/protected-input and Controller ordering paths are not exhaustively traced (crates/worker/src/compact/input.rs:1-498; crates/worker/src/worker.rs:8983-9270). C1 is an isolated static lead, not whole-suite approval, implementation, measured speed or adopted reduction."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/controller_test[test]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 63,
+        "testPath": "crates/worker/tests/controller_test.rs",
+        "sha256": "c124a087b577f72bdaeb174f078fb3a8f34dc7211ad48099bcc9de84d353e544",
+        "reason": "Controller owns admission, state transitions, durable submit/notify receipts, pause/resume/cancel/rollback, command snapshots/ownership/lag, profile-feature tool surfaces and Subject Job input supply fences. Shutdown closes admission before terminal confirmation; peer/discovery operations must not implicitly start or grant Workers.",
+        "necessaryConnection": "Keep actual Controller admission/event/state behavior and Workdir command ownership. Pure state helpers cannot prove ordering, observer cleanup, durable queue receipts or provider-lag snapshot refresh. Preserve final supply-boundary revocation checks for both Journal and consolidation Jobs.",
+        "remainingGap": [
+          "All 60 root test declarations/case groups plus included supply/environment helper tests reviewed. Whole R withheld: full running/paused/notification/maintenance/command-event production state machine not exhaustively audited (crates/worker/src/controller.rs:2398-5426). Exact settlement fence for every removable wait is unproved; a fixed sleep list is not a removal proof."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/worker_events_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 1,
+        "testPath": "crates/worker/tests/worker_events_test.rs",
+        "sha256": "f43b99b98b2f782ea4fdc39e40baac12f4c48436425904a0aea11069acba8539",
+        "reason": "Errored summary contains the specific Internal SubWorker name and failure message; not a lifecycle-state or authorization proof.",
+        "necessaryConnection": "Pure typed WorkerEvent -> production render_event -> string assertions. Starting a child would add no meaning to this one rendering case.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "worker/service_contract_architecture_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/worker/tests/service_contract_architecture_test.rs",
+        "sha256": "22a6f2d3f13186df98ca783dc89dbf333990fd14d5e7f133ad7d96c073b151e2",
+        "reason": "Representative neutral-contract and consumer source inputs are visited syntactically for forbidden provider namespaces, including grouped/renamed imports and qualified type/expression paths.",
+        "necessaryConnection": "Source architecture guard: include_str inputs -> syn parse -> visitor -> dependency vector. No Worker/store/live provider needed.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "yoi-workspace-server/server_config_cli[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/workspace-server/tests/server_config_cli.rs",
+        "sha256": "0b4ee0012ab2c0511d70ecdcd4370617ab28a772c1dfc810d7d344d5127ea274",
+        "reason": "Missing default/explicit host config fails startup before storage creation; generated browser example remains inactive and reinitialization never overwrites it.",
+        "necessaryConnection": "Real product executable in isolated HOME/config/data trees; fixture owns output files, kill-on-drop and bounded wait/reap. Preserve actual subprocess CLI dispatch and fs absence/byte-equality observations, not a mocked loader.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "mcp/stdio_lifecycle[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": [
+          "BQ-M1",
+          "BQ-M2"
+        ],
+        "staticCases": 14,
+        "testPath": "crates/mcp/tests/stdio_lifecycle.rs",
+        "sha256": "7a06669a232329461f5c358b574104466b2116a50b4fe558418a7330f8d87dd4",
+        "reason": "Stdio lifecycle initializes, bounds pagination/diagnostics, preserves normal/tool-error/protocol-error distinctions, refuses unsupported sampling, and reaps uncooperative children; timed-out partial write closes before reuse.",
+        "necessaryConnection": "Real test-owned MCP mock executable, JSON-RPC pipes and production client/child cleanup; no live external MCP or compiler launch necessary during test body.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/parallel_execution_test[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "candidateIds": [],
+        "staticCases": 48,
+        "testPath": "crates/agen/tests/parallel_execution_test.rs",
+        "sha256": "ec5ae6e24e09fbd6cd1779eae9a2b2ce206a52a24613ed51d37757489535304f",
+        "reason": "Tail cases preserve owned tool terminalization, cancellation/pause deadlines, natural safe boundaries, typed execution failures, atomic UTF8 content limits and commit-before-publication/restart-no-reexecution. Whole root not certified here.",
+        "necessaryConnection": "Scripted model -> real Engine dispatch/owned Tool -> history observer -> publication -> next request/serialized restore. Keep actual synchronization and side-effect counters.",
+        "remainingGap": [
+          "Root1-3200 remains unread or uncertified in reconstructable BQ ledger. Engine early/normal admission, result finalization, retry and interruption ranges were substantially expanded, but that cannot replace reading missing full case/helper groups. Whole-suite meaning/efficiency conclusion remains P; no no-change claim for unclosed cases."
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/transport_retry_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 4,
+        "testPath": "crates/agen/tests/transport_retry_test.rs",
+        "sha256": "d4c4ec7cdc68a67f1ba6498f6dd7edf8948245d263049d62a5fddf6ab56bb6f2",
+        "reason": "HTTP transport sends exactly one request and preserves status/Retry-After; SSE parse error is a stream item and never internally reopens. Retry policy belongs to Engine.",
+        "necessaryConnection": "Real local wiremock HTTP connection -> production HttpTransport<DummyScheme>::stream -> status or SSE error and received-request counts. Dummy parser is intentionally minimal; no live provider.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/response_completion_compatibility_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 13,
+        "testPath": "crates/agen/tests/response_completion_compatibility_test.rs",
+        "sha256": "3b4f4de150cad334f7085c7bd7cd8e85a441b7c59db476a6ae376893d7b63474",
+        "reason": "Production SSE adapters accept response-complete clean EOF without continuation; overload retry shares budget, preserves committed output and never replays side effects after early execution.",
+        "necessaryConnection": "Scripted raw frames or production-decoded Events -> real Engine -> requests/history/tool counters. No HTTP needed to prove decoder-to-Engine routing in these cases.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/engine_state_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": [
+          "BQ-A1",
+          "BQ-A2"
+        ],
+        "staticCases": 28,
+        "testPath": "crates/agen/tests/engine_state_test.rs",
+        "sha256": "a7277921de5f1b5c8f89fa8096e04b01b0a0d43ffd3928468a3fa2f91f0fde57",
+        "reason": "Mutable/Locked transitions preserve configuration/history, durable append errors prevent effects, typed interceptor/terminal-observer failure retains original exit, and logical-run budgets survive pause/yield/resume.",
+        "necessaryConnection": "Real Engine and History with scripted client/interceptors/counting tool. Fake persistence callback deliberately tests gate ordering, not DB durability.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/image_recovery_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 18,
+        "testPath": "crates/agen/tests/image_recovery_test.rs",
+        "sha256": "c7d72b89af47eb0e9bd2433b6a36fc8df7808dd747fd3aea8ecae0d803400777",
+        "reason": "Image recovery selects largest pixels not file size, keeps pairing, commits before rewrite/resend, bounds candidate exhaustion and refuses post-output/tool replay or untrusted diagnostic retry authority.",
+        "necessaryConnection": "40-byte PNG-header fixtures, scripted HTTP/SSE/provider errors, production Engine+Responses decoder and callback/side-effect observations. Keep actual decoder for malformed/error fields.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/callback_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 8,
+        "testPath": "crates/agen/tests/callback_test.rs",
+        "sha256": "0cf0f5270b210beebf04969976bdb5b225a5d3fb8be2a321a21a6e7309648729",
+        "reason": "Closure callbacks preserve delta/stop/call/turn/result/usage/retry events; output-limited content matches saved history, next request and publication without body leaks or warning callbacks.",
+        "necessaryConnection": "Scripted streams and real Engine timeline/result limits; run-scoped tracing subscriber and simple tools. No global logging/real provider/store required.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "agen/annotated_history_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "candidateIds": [],
+        "staticCases": 4,
+        "testPath": "crates/agen/tests/annotated_history_test.rs",
+        "sha256": "74fb7c8a5289ffe018a40b96b5e9a5dc9ec2bcc7cfba89e54cfe6094888ca4bb",
+        "reason": "History pairs host annotations with Items, preserves lifecycle identity, rejects uncommitted appends and retains pairing during truncate/replacement.",
+        "necessaryConnection": "Real annotated Engine/History and observing interceptor; annotation callback is commit seam, not proof of a database.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-execution/evidence.json"
+      },
+      {
+        "id": "feature-permissions/wire_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 8,
+        "testPath": "crates/feature-permissions/tests/wire_contract.rs",
+        "sha256": "69d5ed18ca30372f593fb40fc55aa8b48adb0d13aa1f2e98cfc373ba5d453c6c",
+        "reason": "JSON/TOML exact wire shapes/identifiers/missing and unknown authority/payload rejection; tiny independent fresh mutations.",
+        "necessaryConnection": "Public Serde codecs only, not Host resolution or operation authorization.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "feature-permissions/resolution[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 19,
+        "testPath": "crates/feature-permissions/tests/resolution.rs",
+        "sha256": "919552734172e72a0a67d58042f1aaec7292ae34d942487f2ebb3ce40cfa2ade",
+        "reason": "All19 API histories and helpers: atomic graph/set/feature updates, foreign/retired handles, provenance, stale results, exclusion precedence, frozen child/Job exact ceilings/revocation. Tiny fresh Host graphs.",
+        "necessaryConnection": "Production in-memory registry/resolve/allows/delegation/Job semantics, not authenticated loader/path/provider/execution.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "feature-permissions/generated_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 1,
+        "testPath": "crates/feature-permissions/tests/generated_contract.rs",
+        "sha256": "00cebd46e4ba5139cf0e15b81597d9c2c08cae75d5148b89e052e58c274267cb",
+        "reason": "Actual saved Web TS artifact vs current production typescript(); single generation/freshness obligation.",
+        "necessaryConnection": "Generated text byte contract, not typechecking/runtime validation.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "error-contract/contracts[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 32,
+        "testPath": "crates/error-contract/tests/contracts.rs",
+        "sha256": "bcb8b3a50a51c413ed03f6ed7ad5fad7ee739f263c8584bdb573677a99b3fca2",
+        "reason": "All32 bodies/shared domains: facts→projection→codec/RFC/compatibility, audience current disclosure/source preservation, exact resource budgets, duplicate original JSON, opaque/corrupt distinction, classification/URI grammar, one-shot fallback. Inputs are minimal limit/overflow boundaries.",
+        "necessaryConnection": "Production codecs/projection with fixture policy/effects, not real auth/storage/HTTP/cleanup/audit/delivery.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "builtin-source/catalog[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 3,
+        "testPath": "crates/builtin-source/tests/catalog.rs",
+        "sha256": "9bc6c8328857d9d6d5427130088fd0f5b3fd9ad525c728799b033708ba35ac95",
+        "reason": "Closed real catalog/source/import metadata, per-root DFS cycles and async-chat base edge; tiny graph not excessive.",
+        "necessaryConnection": "Metadata/digest/import graph only, not every DCDL policy semantics/launch/authority.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "yoi-plugin-pdk/wit_bindgen_probe[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 1,
+        "testPath": "crates/plugin-pdk/tests/wit_bindgen_probe.rs",
+        "sha256": "2a2a186c0c3c4a35b884ee8acf9559768b3d8c3e652ffd51a4c855ed4a8830b1",
+        "reason": "Actual generated Tool world and production adapter output/error arms; one tiny test.",
+        "necessaryConnection": "Generated/direct Guest glue, not component instantiation or imported Host calls.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "yoi-plugin-pdk/ticket_bindgen_probe[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/plugin-pdk/tests/ticket_bindgen_probe.rs",
+        "sha256": "ff7de85f2e04ff08173d0942b53940f7e0a42ad28428acb25a069c603eebefd3",
+        "reason": "Actual additive-world Tool ABI and exact older WIT bytes/world identity; distinct compile/contract guards.",
+        "necessaryConnection": "No Ticket resource call or authorization; compile connection not executed by pilot.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "yoi-plugin-pdk/service_bindings[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 2,
+        "testPath": "crates/plugin-pdk/tests/service_bindings.rs",
+        "sha256": "1939ffde91674acd0bd128e127b8738ef4f71a16d92fa86357cb2fb8ec9d59e0",
+        "reason": "Production lifecycle error mapping/stop success plus exact pins; RetryAfter(20) is an uninvoked return stub, not wait.",
+        "necessaryConnection": "on_event not invoked; no scheduler/retry/ack/real component/Host guarantees.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "config-source-wasm/config_source_wasm[cdylib+rlib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 3,
+        "testPath": "crates/config-source-wasm/src/lib.rs",
+        "sha256": "3cddec256836a1e3cdb57b489374be9214f2def3f2252d1b4fced8f105f4f01d",
+        "reason": "All3 helpers/tests: applied content/restore diagnostics, non-ASCII completion/read-only builtin, unknown builtin vs positive same-suffix Workspace relative import. Two entries necessary, not bulk input.",
+        "necessaryConnection": "Rust/shared LS/parser/import/diagnostic path, not browser-WASM/JS exports/serialization execution.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "plugin-plan/plugin_plan[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 9,
+        "testPath": "crates/plugin-plan/src/lib.rs",
+        "sha256": "e25f1e4ed275a5d1a2faaebbb518b7e76acd22dab279d5371a8fc86e391eadb1",
+        "reason": "All9 cases and constructors: exact persisted wire/fingerprint, metadata matching/revocation, malformed/canonical/provenance/duplicate/129 overflow, grant/surface/binding and additive Ticket/Service limits. Tiny pure inputs.",
+        "necessaryConnection": "Projection/canonical pin model, not trusted catalog admission/current authorization/component execution.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "manifest/manifest[lib]",
+        "previousStatus": "U",
+        "status": "U",
+        "disposition": "unreviewed",
+        "candidateIds": [],
+        "staticCases": null,
+        "testPath": "crates/manifest/src/lib.rs",
+        "sha256": "909b94ddfb5722bf1af2665b50f4d8fddc31825f88e5b6f0794400bb308f3486",
+        "reason": "Only Cargo manifest and plugin.rs:1–35,361–390 constants read. All other bodies/helpers unclosed; remains U.",
+        "necessaryConnection": "No suite-wide semantic/efficiency judgment from scans.",
+        "remainingGap": [
+          "Manifestはplugin定数の部分読取だけ。全test body/helper/その他製品経路は未見直し。"
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "flow/flow[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": [
+          "BQ-F1"
+        ],
+        "staticCases": 25,
+        "testPath": "crates/flow/src/lib.rs",
+        "sha256": "98e20ca6f9f0c3fc5ea65fa48496dc4401c30ee3564e45aae61387f2d0247b2f",
+        "reason": "All25 bodies/helpers/compiler/coordinator/selector/recipe/observation paths: real typed graph/reject/identity/restore/pinning with scripted verifier. BQ-F1 immutable definition preparation; FS1 separate static mismatch.",
+        "necessaryConnection": "No natural-language verifier judgment/MR publication/domain authority/side effect guarantee.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "memory/memory[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 5,
+        "testPath": "crates/memory/src/lib.rs",
+        "sha256": "ef8067e3e2f2cc055c28ba7d1ccee348ee61df67ab716b1c4d7a8f75a6992305",
+        "reason": "All5 cases/all7 modules: schema2 staging, taxonomy, source/evidence record preservation, optional historical origin fingerprint and availability without body. Tiny pure DTO/constructor work.",
+        "necessaryConnection": "No actual Memory persistence/isolation/consolidation/pointer commitment/Subject authority.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "secrets/secrets[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 5,
+        "testPath": "crates/secrets/src/lib.rs",
+        "sha256": "1aa9b45b8d20b2d97e439556cbe3bd745bcb9c6de4903bd93c6c4454ac1822d3",
+        "reason": "All5 cases/helper/whole library: real TempDir set/sync/rename/get/list/delete, persisted tamper/wrong key/Debug/plaintext and128+1 invalid IDs. Keep fresh stores/real I/O.",
+        "necessaryConnection": "Obfuscation/integrity wire/store checks when run, not strong keychain/crypto guarantee/lost-update serialization/memory erasure.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "subjektiv-api/subjektiv_api[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_efficiency_change_needed",
+        "candidateIds": [],
+        "staticCases": 13,
+        "testPath": "crates/subjektiv-api/src/lib.rs",
+        "sha256": "26b7611bb6b682060c6e310382ba2bad9ea2a397d122de4943f836d105330556",
+        "reason": "All13 declarations including conditional TS case: claimed identities/unknown fields, required-null/counters/schema, sparse/older cursors, byte/Unicode limits, initialization; normalized artifact freshness. Tiny bounded inputs.",
+        "necessaryConnection": "Wire/schema/validate/text freshness only, not real HTTP/WebSocket/storage/Notify/model processing/current authority.",
+        "remainingGap": [],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      },
+      {
+        "id": "server-api/server_api[lib]",
+        "previousStatus": "P",
+        "status": "P",
+        "disposition": "partial_with_existing_candidate",
+        "candidateIds": [
+          "BP-OC1"
+        ],
+        "staticCases": 191,
+        "testPath": "crates/server-api/src/lib.rs",
+        "sha256": "8cee8c740601e1143b1190becb71ed9b10d729957ae7c479519be9f080b61343",
+        "reason": "Root test bodies and exact BP TypeScript helper gaps covered; other module and root product/DTO complements unclosed.111 root/helper declarations is not111 passes or111 fully closed caller paths.",
+        "necessaryConnection": "DTO/schema/metadata/generator/checked-in text contracts; no executed authority/cryptographic/live-network/persistence/actual process guarantee.",
+        "remainingGap": [
+          "Server API libは既38sourcefile mapと局所191宣言のみ、全case/caller結果・拒否経路は未閉鎖。"
+        ],
+        "workdirEvidence": "target/t921-bq-20261209/meaning-contracts/evidence.json"
+      }
+    ],
+    "reuse": "記録候補は文書だけ。固定df5d/code787bの実失敗runと不変sourceの静的判断を再利用し、局所launcher拒否や新修理へ旧passを流用しない。新candidate/reflection/approvalはMR証拠を参照。"
+  },
+  "bpFollowup": {
+    "source": "787baad6b5b39c6c48722fb964820e8506677053",
+    "tree": "c620c10ed2670825839a0fb3f99f2f5703696d1a",
+    "basis": "Apply bmFollowup, boFollowup and postsDispositionUpdate, then these exact32 prior-U overrides. Only26 reach R;6 are partial. Static meaning review is not runtime success. Original BI/BM/BO snapshots preserved.",
+    "total": {
+      "N": 143,
+      "R": 57,
+      "P": 10,
+      "U": 76
+    },
+    "counts": {
+      "Rust": {
+        "N": 138,
+        "R": 56,
+        "P": 10,
+        "U": 72
+      },
+      "DOC": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "Web": {
+        "N": 2,
+        "R": 0,
+        "P": 0,
+        "U": 2
+      },
+      "UX": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "TOOL": {
+        "N": 1,
+        "R": 1,
+        "P": 0,
+        "U": 0
+      }
+    },
+    "wholeDisposition": {
+      "noChangeNeeded": 43,
+      "improvementCandidatesRemaining": 13,
+      "validatedImplementationCandidates": 1,
+      "adoptedAtRecording": 1,
+      "newlyImplementedOrAdoptedInBP": 0
+    },
+    "publication": "BO C1 adopted at787b via completed MR01a258ae; BP adds documentation/semantic judgments only, no new optimization. Its own publication belongs to the BP MR evidence.",
+    "measurement": "Ordinary full-workspace preparation incomplete: first parent observer NotCapable/Cargo terminal unknown, own group recovered; later721.013954s timeout124/SIGTERM/no build-finished. Conservative805.086954s preparation upper bound; root0/unstarted, all standard legs unrun. No current all-root pass or Server body attribution.",
+    "evidence": "../develop-integration-bi.md#bp追補787bの通常準備未到達と意味レビュー2026-12-09",
+    "workdirEvidence": "target/t921-bp-20261209/{meaning-contracts,meaning-execution}/{RESULT.md,evidence.json}; contracts-parent-audit.json; coverage-parent-audit.json; preparation-audit/{RESULT.md,evidence.json}; resource-authority.md. Local evidence not promised from another clone.",
+    "rowOverrides": [
+      {
+        "id": "server-api/server_api[lib]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial_with_candidate",
+        "staticCases": 191,
+        "testPath": "crates/server-api/src/lib.rs",
+        "sha256": "8cee8c740601e1143b1190becb71ed9b10d729957ae7c479519be9f080b61343",
+        "reason": "Only selected canonical OpenAPI/artifact and DTO/caller paths closed; main root tests and other source modules remain unclosed. Never promote an inventory/name scan to whole-target review.",
+        "judgment": "BP-OC1 targets repeated full graph construction and JSON round trips. Do not replace real canonical contract with a narrowed fake graph. Other fixtures/corpus/waits not whole-assessed.",
+        "candidateIds": [
+          "BP-OC1"
+        ],
+        "unclosed": "Main server_api root tests, TS modules and other source modules remain unclosed; exact certified ranges/complements in meaning-contracts/evidence.json.partialServerLibrary."
+      },
+      {
+        "id": "server-api/worker_create_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/worker_create_contract.rs",
+        "sha256": "97cb3bfedd943ea30259fd908a22293bb35084c653f742887f9763ca72646a08",
+        "reason": "Both cases and request/ServerTask helpers assessed: 3 statuses times 3 real generated client selectors, and canonical 504 dual-media schema.",
+        "judgment": "Two captured ~1.6 KiB bodies plus encoded timeout are necessary distinct causes; 3-second deadline is only a ceiling. Retain all nine route/status combinations. Only canonical graph preparation/round trip is a candidate.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/merge_request_lifecycle_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/merge_request_lifecycle_contract.rs",
+        "sha256": "8adfaf1b3c2887b619e4b3ec4f16b32bf62828eccf4675e1b11d4d9a0c95aff4",
+        "reason": "Both cases assessed: canonical state/provenance/exposure/aggregation-negative and actual TS closure; seven valid plus eleven invalid lifecycle shapes.",
+        "judgment": "Small state matrices needed to reject missing, foreign and misplaced evidence. Current whole schema generation remains a connection guarantee; BP-OC1 only changes preparation, not reach.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/runtime_enrollment_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 9,
+        "testPath": "crates/server-api/tests/runtime_enrollment_contract.rs",
+        "sha256": "c0b8270003c2f98de1fc886c93d938f282f904e50d910bb16799d7cac6188a5b",
+        "reason": "All nine including gated TS case assessed: signing/null/order, independent hash vector/all seven mutations, closed/nested DTO rejection, timestamp input/output bounds, binding/connection facts, enums/schema/TS and five operations proof vs owner.",
+        "judgment": "Minimal strings/one-element list; seven mutations are field-binding coverage. Invariant original signing bytes could be hoisted but tiny, not separately prioritized. BP-OC1 applies to canonical generation only.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/subject_delete_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/subject_delete_contract.rs",
+        "sha256": "602fbbde0166d75b8e0666a4544bdc95f75cb2b02487d91ab58d952e3aaa8408",
+        "reason": "Both cases assessed: old retire path absent, correct DELETE + required operation body; missing identity/force rejected, both completion values, saved retired compatibility.",
+        "judgment": "Already minimal payloads. Keep old-route and force negatives plus false/true completion. Candidate only canonical graph preparation.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/error_schema_identity[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/error_schema_identity.rs",
+        "sha256": "53a0658701e7d3c889736aa7ecf1bf195a1da10b277a088d11e442ca25aabfa4",
+        "reason": "Both cases plus builder/component_name and all six real domain wrapper DTOs assessed: specialization reference distinction, repeated-domain idempotence and deliberate actual name collision.",
+        "judgment": "Six domains represent different specialization identities; one fake domain cannot replace them. Fresh mutable builder for intentional collision. Bounded inputs, no waits or oversized fixture."
+      },
+      {
+        "id": "server-api/ticket_subject_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/ticket_subject_contract.rs",
+        "sha256": "046762398483806d2c5ffdf92eeeb0799f86b803ce93a51e161630226d7b8ab5",
+        "reason": "Both cases assessed: two exact string Subject principals round trip through assignment and query; three retained legacy principal forms; four malformed Subject forms rejected.",
+        "judgment": "Tiny distinct identity table, no real network/DB/FS required; no repetitive setup, waits or oversized input."
+      },
+      {
+        "id": "runtime-api/runtime_api[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 24,
+        "testPath": "crates/runtime-api/src/lib.rs",
+        "sha256": "f1dacd91381b55ff13e7dfc21537b8450472e7802aabe5ceaf7891c1017a1d04",
+        "reason": "All 24 embedded cases: root18, control4, management1, startup1. RoundTripService, test_error, Workdir visibility/telemetry/storage and HTTP adapters assessed, including rejection and normalization boundaries.",
+        "judgment": "All enum causes are correctness matrix, not overlarge corpus. 512/513 strings and raw duplicate JSON guard precise rejection. Empty captures/tiny payloads; no sleeps. Preserve one listener rather than proliferate setup."
+      },
+      {
+        "id": "api-macros/http_adapters[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/api-macros/tests/http_adapters.rs",
+        "sha256": "7c7e4985f5ba347a37c27e54e5b1e307cd13ec754bf9f61ab385bb6c72c1b0fc",
+        "reason": "All five plus service/authorizer/malformed/oversized/slow/header helpers assessed: manual WebSocket declaration route, normalized transport, declared headers/status, binary limits and strict URLs.",
+        "judgment": "Upload0/2/4/5 under limit4 already minimal. Slow helper100ms drives request deadline10ms; do not delete timeout stimulus or count full100ms as successful wait. No huge corpus."
+      },
+      {
+        "id": "api-macros/error_hooks[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/api-macros/tests/error_hooks.rs",
+        "sha256": "4cf4b938f25b6834193570cce5dabb7f52afd983aeb943df5c706f814538e13a",
+        "reason": "All five and projection/budget/server/wire/client/legacy helpers assessed: non-Clone Arc, hook/legacy/invalid fallback, byte/depth/URI, actual metadata/unknown/corrupt/size and 413 cause.",
+        "judgment": "8192 body vs4096 contract and128 transport bounded; smaller4097 possible but not justified priority. Missing/duplicate/wrong media and status remain distinct. 5-second deadlines are ceilings, no fixed sleeps."
+      },
+      {
+        "id": "api-macros/binary_responses[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/api-macros/tests/binary_responses.rs",
+        "sha256": "278a8b761b44d58652a2f7616a910b73a0038fe42464132531ae86ddfeeb1643",
+        "reason": "All five plus DownloadService and Server start/client/Drop assessed: raw/generated exact bytes+empty+304/header, metadata/OpenAPI, JSON errors/status, missing/invalid/duplicate header, fixed/chunked exact limit and limit-minus-one.",
+        "judgment": "Small non-UTF8/non-JSON byte string essential discriminator. Two-chunk split and two collection boundaries already small. No waits, fresh listener per server and task abort on Drop."
+      },
+      {
+        "id": "api-macros/openapi[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/api-macros/tests/openapi.rs",
+        "sha256": "0360ae843a567fca9df2e3ae0e61bf8f7f42d6f8a5d11bfb01bd7dcde3262951",
+        "reason": "All six and document/reference walker/schema hooks/builders assessed: fresh determinism + independent parser, wire/schema/nullability/binary/headers, collision/ambiguous/dangling rejects, real file export, error media status isolation and distinct media closure.",
+        "judgment": "Two fresh document calls are necessary determinism evidence; mutable negative builders cannot share. Real file export cannot collapse to pure serialization. Repeated tiny fixture generation is low value, not separate candidate."
+      },
+      {
+        "id": "api-macros/error_metadata[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/api-macros/tests/error_metadata.rs",
+        "sha256": "11617c3b7398593d502fa71c04306fbb66799db6e3a713fa8d85a36530389a8c",
+        "reason": "Both plus generated Service/PublicError/input and deliberately failed Serialize assessed: 502/400/413 Arc metadata with unchanged JSON, success absence, and no misleading metadata after failed encoding at502/500.",
+        "judgment": "33 bytes over32-byte limit minimal; no real external network/DB/FS needed for server-local extensions. No wait/oversized fixture or redundant negative case."
+      },
+      {
+        "id": "api-macros/compile_fail[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/api-macros/tests/compile_fail.rs",
+        "sha256": "36ed84f8f5f272b735c3c4551564413224735996a942d2666c0120858efb9402",
+        "reason": "Harness and every one of34 UI Rust/expected diagnostic pairs assessed: route/id/marker, body kind/count/named type, status/header, hook/media, WebSocket syntax/frame/method/path branches, and compiler privacy/variant negatives.",
+        "judgment": "10424 total Rust input bytes,43 expected error entries are bounded correctness corpus, not43 registered tests. Similar prose across JSON/binary or HTTP/WS enters distinct normalization branches. Keep every pair and diagnostic. No compiler executed here."
+      },
+      {
+        "id": "api-macros/renamed_dependency[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/api-macros/tests/renamed_dependency.rs",
+        "sha256": "937bec939fec94c883c126a2a881ccec0e54b885f024907e0ca6ba5bb0be7d44",
+        "reason": "Single case and Fixture allocation/Drop/manifests/source/target selection assessed: fresh isolated alias yoi-api consumer must cargo check successfully every invocation.",
+        "judgment": "One tiny consumer;1000 allocation attempts retry name collisions, not ordinary repetition. Existing separate nested artifact target avoids outer target lock; Cargo owns invalidation. No further mandatory shrink, no actual process started here."
+      },
+      {
+        "id": "api-macros/expansion[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/api-macros/tests/expansion.rs",
+        "sha256": "b2675492b9bcd917ebcdcdac01d7ed058364d047cf06ffcdc3c5026ec03fc0d7",
+        "reason": "Single bounded positive case and all seven declaration fixtures/type helpers assessed: type connections/order, raw/unusual identifiers, wrapper, binary/empty, declared status/header and WebSocket frame types.",
+        "judgment": "No runtime corpus, waits, process or filesystem fixture; removing declarations loses distinct positive type/identifier branches. No change."
+      },
+      {
+        "id": "standalone/host[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "staticCases": 13,
+        "testPath": "crates/standalone/tests/host.rs",
+        "sha256": "73f7e478387b3cc5fd6b5466540d5705790fd6291702c3e6121c4390d33625e8",
+        "reason": "Headless local Host actually runs typed text/tool traffic, persists/restores history/tasks/notifications/cwd/scope and preserves local authority. Startup/restore must fail closed on store failure, occupied scope, invalid profile, missing cwd, incomplete/new metadata, concurrent or unproven-stale lease and retired memory policy.",
+        "judgment": "Keep state/lease/Controller isolation per case. Immutable launch literals may be shared, but sharing the Host, allocation, DB or writable cwd would invalidate exclusion/restore guarantees. No justified shrink adopted.",
+        "unclosed": "All suite case groups and inline helpers read; no unread test-body group is being hidden. Whole-suite R withheld: StandaloneWorkerStore lease proof/recovery, memory migration and all Host start/finalization/shutdown failure branches are not exhaustively crosschecked (crates/standalone/src/store.rs:1-1191; crates/standalone/src/host.rs:146-532,678-808). No safe whole-suite simplification conclusion."
+      },
+      {
+        "id": "standalone/subjektiv[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "staticCases": 9,
+        "testPath": "crates/standalone/tests/subjektiv.rs",
+        "sha256": "160cefd191e0bea8f0c092dac856abca803ca28a54941bd2d7bac1155577ec60",
+        "reason": "Explicit Subject selection is durable across Workers. Unselected enabled features are inert; disabled/replaced storage scope rejects. Remember stages committed sources, real generic Jobs consolidate memory/surface, extraction uses committed sources, and post-apply transport loss must not reapply effects. Kernel lease excludes a second process and recovers after abnormal exit.",
+        "judgment": "Mock response scripting is already centralized. Do not share mutable Subject/Job state across cases or replace kernel lease by a process-local fake. Repeated script construction has no demonstrated measured cost. No optimization adopted.",
+        "unclosed": "All test bodies and script helper groups read. Whole R withheld: not every Subject authority/admission/extract/consolidation result-recovery branch has been followed through production (crates/standalone/src/subjektiv.rs:1-2037 and its admission/authority/journal modules). The helper-heavy model script must not be treated as production proof by itself."
+      },
+      {
+        "id": "standalone/selected_subscription[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/standalone/tests/selected_subscription.rs",
+        "sha256": "25e3f93e22473a37a0333034d0590548b2b1b0707bf2aefdda7f5c7bd0bca9cb",
+        "reason": "A root subscription exposes child discovery without child body; selecting by visible saved Session ID exposes only that child. Names/foreign IDs do not select. Selected views cannot dispatch even read-shaped methods; closing one selected connection does not remove another. Reconnect restores child reply while root still handles its own completions.",
+        "judgment": "No oversized fixture or fixed sleep found. Keep actual protocol wiring; do not substitute a prebuilt selected snapshot. No further mandatory simplification identified."
+      },
+      {
+        "id": "standalone/jobs[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "staticCases": 10,
+        "testPath": "crates/standalone/tests/jobs.rs",
+        "sha256": "839ee20e77964f1161d5f4bb30550d0ea56846ae1c7f9089aea0293513a5ba8b",
+        "reason": "Host-owned result Jobs are separate from dialog; exact request replay does not reexecute; reserved results resume same attempt on restore. Capacity/cancel/wait ownership, explicit bounded retries, timeout failure, cleanup evidence, profile rejection and process-loss indeterminacy remain distinct.",
+        "judgment": "Immutable request/model event constructors are already shared. Keep fresh services/DBs and real execution ownership; do not share mutable outcomes or replace cleanup receipts with constants. No validated reduction.",
+        "unclosed": "All suite cases/inline helpers, including ignored child entry, reviewed. Whole R withheld: production start/admission/terminal-error ownership and all JobStore attempt/cleanup transitions not exhaustively reviewed (crates/standalone/src/jobs.rs:560-841,935-1068; crates/standalone/src/job_store.rs:1-2842). No claim that its real one-second timeout is removable."
+      },
+      {
+        "id": "worker/compact_events_test[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial_with_candidate",
+        "staticCases": 36,
+        "testPath": "crates/worker/tests/compact_events_test.rs",
+        "sha256": "f62a45b673ea77fae66fe3b3833bf23d61764bd815562b53521a0e60386d39f7",
+        "reason": "Compaction lifecycle/progress/metrics match actual pre-run, request-threshold, manual/cancel/error/resume paths. Active-segment CAS/drift and failed activation preserve durable history; inherited summaries/protected journal provenance and reference/retained metadata remain intact. Hard input/output limits reject before unsafe request/activation; diagnostics survive internal compactor cleanup.",
+        "judgment": "C1 can propose a field just above the byte cap while retaining real Journal fallback path, safe warning/secret assertions, source nonmutation and provider behavior. Do not shrink grow/token/inherited-summary fixtures without deriving each threshold. Do not share mutable Worker/store or fault arm across cases.",
+        "unclosed": "All root case groups and included diagnostics tests/helpers read. Whole R withheld: full compaction input/activation/CAS/protected-input and Controller ordering paths are not exhaustively traced (crates/worker/src/compact/input.rs:1-498; crates/worker/src/worker.rs:8983-9270). C1 is an isolated static lead, not whole-suite approval, implementation, measured speed or adopted reduction."
+      },
+      {
+        "id": "worker/controller_test[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial_with_candidate",
+        "staticCases": 63,
+        "testPath": "crates/worker/tests/controller_test.rs",
+        "sha256": "c124a087b577f72bdaeb174f078fb3a8f34dc7211ad48099bcc9de84d353e544",
+        "reason": "Controller owns admission, state transitions, durable submit/notify receipts, pause/resume/cancel/rollback, command snapshots/ownership/lag, profile-feature tool surfaces and Subject Job input supply fences. Shutdown closes admission before terminal confirmation; peer/discovery operations must not implicitly start or grant Workers.",
+        "judgment": "C2: replace selected positive-completion sleeps with bounded authoritative WorkerState tied to the exact submission or a proven settlement barrier. Subscribe before send; do not merely wait for initial Idle or infer final state from RunEnd. Keep negative windows/timeout/coalescing/race tests intact. No patch or speed claim.",
+        "unclosed": "All 60 root test declarations/case groups plus included supply/environment helper tests reviewed. Whole R withheld: full running/paused/notification/maintenance/command-event production state machine not exhaustively audited (crates/worker/src/controller.rs:2398-5426). Exact settlement fence for every removable wait is unproved; a fixed sleep list is not a removal proof."
+      },
+      {
+        "id": "worker/session_metrics_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/worker/tests/session_metrics_test.rs",
+        "sha256": "1283570b82fb330af7841ed438f4534c91cfcce756f23c550d31399a2d358a26",
+        "reason": "Prune skip/fire/post-request correlation/cache metrics persist through real Worker usage and session replay; single-turn tool loops prune; below-min-savings has no fire/post; metric write failure warns without aborting; old logs without metrics replay.",
+        "judgment": "Event/manifest/Worker constructors already factored. Further shared Engine/store would hide history and failure isolation. No oversized setup or actionable mandatory simplification identified."
+      },
+      {
+        "id": "worker/feature_invocation_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 13,
+        "testPath": "crates/worker/tests/feature_invocation_test.rs",
+        "sha256": "fe3bb1952a48c5c369d9c61cc5b995ae21cd78812b454cba67de81b6c2754258",
+        "reason": "Only installed typed feature invocations execute before prompt/model. Order, durable result/replay, changed-ID payload rejection, argument/capability revocation, unknown/failed/oversize effects and later-invocation fences survive. Plain slash-like text and Notify remain non-executable advisory text.",
+        "judgment": "FakeFeature + fixture already centralize setup. Retain fresh available/argument_allowed flags and durable receipts for independent cases. Do not collapse independent fail/unknown/wrong, revocation timing or byte-limit axes. No justified reduction."
+      },
+      {
+        "id": "worker/failure_results[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 3,
+        "testPath": "crates/worker/tests/failure_results.rs",
+        "sha256": "849bb6ac2bcd7fa12d6e94e29af4fb3657e2d6eeacd5372b137fc19fcfdd51ab",
+        "reason": "Production typed Tool failure cause/public acknowledgement survives actual Worker annotation/JSONL, durable prefix before second model request, owner drop/reopen, store replay and Anthropic serialization. Observation transport failure never invents command settlement; encoding-budget failure remains error with summary and no partial JSON/private context.",
+        "judgment": "Common run-and-reopen/report assertions already factored. Keep real disk/owner lifetime and per-case clean store; no global mutable fixture. No overlarge input, sleep or mandatory efficiency change identified."
+      },
+      {
+        "id": "worker/system_prompt_template_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 10,
+        "testPath": "crates/worker/tests/system_prompt_template_test.rs",
+        "sha256": "98ced0e8c91acd264bcc2cd8969e0fca9e2dac187fdbfa064362ec8997cde9f7",
+        "reason": "Immutable effective Prompt template rejects syntax, materializes once, captures rendered seed, propagates render failure, appends AGENTS.md and preserves cached prompt/segments across turns and real compaction; mutated AGENTS.md is not reread after compaction.",
+        "judgment": "C5: share only an immutable builtin template map within this test binary, cloning it before inserting each test body. Each modified effective catalog, parser/renderer, Worker, store and AGENTS.md remain independent. Keep all real render/compact paths; do not cache rendered prompts or mutable Engine/store. No implementation or measured payoff."
+      },
+      {
+        "id": "worker/restore_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/worker/tests/restore_test.rs",
+        "sha256": "c067461c3a43c2a803b1415a2f026678559bea940d9ccce2a820939a37df12af",
+        "reason": "Restore entry points reject missing metadata, pending active pointer, unknown resolved segment, unknown direct segment and empty segment before common model/allocation preparation.",
+        "judgment": "Could extract repeated store/manifest construction for readability, but sharing writable store or moving cases past common preparation would change coverage. Do not add a real model/allocation fixture to these intentionally early failures. No mandatory optimization."
+      },
+      {
+        "id": "worker/internal_subworker_restore_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/worker/tests/internal_subworker_restore_test.rs",
+        "sha256": "d654f9e9d76ff29933a0130c199f4e091040c2b49b2cba9f0c99520feeb72f71",
+        "reason": "Legacy persisted process-child metadata is reclaimed during Internal-session migration: restore returns reclaim fact, restores delegated parent write scope, clears active legacy children, retains reclaimed history and writes empty runtime projection.",
+        "judgment": "Already minimal connected migration case; no justified factoring or fixture-size reduction. Preserve normal-runner allocation isolation; do not assume temporary RuntimeDir alone contains every write."
+      },
+      {
+        "id": "runtime-api/startup_http[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/runtime-api/tests/startup_http.rs",
+        "sha256": "8f8303d476d9e9349dc363523b2711679a5a395f298509e32d5ca37bb4d4b024",
+        "reason": "RuntimeApiError freshly projects safe typed startup failures; generated client uses actual status/Content-Type/body, normalizes known/unsupported/invalid/legacy responses to typed observations and never derives acceptance/execution from status. Control problems remain separate from startup facts.",
+        "judgment": "Pure decoder matrices could be separated from a small transport smoke set in future, but current suite is only six declarations with distinct transport/schema boundaries. No proven need to weaken actual generated-client coverage; no mandatory change."
+      },
+      {
+        "id": "runtime-api/startup_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 17,
+        "testPath": "crates/runtime-api/tests/startup_contract.rs",
+        "sha256": "893bd88e79f8a7ee4457f81566c54181e61bd5bbf27924247988eab57929796a",
+        "reason": "Production startup constructor/projector/decoder preserves original domain identity and independent creation/execution/finalize/compensation/persistence facts; explicit Runtime/Browser boundary classification; visibility and domain allowlists enforced on receipt; invalid/unsupported/corrupt, duplicate/envelope/URI/byte/depth limits distinguished. Production JSON fixture, connected Browser fixture facts, telemetry correlation and DTO schema remain consumable.",
+        "judgment": "C3 can hoist only immutable startup fixture preparation outside54 iterations, cloning per iteration; retain every constructor/problem/decode/assert. C4 can use MAX_JSON_DEPTH+1 while retaining same Invalid result and whole-input guard. Both unimplemented/unmeasured; suite is historically very small so payoff priority is low."
+      },
+      {
+        "id": "runtime-api/startup_storage[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 8,
+        "testPath": "crates/runtime-api/tests/startup_storage.rs",
+        "sha256": "b2ef03cc184d385800eea553c2654083c6ec21a1d91473f89de7668d804600e9",
+        "reason": "HTTP-independent storage codec semantically roundtrips concrete cause and independent facts/markers, handles absent legacy marker, reprojects loaded cause for fresh public visibility, separates unsupported future identities from corrupt known data, bounds full and embedded JSON and strips untrusted explanation/context.",
+        "judgment": "failure/change_primary/known already share immutable construction shape. Each altered Value must remain independent; collapsing to one jointly-corrupt fixture would lose boundary attribution. No further efficiency change justified."
+      },
+      {
+        "id": "client/backend_workspace[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/client/tests/backend_workspace.rs",
+        "sha256": "07c34426ff86cc5474a3ff3cd3c0eb2509bb59dd57b464d22f1265d7b4b8dd3c",
+        "reason": "Exported Workspace-create request clone/serialization preserves exact operation_key and repository intent shape without obsolete fields; BackendTarget refuses a Worker connection without explicit Workspace selection before any network work.",
+        "judgment": "Already minimal. Do not count source-module HTTP/auth/16MiB response-limit unit tests as this two-case integration target or enlarge its fixture to exercise unrelated behavior."
+      }
+    ]
+  },
+  "boFollowup": {
+    "source": "081e41bc370bdbcef916f06682ba7f349a6824aa",
+    "basis": "Apply bmFollowup then these exact20 U-to-R overrides and the separate posts disposition update. Static meaning review is not runtime success or integration approval. Original BI/BM snapshots below preserved.",
+    "total": {
+      "N": 143,
+      "R": 31,
+      "P": 4,
+      "U": 108
+    },
+    "counts": {
+      "Rust": {
+        "N": 138,
+        "R": 30,
+        "P": 4,
+        "U": 104
+      },
+      "DOC": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "Web": {
+        "N": 2,
+        "R": 0,
+        "P": 0,
+        "U": 2
+      },
+      "UX": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "TOOL": {
+        "N": 1,
+        "R": 1,
+        "P": 0,
+        "U": 0
+      }
+    },
+    "wholeDisposition": {
+      "noChangeNeeded": 23,
+      "improvementCandidatesRemaining": 7,
+      "validatedImplementationCandidates": 1,
+      "adoptedAtRecording": 0
+    },
+    "publication": "C1 implementation and local validation complete at record time; independent review and target publication tracked by the linked BO MR, not claimed by this snapshot.",
+    "evidence": "../develop-integration-bi.md#bo追補posts-verifier専用fixtureの縮小2026-12-09",
+    "workdirEvidence": "target/t921-bo-20261209/{meaning-workdir,meaning-history}/{RESULT.md,evidence.json}; coverage-parent-audit.json; audit-final.json; related-final.json. Local evidence is not guaranteed readable from another clone.",
+    "rowOverrides": [
+      {
+        "id": "workdir/remote_denial_reasons[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 3,
+        "testPath": "crates/workdir/tests/remote_denial_reasons.rs",
+        "sha256": "63afab261017e9aadf82d384a33ad5d1fb2c21de22315fe9d3b51cd25b78fbba",
+        "reason": "コード/diagnosticをprovider free textから推定しない。変更系の応答喪失を未実行・安全retry扱いにしない。host path/body/tokenをerror/wireへ出さない。"
+      },
+      {
+        "id": "workdir/remote_close[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 9,
+        "testPath": "crates/workdir/tests/remote_close.rs",
+        "sha256": "13e7304b26fb5c0fcbf041187ba7fbf744698e62727123bd697468b3d244748e",
+        "reason": "取消やunknownをclose成功へしない。実openのID以外をDELETEしない。確認前のwaiter終了、live sweep、重複open/DELETEを許さない。"
+      },
+      {
+        "id": "workdir/list_pagination[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/workdir/tests/list_pagination.rs",
+        "sha256": "e560cb3afd736284667638dede27869d63c61e18531474ecd883f3572686ed98",
+        "reason": "scopeやRead capabilityをcursorで拡張しない。cwd二重prefix、空読みからsecretへのfallback、終端cursor喪失、wire上限超過を許さない。"
+      },
+      {
+        "id": "workdir/denial_reasons[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/workdir/tests/denial_reasons.rs",
+        "sha256": "fcbdfca81788b19a1727cebc9626e40afd17c8b030192b5928b686ef129bc321",
+        "reason": "provider側resolve不能で権限拡大しない。child write leaseを別診断へ潰さない。readonlyやCommand拒否を通過させない。秘密textをwireに戻さない。容量defaultをambient local観測で代替しない。"
+      },
+      {
+        "id": "workdir/command_denial_diagnostics[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/workdir/tests/command_denial_diagnostics.rs",
+        "sha256": "270e5a4e6b17ebe857d2089fc476104591baa5b29df7e076b2d8c98671a4713b",
+        "reason": "typed diagnostics追加でUnknownとUnavailableを混同しない。cleanup uncertain時は書込lease解放不可。cancel Okだけではterminal成立扱いしない。閉鎖後新操作は不可。"
+      },
+      {
+        "id": "workdir/fs_denial_origins[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 7,
+        "testPath": "crates/workdir/tests/fs_denial_origins.rs",
+        "sha256": "2e424552161ff79b3653e9ee764050db2f6e7847307ee5e7967709f15983a45e",
+        "reason": "textからOS由来を捏造しない。FsError変換でmarker/errnoを失わない。認可拒否で親dir副作用を残さない。wireへsecret/hostpathを出さない。"
+      },
+      {
+        "id": "workdir/failure_diagnostics[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 4,
+        "testPath": "crates/workdir/tests/failure_diagnostics.rs",
+        "sha256": "df9959b6dc01cd6e4dae8b14bc920060050561d8c4e47b40e35d3c7425a4f0fe",
+        "reason": "provider-authored text/paths/credentialsを診断にしない。文字列http_timeoutからtyped causeを推定しない。nested contextでもOutcomeUnknownをUnavailableへ変えない。"
+      },
+      {
+        "id": "workdir/filesystem_capacity[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/workdir/tests/filesystem_capacity.rs",
+        "sha256": "e4efa080accae8122b6055fb0b6e4c08d85792089ff58730a345ff5f42cd3e17",
+        "reason": "Read-only/commandなしでも観測可能だがscope権限の代用にしない。authorization後もpin時に検査。detach/closed後観測不可。Symlink置換でoutside測定しない。"
+      },
+      {
+        "id": "workdir/remote_capacity[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/workdir/tests/remote_capacity.rs",
+        "sha256": "b16d951bd2463eb065546ffa0d89288d919e780448fb82dd6e8ef51798388baf",
+        "reason": "normalとcheckedを同一variant扱いしない。provider errorsをlocal sampleで隠さない。失効scope/closed/target mismatchを成功にしない。secret provider pathを返さない。"
+      },
+      {
+        "id": "fs-operation/list_pagination[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/fs-operation/tests/list_pagination.rs",
+        "sha256": "a80b5b7fe6e0f6a78c5d2f23dc3efaa9db6eef4ebc868cf403aa39b4eca8b7df",
+        "reason": "権限外entry/非enumerable subtreeを出さない。full pageでcancel検査やscanを早期終了しない。bytebound evictionでtailを失わない。cursor不要存続を保証するがsnapshot保証へ拡張しない。"
+      },
+      {
+        "id": "session-store/session_test[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 11,
+        "testPath": "crates/session-store/tests/session_test.rs",
+        "sha256": "7f4e526c7a32f06bb515d5fefd90af5afc9c7ff243c6aef298a9323cad2be456",
+        "reason": "Small independent scenario vectors, fresh TempDir/Engine/history. No fixed wait, internal build, oversized corpus or demonstrated removable repeated invariant preparation. Pure collect_state rules cannot replace run-to-log connection."
+      },
+      {
+        "id": "session-store/fs_store_test[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 14,
+        "testPath": "crates/session-store/tests/fs_store_test.rs",
+        "sha256": "622bc0360f419f36b7ef564f389a22dcfc10320980f6264b932d5d3d8667a433",
+        "reason": "1000 reads and 50 old/new write pairs exercise atomic visibility, not gratuitous oversized content. A real fixed 2ms wait separates generated UUID times for listing; deterministic ordered valid IDs could avoid that wait. Do not simply delete the wait and assume generation order."
+      },
+      {
+        "id": "session-store/capture_contract[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 14,
+        "testPath": "crates/session-store/tests/capture_contract.rs",
+        "sha256": "32e14dda9a1db4b46bf10e8921ad6f093f3c69f7136a86d3d197bc9dc10c6f03",
+        "reason": "Limit tests mostly lower budgets rather than allocate huge data. Raw repeat300/400 with 17-byte reads and escaped repeat500/1400-byte slices create many pages. Smaller guaranteed multi-page corpus may suffice; repeated foreign-cursor checks are not proven waste or unconditionally safe to remove."
+      },
+      {
+        "id": "content-history/contracts[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 14,
+        "testPath": "crates/content-history/tests/contracts.rs",
+        "sha256": "bf6b4e782954af2bc85dac35154402e3cdfede3fffa28890a77559fd3b14146d",
+        "reason": "Nine compact vectors and all-prefix truncation loops represent independent boundaries. 258-depth fixture intentionally crosses hard recursion cap; not arbitrary stress. No fixed waits/internal build or justified fixture reduction."
+      },
+      {
+        "id": "content-history-adapters/contracts[test]",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 12,
+        "testPath": "crates/content-history-adapters/tests/contracts.rs",
+        "sha256": "41115b51633849e0c47521bf6800cc7eff340b691540a0fb93cad171e23a45c1",
+        "reason": "Most preparations are distinct mutation baselines. In ticket_roundtrip, edited document is prepared for root and again inside each object reader request; same immutable map can be prepared once per case without caching restore success."
+      },
+      {
+        "id": "content-history-store/transactions[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 10,
+        "testPath": "crates/content-history-store/tests/transactions.rs",
+        "sha256": "9479c3ff33de625b9c834e4a3d7319cda7a2411096d282676c1dbbd50e2bc6d0",
+        "reason": "Small graphs/fresh schema justified. Error caught then caller commits is a distinct private-savepoint guarantee. Sharing mutable databases or replacing transaction/CAS with pure hash checks invalid; no fixed wait/oversize/redundant setup demonstrated."
+      },
+      {
+        "id": "job/contract[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 11,
+        "testPath": "crates/job/tests/contract.rs",
+        "sha256": "7c7a20b9e45a527e5b53d24017a6b7b932d30a6e0c0d776e51f9559bde280c88",
+        "reason": "Named byte-limit fixtures are intentional boundaries. MAX_JOB_INPUT_BYTES-2 versus -1 includes JSON quotes; multibyte failure detail checks bytes not chars. Do not shrink/copy success-cache. Enum/field mutation loops distinct; no fixed wait/internal build."
+      },
+      {
+        "id": "ticket/case[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 19,
+        "testPath": "crates/ticket/tests/case.rs",
+        "sha256": "1b00026cdf22d6ed56deee8a18911d17f48d2cc595fbcc84457a92e2d6419daf",
+        "reason": "Fresh DBs and two-thread races proportionate. 1024-byte custom reason versus 1026-byte Japanese rejection is an exact boundary. 32k Markdown explanation is deliberate nontruncation/no-small-cap positive plus replay, not automatically safe to reduce. No fixed waits/internal build."
+      },
+      {
+        "id": "merge-request/evidence[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 9,
+        "testPath": "crates/merge-request/tests/evidence.rs",
+        "sha256": "58bae2e590349c88f8f77d25098eb47c584edfa821bf0843c4f1960b9d2d0f6d",
+        "reason": "Two linked MRs minimum for set attestation; sequence2/3/4 straddles ordering. Independent cloned mutations preserve isolation. No wait/large corpus/internal build or removable real connection."
+      },
+      {
+        "id": "runtime-api/lifecycle_contract[test]",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 4,
+        "testPath": "crates/runtime-api/tests/lifecycle_contract.rs",
+        "sha256": "685da1a640fa2b52c6e2c4eb017addf821b67d747c3e724a2d0a309001b63518",
+        "reason": "One tiny fresh JSON, eight variants and three sequence boundaries. WorkerDetail alias plus summary intentionally pins public names; not reason to delete future compatibility boundary. No wait/oversize/shared mutable fixture."
+      }
+    ],
+    "postsDispositionUpdate": {
+      "id": "ticket/posts[test]",
+      "status": "R",
+      "disposition": "validated_implementation_candidate",
+      "implementedOptimization": "C1",
+      "codePatchSha256": "f458ce7f6210db8db778f48ae803f838ada866c4ddb1f0ff915d67059d6508c5",
+      "reason": "Independent real SQLite schema/history fixture only; all11 mutations and positive controls maintained, normal posts ABBA and related negative tests pass. Publication not asserted here."
+    },
+    "giantPartialPreserved": [
+      "yoi-workspace-server/yoi_workspace_server[lib]",
+      "worker-runtime/worker_runtime[lib]",
+      "standalone/standalone[lib]",
+      "workdir/workdir[lib]"
+    ],
+    "reuse": "Previous R11 meaning scopes unchanged except posts C1 re-evaluated. No production/dependency/feature/runner/generated/init change; denominator143 retained (old141 plus two Workdir capacity targets). No new all-root; optional tests excluded."
+  },
+  "bmFollowup": {
+    "source": "044475ae5e71f5a1de779631ba1be293219e9bc1",
+    "tree": "f4909391dfb4e50c1b1446ce876286766aab5eb4",
+    "basis": "The original BI snapshot below is preserved. Apply only these six P-to-R overrides; all IDs and the other statuses remain unchanged. Meaning review is not test success or MR approval.",
+    "total": { "N": 143, "R": 11, "P": 4, "U": 128 },
+    "counts": {
+      "Rust": { "N": 138, "R": 10, "P": 4, "U": 124 },
+      "DOC": { "N": 1, "R": 0, "P": 0, "U": 1 },
+      "Web": { "N": 2, "R": 0, "P": 0, "U": 2 },
+      "UX": { "N": 1, "R": 0, "P": 0, "U": 1 },
+      "TOOL": { "N": 1, "R": 1, "P": 0, "U": 0 }
+    },
+    "wholeDisposition": { "noChangeNeeded": 7, "improvementCandidatesRemaining": 4, "adoptedFix": 0 },
+    "evidence": "../develop-integration-bi.md#bm追補部分10suiteの見直しと組合せ検証",
+    "workdirEvidence": "target/t921-bm-20261208/meaning-{small,large}/{RESULT.md,evidence.json}; parent-audit.json; c2-decision.json. Local evidence is not guaranteed readable from another clone.",
+    "rowOverrides": [
+      { "id": "ticket/posts[test]", "status": "R", "disposition": "improvement_candidate", "registeredNames": 9, "reason": "All cases and helper read: atomic edit/CAS/fact rollback, closed SQL/DDL/history rejection. C1 may remove unrelated Ticket creation only from verifier-specific DB fixtures; assertions and independent corruptions retained." },
+      { "id": "ticket/migration[test]", "status": "R", "disposition": "no_change_after_experiment", "registeredNames": 6, "reason": "All retained16/17/18, values/receipt prefix/constraints, retry/host rollback/FK examined. C2 immutable fresh-schema sharing was implemented and measured, but noisy overlapping results did not establish reliable effect; exact original source restored, no optimization adopted." },
+      { "id": "config-source/config_source[lib]", "status": "R", "disposition": "improvement_candidate", "registeredNames": 60, "reason": "56 handwritten and four generated cases mapped to pure snapshot/identity and real parser/loader/evaluation/LS. Boundary corpus retained; C3 test-local invariant schema construction remains unmeasured. Existing generated-output responsibility issue is not newly fixed." },
+      { "id": "yoi-plugin-runtime/service_component[test]", "status": "R", "disposition": "no_change", "staticNames": 9, "reason": "All nine lifecycle/ABI/indeterminate/cancel/authority/context/cache-tamper groups read. Existing immutable compiled pair shared; each Store/Host/Owner and actual admission remain fresh. Five-second watchdog is not a fixed sleep; no further mandatory simplification found." },
+      { "id": "tools/unit", "status": "R", "disposition": "no_change", "registeredNames": 35, "reason": "All 30 runner plus five naming cases read: pure selection/sharding, real Cargo boundaries, isolation/symlink, live capture/group timeout/TERM-KILL and SIGINT/SIGTERM queue drain. Minimal real process connections retained rather than replacing with fake success." },
+      { "id": "merge-request/store[test]", "status": "R", "disposition": "no_change", "registeredNames": 63, "reason": "Entry and eight child modules, all 3650 lines/helpers and 63 cases mapped: real transaction/reopen/authority/CAS-ABA/migration/publication rollback. Twenty open races, greater-than100 history and bounded long bodies have distinct failure boundaries; no mandatory reduction found. Does not prove real Git push." }
+    ],
+    "remainingPartial": [
+      { "id": "yoi-workspace-server/yoi_workspace_server[lib]", "reason": "Only selected native authority, notification/Controller/Plugin and ordered-observation boundaries. Other inline/store/auth/host/config suites remain unread; newer develop changes do not become a whole-target review." },
+      { "id": "worker-runtime/worker_runtime[lib]", "reason": "Selected ACK/termination/retention/restore and command/capacity boundaries only; remaining lifecycle/fs/HTTP/attached-workdir groups unread." },
+      { "id": "standalone/standalone[lib]", "reason": "Selected Job/Consolidation/native Journal only; Job store/recovery/retirement and remaining Journal/host groups unread." },
+      { "id": "workdir/workdir[lib]", "reason": "Selected wire/pump/lifetime/resources only; scope/router/external/checkout and other transport cases remain unread. Whole-target pass is not whole-target meaning review." }
+    ],
+    "reuse": "Prior five R file hashes and six newly completed target/helper/production-path identities checked by parent. Latest develop changes Server partial rows and Web, not these R scopes; ordinary unit closure compared again (825 pairs, no differences). New standard whole-root run explicitly not selected in BM."
+  },
+  "at": "2026-12-08T20:53:45.333Z",
+  "source": "5e4b4510b88a1ee1e9c9eed7f16f112b12571c1c",
+  "tree": "f554ff5e6b1c4f74f61301529080e81398f8e38c",
+  "publication": "local unvalidated integration candidate; no push/MR/approval",
+  "baseline": {
+    "source": "3308d05bdeeeb0dc913313c0e163a85ff203c294",
+    "documentCommit": "8f923c0048decfa335be3b8774e149a2fd89244a",
+    "path": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+    "total": {
+      "N": 141,
+      "R": 7,
+      "P": 8,
+      "U": 126
+    }
+  },
+  "denominatorMethod": "Current Cargo metadata --no-deps, workspace roots excluding yoi-e2e, normal test targets with required features satisfied by unchanged default features; plus unchanged five normal non-Rust command identities. 3308 IDs all retained + two auto-discovered Workdir integration targets. Not a new rustc binary/list inventory.",
+  "total": {
+    "N": 143,
+    "R": 5,
+    "P": 10,
+    "U": 128
+  },
+  "counts": {
+    "Rust": {
+      "N": 138,
+      "R": 5,
+      "P": 9,
+      "U": 124
+    },
+    "DOC": {
+      "N": 1,
+      "R": 0,
+      "P": 0,
+      "U": 1
+    },
+    "Web": {
+      "N": 2,
+      "R": 0,
+      "P": 0,
+      "U": 2
+    },
+    "UX": {
+      "N": 1,
+      "R": 0,
+      "P": 0,
+      "U": 1
+    },
+    "TOOL": {
+      "N": 1,
+      "R": 0,
+      "P": 1,
+      "U": 0
+    }
+  },
+  "wholeDisposition": {
+    "noChangeNeeded": 3,
+    "fixRequiredRemaining": 2,
+    "adoptedFix": 0
+  },
+  "reused": [
+    {
+      "id": "yoi-plugin-runtime/executor[test]",
+      "files": [
+        {
+          "path": "crates/plugin-runtime/tests/executor.rs",
+          "sha256": "f447307a50e4e5655a49a963b9c0446515ed7c68774262e7f3e3782b8c210466"
+        },
+        {
+          "path": "crates/plugin-runtime/tests/guest/src/lib.rs",
+          "sha256": "779dd2964c2c369e15cf712b60a8499dd0814a690b4a6c8915920c3ca5c2702e"
+        },
+        {
+          "path": "crates/plugin-runtime/src/executor.rs",
+          "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe"
+        },
+        {
+          "path": "crates/plugin-runtime/src/sandbox.rs",
+          "sha256": "72be153f870a282c2c54d54c84da4f1988981e73b3535ecf6324ca2502862ab3"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "plugin runtime/guest/WIT/manifest/owner不変。server-apiの追加はWorkdir capacity/worker等で、plugin_host型の所有moduleは不変。Host/Store/grantの動的保証は新target実行なし。"
+    },
+    {
+      "id": "yoi-plugin-runtime/ticket_component[test]",
+      "files": [
+        {
+          "path": "crates/plugin-runtime/tests/ticket_component.rs",
+          "sha256": "13c860ed75b64ef048e789cf17a255195306e4291c3c9ffdb8b5bc171e62afd9"
+        },
+        {
+          "path": "crates/plugin-runtime/tests/ticket-guest/src/lib.rs",
+          "sha256": "bef38f827ce1a6c13fd2f2daf43d0ff7839fe6457fd012d74123c0f84bd2c5d8"
+        },
+        {
+          "path": "crates/plugin-runtime/src/executor.rs",
+          "sha256": "03c23295f8e3e8f759d9b33d5e67a431e4c7a4e12c1fe7acf34c3c3f11a560fe"
+        },
+        {
+          "path": "crates/plugin-runtime/src/executor/ticket.rs",
+          "sha256": "f2776726e1f4a96f1a74cebef2ae769953a739c6eabfecbbc304035d730d6e7e"
+        },
+        {
+          "path": "crates/plugin-runtime/src/owner.rs",
+          "sha256": "fedd290c90b50a60c47c1e26a91341be3ecd5a082ba94e7f12899cc56de8db1c"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "plugin runtime/guest/WIT/manifest/owner不変。server-apiの追加はWorkdir capacity/worker等で、plugin_host型の所有moduleは不変。Host/Store/grantの動的保証は新target実行なし。"
+    },
+    {
+      "id": "yoi-plugin-pdk/template[test]",
+      "files": [
+        {
+          "path": "crates/plugin-pdk/tests/template.rs",
+          "sha256": "e839697eafcbcc8f2d3ddbf3bcb935889594dd251959d22365028d0136cb25c4"
+        },
+        {
+          "path": "resources/plugin/templates/rust-component-tool/src/lib.rs",
+          "sha256": "c035d9c694d90f3c4cd65bf2902d731154707f4256508cf441f313ba257f54ad"
+        },
+        {
+          "path": "resources/plugin/templates/rust-component-https/src/lib.rs",
+          "sha256": "d8cd219cd7726c4f30cb07d80b8f4909a4098150594cda609b565c770c0d3480"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "PDK/両template/WIT/Cargo lock不変、Rust-to-Componentの書き方判断を維持。"
+    },
+    {
+      "id": "workspace-drive/storage[test]",
+      "files": [
+        {
+          "path": "crates/workspace-drive/tests/storage.rs",
+          "sha256": "cd471ca3cda4f340974e3436efd720ab7f67cbb3ad70f9decb10dc0218cf0677"
+        },
+        {
+          "path": "crates/workspace-drive/src/lib.rs",
+          "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5"
+        },
+        {
+          "path": "crates/workspace-drive/src/blob.rs",
+          "sha256": "9e79f5da36e437d2361cf43db53ab7ce344298e0185f6be646a97d78ee744e1d"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "Drive/FeatureStorage sourceとmanifest/lock不変、SQLite/blob/lease接続の静的判断を維持。"
+    },
+    {
+      "id": "workspace-drive/catalog_authority[test]",
+      "files": [
+        {
+          "path": "crates/workspace-drive/tests/catalog_authority.rs",
+          "sha256": "987e95d8b012c12b804af3f4393a299ab3aeee89fed124f1b2ea727fb17e4f8c"
+        },
+        {
+          "path": "crates/workspace-drive/src/lib.rs",
+          "sha256": "a9ded9d4dc3915e04d2f74061b7954d50f98bfc03789c5d2edfb7fb4c50fb6e5"
+        }
+      ],
+      "meaningReviewOnly": true,
+      "closureEvaluation": "Drive/FeatureStorage sourceとmanifest/lock不変、SQLite/blob/lease接続の静的判断を維持。"
+    }
+  ],
+  "invalidated": [
+    "ticket/migration[test]",
+    "ticket/posts[test]"
+  ],
+  "added": [
+    {
+      "id": "workdir/filesystem_capacity[test]",
+      "target": "crates/workdir/tests/filesystem_capacity.rs",
+      "kind": [
+        "test"
+      ],
+      "requiredFeatures": []
+    },
+    {
+      "id": "workdir/remote_capacity[test]",
+      "target": "crates/workdir/tests/remote_capacity.rs",
+      "kind": [
+        "test"
+      ],
+      "requiredFeatures": []
+    }
+  ],
+  "unverified": "Current Rust registered-name counts are intentionally null; compile-only timeout reached only three test artifacts. Old 8564 names/412 partitions/root success not transferred.",
+  "rows": [
+    {
+      "id": "yoi-workspace-server/yoi_workspace_server[lib]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2338,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/worker_runtime[lib]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 893,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/worker[lib]",
+      "domain": "Rust",
+      "target": "crates/worker/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1593,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/worker-runtime[bin]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/worker_runtime_bin.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 27,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker-runtime/yoi-runtime[bin]",
+      "domain": "Rust",
+      "target": "crates/worker-runtime/src/main.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 27,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi/yoi[bin]",
+      "domain": "Rust",
+      "target": "crates/yoi/src/main.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 149,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/standalone[lib]",
+      "domain": "Rust",
+      "target": "crates/standalone/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 202,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/host[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/host.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/subjektiv[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/subjektiv.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/selected_subscription[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/selected_subscription.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "standalone/jobs[test]",
+      "domain": "Rust",
+      "target": "crates/standalone/tests/jobs.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/compact_events_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/compact_events_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 34,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/controller_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/controller_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 63,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-workspace-server/yoi-server[bin]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/src/main.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tui/tui[lib]",
+      "domain": "Rust",
+      "target": "crates/tui/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 365,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/session_metrics_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/session_metrics_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/feature_invocation_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/feature_invocation_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/failure_results[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/failure_results.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/system_prompt_template_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/system_prompt_template_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/restore_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/restore_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-runtime/service_component[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/service_component.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-runtime/executor[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/executor.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 24,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "yoi-plugin-runtime/ticket_component[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/tests/ticket_component.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "yoi-plugin-runtime/yoi_plugin_runtime[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-runtime/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 27,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "client/client[lib]",
+      "domain": "Rust",
+      "target": "crates/client/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 58,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/server_api[lib]",
+      "domain": "Rust",
+      "target": "crates/server-api/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 172,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/internal_subworker_restore_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/internal_subworker_restore_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/tools[lib]",
+      "domain": "Rust",
+      "target": "crates/tools/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 125,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/workdir[lib]",
+      "domain": "Rust",
+      "target": "crates/workdir/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 190,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/worker_create_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/worker_create_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "manifest/manifest[lib]",
+      "domain": "Rust",
+      "target": "crates/manifest/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 253,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/worker_events_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/worker_events_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi/yoi[lib]",
+      "domain": "Rust",
+      "target": "crates/yoi/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 49,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "subjektiv/subjektiv[lib]",
+      "domain": "Rust",
+      "target": "crates/subjektiv/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 185,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/integration[test]",
+      "domain": "Rust",
+      "target": "crates/tools/tests/integration.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 44,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/runtime_api[lib]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 20,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/merge_request_lifecycle_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/merge_request_lifecycle_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/runtime_enrollment_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/runtime_enrollment_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_http[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_http.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/subject_delete_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/subject_delete_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/agen[lib]",
+      "domain": "Rust",
+      "target": "crates/agen/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 228,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/remote_denial_reasons[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_denial_reasons.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/remote_close[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_close.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/edge_cases[test]",
+      "domain": "Rust",
+      "target": "crates/tools/tests/edge_cases.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "client/backend_workspace[test]",
+      "domain": "Rust",
+      "target": "crates/client/tests/backend_workspace.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/list_pagination[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/list_pagination.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/error_schema_identity[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/error_schema_identity.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "server-api/ticket_subject_contract[test]",
+      "domain": "Rust",
+      "target": "crates/server-api/tests/ticket_subject_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/denial_reasons[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/denial_reasons.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/command_denial_diagnostics[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/command_denial_diagnostics.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/session_store[lib]",
+      "domain": "Rust",
+      "target": "crates/session-store/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 247,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-source/config_source[lib]",
+      "domain": "Rust",
+      "target": "crates/config-source/src/lib.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 60,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/parallel_execution_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/parallel_execution_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 48,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_contract[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 17,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/http_adapters[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/http_adapters.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/ticket[lib]",
+      "domain": "Rust",
+      "target": "crates/ticket/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 124,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/transport_retry_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/transport_retry_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/startup_storage[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/startup_storage.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/error_hooks[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/error_hooks.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "runtime-api/lifecycle_contract[test]",
+      "domain": "Rust",
+      "target": "crates/runtime-api/tests/lifecycle_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "protocol/protocol[lib]",
+      "domain": "Rust",
+      "target": "crates/protocol/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 110,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/binary_responses[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/binary_responses.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/session_test[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/session_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 11,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "mcp/stdio_lifecycle[test]",
+      "domain": "Rust",
+      "target": "crates/mcp/tests/stdio_lifecycle.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/fs_store_test[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/fs_store_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "mcp/mcp[lib]",
+      "domain": "Rust",
+      "target": "crates/mcp/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/posts[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/posts.rs",
+      "status": "P",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "BH全体Rを再利用しない。migration世代/fixtureとpostsの履歴破損入力、共有Ticket schemaが変更。旧局所判断は残すが現sourceの全体再レビューは未完。"
+    },
+    {
+      "id": "workdir/fs_denial_origins[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/fs_denial_origins.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 7,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-metrics/session_metrics[lib]",
+      "domain": "Rust",
+      "target": "crates/session-metrics/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/failure_diagnostics[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/failure_diagnostics.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "plugin-plan/plugin_plan[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-plan/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "merge-request/store[test]",
+      "domain": "Rust",
+      "target": "crates/merge-request/tests/store.rs",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 56,
+      "currentRegisteredNames": null,
+      "reason": "14/56caseとfixtureの部分読取。store本体の残りとmigrations/ownership/publication/helper全体の効率要否は未確定。20反復の機械的削減は不採用。"
+    },
+    {
+      "id": "job/contract[test]",
+      "domain": "Rust",
+      "target": "crates/job/tests/contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 11,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/template[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/template.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "ticket/case[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/case.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 19,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-store/capture_contract[test]",
+      "domain": "Rust",
+      "target": "crates/session-store/tests/capture_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/response_completion_compatibility_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/response_completion_compatibility_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/api_macros[lib]",
+      "domain": "Rust",
+      "target": "crates/api-macros/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "fs-operation/fs_operation[lib]",
+      "domain": "Rust",
+      "target": "crates/fs-operation/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 59,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "ticket/migration[test]",
+      "domain": "Rust",
+      "target": "crates/ticket/tests/migration.rs",
+      "status": "P",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "BH全体Rを再利用しない。migration世代/fixtureとpostsの履歴破損入力、共有Ticket schemaが変更。旧局所判断は残すが現sourceの全体再レビューは未完。"
+    },
+    {
+      "id": "agen/engine_state_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/engine_state_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 28,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/workspace_drive[lib]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 53,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/image_recovery_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/image_recovery_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 18,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/callback_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/callback_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/annotated_history_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/annotated_history_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/reasoning_round_trip_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/reasoning_round_trip_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "merge-request/merge_request[lib]",
+      "domain": "Rust",
+      "target": "crates/merge-request/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/engine_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/engine_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/storage[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/tests/storage.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 13,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "merge-request/evidence[test]",
+      "domain": "Rust",
+      "target": "crates/merge-request/tests/evidence.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/openapi[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/openapi.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workspace-drive/catalog_authority[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-drive/tests/catalog_authority.rs",
+      "status": "R",
+      "previousStatus": "R",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "BHの静的意味レビューを再利用。target/guest/helperのhash不変、関係するcrate/manifest/WIT/lock/runnerを評価。今回のtarget実行成功を意味しない。"
+    },
+    {
+      "id": "feature-permissions/wire_contract[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/wire_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-storage/feature_storage[lib]",
+      "domain": "Rust",
+      "target": "crates/feature-storage/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 60,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "flow/flow[lib]",
+      "domain": "Rust",
+      "target": "crates/flow/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 25,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-source-wasm/config_source_wasm[cdylib+rlib]",
+      "domain": "Rust",
+      "target": "crates/config-source-wasm/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/tool_macro_test[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/tool_macro_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 9,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/error_metadata[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/error_metadata.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/resolution[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/resolution.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 19,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/compile_fail[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/compile_fail.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/compile_fail[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/compile_fail.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-adapters/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/content-history-adapters/tests/contracts.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 12,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/anthropic_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/anthropic_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/gemini_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/gemini_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/ollama_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/ollama_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen/openai_fixtures[test]",
+      "domain": "Rust",
+      "target": "crates/agen/tests/openai_fixtures.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-store/transactions[test]",
+      "domain": "Rust",
+      "target": "crates/content-history-store/tests/transactions.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "error-contract/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/error-contract/tests/contracts.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 32,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "session-analytics/session_analytics[lib]",
+      "domain": "Rust",
+      "target": "crates/session-analytics/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 12,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "worker/service_contract_architecture_test[test]",
+      "domain": "Rust",
+      "target": "crates/worker/tests/service_contract_architecture_test.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "subjektiv-api/subjektiv_api[lib]",
+      "domain": "Rust",
+      "target": "crates/subjektiv-api/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 10,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "agen-macros/agen_macros[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/agen-macros/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "config-schema-derive/config_schema_derive[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/config-schema-derive/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/generated_contract[test]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/tests/generated_contract.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-workspace-server/server_config_cli[test]",
+      "domain": "Rust",
+      "target": "crates/workspace-server/tests/server_config_cli.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history/contracts[test]",
+      "domain": "Rust",
+      "target": "crates/content-history/tests/contracts.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 14,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "memory/memory[lib]",
+      "domain": "Rust",
+      "target": "crates/memory/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "fs-operation/list_pagination[test]",
+      "domain": "Rust",
+      "target": "crates/fs-operation/tests/list_pagination.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 6,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "secrets/secrets[lib]",
+      "domain": "Rust",
+      "target": "crates/secrets/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/yoi_plugin_pdk[lib]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 4,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "builtin-source/catalog[test]",
+      "domain": "Rust",
+      "target": "crates/builtin-source/tests/catalog.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 3,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/wit_bindgen_probe[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/wit_bindgen_probe.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/ticket_bindgen_probe[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/ticket_bindgen_probe.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "builtin-source/builtin_source[lib]",
+      "domain": "Rust",
+      "target": "crates/builtin-source/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "lint-common/lint_common[lib]",
+      "domain": "Rust",
+      "target": "crates/lint-common/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 8,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/renamed_dependency[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/renamed_dependency.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "project-record/project_record[lib]",
+      "domain": "Rust",
+      "target": "crates/project-record/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 5,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "yoi-plugin-pdk/service_bindings[test]",
+      "domain": "Rust",
+      "target": "crates/plugin-pdk/tests/service_bindings.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 2,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros/expansion[test]",
+      "domain": "Rust",
+      "target": "crates/api-macros/tests/expansion.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 1,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-adapters/content_history_adapters[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history-adapters/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history-store/content_history_store[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history-store/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "feature-permissions/feature_permissions[lib]",
+      "domain": "Rust",
+      "target": "crates/feature-permissions/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "content-history/content_history[lib]",
+      "domain": "Rust",
+      "target": "crates/content-history/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "error-contract/error_contract[lib]",
+      "domain": "Rust",
+      "target": "crates/error-contract/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "job/job[lib]",
+      "domain": "Rust",
+      "target": "crates/job/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "api-macros-impl/api_macros_impl[proc-macro]",
+      "domain": "Rust",
+      "target": "crates/api-macros-impl/src/lib.rs",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": 0,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "rust/doctests",
+      "domain": "DOC",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web/unit",
+      "domain": "Web",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web/component",
+      "domain": "Web",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "web-ux/unit",
+      "domain": "UX",
+      "status": "U",
+      "previousStatus": "U",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "tools/unit",
+      "domain": "TOOL",
+      "status": "P",
+      "previousStatus": "P",
+      "previousEvidence": "docs/report/t922-test-landscape/inventory/review-coverage-3308.json",
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "suite全体の効率見直し証拠が不足。必要な修正の有無は未確定。"
+    },
+    {
+      "id": "workdir/filesystem_capacity[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/filesystem_capacity.rs",
+      "status": "U",
+      "previousStatus": null,
+      "previousEvidence": null,
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "新しい通常宣言target。static metadataで存在を確認、実binary/登録名/効率意味レビューは未確認。"
+    },
+    {
+      "id": "workdir/remote_capacity[test]",
+      "domain": "Rust",
+      "target": "crates/workdir/tests/remote_capacity.rs",
+      "status": "U",
+      "previousStatus": null,
+      "previousEvidence": null,
+      "registeredNamesAt3308": null,
+      "currentRegisteredNames": null,
+      "reason": "新しい通常宣言target。static metadataで存在を確認、実binary/登録名/効率意味レビューは未確認。"
+    }
+  ]
+}

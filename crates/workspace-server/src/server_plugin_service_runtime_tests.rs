@@ -1687,6 +1687,99 @@ mod service_connection {
         }
     }
 
+    // Exercise the preflight -> current-owner boundary with real plan-owner
+    // transitions. No SQL state rewrite, manufactured lease, or acquire retry.
+    async fn acquire_across_retention_transition(
+        initial: PlanPinState,
+        target: PlanPinState,
+        change: QueueChange,
+        allowed: bool,
+    ) {
+        let peer = Peer::new(HOST, vec![]).await;
+        let mut f = owner_matrix_fixture(&peer).await;
+        f.plan = f.api.config_store.plugin_plan_create(
+            "fixture-host", "pending-service-launch", &f.plan.plan,
+        ).unwrap();
+        if initial != PlanPinState::Pending {
+            f.api.config_store.plugin_plan_transition(
+                TEST_WORKSPACE_ID, &f.plan.plan_id, PlanPinState::Pending, initial,
+            ).unwrap();
+        }
+        let before = f.api.config_store.plugin_plan_load(TEST_WORKSPACE_ID, &f.plan.plan_id).unwrap();
+        assert_eq!(before.pin_state, initial);
+        let owner = f.owner(None).await;
+        let operation = acquire_request(&f);
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some((entered, resumed)));
+        let _registration = WorkspaceApi::observe_service_boundary(
+            f.plan.plan_id.clone(), Arc::new(move |stage| {
+                if stage == "acquire" {
+                    if let Some((entered, resumed)) = gate.lock().unwrap().take() {
+                        let _ = entered.send(());
+                        resumed.recv_timeout(Duration::from_secs(15)).expect("bounded acquire gate");
+                    }
+                }
+            }),
+        );
+        let pending = tokio::spawn(async move { request(owner.as_ref(), operation).await });
+        tokio::time::timeout(Duration::from_secs(15), reached).await.unwrap().unwrap();
+        // This gate is after successful preflight and outside its authority/DB
+        // owners. Finalization commits atomically before the effect rechecks.
+        let after = f.api.config_store.plugin_plan_transition(
+            TEST_WORKSPACE_ID, &f.plan.plan_id, initial, target,
+        ).unwrap();
+        assert_eq!(before.plan_id, after.plan_id);
+        assert_eq!(before.fingerprint, after.fingerprint);
+        assert_eq!(before.plan, after.plan);
+        assert_eq!(after.pin_state, target);
+        assert_eq!(before == after, initial == target);
+        change_queued_authority(&mut f, change);
+        resume.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(15), pending).await.unwrap().unwrap();
+        if allowed {
+            assert!(matches!(outcome.unwrap(), PluginServiceResponse::Acquired { .. }));
+            assert!(state(&f).unwrap().3.is_some());
+            assert_eq!(f.count("plugin_service_consumers"), 1);
+        } else {
+            assert_eq!(outcome.unwrap_err().code, PluginHostErrorCode::Denied);
+            assert!(state(&f).is_none());
+            assert_eq!(f.count("plugin_service_consumers"), 0);
+        }
+        assert_eq!(f.count("plugin_invocations"), 0);
+        assert_eq!(f.count("plugin_effect_receipts"), 0);
+        assert_eq!(peer.connection_count(), 0);
+        eprintln!("SERVICE_RETENTION_BOUNDARY initial={initial:?} target={target:?} authority={change:?} acquired={allowed} immutable_plan_unchanged=true");
+        drop(_registration);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn service_pending_to_active_finalization_keeps_current_acquire_authorized() {
+        acquire_across_retention_transition(PlanPinState::Pending, PlanPinState::Active, QueueChange::Unchanged, true).await;
+    }
+
+    #[tokio::test]
+    async fn service_unchanged_pending_and_active_acquire_controls() {
+        for state in [PlanPinState::Pending, PlanPinState::Active] {
+            acquire_across_retention_transition(state, state, QueueChange::Unchanged, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn service_finalization_does_not_override_release_or_other_retention_changes() {
+        for (initial, target) in [(PlanPinState::Pending, PlanPinState::Released), (PlanPinState::Active, PlanPinState::Restorable)] {
+            acquire_across_retention_transition(initial, target, QueueChange::Unchanged, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn service_finalization_still_rechecks_current_grant_and_feature() {
+        for change in [QueueChange::ServiceGrant, QueueChange::Feature] {
+            acquire_across_retention_transition(PlanPinState::Pending, PlanPinState::Active, change, false).await;
+        }
+    }
+
     #[tokio::test]
     async fn service_queue_boundaries_preserve_authorized_embedded_and_signed_remote_calls() {
         queued_authority_change(QueueChange::Unchanged).await;

@@ -445,6 +445,14 @@ fn fact_constraints_reject_invalid_shapes_updates_and_cross_workspace_parent() {
 
 #[test]
 fn verifier_rejects_weakened_fact_constraints_trigger_and_migration_history() {
+    // These checks read real SQLite schema/history, not Ticket rows or file persistence.
+    let schema_connection = || {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        migrate_sqlite_ticket_schema(&conn).unwrap();
+        verify_sqlite_ticket_schema(&conn).unwrap();
+        conn
+    };
     for (from, to) in [
         ("CHECK (kind IN ('content_edit', 'comment_edit'))", ""),
         ("CHECK (title_changed IN (0, 1))", ""),
@@ -464,23 +472,24 @@ fn verifier_rejects_weakened_fact_constraints_trigger_and_migration_history() {
             "SELECT 1",
         ),
     ] {
-        let f = Fixture::new();
-        f.conn
-            .execute_batch("DROP TABLE typed_ticket_content_changes")
+        let conn = schema_connection();
+        conn.execute_batch("DROP TABLE typed_ticket_content_changes")
             .unwrap();
-        let sql = include_str!("../../src/content_changes.sql").replace(from, to);
-        f.conn.execute_batch(&sql).unwrap();
-        assert!(verify_sqlite_ticket_schema(&f.conn).is_err(), "{from}");
-        assert!(migrate_sqlite_ticket_schema(&f.conn).is_err(), "{from}");
+        let schema = include_str!("../../src/content_changes.sql");
+        assert_eq!(schema.matches(from).count(), 1, "{from}");
+        let sql = schema.replace(from, to);
+        conn.execute_batch(&sql).unwrap();
+        assert!(verify_sqlite_ticket_schema(&conn).is_err(), "{from}");
+        assert!(migrate_sqlite_ticket_schema(&conn).is_err(), "{from}");
     }
     for mutation in [
         "UPDATE ticket_schema_migrations SET name='unrecognized' WHERE version=18",
         "INSERT INTO ticket_schema_migrations VALUES(12,'Canonical Ticket posts','invalid extra history')",
         "UPDATE ticket_schema_migrations SET version=19 WHERE version=18",
     ] {
-        let f = Fixture::new();
-        f.conn.execute_batch(mutation).unwrap();
-        assert!(verify_sqlite_ticket_schema(&f.conn).is_err());
-        assert!(migrate_sqlite_ticket_schema(&f.conn).is_err());
+        let conn = schema_connection();
+        assert_eq!(conn.execute(mutation, []).unwrap(), 1, "{mutation}");
+        assert!(verify_sqlite_ticket_schema(&conn).is_err(), "{mutation}");
+        assert!(migrate_sqlite_ticket_schema(&conn).is_err(), "{mutation}");
     }
 }
