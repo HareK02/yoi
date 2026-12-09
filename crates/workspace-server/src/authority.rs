@@ -47,6 +47,9 @@ use crate::{Error, Result};
 
 #[path = "ticket_browse.rs"]
 mod ticket_browse;
+#[path = "ticket_post_identity.rs"]
+mod ticket_post_identity;
+pub(crate) use ticket_post_identity::project_worker_keys as project_ticket_post_worker_keys;
 
 pub(crate) fn project_ticket_related_worker(
     store: &dyn ControlPlaneStore,
@@ -531,7 +534,7 @@ impl SqliteWorkspaceAuthority {
             .iter()
             .find(|event| event.is_initial)
             .ok_or_else(|| Error::Store("Ticket initial post is missing".into()))?;
-        let initial_post = ticket_event_detail(0, initial);
+        let mut initial_post = ticket_event_detail(0, initial);
         let body = initial_post.body.clone().unwrap_or_default();
         let body_truncated = initial_post.body_truncated;
         let subsequent_events = ticket
@@ -551,11 +554,16 @@ impl SqliteWorkspaceAuthority {
             .unwrap_or(subsequent_events.len())
             .min(subsequent_events.len());
         let event_start = event_end.saturating_sub(event_limit);
-        let events = subsequent_events[event_start..event_end]
+        let mut events = subsequent_events[event_start..event_end]
             .iter()
             .enumerate()
             .map(|(index, event)| ticket_event_detail(event_start + index, event))
             .collect::<Vec<_>>();
+        project_ticket_post_worker_keys(
+            &self.store,
+            &self.workspace_id,
+            std::iter::once(&mut initial_post).chain(events.iter_mut()),
+        )?;
         let implementation_reports = subsequent_events
             .iter()
             .enumerate()
@@ -1065,6 +1073,8 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
         is_initial: event.is_initial,
         edited_at: event.edited_at.clone(),
         edited_by: event.edited_by.clone(),
+        author_worker_key: None,
+        edited_by_worker_key: None,
         editable: event.kind == ticket::TicketEventKind::Comment,
         body_digest: ticket_post_body_digest(event.body.as_str()),
         body_truncated,

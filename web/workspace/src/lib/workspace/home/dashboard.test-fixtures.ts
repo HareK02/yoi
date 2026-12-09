@@ -4,7 +4,7 @@ export function fixturePost(body: string, overrides: Partial<TicketEventDetail> 
   return {
     sequence: 0, event_ref: "post-initial", kind: "comment", is_initial: true,
     author: "Mika", at: "2026-09-28T01:00:00Z", body,
-    edited_at: null, edited_by: null, body_digest: "b".repeat(64),
+    edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_digest: "b".repeat(64),
     body_truncated: false, editable: true, attributes: {}, references: [],
     ...overrides,
   };

@@ -8609,6 +8609,10 @@ pub struct TicketEventDetail {
     pub is_initial: bool,
     pub edited_at: Option<String>,
     pub edited_by: Option<String>,
+    /// Display-only retained Workspace reference; not Worker access or liveness evidence.
+    pub edited_by_worker_key: Option<String>,
+    /// The authenticated `author` identity remains unchanged for audit and edit checks.
+    pub author_worker_key: Option<String>,
     pub body_digest: String,
     pub body_truncated: bool,
     pub editable: bool,

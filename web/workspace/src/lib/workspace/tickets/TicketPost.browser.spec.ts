@@ -8,7 +8,7 @@ afterEach(cleanup);
 function post(overrides: Partial<TicketEventDetail> = {}): TicketEventDetail {
   return { sequence: 0, event_ref: "post-1", kind: "comment", is_initial: true,
     author: "Mika", at: "2026-10-12T09:00:00Z", body: "Original request",
-    editable: true, body_truncated: false, body_digest: "a".repeat(64), edited_at: null, edited_by: null,
+    editable: true, body_truncated: false, body_digest: "a".repeat(64), edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null,
     attributes: {}, references: [], ...overrides };
 }
 
@@ -26,6 +26,37 @@ test.each([true, false])("initial=%s has the same author, timestamp and body-onl
   await fireEvent.click(view.getByRole("button", { name: "Save post" }));
   await waitFor(() => expect(save).toHaveBeenCalledWith(value, "Revised request"));
   expect(load).not.toHaveBeenCalled();
+});
+
+test.each([true, false])("initial=%s renders distinct retained Worker references without identity leaks or links", (is_initial) => {
+  const value = post({ is_initial, editable: false,
+    author: "worker:runtime-a/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", author_worker_key: "W-1000",
+    edited_by: "worker:runtime-b/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", edited_by_worker_key: "W-1001",
+    edited_at: "2026-10-13T11:30:00Z" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getByText("W-1000")).toBeTruthy();
+  expect(view.container.querySelector(".ticket-post-edited")?.textContent).toContain("by W-1001");
+  expect(view.container.textContent).not.toContain("01a20e6d");
+  expect(view.container.textContent).not.toContain("runtime-");
+  expect(view.queryByRole("link")).toBeNull();
+  expect(view.queryByRole("button", { name: "Edit post" })).toBeNull();
+});
+
+test.each([null, "not-a-formal-key"])("unresolved or inaccessible Worker reference %s has a safe fallback", (author_worker_key) => {
+  const value = post({ author: "worker:private-runtime/secret-worker-id", author_worker_key,
+    edited_by: "worker:missing-runtime/secret-editor-id", edited_by_worker_key: null, edited_at: "2026-10-13T11:30:00Z" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getAllByText(/Worker \(reference unavailable\)/)).toHaveLength(2);
+  expect(view.container.textContent).not.toContain("secret-");
+  expect(view.container.textContent).not.toContain("runtime");
+  expect(view.queryByRole("link")).toBeNull();
+});
+
+test("a User display value is not inferred from a key alone", () => {
+  const value = post({ author: "Mika", author_worker_key: "W-1000" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getByText("Mika")).toBeTruthy();
+  expect(view.queryByText("W-1000")).toBeNull();
 });
 
 test("non-editable and unknown-author posts do not infer authorship or editing permission", () => {

@@ -21,6 +21,14 @@
   const displayed = $derived(fullPost && fullPostSourceDigest === post.body_digest ? fullPost : post);
   const editable = $derived(post.editable && post.kind === "comment");
 
+  // A display reference is not a link, liveness observation or permission grant.
+  function identityLabel(identity: string | null | undefined, workerKey: string | null, unknown: string): string {
+    if (identity?.startsWith("worker:")) {
+      return workerKey && /^W-[0-9]+$/.test(workerKey) ? workerKey : "Worker (reference unavailable)";
+    }
+    return identity ?? unknown;
+  }
+
   function prettyDate(value?: string | null): string {
     if (!value) return "Unknown time";
     const date = new Date(value);
@@ -87,11 +95,11 @@
 <article class="ticket-thread-event" data-initial={post.is_initial} aria-label={post.is_initial ? "Initial post" : post.kind === "comment" ? "Discussion post" : relationLabel(post.kind)}>
   <header>
     <div class="ticket-post-attribution">
-      <strong>{displayed.author ?? "Unknown author"}</strong>
+      <strong>{identityLabel(displayed.author, displayed.author_worker_key, "Unknown author")}</strong>
       {#if displayed.kind !== "comment"}<span>{displayed.heading ?? relationLabel(displayed.kind)}</span>{/if}
       <time datetime={displayed.at ?? undefined}>{prettyDate(displayed.at)}</time>
       {#if displayed.edited_at}
-        <span class="ticket-post-edited">Edited <time datetime={displayed.edited_at}>{prettyDate(displayed.edited_at)}</time> by {displayed.edited_by ?? "Unknown editor"}</span>
+        <span class="ticket-post-edited">Edited <time datetime={displayed.edited_at}>{prettyDate(displayed.edited_at)}</time> by {identityLabel(displayed.edited_by, displayed.edited_by_worker_key, "Unknown editor")}</span>
       {/if}
     </div>
     {#if editable && !editing}

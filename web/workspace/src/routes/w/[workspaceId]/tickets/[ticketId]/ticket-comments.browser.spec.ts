@@ -21,7 +21,7 @@ function commentEvent(body: string, kind = "comment") {
     at: "2026-10-13T00:00:00Z", body, reason: kind === "close" ? body : null,
     from: kind === "close" ? "open" : null, to: kind === "close" ? "closed" : null, references: [],
     attributes: {}, event_ref: "event-1", is_initial: false, body_truncated: false,
-    body_digest: "d".repeat(64), editable: kind === "comment", edited_at: null, edited_by: null,
+    body_digest: "d".repeat(64), editable: kind === "comment", edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null,
   };
 }
 function closed(ticket: TicketDetail, body: string): TicketDetail {

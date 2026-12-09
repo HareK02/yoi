@@ -19781,6 +19781,13 @@
               "null"
             ]
           },
+          "author_worker_key": {
+            "description": "The authenticated `author` identity remains unchanged for audit and edit checks.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "body": {
             "type": [
               "string",
@@ -19803,6 +19810,13 @@
             ]
           },
           "edited_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edited_by_worker_key": {
+            "description": "Display-only retained Workspace reference; not Worker access or liveness evidence.",
             "type": [
               "string",
               "null"
@@ -26688,7 +26702,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:1703a301d428b21100052ce6b7cdfa7df1690b07d8f6d3d44cca261cd3e9b9dc"
+    "x-yoi-source-digest": "sha256:2178e5bba276dbd914e6845c5021db6017a66e3bbc6f13c8591b7fc1595ec392"
   },
   "openapi": "3.1.0",
   "paths": {
