@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import TicketPost from "#lib/workspace/tickets/TicketPost.svelte";
+  import TicketTimeline from "#lib/workspace/tickets/TicketTimeline.svelte";
   import TicketTags from "#lib/workspace/tickets/TicketTags.svelte";
   import TicketRelatedWorkers from "#lib/workspace/tickets/TicketRelatedWorkers.svelte";
   import TicketHandling from "#lib/workspace/tickets/TicketHandling.svelte";
@@ -91,6 +91,7 @@
   let commentError = $state<string | null>(null);
   let routeTicketSnapshot = JSON.stringify([initialData.workspaceId, initialData.ticketId, loadedTicket]);
   let routeGeneration = 0;
+  let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   function repositoryFor(repositoryKey: string): RepositorySummary | null {
     return (loadedRepositories?.items ?? []).find((repository: RepositorySummary) =>
       repository.repository_key === repositoryKey
@@ -125,13 +126,16 @@
   );
 
   function applyTicket(updatedTicket: TicketDetail): void {
+    const targetsUnchanged = JSON.stringify(normalizedTargets(targetDrafts)) === JSON.stringify(ticket.targets);
     ticket = updatedTicket;
-    editTitle = updatedTicket.title;
-    targetDrafts = editableTargets(updatedTicket.targets);
+    if (!editing) editTitle = updatedTicket.title;
+    if (targetsUnchanged) targetDrafts = editableTargets(updatedTicket.targets);
   }
 
   function resetTicketView(updatedTicket: TicketDetail): void {
     applyTicket(updatedTicket);
+    editTitle = updatedTicket.title;
+    targetDrafts = editableTargets(updatedTicket.targets);
     editing = false;
     caseComment = null;
     commentError = null;
@@ -155,7 +159,14 @@
       if (incomingSnapshot === routeTicketSnapshot) return;
       routeTicketSnapshot = incomingSnapshot;
       routeGeneration += 1;
-      resetTicketView(incomingTicket);
+      const identity = JSON.stringify([data.workspaceId, incomingTicketId]);
+      if (identity !== routeIdentity) {
+        routeIdentity = identity;
+        resetTicketView(incomingTicket);
+      } else {
+        applyTicket(incomingTicket);
+        busy = null;
+      }
     });
   });
 
@@ -329,7 +340,11 @@
   }
 
   async function loadPost(post: TicketEventDetail): Promise<TicketEventDetail> {
-    return await workspaceApiJson(`${ticketPath}/posts/${encodeURIComponent(post.event_ref)}`, parseTicketEvent, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+    const generation = routeGeneration;
+    const path = ticketPath;
+    const current = await workspaceApiJson(`${path}/posts/${encodeURIComponent(post.event_ref)}`, parseTicketEvent, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+    if (generation !== routeGeneration || path !== ticketPath) throw new Error("Ticket changed; the old post response was discarded.");
+    return current;
   }
 
   async function savePost(post: TicketEventDetail, body: string): Promise<void> {
@@ -380,14 +395,9 @@
   <div class="ticket-detail-grid">
     <main class="ticket-detail-main" aria-label="Ticket thread">
       <section class="ticket-thread">
-        <div class="ticket-timeline">
-          {#key JSON.stringify([data.workspaceId, ticket.id])}
-          {#each [ticket.initial_post, ...ticket.events] as post, index (post.event_ref)}
-            {#if index > 0}<BevelLine decorative />{/if}
-            <TicketPost {post} busy={busy !== null} load={loadPost} save={savePost} />
-          {/each}
-          {/key}
-        </div>
+        {#key JSON.stringify([data.workspaceId, ticket.id])}
+          <TicketTimeline {ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} />
+        {/key}
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />
           <label>Comment<textarea bind:value={threadBody} rows="5" required disabled={busy !== null}></textarea></label>
