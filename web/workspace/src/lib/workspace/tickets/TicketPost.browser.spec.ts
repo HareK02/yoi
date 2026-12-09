@@ -25,7 +25,7 @@ test.each([true, false])("initial=%s has the same author, timestamp and body-onl
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), { target: { value: "Revised request" } });
   await fireEvent.click(view.getByRole("button", { name: "Save post" }));
   await waitFor(() => expect(save).toHaveBeenCalledWith(value, "Revised request"));
-  expect(load).not.toHaveBeenCalled();
+  expect(load).toHaveBeenCalledWith(value);
 });
 
 test.each([true, false])("initial=%s renders distinct retained Worker references without identity leaks or links", (is_initial) => {
@@ -109,7 +109,7 @@ test("conflicts retain the draft and stale digest until explicit discard and rel
   const value = post();
   const current = post({ body: "Another editor's update", body_digest: "c".repeat(64) });
   const save = vi.fn(async () => { throw new Error("HTTP (409)"); });
-  const load = vi.fn(async () => current);
+  const load = vi.fn(async () => current).mockResolvedValueOnce(value);
   const view = render(TicketPost, { post: value, busy: false, load, save });
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), { target: { value: "My draft" } });
@@ -118,7 +118,7 @@ test("conflicts retain the draft and stale digest until explicit discard and rel
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", "My draft");
   expect(view.getByRole("button", { name: "Save post" })).toHaveProperty("disabled", true);
   expect(save).toHaveBeenCalledWith(value, "My draft");
-  expect(load).not.toHaveBeenCalled();
+  expect(load).toHaveBeenCalledWith(value);
   await fireEvent.click(view.getByRole("button", { name: "Discard draft and load current post" }));
   await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", current.body));
   expect(view.getByRole("button", { name: "Save post" })).toHaveProperty("disabled", false);

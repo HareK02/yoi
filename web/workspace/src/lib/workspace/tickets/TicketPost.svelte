@@ -3,9 +3,10 @@
   import RichMarkdown from "#lib/workspace/console/RichMarkdown.svelte";
   import { relationLabel } from "./ticket-panel.ts";
 
-  const { post, busy, load, save } = $props<{
+  const { post, busy, load, save, href } = $props<{
     post: TicketEventDetail;
     busy: boolean;
+    href?: string;
     load: (post: TicketEventDetail) => Promise<TicketEventDetail>;
     save: (post: TicketEventDetail, body: string) => Promise<void>;
   }>();
@@ -62,12 +63,7 @@
   }
 
   function beginEdit(): void {
-    if (post.body_truncated) { void readFull(true); return; }
-    observed = displayed;
-    draft = displayed.body ?? "";
-    error = null;
-    reconcile = false;
-    editing = true;
+    void readFull(true);
   }
 
   async function savePost(event: SubmitEvent): Promise<void> {
@@ -96,6 +92,7 @@
   <header>
     <div class="ticket-post-attribution">
       <strong>{identityLabel(displayed.author, displayed.author_worker_key, "Unknown author")}</strong>
+      {#if href}<a class="ticket-post-permalink" {href} aria-label="Link to this post">Link</a>{/if}
       {#if displayed.kind !== "comment"}<span>{displayed.heading ?? relationLabel(displayed.kind)}</span>{/if}
       <time datetime={displayed.at ?? undefined}>{prettyDate(displayed.at)}</time>
       {#if displayed.edited_at}
