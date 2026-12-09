@@ -200,7 +200,7 @@ test("comment composer follows the timeline, and Add comment does not close the 
   expect(view.composer.getByRole("button", { name: "Comment and close" })).toHaveProperty("disabled", true);
   await typeComment(view, "Still investigating");
   await fireEvent.click(view.composer.getByRole("button", { name: "Add comment" }));
-  await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating")).toBeTruthy());
+  await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating", { selector: ".rich-markdown p" })).toBeTruthy());
   expect(posts).toEqual([{ path: `${detailPath}/events`, body: { role: "comment", body: "Still investigating" } }]);
   expect(view.getByText("Case: open")).toBeTruthy();
   expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "");
