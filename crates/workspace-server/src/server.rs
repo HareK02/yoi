@@ -5275,16 +5275,19 @@ impl WorkspaceApi {
             &config.database_path,
         )?);
         seed_test_registered_workspace(store.as_ref(), &config).await?;
-        Self::new_with_database_preparation(
-            config,
-            store,
-            execution_backend,
-            BackendResourceBroker::default(),
-            HostExecutors::default(),
-            None,
-            preparation,
-        )
-        .await
+        // Keep the shared startup state machine out of each concrete test future.
+        // Type erasure does not spawn a task: polling and cancellation stay inline.
+        let startup: futures::future::BoxFuture<'static, Result<Self>> =
+            Box::pin(Self::new_with_database_preparation(
+                config,
+                store,
+                execution_backend,
+                BackendResourceBroker::default(),
+                HostExecutors::default(),
+                None,
+                preparation,
+            ));
+        startup.await
     }
 
     async fn new_with_execution_backend_and_broker(
