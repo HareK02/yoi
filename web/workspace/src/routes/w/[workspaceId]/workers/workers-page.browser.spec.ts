@@ -18,6 +18,7 @@ import {
   clearWorkspaceAlerts,
   workspaceAlerts,
 } from "#lib/workspace/alerts/store.ts";
+import { canDeleteSidebarWorker } from "#lib/workspace/sidebar/worker-actions.ts";
 import WorkersPage from "./PageContent.svelte";
 
 const shared = vi.hoisted(() => ({
@@ -72,6 +73,7 @@ function plan(scenario = "plan-1"): RuntimeCleanupPlanResponse {
       retention_state: "normal",
       linked_workdir_ids: [],
       running_linked: false,
+      removal_operation_id: null,
     }],
   };
 }
@@ -378,24 +380,29 @@ test("pin response does not overwrite authoritative catalog retention", async ()
   expect(screen.queryByText("old response")).toBeNull();
 });
 
-test.each(["switch", "dispose"] as const)(
-  "late Delete response is ignored after %s",
-  async (mode) => {
+test.each([
+  ["switch", "observed"], ["dispose", "observed"],
+  ["switch", "unavailable"], ["dispose", "unavailable"],
+] as const)(
+  "late Delete response is ignored after %s (%s)",
+  async (mode, availability) => {
     const store = catalog();
     catalog("next-workspace");
     const pending = deferred<Response>();
+    const cleanupPlan = plan();
+    cleanupPlan.workers[0].removal_operation_id = availability === "unavailable" ? "saved-removal" : null;
     const request = vi.fn((input: RequestInfo | URL) =>
       String(input).endsWith("/cleanup-executions")
         ? pending.promise
-        : Promise.resolve(Response.json(plan()))
+        : Promise.resolve(Response.json(cleanupPlan))
     );
     vi.stubGlobal("fetch", request);
     const view = render(WorkersPage, {
       data: data(),
     });
-    publish(store, [worker({ pinned: false })]);
+    publish(store, [worker({ pinned: false, availability })]);
     await fireEvent.click(
-      await screen.findByRole("button", { name: "Delete Catalog worker" }),
+      await screen.findByRole("button", { name: `${availability === "unavailable" ? "Retry deletion" : "Delete"} Catalog worker` }),
     );
     const execution = request.mock.calls.find(([url]) =>
       String(url).endsWith("/cleanup-executions")
@@ -463,7 +470,11 @@ test.each(["not_started", "stopped", "active", "awaiting_restore", "creating", "
 test("unavailable observation cannot authorize actions from a retained settled lifecycle", async () => {
   const store = catalog();
   vi.stubGlobal("fetch", vi.fn(async () => Response.json(plan())));
-  const item = worker({ availability: "unavailable", pinned: false });
+  const item = worker({
+    availability: "unavailable",
+    pinned: false,
+    removal: { operation_id: "catalog-receipt-only", state: "held", phase: "awaiting_effects_end", cause: "storage_unavailable" },
+  });
   render(WorkersPage, { data: data("page-test", item) });
   publish(store, [item]);
   expect((screen.getByRole("button", { name: "Restore Catalog worker" }) as HTMLButtonElement).disabled).toBe(true);
@@ -471,6 +482,94 @@ test("unavailable observation cannot authorize actions from a retained settled l
     expect((screen.getByRole("button", { name: "Delete Catalog worker" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
+
+test.each([
+  { scenario: "canonical saved operation", candidate: {}, item: {}, enabled: true },
+  { scenario: "blocked operation", candidate: { blocking_reason: "Writer still active" }, item: {}, enabled: false },
+  { scenario: "pinned candidate", candidate: { pinned: true }, item: {}, enabled: false },
+  { scenario: "pinned catalog Worker", candidate: {}, item: { pinned: true }, enabled: false },
+  { scenario: "running linked Worker", candidate: { running_linked: true }, item: {}, enabled: false },
+  { scenario: "different runtime", candidate: { runtime_id: "runtime-other" }, item: {}, enabled: false },
+  { scenario: "different Worker", candidate: { runtime_worker_id: "worker-other" }, item: {}, enabled: false },
+  { scenario: "different action", candidate: { action: "workdir_record_delete" }, item: {}, enabled: false },
+  { scenario: "observed active Worker", candidate: {}, item: { availability: "observed", lifecycle: "active" }, enabled: false },
+] as const)(
+  "deletion recovery eligibility: $scenario",
+  async ({ candidate, item: overrides, enabled }) => {
+    const store = catalog();
+    const cleanupPlan = plan();
+    Object.assign(cleanupPlan.workers[0], {
+      removal_operation_id: "canonical-saved-operation",
+      ...candidate,
+    });
+    const request = vi.fn(async () => Response.json(cleanupPlan));
+    vi.stubGlobal("fetch", request);
+    const item = worker({ availability: "unavailable", pinned: false, ...overrides });
+    if (item.availability === "unavailable") expect(canDeleteSidebarWorker(item)).toBe(false);
+    render(WorkersPage, { data: data("page-test", item) });
+    publish(store, [item]);
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    const label = item.availability === "unavailable" ? "Retry deletion Catalog worker" : "Delete Catalog worker";
+    if ("runtime_id" in candidate || "runtime_worker_id" in candidate) {
+      await waitFor(() => expect(screen.queryByRole("button", { name: label })).toBeNull());
+    } else {
+      const action = await screen.findByRole("button", { name: label });
+      expect((action as HTMLButtonElement).disabled).toBe(!enabled);
+      if (!enabled) await fireEvent.click(action);
+    }
+    expect(request.mock.calls.every(([url]) => String(url).endsWith("/cleanup-plan"))).toBe(true);
+  },
+);
+
+test.each(["unavailable", "observed"] as const)(
+  "%s deletion submits only the installed cleanup digest and target, then refreshes observations",
+  async (availability) => {
+    const store = catalog();
+    const cleanupPlan = plan("saved-removal");
+    cleanupPlan.workers[0].removal_operation_id = availability === "unavailable" ? "canonical-saved-operation" : null;
+    const removal = {
+      operation_id: "canonical-saved-operation",
+      state: "held",
+      phase: "awaiting_effects_end",
+      cause: "storage_unavailable",
+    } as const;
+    const request = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
+      String(input).endsWith("/cleanup-executions")
+        ? Response.json({
+          workspace_id: "page-test",
+          runtime_id: "runtime-a",
+          executed_at: "2026-12-09T00:00:01Z",
+          results: [{ target_id: cleanupPlan.workers[0].target_id, action: "worker_delete", status: "accepted", message: "", removal }],
+          plan_after: cleanupPlan,
+          diagnostics: [],
+        })
+        : Response.json(cleanupPlan)
+    );
+    vi.stubGlobal("fetch", request);
+    const item = worker({ availability, pinned: false });
+    render(WorkersPage, { data: data("page-test", item) });
+    publish(store, [item]);
+    const name = `${availability === "unavailable" ? "Retry deletion" : "Delete"} Catalog worker`;
+    const action = await screen.findByRole("button", { name });
+    expect((action as HTMLButtonElement).disabled).toBe(false);
+    await fireEvent.click(action);
+    await waitFor(() => expect(shared.refresh).toHaveBeenCalledWith("page-test"));
+    await screen.findByRole("button", { name });
+    const operations = request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"));
+    expect(operations).toHaveLength(1);
+    expect(operations[0][0]).toBe("/api/w/page-test/runtimes/runtime-a/cleanup-executions");
+    expect(operations[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(operations[0][1]?.body))).toEqual({
+      expected_plan_digest: cleanupPlan.digest,
+      worker_target_ids: [cleanupPlan.workers[0].target_id],
+      workdir_target_ids: [],
+      confirm_dirty_discard_target_ids: [],
+    });
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-plan"))).toHaveLength(2);
+    // acceptedの復旧receiptは削除完了ではなく、catalog行を保持する。
+    expect(screen.getByText("Catalog worker")).toBeTruthy();
+  },
+);
 
 test.each(
   [

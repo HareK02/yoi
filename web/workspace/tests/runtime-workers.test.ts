@@ -56,6 +56,7 @@ function plan() {
       retention_state: "active",
       linked_workdir_ids: [],
       running_linked: false,
+      removal_operation_id: null,
       estimated_reclaim_bytes: 10,
     }],
     workdirs: [{

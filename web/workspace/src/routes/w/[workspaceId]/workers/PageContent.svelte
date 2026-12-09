@@ -200,9 +200,21 @@
     );
   }
 
+  function isDeletionRecovery(worker: Worker, candidate: CleanupWorkerCandidate): boolean {
+    // unavailable自体は削除の根拠にならない。正本の保存operationはplan digestに束縛され、Serverが再検証する。
+    return worker.availability === 'unavailable' && Boolean(candidate.removal_operation_id);
+  }
+
+  function canDeleteCandidate(worker: Worker, candidate: CleanupWorkerCandidate): boolean {
+    return candidate.action === 'worker_delete' &&
+      candidate.runtime_id === worker.runtime_id && candidate.runtime_worker_id === worker.worker_id &&
+      !worker.pinned && !candidate.pinned && !candidate.running_linked && !candidate.blocking_reason &&
+      (canDeleteWorker(worker) || isDeletionRecovery(worker, candidate));
+  }
+
   async function deleteWorker(worker: Worker, candidate: CleanupWorkerCandidate): Promise<void> {
     const plan = cleanupPlans?.[worker.runtime_id];
-    if (!plan || busyAction || !canDeleteWorker(worker) || candidate.blocking_reason || cleanupCandidate(worker) !== candidate) return;
+    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
     const scope = actionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
     cleanupPlans = {};
@@ -308,7 +320,8 @@
         <tbody>
           {#each workers as worker}
             {@const cleanup = cleanupCandidate(worker)}
-            {@const canDelete = canDeleteWorker(worker) && cleanup && !cleanup.blocking_reason}
+            {@const canDelete = cleanup && canDeleteCandidate(worker, cleanup)}
+            {@const recovery = cleanup && isDeletionRecovery(worker, cleanup)}
             {@const anyActionDisabled = actionsDisabled()}
             {@const workerDisplayName = worker.display_name || worker.label}
             <tr>
@@ -367,14 +380,17 @@
                   {#if cleanup}
                     <button
                       class="icon-action danger"
+                      class:recovery
                       type="button"
                       disabled={!canDelete || anyActionDisabled}
-                      aria-label={`Delete ${workerDisplayName}`}
-                      title={cleanup.blocking_reason ?? cleanup.reason}
+                      aria-label={`${recovery ? 'Retry deletion' : 'Delete'} ${workerDisplayName}`}
+                      title={cleanup.blocking_reason ?? (recovery ? 'Retry deletion' : cleanup.reason)}
                       onclick={() => deleteWorker(worker, cleanup)}
                     >
                       {#if isActionBusy(worker, 'delete')}
                         <span class="spinner" aria-hidden="true"></span>
+                      {:else if recovery}
+                        Retry deletion
                       {:else}
                         <svg class="action-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /><path d="M3 6h18" /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
                       {/if}
@@ -442,6 +458,12 @@
     background: var(--bg-raised);
     color: var(--text);
     cursor: pointer;
+  }
+
+  .icon-action.recovery {
+    width: auto;
+    padding-inline: var(--space-2);
+    white-space: nowrap;
   }
 
   .icon-action:hover:not(:disabled),

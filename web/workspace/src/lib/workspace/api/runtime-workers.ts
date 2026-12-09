@@ -211,6 +211,7 @@ function workerCandidate(value: unknown, path: string): CleanupWorkerCandidate {
       "retention_state",
       "linked_workdir_ids",
       "running_linked",
+      "removal_operation_id",
     ],
     ["blocking_reason", "estimated_reclaim_bytes"],
     path,
@@ -239,6 +240,9 @@ function workerCandidate(value: unknown, path: string): CleanupWorkerCandidate {
       `${path}.linked_workdir_ids`,
     ),
     running_linked: boolean(item.running_linked, `${path}.running_linked`),
+    removal_operation_id: item.removal_operation_id === null
+      ? null
+      : boundedString(item.removal_operation_id, `${path}.removal_operation_id`),
     estimated_reclaim_bytes: optionalNullableSafeInteger(
       item.estimated_reclaim_bytes,
       `${path}.estimated_reclaim_bytes`,

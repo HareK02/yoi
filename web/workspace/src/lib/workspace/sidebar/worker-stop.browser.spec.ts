@@ -421,6 +421,7 @@ test("sidebar Delete cannot proceed to execution when its cleanup plan arrives a
       retention_state: "normal",
       linked_workdir_ids: [],
       running_linked: false,
+      removal_operation_id: null,
     }],
   }));
   await pending;

@@ -192,6 +192,10 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             .iter()
             .find(|item| item.worker_id == worker.worker_id)
             .unwrap();
+        assert_eq!(
+            candidate.removal_operation_id.as_ref(),
+            operation_id.as_ref()
+        );
         let request = ExecuteRuntimeCleanupRequest {
             expected_plan_digest: plan.digest,
             worker_target_ids: vec![candidate.target_id.clone()],
@@ -250,13 +254,84 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             session_manifest
         );
     }
-    // Repair only the injected fault: the same saved removal can still complete.
+    // Finish Runtime retention without committing the Server result, as with a lost ACK.
     fs::remove_file(runtime_root.join("retention/operations")).unwrap();
-    let result = WorkerRemovalService::new(&api)
-        .execute_target_removal(&api.runtime, &worker, "retry diagnostic fixture", None)
-        .await
+    let prepared = api
+        .store
+        .recover_worker_removal_execution(TEST_WORKSPACE_ID, &worker)
+        .unwrap()
         .unwrap();
-    assert_eq!(result.status, StatusCode::OK.as_u16(), "{}", result.body);
+    let completed = api
+        .runtime
+        .execute_worker_retention(&worker, prepared.runtime_request)
+        .unwrap();
+    assert!(completed.source_removed);
+    assert!(!worker_root.exists());
+    assert!(api.runtime.worker(&worker).is_err());
+    let plan = build_runtime_cleanup_plan(&api, EMBEDDED_WORKER_RUNTIME_ID).unwrap();
+    let candidate = plan
+        .workers
+        .iter()
+        .find(|item| item.worker_id == worker.worker_id)
+        .unwrap();
+    assert_eq!(candidate.removal_operation_id, operation_id);
+    assert!(candidate.blocking_reason.is_none());
+
+    // A recovery preview cannot be substituted with a different saved operation.
+    let mut changed = candidate.clone();
+    changed.removal_operation_id = Some("different-removal".into());
+    let error = WorkerRemovalService::new(&api)
+        .execute_cleanup_removal(&changed)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .error
+            .to_string()
+            .contains("worker_removal_operation_changed")
+    );
+    assert!(
+        api.store
+            .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        api.store
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .unwrap()
+            .plan_id,
+        prepared.plan.plan_id,
+    );
+
+    let request = ExecuteRuntimeCleanupRequest {
+        expected_plan_digest: plan.digest,
+        worker_target_ids: vec![candidate.target_id.clone()],
+        workdir_target_ids: Vec::new(),
+        confirm_dirty_discard_target_ids: Vec::new(),
+    };
+    let (status, body, events) = request_with_logs(
+        app,
+        Request::builder()
+            .method(Method::POST)
+            .uri(&path)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&request).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(body["results"][0]["status"], "deleted");
+    assert_eq!(
+        api.store
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &worker)
+            .unwrap()
+            .unwrap()
+            .state,
+        crate::retention::WorkerRemovalPlanState::Succeeded,
+    );
     assert!(
         api.store
             .get_worker_registry(TEST_WORKSPACE_ID, &worker)

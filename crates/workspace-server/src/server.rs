@@ -2622,11 +2622,12 @@ impl WorkerRemovalService {
             Error::Store("Workspace Runtime registry is unavailable during cleanup".to_string())
         })?;
         let response = self
-            .execute_target_removal(
+            .execute_target_removal_with_expected_operation(
                 runtime.as_ref(),
                 &target,
                 &format!("Browser cleanup: {}", candidate.reason),
                 None,
+                candidate.removal_operation_id.as_deref(),
             )
             .await
             .map_err(|message| {
@@ -2995,10 +2996,28 @@ impl WorkerRemovalService {
 
     async fn execute_target_removal(
         &self,
+        runtime: &RuntimeRegistry,
+        target: &RuntimeWorkerRef,
+        reason: &str,
+        parent_workspace_deletion_operation_id: Option<&str>,
+    ) -> std::result::Result<worker::WorkspaceResponse, String> {
+        self.execute_target_removal_with_expected_operation(
+            runtime,
+            target,
+            reason,
+            parent_workspace_deletion_operation_id,
+            None,
+        )
+        .await
+    }
+
+    async fn execute_target_removal_with_expected_operation(
+        &self,
         _runtime: &RuntimeRegistry,
         target: &RuntimeWorkerRef,
         reason: &str,
         parent_workspace_deletion_operation_id: Option<&str>,
+        expected_removal_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, String> {
         let runtime = self
             .runtime
@@ -3008,12 +3027,21 @@ impl WorkerRemovalService {
         let target = target.clone();
         let reason = reason.to_owned();
         let parent = parent_workspace_deletion_operation_id.map(str::to_owned);
+        let expected_operation = expected_removal_operation_id.map(str::to_owned);
         run_host_workflow(
             self.host_executors.host().map_err(|e| e.to_string())?,
             async move {
                 service
-                    .execute_target_removal_on_host(&runtime, &target, &reason, parent.as_deref())
+                    .execute_target_removal_on_host_checked(
+                        &runtime,
+                        &target,
+                        &reason,
+                        parent.as_deref(),
+                        None,
+                        expected_operation.as_deref(),
+                    )
                     .await
+                    .or_else(WorkerRemovalFailure::into_response)
                     .map_err(Error::Store)
             },
         )
@@ -3034,6 +3062,7 @@ impl WorkerRemovalService {
             reason,
             parent_workspace_deletion_operation_id,
             None,
+            None,
         )
         .await
         .or_else(WorkerRemovalFailure::into_response)
@@ -3049,6 +3078,7 @@ impl WorkerRemovalService {
         reason: &str,
         parent_workspace_deletion_operation_id: Option<&str>,
         job_cleanup_owner: Option<&Mutex<Option<(String, String)>>>,
+        expected_removal_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         let remove_lock = {
             let mut locks = self
@@ -3084,6 +3114,17 @@ impl WorkerRemovalService {
                     "Worker removal recovery authority is unavailable".to_string(),
                 ),
             })?;
+        if let Some(expected) = expected_removal_operation_id
+            && !recovered_plan
+                .as_ref()
+                .is_some_and(|plan| plan.operation_id == expected)
+        {
+            return Ok(worker_remove_error_response(
+                StatusCode::CONFLICT,
+                "worker_removal_operation_changed",
+                "Saved Worker removal changed or disappeared; refresh the cleanup plan",
+            ));
+        }
         let expected_removal = job_cleanup_owner
             .map(|owner| {
                 owner
@@ -6443,6 +6484,7 @@ impl WorkspaceApi {
                 &format!("Terminal Backend Job attempt {attempt_id}"),
                 None,
                 Some(removal_owner),
+                None,
             )
             .await;
         let response = match response {
@@ -33429,6 +33471,11 @@ fn build_runtime_cleanup_plan(
         } else {
             None
         };
+        let removal_operation_id = api
+            .store
+            .recover_worker_removal_plan(&api.config.workspace_id, &record.worker)
+            .map_err(|error| Error::Store(error.to_string()))?
+            .map(|plan| plan.operation_id);
         worker_candidates.push(CleanupWorkerCandidate {
             target_id: format!(
                 "worker:{}:{}",
@@ -33439,6 +33486,7 @@ fn build_runtime_cleanup_plan(
             worker_id: record.worker.worker_id.clone(),
             runtime_worker_id: record.worker.worker_id.clone(),
             runtime_id: record.worker.runtime_id.clone(),
+            removal_operation_id,
             reason: if blocking_reason.is_some() {
                 "Worker cannot be deleted until blocking conditions are cleared".to_string()
             } else {

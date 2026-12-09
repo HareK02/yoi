@@ -108,6 +108,7 @@ function plan(state: string) {
         retention_state: "normal",
         linked_workdir_ids: [],
         running_linked: false,
+        removal_operation_id: null,
       }]
       : [],
   };

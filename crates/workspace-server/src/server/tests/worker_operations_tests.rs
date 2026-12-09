@@ -60,6 +60,7 @@ fn operation_cleanup_candidate(identity: &RuntimeWorkerRef) -> CleanupWorkerCand
         worker_id: identity.worker_id.clone(),
         runtime_worker_id: identity.worker_id.clone(),
         runtime_id: identity.runtime_id.clone(),
+        removal_operation_id: None,
         reason: "operation-boundary-test".into(),
         blocking_reason: None,
         pinned: false,

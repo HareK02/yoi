@@ -10424,6 +10424,8 @@ pub struct CleanupWorkerCandidate {
     pub worker_id: String,
     pub runtime_worker_id: String,
     pub runtime_id: String,
+    /// Canonical saved removal selected for retry, not authority to delete a live Worker.
+    pub removal_operation_id: Option<String>,
     pub reason: String,
     pub blocking_reason: Option<String>,
     pub pinned: bool,

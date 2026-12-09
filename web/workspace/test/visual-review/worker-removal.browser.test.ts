@@ -5,11 +5,15 @@ import { startOwnedProcesses, stopOwnedProcesses } from "../../../../tools/web-u
 // Real static Web build and shared owned-process harness. API/stream fixtures
 // prove rendering and browser interaction, not Backend persistence or authority.
 Deno.test("Worker removal receipts retain Workers and expose saved progress after reload", async () => {
+  const option = (name: string) => Deno.args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+  const recoveryOnly = Deno.args.includes("--recovery-only");
   const before = Deno.args.includes("--before");
   const lifecycleOnly = Deno.args.includes("--lifecycle-only");
   const lifecycleBefore = Deno.args.includes("--lifecycle-before");
   const root = new URL("../../../../", import.meta.url).pathname;
-  const output = `${root}web/workspace/.svelte-kit/removal-review/${lifecycleOnly ? "lifecycle-" : ""}${before || lifecycleBefore ? "before" : "after"}/`;
+  const output = option("--output") ?? `${root}web/workspace/.svelte-kit/removal-review/${lifecycleOnly ? "lifecycle-" : ""}${before || lifecycleBefore ? "before" : "after"}/`;
+  const build = option("--build") ?? `${root}web/workspace/build`;
+  if (!output.endsWith("/")) throw new Error("--output must end with /");
   await Deno.mkdir(output, { recursive: true });
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const port = (listener.addr as Deno.NetAddr).port;
@@ -25,7 +29,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
         "--allow-read",
         `${root}tools/web-ux/browser-tests/workspace_home_fixture_server.ts`,
         String(port),
-        `${root}web/workspace/build`,
+        build,
       ],
       readyUrl: `${base}/health`,
       readyTimeoutMs: 10000,
@@ -36,7 +40,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
   );
   const evidence: unknown[] = [];
   try {
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath: option("--browser-executable") });
     try {
       for (const colorScheme of ["light", "dark"] as const) {
         for (const width of [1440, 768, 390]) {
@@ -145,6 +149,8 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
             let active = -1;
             let deleted = false;
             let mutations = 0;
+            let canonicalOperation: string | null = null;
+            let blockingReason: string | null = null;
             const plan = () => ({
               workspace_id: workspace,
               runtime_id: "runtime-a",
@@ -157,11 +163,13 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
                 runtime_id: "runtime-a",
                 runtime_worker_id: "worker-a",
                 reason: "Stopped Worker",
-                blocking_reason: null,
-                pinned: false,
-                retention_state: "stopped",
+                blocking_reason: blockingReason,
+                pinned: worker.pinned,
+                retention_state: worker.retention_state,
                 linked_workdir_ids: [],
                 running_linked: false,
+                // Baseline's exact wire contract predates this projection.
+                ...(!(recoveryOnly && before) ? { removal_operation_id: canonicalOperation } : {}),
               }],
               workdirs: [],
               diagnostics: [],
@@ -357,6 +365,38 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
               assertEquals(errors, []);
               continue;
             }
+            if (recoveryOnly) {
+              for (const condition of ["normal-stopped", "unavailable-canonical", "unavailable-no-operation", "blocked-canonical", "pinned-canonical"]) {
+                const unavailable = condition !== "normal-stopped";
+                worker.availability = streamWorker.availability = unavailable ? "unavailable" : "observed";
+                worker.pinned = condition === "pinned-canonical";
+                worker.retention_state = worker.pinned ? "pinned" : "stopped";
+                canonicalOperation = condition.includes("canonical") ? "same-saved-removal-operation" : null;
+                blockingReason = condition === "blocked-canonical" ? "Removal blocked by live authority" : null;
+                const usesRetry = !before && unavailable && canonicalOperation !== null;
+                const disabled = condition !== "normal-stopped" && (before || condition !== "unavailable-canonical");
+                documentStatus = (await page.reload())?.status() ?? null;
+                assertEquals(documentStatus, 200);
+                const deletion = page.getByRole("button", {
+                  name: `${usesRetry ? "Retry deletion" : "Delete"} ${worker.display_name}`, exact: true,
+                });
+                await deletion.waitFor({ timeout: 10000 });
+                await page.waitForFunction(`({ label, disabled }) => {
+                  const button = document.querySelector('button[aria-label="' + label + '"]');
+                  return button !== null && button.disabled === disabled;
+                }`, { label: `${usesRetry ? "Retry deletion" : "Delete"} ${worker.display_name}`, disabled });
+                assertEquals(await deletion.isDisabled(), disabled, condition);
+                await deletion.scrollIntoViewIfNeeded();
+                await capture(`${condition}-actions`, documentStatus);
+                if (width < 1440) {
+                  await page.locator("main .workers-table-wrap").evaluate((element) => element.scrollLeft = 0);
+                  await capture(`${condition}-identity`, documentStatus);
+                }
+              }
+              assertEquals(mutations, 0);
+              assertEquals(errors, []);
+              continue;
+            }
             await page.getByRole("button", {
               name: `Delete ${worker.display_name}`,
               exact: true,
@@ -470,7 +510,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
   } finally {
     await Deno.writeTextFile(
       `${output}review-context.json`,
-      JSON.stringify({ before, evidence }, null, 2),
+      JSON.stringify({ before, recoveryOnly, build, browserExecutable: option("--browser-executable") ?? "Playwright default", evidence }, null, 2),
     );
     await stopOwnedProcesses(processes);
   }

@@ -814,7 +814,7 @@ pub(in crate::server) fn resume_removals(api: &WorkspaceApi) -> Result<()> {
                 let result = run_host_workflow(executor, async move {
                     let owner = Mutex::new(Some((operation_id, fingerprint)));
                     service.execute_target_removal_on_host_checked(
-                        &runtime, &target, "Resume saved Journal removal", None, Some(&owner),
+                        &runtime, &target, "Resume saved Journal removal", None, Some(&owner), None,
                     ).await
                 }).await;
                 if let Err(error) = result {
