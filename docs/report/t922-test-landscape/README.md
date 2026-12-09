@@ -8,7 +8,7 @@
 
 ## BI取込候補の効率見直し追補（2026-12-08）
 
-[develop取込候補と検証未到達](develop-integration-bi.md)に、新候補の静的143対象（R5/P10/U128）、BH判断の再利用/差戻し、限定検証と未反映を記録した。[143行](inventory/review-coverage-bi.json)は元のBI観測を保持し、BM/BO追補を同じ表へ適用する。BOは採用済み081eを基点に20suiteを全体判断し、R31/P4/U108（21.68%、残112）となった。posts fixtureのC1実装・局所比較と未実行範囲は[BO追補](develop-integration-bi.md#bo追補posts-verifier専用fixtureの縮小2026-12-09)を参照する。意味レビュー率を速度・最終全体成功・反映率にしない。
+[develop取込候補と検証未到達](develop-integration-bi.md)に、新候補の静的143対象（R5/P10/U128）、BH判断の再利用/差戻し、限定検証と未反映を記録した。[143行](inventory/review-coverage-bi.json)は元のBI観測を保持し、BM/BO/BP追補を同じ表へ適用する。BOは採用済み081eを基点に20suiteを全体判断し、R31/P4/U108（21.68%、残112）となった。posts fixtureのC1実装・局所比較と未実行範囲は[BO追補](develop-integration-bi.md#bo追補posts-verifier専用fixtureの縮小2026-12-09)を参照する。[BP追補](develop-integration-bi.md#bp追補787bの通常準備未到達と意味レビュー2026-12-09)は787bの通常準備未完（標準本体未起動）と、元U32suiteの26R/6P判断を分けて残す。BP後はR57/P10/U76（39.86%、残86）、新最適化実装0。意味レビュー率を速度・最終全体成功・反映率にしない。
 
 ## event12の4領域返却と候補root（2026-11-29追補）
 

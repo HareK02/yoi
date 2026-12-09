@@ -1,5 +1,434 @@
 {
   "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "bpFollowup": {
+    "source": "787baad6b5b39c6c48722fb964820e8506677053",
+    "tree": "c620c10ed2670825839a0fb3f99f2f5703696d1a",
+    "basis": "Apply bmFollowup, boFollowup and postsDispositionUpdate, then these exact32 prior-U overrides. Only26 reach R;6 are partial. Static meaning review is not runtime success. Original BI/BM/BO snapshots preserved.",
+    "total": {
+      "N": 143,
+      "R": 57,
+      "P": 10,
+      "U": 76
+    },
+    "counts": {
+      "Rust": {
+        "N": 138,
+        "R": 56,
+        "P": 10,
+        "U": 72
+      },
+      "DOC": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "Web": {
+        "N": 2,
+        "R": 0,
+        "P": 0,
+        "U": 2
+      },
+      "UX": {
+        "N": 1,
+        "R": 0,
+        "P": 0,
+        "U": 1
+      },
+      "TOOL": {
+        "N": 1,
+        "R": 1,
+        "P": 0,
+        "U": 0
+      }
+    },
+    "wholeDisposition": {
+      "noChangeNeeded": 43,
+      "improvementCandidatesRemaining": 13,
+      "validatedImplementationCandidates": 1,
+      "adoptedAtRecording": 1,
+      "newlyImplementedOrAdoptedInBP": 0
+    },
+    "publication": "BO C1 adopted at787b via completed MR01a258ae; BP adds documentation/semantic judgments only, no new optimization. Its own publication belongs to the BP MR evidence.",
+    "measurement": "Ordinary full-workspace preparation incomplete: first parent observer NotCapable/Cargo terminal unknown, own group recovered; later721.013954s timeout124/SIGTERM/no build-finished. Conservative805.086954s preparation upper bound; root0/unstarted, all standard legs unrun. No current all-root pass or Server body attribution.",
+    "evidence": "../develop-integration-bi.md#bp追補787bの通常準備未到達と意味レビュー2026-12-09",
+    "workdirEvidence": "target/t921-bp-20261209/{meaning-contracts,meaning-execution}/{RESULT.md,evidence.json}; contracts-parent-audit.json; coverage-parent-audit.json; preparation-audit/{RESULT.md,evidence.json}; resource-authority.md. Local evidence not promised from another clone.",
+    "rowOverrides": [
+      {
+        "id": "server-api/server_api[lib]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial_with_candidate",
+        "staticCases": 191,
+        "testPath": "crates/server-api/src/lib.rs",
+        "sha256": "8cee8c740601e1143b1190becb71ed9b10d729957ae7c479519be9f080b61343",
+        "reason": "Only selected canonical OpenAPI/artifact and DTO/caller paths closed; main root tests and other source modules remain unclosed. Never promote an inventory/name scan to whole-target review.",
+        "judgment": "BP-OC1 targets repeated full graph construction and JSON round trips. Do not replace real canonical contract with a narrowed fake graph. Other fixtures/corpus/waits not whole-assessed.",
+        "candidateIds": [
+          "BP-OC1"
+        ],
+        "unclosed": "Main server_api root tests, TS modules and other source modules remain unclosed; exact certified ranges/complements in meaning-contracts/evidence.json.partialServerLibrary."
+      },
+      {
+        "id": "server-api/worker_create_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/worker_create_contract.rs",
+        "sha256": "97cb3bfedd943ea30259fd908a22293bb35084c653f742887f9763ca72646a08",
+        "reason": "Both cases and request/ServerTask helpers assessed: 3 statuses times 3 real generated client selectors, and canonical 504 dual-media schema.",
+        "judgment": "Two captured ~1.6 KiB bodies plus encoded timeout are necessary distinct causes; 3-second deadline is only a ceiling. Retain all nine route/status combinations. Only canonical graph preparation/round trip is a candidate.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/merge_request_lifecycle_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/merge_request_lifecycle_contract.rs",
+        "sha256": "8adfaf1b3c2887b619e4b3ec4f16b32bf62828eccf4675e1b11d4d9a0c95aff4",
+        "reason": "Both cases assessed: canonical state/provenance/exposure/aggregation-negative and actual TS closure; seven valid plus eleven invalid lifecycle shapes.",
+        "judgment": "Small state matrices needed to reject missing, foreign and misplaced evidence. Current whole schema generation remains a connection guarantee; BP-OC1 only changes preparation, not reach.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/runtime_enrollment_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 9,
+        "testPath": "crates/server-api/tests/runtime_enrollment_contract.rs",
+        "sha256": "c0b8270003c2f98de1fc886c93d938f282f904e50d910bb16799d7cac6188a5b",
+        "reason": "All nine including gated TS case assessed: signing/null/order, independent hash vector/all seven mutations, closed/nested DTO rejection, timestamp input/output bounds, binding/connection facts, enums/schema/TS and five operations proof vs owner.",
+        "judgment": "Minimal strings/one-element list; seven mutations are field-binding coverage. Invariant original signing bytes could be hoisted but tiny, not separately prioritized. BP-OC1 applies to canonical generation only.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/subject_delete_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/subject_delete_contract.rs",
+        "sha256": "602fbbde0166d75b8e0666a4544bdc95f75cb2b02487d91ab58d952e3aaa8408",
+        "reason": "Both cases assessed: old retire path absent, correct DELETE + required operation body; missing identity/force rejected, both completion values, saved retired compatibility.",
+        "judgment": "Already minimal payloads. Keep old-route and force negatives plus false/true completion. Candidate only canonical graph preparation.",
+        "candidateIds": [
+          "BP-OC1"
+        ]
+      },
+      {
+        "id": "server-api/error_schema_identity[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/error_schema_identity.rs",
+        "sha256": "53a0658701e7d3c889736aa7ecf1bf195a1da10b277a088d11e442ca25aabfa4",
+        "reason": "Both cases plus builder/component_name and all six real domain wrapper DTOs assessed: specialization reference distinction, repeated-domain idempotence and deliberate actual name collision.",
+        "judgment": "Six domains represent different specialization identities; one fake domain cannot replace them. Fresh mutable builder for intentional collision. Bounded inputs, no waits or oversized fixture."
+      },
+      {
+        "id": "server-api/ticket_subject_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/server-api/tests/ticket_subject_contract.rs",
+        "sha256": "046762398483806d2c5ffdf92eeeb0799f86b803ce93a51e161630226d7b8ab5",
+        "reason": "Both cases assessed: two exact string Subject principals round trip through assignment and query; three retained legacy principal forms; four malformed Subject forms rejected.",
+        "judgment": "Tiny distinct identity table, no real network/DB/FS required; no repetitive setup, waits or oversized input."
+      },
+      {
+        "id": "runtime-api/runtime_api[lib]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 24,
+        "testPath": "crates/runtime-api/src/lib.rs",
+        "sha256": "f1dacd91381b55ff13e7dfc21537b8450472e7802aabe5ceaf7891c1017a1d04",
+        "reason": "All 24 embedded cases: root18, control4, management1, startup1. RoundTripService, test_error, Workdir visibility/telemetry/storage and HTTP adapters assessed, including rejection and normalization boundaries.",
+        "judgment": "All enum causes are correctness matrix, not overlarge corpus. 512/513 strings and raw duplicate JSON guard precise rejection. Empty captures/tiny payloads; no sleeps. Preserve one listener rather than proliferate setup."
+      },
+      {
+        "id": "api-macros/http_adapters[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/api-macros/tests/http_adapters.rs",
+        "sha256": "7c7e4985f5ba347a37c27e54e5b1e307cd13ec754bf9f61ab385bb6c72c1b0fc",
+        "reason": "All five plus service/authorizer/malformed/oversized/slow/header helpers assessed: manual WebSocket declaration route, normalized transport, declared headers/status, binary limits and strict URLs.",
+        "judgment": "Upload0/2/4/5 under limit4 already minimal. Slow helper100ms drives request deadline10ms; do not delete timeout stimulus or count full100ms as successful wait. No huge corpus."
+      },
+      {
+        "id": "api-macros/error_hooks[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/api-macros/tests/error_hooks.rs",
+        "sha256": "4cf4b938f25b6834193570cce5dabb7f52afd983aeb943df5c706f814538e13a",
+        "reason": "All five and projection/budget/server/wire/client/legacy helpers assessed: non-Clone Arc, hook/legacy/invalid fallback, byte/depth/URI, actual metadata/unknown/corrupt/size and 413 cause.",
+        "judgment": "8192 body vs4096 contract and128 transport bounded; smaller4097 possible but not justified priority. Missing/duplicate/wrong media and status remain distinct. 5-second deadlines are ceilings, no fixed sleeps."
+      },
+      {
+        "id": "api-macros/binary_responses[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/api-macros/tests/binary_responses.rs",
+        "sha256": "278a8b761b44d58652a2f7616a910b73a0038fe42464132531ae86ddfeeb1643",
+        "reason": "All five plus DownloadService and Server start/client/Drop assessed: raw/generated exact bytes+empty+304/header, metadata/OpenAPI, JSON errors/status, missing/invalid/duplicate header, fixed/chunked exact limit and limit-minus-one.",
+        "judgment": "Small non-UTF8/non-JSON byte string essential discriminator. Two-chunk split and two collection boundaries already small. No waits, fresh listener per server and task abort on Drop."
+      },
+      {
+        "id": "api-macros/openapi[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/api-macros/tests/openapi.rs",
+        "sha256": "0360ae843a567fca9df2e3ae0e61bf8f7f42d6f8a5d11bfb01bd7dcde3262951",
+        "reason": "All six and document/reference walker/schema hooks/builders assessed: fresh determinism + independent parser, wire/schema/nullability/binary/headers, collision/ambiguous/dangling rejects, real file export, error media status isolation and distinct media closure.",
+        "judgment": "Two fresh document calls are necessary determinism evidence; mutable negative builders cannot share. Real file export cannot collapse to pure serialization. Repeated tiny fixture generation is low value, not separate candidate."
+      },
+      {
+        "id": "api-macros/error_metadata[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/api-macros/tests/error_metadata.rs",
+        "sha256": "11617c3b7398593d502fa71c04306fbb66799db6e3a713fa8d85a36530389a8c",
+        "reason": "Both plus generated Service/PublicError/input and deliberately failed Serialize assessed: 502/400/413 Arc metadata with unchanged JSON, success absence, and no misleading metadata after failed encoding at502/500.",
+        "judgment": "33 bytes over32-byte limit minimal; no real external network/DB/FS needed for server-local extensions. No wait/oversized fixture or redundant negative case."
+      },
+      {
+        "id": "api-macros/compile_fail[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/api-macros/tests/compile_fail.rs",
+        "sha256": "36ed84f8f5f272b735c3c4551564413224735996a942d2666c0120858efb9402",
+        "reason": "Harness and every one of34 UI Rust/expected diagnostic pairs assessed: route/id/marker, body kind/count/named type, status/header, hook/media, WebSocket syntax/frame/method/path branches, and compiler privacy/variant negatives.",
+        "judgment": "10424 total Rust input bytes,43 expected error entries are bounded correctness corpus, not43 registered tests. Similar prose across JSON/binary or HTTP/WS enters distinct normalization branches. Keep every pair and diagnostic. No compiler executed here."
+      },
+      {
+        "id": "api-macros/renamed_dependency[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/api-macros/tests/renamed_dependency.rs",
+        "sha256": "937bec939fec94c883c126a2a881ccec0e54b885f024907e0ca6ba5bb0be7d44",
+        "reason": "Single case and Fixture allocation/Drop/manifests/source/target selection assessed: fresh isolated alias yoi-api consumer must cargo check successfully every invocation.",
+        "judgment": "One tiny consumer;1000 allocation attempts retry name collisions, not ordinary repetition. Existing separate nested artifact target avoids outer target lock; Cargo owns invalidation. No further mandatory shrink, no actual process started here."
+      },
+      {
+        "id": "api-macros/expansion[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/api-macros/tests/expansion.rs",
+        "sha256": "b2675492b9bcd917ebcdcdac01d7ed058364d047cf06ffcdc3c5026ec03fc0d7",
+        "reason": "Single bounded positive case and all seven declaration fixtures/type helpers assessed: type connections/order, raw/unusual identifiers, wrapper, binary/empty, declared status/header and WebSocket frame types.",
+        "judgment": "No runtime corpus, waits, process or filesystem fixture; removing declarations loses distinct positive type/identifier branches. No change."
+      },
+      {
+        "id": "standalone/host[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "staticCases": 13,
+        "testPath": "crates/standalone/tests/host.rs",
+        "sha256": "73f7e478387b3cc5fd6b5466540d5705790fd6291702c3e6121c4390d33625e8",
+        "reason": "Headless local Host actually runs typed text/tool traffic, persists/restores history/tasks/notifications/cwd/scope and preserves local authority. Startup/restore must fail closed on store failure, occupied scope, invalid profile, missing cwd, incomplete/new metadata, concurrent or unproven-stale lease and retired memory policy.",
+        "judgment": "Keep state/lease/Controller isolation per case. Immutable launch literals may be shared, but sharing the Host, allocation, DB or writable cwd would invalidate exclusion/restore guarantees. No justified shrink adopted.",
+        "unclosed": "All suite case groups and inline helpers read; no unread test-body group is being hidden. Whole-suite R withheld: StandaloneWorkerStore lease proof/recovery, memory migration and all Host start/finalization/shutdown failure branches are not exhaustively crosschecked (crates/standalone/src/store.rs:1-1191; crates/standalone/src/host.rs:146-532,678-808). No safe whole-suite simplification conclusion."
+      },
+      {
+        "id": "standalone/subjektiv[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "staticCases": 9,
+        "testPath": "crates/standalone/tests/subjektiv.rs",
+        "sha256": "160cefd191e0bea8f0c092dac856abca803ca28a54941bd2d7bac1155577ec60",
+        "reason": "Explicit Subject selection is durable across Workers. Unselected enabled features are inert; disabled/replaced storage scope rejects. Remember stages committed sources, real generic Jobs consolidate memory/surface, extraction uses committed sources, and post-apply transport loss must not reapply effects. Kernel lease excludes a second process and recovers after abnormal exit.",
+        "judgment": "Mock response scripting is already centralized. Do not share mutable Subject/Job state across cases or replace kernel lease by a process-local fake. Repeated script construction has no demonstrated measured cost. No optimization adopted.",
+        "unclosed": "All test bodies and script helper groups read. Whole R withheld: not every Subject authority/admission/extract/consolidation result-recovery branch has been followed through production (crates/standalone/src/subjektiv.rs:1-2037 and its admission/authority/journal modules). The helper-heavy model script must not be treated as production proof by itself."
+      },
+      {
+        "id": "standalone/selected_subscription[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/standalone/tests/selected_subscription.rs",
+        "sha256": "25e3f93e22473a37a0333034d0590548b2b1b0707bf2aefdda7f5c7bd0bca9cb",
+        "reason": "A root subscription exposes child discovery without child body; selecting by visible saved Session ID exposes only that child. Names/foreign IDs do not select. Selected views cannot dispatch even read-shaped methods; closing one selected connection does not remove another. Reconnect restores child reply while root still handles its own completions.",
+        "judgment": "No oversized fixture or fixed sleep found. Keep actual protocol wiring; do not substitute a prebuilt selected snapshot. No further mandatory simplification identified."
+      },
+      {
+        "id": "standalone/jobs[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial",
+        "staticCases": 10,
+        "testPath": "crates/standalone/tests/jobs.rs",
+        "sha256": "839ee20e77964f1161d5f4bb30550d0ea56846ae1c7f9089aea0293513a5ba8b",
+        "reason": "Host-owned result Jobs are separate from dialog; exact request replay does not reexecute; reserved results resume same attempt on restore. Capacity/cancel/wait ownership, explicit bounded retries, timeout failure, cleanup evidence, profile rejection and process-loss indeterminacy remain distinct.",
+        "judgment": "Immutable request/model event constructors are already shared. Keep fresh services/DBs and real execution ownership; do not share mutable outcomes or replace cleanup receipts with constants. No validated reduction.",
+        "unclosed": "All suite cases/inline helpers, including ignored child entry, reviewed. Whole R withheld: production start/admission/terminal-error ownership and all JobStore attempt/cleanup transitions not exhaustively reviewed (crates/standalone/src/jobs.rs:560-841,935-1068; crates/standalone/src/job_store.rs:1-2842). No claim that its real one-second timeout is removable."
+      },
+      {
+        "id": "worker/compact_events_test[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial_with_candidate",
+        "staticCases": 36,
+        "testPath": "crates/worker/tests/compact_events_test.rs",
+        "sha256": "f62a45b673ea77fae66fe3b3833bf23d61764bd815562b53521a0e60386d39f7",
+        "reason": "Compaction lifecycle/progress/metrics match actual pre-run, request-threshold, manual/cancel/error/resume paths. Active-segment CAS/drift and failed activation preserve durable history; inherited summaries/protected journal provenance and reference/retained metadata remain intact. Hard input/output limits reject before unsafe request/activation; diagnostics survive internal compactor cleanup.",
+        "judgment": "C1 can propose a field just above the byte cap while retaining real Journal fallback path, safe warning/secret assertions, source nonmutation and provider behavior. Do not shrink grow/token/inherited-summary fixtures without deriving each threshold. Do not share mutable Worker/store or fault arm across cases.",
+        "unclosed": "All root case groups and included diagnostics tests/helpers read. Whole R withheld: full compaction input/activation/CAS/protected-input and Controller ordering paths are not exhaustively traced (crates/worker/src/compact/input.rs:1-498; crates/worker/src/worker.rs:8983-9270). C1 is an isolated static lead, not whole-suite approval, implementation, measured speed or adopted reduction."
+      },
+      {
+        "id": "worker/controller_test[test]",
+        "previousStatus": "U",
+        "status": "P",
+        "disposition": "partial_with_candidate",
+        "staticCases": 63,
+        "testPath": "crates/worker/tests/controller_test.rs",
+        "sha256": "c124a087b577f72bdaeb174f078fb3a8f34dc7211ad48099bcc9de84d353e544",
+        "reason": "Controller owns admission, state transitions, durable submit/notify receipts, pause/resume/cancel/rollback, command snapshots/ownership/lag, profile-feature tool surfaces and Subject Job input supply fences. Shutdown closes admission before terminal confirmation; peer/discovery operations must not implicitly start or grant Workers.",
+        "judgment": "C2: replace selected positive-completion sleeps with bounded authoritative WorkerState tied to the exact submission or a proven settlement barrier. Subscribe before send; do not merely wait for initial Idle or infer final state from RunEnd. Keep negative windows/timeout/coalescing/race tests intact. No patch or speed claim.",
+        "unclosed": "All 60 root test declarations/case groups plus included supply/environment helper tests reviewed. Whole R withheld: full running/paused/notification/maintenance/command-event production state machine not exhaustively audited (crates/worker/src/controller.rs:2398-5426). Exact settlement fence for every removable wait is unproved; a fixed sleep list is not a removal proof."
+      },
+      {
+        "id": "worker/session_metrics_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/worker/tests/session_metrics_test.rs",
+        "sha256": "1283570b82fb330af7841ed438f4534c91cfcce756f23c550d31399a2d358a26",
+        "reason": "Prune skip/fire/post-request correlation/cache metrics persist through real Worker usage and session replay; single-turn tool loops prune; below-min-savings has no fire/post; metric write failure warns without aborting; old logs without metrics replay.",
+        "judgment": "Event/manifest/Worker constructors already factored. Further shared Engine/store would hide history and failure isolation. No oversized setup or actionable mandatory simplification identified."
+      },
+      {
+        "id": "worker/feature_invocation_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 13,
+        "testPath": "crates/worker/tests/feature_invocation_test.rs",
+        "sha256": "fe3bb1952a48c5c369d9c61cc5b995ae21cd78812b454cba67de81b6c2754258",
+        "reason": "Only installed typed feature invocations execute before prompt/model. Order, durable result/replay, changed-ID payload rejection, argument/capability revocation, unknown/failed/oversize effects and later-invocation fences survive. Plain slash-like text and Notify remain non-executable advisory text.",
+        "judgment": "FakeFeature + fixture already centralize setup. Retain fresh available/argument_allowed flags and durable receipts for independent cases. Do not collapse independent fail/unknown/wrong, revocation timing or byte-limit axes. No justified reduction."
+      },
+      {
+        "id": "worker/failure_results[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 3,
+        "testPath": "crates/worker/tests/failure_results.rs",
+        "sha256": "849bb6ac2bcd7fa12d6e94e29af4fb3657e2d6eeacd5372b137fc19fcfdd51ab",
+        "reason": "Production typed Tool failure cause/public acknowledgement survives actual Worker annotation/JSONL, durable prefix before second model request, owner drop/reopen, store replay and Anthropic serialization. Observation transport failure never invents command settlement; encoding-budget failure remains error with summary and no partial JSON/private context.",
+        "judgment": "Common run-and-reopen/report assertions already factored. Keep real disk/owner lifetime and per-case clean store; no global mutable fixture. No overlarge input, sleep or mandatory efficiency change identified."
+      },
+      {
+        "id": "worker/system_prompt_template_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 10,
+        "testPath": "crates/worker/tests/system_prompt_template_test.rs",
+        "sha256": "98ced0e8c91acd264bcc2cd8969e0fca9e2dac187fdbfa064362ec8997cde9f7",
+        "reason": "Immutable effective Prompt template rejects syntax, materializes once, captures rendered seed, propagates render failure, appends AGENTS.md and preserves cached prompt/segments across turns and real compaction; mutated AGENTS.md is not reread after compaction.",
+        "judgment": "C5: share only an immutable builtin template map within this test binary, cloning it before inserting each test body. Each modified effective catalog, parser/renderer, Worker, store and AGENTS.md remain independent. Keep all real render/compact paths; do not cache rendered prompts or mutable Engine/store. No implementation or measured payoff."
+      },
+      {
+        "id": "worker/restore_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 5,
+        "testPath": "crates/worker/tests/restore_test.rs",
+        "sha256": "c067461c3a43c2a803b1415a2f026678559bea940d9ccce2a820939a37df12af",
+        "reason": "Restore entry points reject missing metadata, pending active pointer, unknown resolved segment, unknown direct segment and empty segment before common model/allocation preparation.",
+        "judgment": "Could extract repeated store/manifest construction for readability, but sharing writable store or moving cases past common preparation would change coverage. Do not add a real model/allocation fixture to these intentionally early failures. No mandatory optimization."
+      },
+      {
+        "id": "worker/internal_subworker_restore_test[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 1,
+        "testPath": "crates/worker/tests/internal_subworker_restore_test.rs",
+        "sha256": "d654f9e9d76ff29933a0130c199f4e091040c2b49b2cba9f0c99520feeb72f71",
+        "reason": "Legacy persisted process-child metadata is reclaimed during Internal-session migration: restore returns reclaim fact, restores delegated parent write scope, clears active legacy children, retains reclaimed history and writes empty runtime projection.",
+        "judgment": "Already minimal connected migration case; no justified factoring or fixture-size reduction. Preserve normal-runner allocation isolation; do not assume temporary RuntimeDir alone contains every write."
+      },
+      {
+        "id": "runtime-api/startup_http[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 6,
+        "testPath": "crates/runtime-api/tests/startup_http.rs",
+        "sha256": "8f8303d476d9e9349dc363523b2711679a5a395f298509e32d5ca37bb4d4b024",
+        "reason": "RuntimeApiError freshly projects safe typed startup failures; generated client uses actual status/Content-Type/body, normalizes known/unsupported/invalid/legacy responses to typed observations and never derives acceptance/execution from status. Control problems remain separate from startup facts.",
+        "judgment": "Pure decoder matrices could be separated from a small transport smoke set in future, but current suite is only six declarations with distinct transport/schema boundaries. No proven need to weaken actual generated-client coverage; no mandatory change."
+      },
+      {
+        "id": "runtime-api/startup_contract[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "staticCases": 17,
+        "testPath": "crates/runtime-api/tests/startup_contract.rs",
+        "sha256": "893bd88e79f8a7ee4457f81566c54181e61bd5bbf27924247988eab57929796a",
+        "reason": "Production startup constructor/projector/decoder preserves original domain identity and independent creation/execution/finalize/compensation/persistence facts; explicit Runtime/Browser boundary classification; visibility and domain allowlists enforced on receipt; invalid/unsupported/corrupt, duplicate/envelope/URI/byte/depth limits distinguished. Production JSON fixture, connected Browser fixture facts, telemetry correlation and DTO schema remain consumable.",
+        "judgment": "C3 can hoist only immutable startup fixture preparation outside54 iterations, cloning per iteration; retain every constructor/problem/decode/assert. C4 can use MAX_JSON_DEPTH+1 while retaining same Invalid result and whole-input guard. Both unimplemented/unmeasured; suite is historically very small so payoff priority is low."
+      },
+      {
+        "id": "runtime-api/startup_storage[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 8,
+        "testPath": "crates/runtime-api/tests/startup_storage.rs",
+        "sha256": "b2ef03cc184d385800eea553c2654083c6ec21a1d91473f89de7668d804600e9",
+        "reason": "HTTP-independent storage codec semantically roundtrips concrete cause and independent facts/markers, handles absent legacy marker, reprojects loaded cause for fresh public visibility, separates unsupported future identities from corrupt known data, bounds full and embedded JSON and strips untrusted explanation/context.",
+        "judgment": "failure/change_primary/known already share immutable construction shape. Each altered Value must remain independent; collapsing to one jointly-corrupt fixture would lose boundary attribution. No further efficiency change justified."
+      },
+      {
+        "id": "client/backend_workspace[test]",
+        "previousStatus": "U",
+        "status": "R",
+        "disposition": "no_change",
+        "staticCases": 2,
+        "testPath": "crates/client/tests/backend_workspace.rs",
+        "sha256": "07c34426ff86cc5474a3ff3cd3c0eb2509bb59dd57b464d22f1265d7b4b8dd3c",
+        "reason": "Exported Workspace-create request clone/serialization preserves exact operation_key and repository intent shape without obsolete fields; BackendTarget refuses a Worker connection without explicit Workspace selection before any network work.",
+        "judgment": "Already minimal. Do not count source-module HTTP/auth/16MiB response-limit unit tests as this two-case integration target or enlarge its fixture to exercise unrelated behavior."
+      }
+    ]
+  },
   "boFollowup": {
     "source": "081e41bc370bdbcef916f06682ba7f349a6824aa",
     "basis": "Apply bmFollowup then these exact20 U-to-R overrides and the separate posts disposition update. Static meaning review is not runtime success or integration approval. Original BI/BM snapshots below preserved.",

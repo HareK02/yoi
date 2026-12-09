@@ -161,3 +161,78 @@ Linux x86_64、rustc1.99.1/Cargo1.99.0/Deno2.9.8、既debug profile（opt0/line-
 同Workdir `target/t921-bo-20261209/` に `baseline-artifact.json`、`posts-unit-comparison.json`、`posts-build-final.json`、各 `*.task.json` / `*.result.json` / stdout / stderr、`c1-{baseline,abba,final}-final.json`、`posts-{whole,normal}-final.json`、`related-final.json`、`code-checks-final.json`、`audit-final.json` とpatchを保持する。exact argv/env/timeout・binary hash・到達名と結果をsourceへ対応させる。`measure.ts`のpatch hash `a2da10e8…` はGit出力末尾改行をtrimした値で、raw出力を使うbuild/whole/normalの `f458ce7f…` と同一差分である。原証拠はWorkdir限定で、任意cloneからの可読は約束しない。
 
 標準対象は通常Rust全target＋doctest＋Web unit/component＋UX＋TOOL。BOの新実行は上記posts・migration・schema負例とcheck類だけで、新all-rootは明示指示に従い未実行。Server/Runtime非選択群・他Rust target、doctest、Web/UX/TOOL本体、任意E2E/browser/real-systemdを今回の成功に含めない。製品/manifest/lock/依存/feature/生成物/runner/共有initは変えておらず、これらの不変範囲の既証拠を再利用判断の参考とするが、新source全体の実行成功とは呼ばない。旧BK終端不明は不明のまま保持し、旧BM timeoutやBN linker失敗をこの局所passで消さない。
+
+## BP追補：787bの通常準備未到達と意味レビュー（2026-12-09）
+
+**固定source787bの通常標準本体には到達していない。全体成否・wall・Server本体内訳は未検証のまま、成立した意味レビューと準備診断だけを返す。** 基本sourceは `787baad6b5b39c6c48722fb964820e8506677053` / tree `c620c10ed2670825839a0fb3f99f2f5703696d1a`。BP専用branchを選び、BO/BN completed sourcebranchを変更しない。新最適化code、製品・依存・manifest/lock・profile/feature・runner・共有init・生成物の変更はない。
+
+### 通常対象と準備の成否
+
+AGENTSから到達する検証規則と `deno.json` / `tools/test.ts` の実定義で、通常は `deno task test --jobs 12`、Rust全通常target＋DOC＋Web unit/component＋UX＋TOOLを選ぶ。Rust準備は `cargo test --workspace --exclude yoi-e2e --no-run --message-format=json`、そのartifactから全executableを列挙してshardへ分ける経路である。通常静的分母は138 Rust＋非Rust5＝143を維持し、任意E2E/browser/systemd/UI操作は除外する。BPは本体の前に同commandで不足準備を試みたが、これをroot実行やテスト成功へ数えない。
+
+Linux x86_64、rustc1.99.1/Cargo1.99.0/Deno2.9.8、既target/cache・通常feature union、compile1/両Rust wrapper空を継承した。rootのjobs12は選定条件であり、本体が起動した証拠ではない。通常profileは一律opt0ではなく、Serverの既test override opt1等を含む。raw taskのprofile/featuresを基準とし、cache保持を全unit freshや完全warmの証明にしない。
+
+| BPの到達点 | 結果・費用 | 成功扱いしない範囲 |
+|---|---|---|
+| 初回no-run補助監視 | 03:04:36.563Z起動、Denoの`/proc/meminfo`読取がNotCapableで親のみ終了。Cargo終端receipt欠落。現認した自group928365だけTERMで03:06:00.636Zにmembers0 | Cargoのexitはunknown。84.073秒は起動から回収までの保守的費用上限であり、成功build時間ではない |
+| 補助監視不備後の同通常準備 | 03:06:49.171–03:18:50.195Z、`execute`実秒721.013954、code124/SIGTERM/timedOut、build-finishedなし。771 artifact＝756fresh＋15nonfresh、test executable通知35 | `no-run`途中のartifact通知は全build成功・test pass・現在の全登録名ではない。最後のWorker完了は未証明 |
+| 費用上限 | 84.073＋721.013954＝**805.086954秒**。Node launch wall721.093412秒との差は補助層費用で別記 | 初回と後続で重なる再利用対象を新規完成unitとして二重計上しない |
+| 標準本体／各leg | root起動0。実行済み本体コマンド0、Rust/DOC/Web/UX/TOOL全leg未実行 | 本体0は「0秒で成功」ではなく未起動。全体wall・Server各suite/case/phase・内部build/fixture/DB/待機/cleanup/並列競合の現在秒はN/A |
+
+長時間Bash（880/770秒指定）は受理・終端しており、正規長時間APIが不可だったという証拠ではない。初回は補助監視の不備、後続は準備deadlineであり、製品testの失敗とは区別する。残約95秒を同未完buildの盲反復・別profile/flags・cache resetで消費せず、追加build/rootは行わない。前のF833.154秒（13分53秒）／AN745.199秒／BC3308の952.566753秒は各旧sourceの実測のまま保持し、新787bの値・速度差へ付け替えない。BOのposts局所改善は維持するが、今回の全体効果は測れなかった。
+
+既軽量rawは外側準備の総秒と通知内容までで、各compiler/link/lock待機へ秒を分けるmarkerはない。805.087秒をServer本体やfixtureの時間と呼ばず、外側準備内の細分残差は未分類とする。旧失敗のsource別意味表・BM timeout・BN link失敗・旧BK終端unknownも保持し、BPでは旧55caseや後続回帰の新passを得ていない。
+
+### 監視拒否と権限の限定
+
+BPの資源診断委任（RAM8GiB下限等）とmainのcommand capabilityは今回の限定診断の根拠だが、任意host読取やDeno processのcapability拒否を無視する根拠にはならない。初回Deno拒否後、`--allow-all`を追加せず当該callbackを除き、Node補助監視が同じ`/proc/meminfo`を読んだ事実を保存する。単にNodeで読めたことを権限証明とせず、この経路変更と既資源権限の関係を未確定点として独立レビューへ渡す。途中報告の「API迂回なし」は追加Backend actor/grantがなかった範囲を超えて確定する表現として強すぎたため訂正する。後続監視は03:18:50に終端し、以後同対象の追加監視は停止した。監視権限の未確定点を解決したと称して再実行しない。
+
+原記録は同Workdir `target/t921-bp-20261209/` の `prep-task.json` / `prep.stdout` / `prep.stderr` / `prep-launch.stderr`、`after-prep-supervisor-failure.json`、`prep-recovery.json`、`prep-recovered-task.json` / `prep-recovered.stdout` / `prep-recovered.stderr` / `prep-recovered.result.json` / `prep-recovered-final.json`、`prep-recovered-launch-final.json`、resource記録、`resource-authority.md` に保持する。原ログはWorkdir限定であり任意cloneからの可読を約束しない。ソース変更なしの過去証拠は必要な静的判断にだけ参照し、未到達の全体成功を作らない。
+
+### 不足準備の理由・残targetのoffline照合
+
+**BN/BOが準備したのは通常全targetではない。BPの15 nonfreshはその選択外で、Server libtestはfreshだった。** 保存済graph/実artifact receiptとGit objectだけを照合し、新build/check/metadata/host監視は起動していない。BNの実準備は `--lib --test store --test migration --test posts --test filesystem_capacity --test remote_capacity` の25 test roots、750 artifact中749fresh。BOの実準備は同package unionでも `--test posts` の1 root、190中189freshだった。packageをfeature unionへ含めることと、その全targetをbuildすることは違う。
+
+BPのnonfresh 15を共有意味field（source/kind/name/features/mode・profileの共通field）で同定すると、Server非test lib・bin本体/bin harness・CLI test・example、Plugin-runtimeの3 integration tests、config-source example、yoi bin harness、Worker-runtimeの2 bin harness、Workerの3 integration testsになる。これらのexact unitはBNの選択graph/BO posts graphと両実receiptに無い。Server libtestは `prep-recovered.stdout:904` でfresh、非test libは `:853` でnonfreshなので、同じServerでも代替にならない。Serverは既test override opt1、他targetのopt0と一律にしない。081e→787bの変更はposts fixtureと文書だけ、54 manifest/lock blobと関係6crateのtreeは不変で、C1がこの15unitを広くinvalidateしたとはいえない。未選択だった事実は分かるが、さらに昔のcache状態やCargoの厳密なdirty理由は未確定で、cache全体の破損を原因にしない。
+
+最後の `:927–929` はworker packageの `crates/worker/src/lib.rs` に属する診断で、`subjektiv_memory.rs` / `manage_worker.rs` のcfg(test)内に到達した。非test worker libは既にfresh、3 integration testsも完成通知があり、最後の未完対象は**Worker library test harness（libtest）**と同定できる。worker-runtime binではない。compiler frontendの処理は証明できるが、libtestの完成artifact/実rustc argv/link開始終了は無く、timeout時のcodegen/link段階・残秒・最終executable hashはunknown。「linkだけ残った」「link stall」とは断定しない。
+
+通常Rust静的138 IDへsource pathとkindでjoinすると、BPのtest executable通知は **35＝fresh24＋nonfresh11**、通知なしは**103**。最初の中断準備はtest executable通知0なので増分0。最終保存statと35pathの対応はあるが、旧mtimeの再利用もあり、全build成功・現在登録名・test passや、未通知binaryの物理的欠如の証明ではない。35件全名と103件全IDは同Workdir `preparation-audit/{RESULT.md,evidence.json}` に列挙した。保存workspace graph1015unitのうちartifact比較対象894に対し未通知123（test103/build20）；771通知は共通fieldで687一意・84複数候補のため、全fingerprint一致を認定しない。DOC/Web2/UX/TOOLの5 legはこのRust binary分母の外で全未実行。
+
+親は監査子の保存RunCompleted・全RESULT・audit実装とterminal receiptを実読した。監査は保存raw/graph/Git objectの範囲であり、実行結果・権限証明や新しい通常全体成功を作らない。`prep-recovered.result.json` が実terminal receipt、`prep-recovered-final.json.result` がその写しである。原記録・sourcehash/行番号・曖昧性は同監査JSONへ保持し、buildを再送せず不明を返す。
+
+### 32suiteの意味レビューと未閉鎖範囲
+
+**N143/R31/P4/U108 → N143/R57/P10/U76、39.86%、全体判断残86。** 元Uの32 IDを重複なく選び、26 R／6 Pとした。新R26は変更不要20・候補を持つ6、実装/測定/新規採用0。R合計は変更不要43・未実装候補を持つ13・既BOのC1実装検証/採用1。異なるsuiteをまたぐ同じ候補機構はsuite処置の件数と区別する。元の巨大4 Pは不変で、今回の部分読取だけでRへ進めていない。
+
+| 既存ID群（省略のない選択32、各prefix内の列挙） | 新状態・判断 |
+|---|---|
+| standalone：host／subjektiv／jobs `[test]` | **3 P**。全case/helper群は読んだが、lease証明/復旧、Subject admission/抽出/統合結果、JobStore attempt/cleanup全経路が未閉鎖。実Host/永続store/別processの保証をpure fixtureへ置換しない |
+| standalone：selected_subscription `[test]` | R変更不要。実子1・rendezvous・複数protocol接続で選択read-only/外国Session拒否/再接続と他接続存続を保つ |
+| worker：compact_events_test／controller_test `[test]` | **2 P**。全case群/同梱診断/入力供給helperを読み、compaction CAS/保護入力・Controller全状態機械とwaitごとの正しいsettlement fenceは未閉鎖。候補だけでRへしない |
+| worker：session_metrics_test／feature_invocation_test／failure_results／restore_test／internal_subworker_restore_test `[test]` | 5 R変更不要。実store/reopen、effect前後の認可・receipt/replay、早期restore拒否、親scope/metadata投影の必要接続を維持。internal restoreは通常runnerのallocation隔離が必要で、単なるTempDirだけで全writeを閉じたとしない |
+| worker：system_prompt_template_test `[test]` | R候補。builtin template-mapの不変準備だけの再利用余地。各変更bodyのcatalog/parse/render、実Worker/store/AGENTS/compactionはfreshを保つ |
+| runtime-api：startup_http／startup_storage `[test]` | 2 R変更不要。前者は実generated client+HTTP status/media/header、後者はHTTP非依存codecと独立保存事実の境界。codec Knownを実DB保存成功にしない |
+| runtime-api：startup_contract `[test]` | R候補。54通りの独立操作codec行は全保持し、不変fixture構築だけの移動・1000深さ入力をdepth16+1へ寄せる余地。byte32769のcap+1は必要 |
+| client：backend_workspace `[test]` | R変更不要。exported DTOとWorkspace未選択の早期拒否2case。inline HTTP/auth unitをこのIDへ混入しない |
+| server-api：server_api `[lib]` | **1 P**。191静的宣言をscanしたがroot/main tests・TS module・他38 sourcefileの未閉鎖範囲を残す。OpenAPI局所読取はlibrary全体の判断ではない |
+| server-api：worker_create_contract／merge_request_lifecycle_contract／runtime_enrollment_contract／subject_delete_contract `[test]` | 4 R候補。canonical graph重複構築/不要JSON往復という同一機構。全3 client×3 status、MRの有効/無効schema、署名field/境界/owner-proof区別、DELETE/旧route欠落/unknown入力拒否を維持 |
+| server-api：error_schema_identity／ticket_subject_contract `[test]` | 2 R変更不要。実6 domainのspecialization collision・Subject正確identity/legacy監査/spoof拒否は小さく必要 |
+| runtime-api：runtime_api `[lib]` | R変更不要。root18＋control4＋management1＋startup1の24静的宣言、実generated HTTP接続とpure projection/codecを区別。保存/実行効果の証明へ拡張しない |
+| api-macros：http_adapters／error_hooks／binary_responses／openapi／error_metadata／compile_fail／renamed_dependency／expansion `[test]` | 8 R変更不要。実HTTP timeout/media/byte±1・independent schema parser・fresh決定性2生成・実file export・34 UI入力と診断pair・renamed consumerの実compiler保証を維持。成功cacheやtoken-only拒否へ置換しない |
+
+[同じinventoryのbpFollowup](inventory/review-coverage-bi.json)に元状態/現状態・保証/判断・root sourcehashと未閉鎖部を追補し、BI/BM/BO snapshotはdeep-equivalentに保持した。旧141＋既Workdir capacity2、通常/optionalの区別、分母増減0を維持する。親は子の保存RunCompletedと全体判断根拠を実読し、参照192path（履歴target artifact1を含む）の同定と全462静的宣言の座標/名前を照合した。新R26内の140宣言を現在の登録/pass数へ読み替えない。P6の322宣言を読取数の多さでRへ換算しない。全test/helperのhash確認は全製品行の意味監査ではない。
+
+両子の `meaning-{execution,contracts}/{RESULT.md,evidence.json}`、親 `coverage-parent-audit.json` / `contracts-parent-audit.json` が読了群・caller/拒否経路・partialの正確な未閉鎖範囲を保持する。静的判断はsource787b上で成立し、今後の文書追補だけのsourceへ実行passを付け替えない。read-only子は必要なsource読取と低費用offline監査だけを行い、compiler/test/DB writerは起動していない。
+
+### 候補の順位と限界
+
+今回のroot実測がないため、**現sourceの実コストによる全候補順位は未確定**である。以下は機構の具体性と保証/検証費からの暫定順であり、採用速度成果ではない。
+
+1. **BP-OC1（新R4＋P1）**：canonical digestが全graphを構築/serializeした後、documentが全graphを再構築する。約1.62MBの現OpenAPIは実全contractであり削らない。構造assertだけの`as_value`利用やtest-local immutable準備に余地はあるが、fresh canonical bytes/determinism/TS入力serialize・mutable拒否builderを残す。異なるintegration executableをOnceLockで横断共有できるとはしない。旧3308のServer API合計約15.5 process秒・個別contract約1.8秒は旧条件の参考で、今の費用/節約秒ではない。
+2. **BP-E1／execution:C1（P）**：Journal over-byte fieldは20 ASCII bytes×32768＝655360 bytes（640KiB）を32KiB capへ渡す。1639反復なら32780 bytesでfield単体がcap+12になるという静的縮小案。実Journal/compactor fallback・safe warning・秘密非漏洩・source非改変の同等性をまだ実行しておらず、回避622580 bytesを速度へ換算しない。
+3. **BP-E2／execution:C2（P）**：Controllerの正の完了待ちに50/100ms sleepがあり、正しいsubmissionのsettlement fenceへ置換する余地。RunEndや初期Idleだけでは順序保証が足りず、negative absence/coalescing/timeout窓は残す。旧BMの不採用C2とは別の子内IDで、旧C2の再実験/採用はない。
+4. **BP-E5／execution:C5（R）**：system promptの不変builtin map準備だけを共通化する案。実変更bodyのparse/render/compaction/seed捕捉は独立に残す。旧suite2.204秒は現costでも帰属秒でもない。
+5. **BP-E3/E4／execution:C3/C4（同じR1）**：startupの54入力の不変fixture準備、depth1000→17の案。全codec組合せは維持し、旧suite約48msと小さい静的差から低優先。旧config-source C3とは別ID。
+
+C3（旧config-source、旧約0.189秒）、W1/H1–H3、旧Plugin2候補は未測定/未採用のまま。初回外側buildの高速化や失敗を0化する処置と混ぜず、今回測れなかった全体critical pathに対する順位を創作しない。既BO C1の局所効果と必要保証は維持し、新候補を実装採用数へ足さない。
