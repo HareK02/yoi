@@ -1,0 +1,6 @@
+timeout 30s node generate-report.cjs (new report, wx)
+
+real	0m0.068s
+user	0m0.044s
+sys	0m0.032s
+exit=0

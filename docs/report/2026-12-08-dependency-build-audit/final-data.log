@@ -1,0 +1,13 @@
+{
+  root_lock_coverage: true,
+  metadata_coverage: true,
+  timing_coverage: true,
+  unit_duration_sum_matches_concurrency_integral: true,
+  unit_package_duration_sum_matches_units: true,
+  tree_matches_timing_package_set: true,
+  no_unknown_size_as_zero: true,
+  artifact_inode_sum_matches_summary: true,
+  artifact_package_plus_unattributed_matches_total: true,
+  all_direct_manifest_refs: true,
+  tree_parser_no_errors: true
+}

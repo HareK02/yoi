@@ -1,0 +1,6 @@
+{
+  "units": 969,
+  "exact_current_tree_variant_matches": 969,
+  "features_outside_metadata_union": [],
+  "note": "a feature-set/name/version match does not prove source/flags equivalence, or host-target context equivalence. Buildscripts/tests may not print the same feature sets as tree variants."
+}

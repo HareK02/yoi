@@ -1,0 +1,28 @@
+{
+  "root": ".kache.local/cache",
+  "started": "2026-12-08T20:28:38.346Z",
+  "finished": "2026-12-08T20:28:39.357Z",
+  "metadata_only": true,
+  "directories": 907,
+  "paths": 5666,
+  "complete": true,
+  "stopped": null,
+  "errors": [],
+  "symlinks_not_followed": [],
+  "total": {
+    "inodes": 5666,
+    "logical_bytes": 3752009152,
+    "inode_allocated_bytes": 3768508416
+  },
+  "hardlinked_to_target": {
+    "inodes": 613,
+    "logical_bytes": 2813895126,
+    "inode_allocated_bytes": 2815520768
+  },
+  "additional_unique_inodes_beyond_target": {
+    "inodes": 5053,
+    "logical_bytes": 938114026,
+    "inode_allocated_bytes": 952987648
+  },
+  "note": "no cache API/status command invoked, no content read, no daemon/service or cleanup; no claim about cache hits. Inode allocation not exclusive physical extent measurement. Other .kache.local subdirs, external/global caches and other Workdirs not scanned."
+}

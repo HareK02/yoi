@@ -1,0 +1,352 @@
+{
+  "started": "2026-12-08T20:21:39.942Z",
+  "finished": "2026-12-08T20:21:41.077Z",
+  "root": "target",
+  "walk_directories": 1208,
+  "path_records": 7432,
+  "inodes": 7333,
+  "symlinks_not_followed": [],
+  "complete": true,
+  "stopped": null,
+  "errors": [],
+  "depfiles_read": 915,
+  "depfile_prefix_bytes": 2635646,
+  "fingerprint_records": 968,
+  "totals": {
+    "inodes": 7333,
+    "logical_bytes": 14320892944,
+    "inode_allocated_bytes": 14345056256
+  },
+  "naive_path_logical_bytes": 15857477901,
+  "naive_path_allocated_bytes": 15881936896,
+  "hardlink_logical_bytes_avoided": 1536584957,
+  "categories": {
+    "other": {
+      "inodes": 5,
+      "logical_bytes": 2378,
+      "inode_allocated_bytes": 8192
+    },
+    "timings-html": {
+      "inodes": 1,
+      "logical_bytes": 784957,
+      "inode_allocated_bytes": 790528
+    },
+    "fingerprint": {
+      "inodes": 3738,
+      "logical_bytes": 1385891,
+      "inode_allocated_bytes": 15761408
+    },
+    "top-level-executable": {
+      "inodes": 1,
+      "logical_bytes": 32794448,
+      "inode_allocated_bytes": 32796672
+    },
+    "build-script-out-other": {
+      "inodes": 590,
+      "logical_bytes": 27502633,
+      "inode_allocated_bytes": 29007872
+    },
+    "build-script-executable": {
+      "inodes": 150,
+      "logical_bytes": 86092824,
+      "inode_allocated_bytes": 86413312
+    },
+    "build-script-metadata": {
+      "inodes": 150,
+      "logical_bytes": 50141,
+      "inode_allocated_bytes": 618496
+    },
+    "native-object-build-output": {
+      "inodes": 418,
+      "logical_bytes": 15418424,
+      "inode_allocated_bytes": 16273408
+    },
+    "native-staticlib-build-output": {
+      "inodes": 6,
+      "logical_bytes": 15643870,
+      "inode_allocated_bytes": 15654912
+    },
+    "depfile": {
+      "inodes": 840,
+      "logical_bytes": 4820359,
+      "inode_allocated_bytes": 7049216
+    },
+    "executable-test-or-bin": {
+      "inodes": 140,
+      "logical_bytes": 9326746744,
+      "inode_allocated_bytes": 9327570944
+    },
+    "rlib": {
+      "inodes": 615,
+      "logical_bytes": 2826739946,
+      "inode_allocated_bytes": 2828374016
+    },
+    "rmeta": {
+      "inodes": 613,
+      "logical_bytes": 831804873,
+      "inode_allocated_bytes": 833294336
+    },
+    "sharedlib-proc-macro-or-cdylib": {
+      "inodes": 45,
+      "logical_bytes": 174334720,
+      "inode_allocated_bytes": 174542848
+    },
+    "example-executable": {
+      "inodes": 21,
+      "logical_bytes": 976770736,
+      "inode_allocated_bytes": 976900096
+    }
+  },
+  "attributed": {
+    "inodes": 3518,
+    "logical_bytes": 13316907721,
+    "inode_allocated_bytes": 13326417920
+  },
+  "unattributed": {
+    "inodes": 3815,
+    "logical_bytes": 1003985223,
+    "inode_allocated_bytes": 1018638336
+  },
+  "largest_inodes": [
+    {
+      "inode": "66306:3294324",
+      "paths": [
+        "target/debug/deps/yoi_workspace_server-a5169a18f47778e6"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 855656480,
+      "allocated_bytes": 855683072,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/workspace-server#yoi-workspace-server@0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/workspace-server#yoi-workspace-server@0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:16:30.686Z"
+    },
+    {
+      "inode": "66306:3294261",
+      "paths": [
+        "target/debug/deps/worker_runtime-f0b9bec1ea071fa0"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 754319352,
+      "allocated_bytes": 754327552,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/worker-runtime#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/worker-runtime#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:11:55.676Z"
+    },
+    {
+      "inode": "66306:3294311",
+      "paths": [
+        "target/debug/deps/yoi_server-4c833631cbda2336",
+        "target/debug/yoi-server"
+      ],
+      "file_links_observed": 2,
+      "nlink": 2,
+      "size": 557955608,
+      "allocated_bytes": 557969408,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/workspace-server#yoi-workspace-server@0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/workspace-server#yoi-workspace-server@0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin",
+        "top-level-executable"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:12:54.247Z"
+    },
+    {
+      "inode": "66306:3294268",
+      "paths": [
+        "target/debug/deps/libyoi_workspace_server-a50eacf68759d274.rlib"
+      ],
+      "file_links_observed": 1,
+      "nlink": 2,
+      "size": 455723396,
+      "allocated_bytes": 455733248,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/workspace-server#yoi-workspace-server@0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/workspace-server#yoi-workspace-server@0.1.0"
+      ],
+      "categories": [
+        "rlib"
+      ],
+      "primary_category": "rlib",
+      "mtime": "2026-12-08T18:12:30.271Z"
+    },
+    {
+      "inode": "66306:3294238",
+      "paths": [
+        "target/debug/deps/worker-677cd3c4c3b1590b"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 431051776,
+      "allocated_bytes": 431067136,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/worker#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/worker#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:10:45.607Z"
+    },
+    {
+      "inode": "66306:3294266",
+      "paths": [
+        "target/debug/deps/worker_runtime-f6e9a092ea9e3e06"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 393826912,
+      "allocated_bytes": 393834496,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/worker-runtime#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/worker-runtime#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:10:27.327Z"
+    },
+    {
+      "inode": "66306:3294272",
+      "paths": [
+        "target/debug/deps/yoi_runtime-ccbf1159be7d91b7"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 393753712,
+      "allocated_bytes": 393764864,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/worker-runtime#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/worker-runtime#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:10:27.416Z"
+    },
+    {
+      "inode": "66306:3294434",
+      "paths": [
+        "target/debug/deps/yoi-978edc631b6ccee6"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 294230048,
+      "allocated_bytes": 294244352,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/yoi#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/yoi#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:10:00.068Z"
+    },
+    {
+      "inode": "66306:3294267",
+      "paths": [
+        "target/debug/deps/standalone-eb1b2c39c591db33"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 255868936,
+      "allocated_bytes": 255877120,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:10:02.502Z"
+    },
+    {
+      "inode": "66306:3294341",
+      "paths": [
+        "target/debug/deps/host-a207988d64bc95ef"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 245794800,
+      "allocated_bytes": 245800960,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:09:54.270Z"
+    },
+    {
+      "inode": "66306:3294312",
+      "paths": [
+        "target/debug/deps/subjektiv-05115de1bf50f0dc"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 244223704,
+      "allocated_bytes": 244232192,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:09:54.421Z"
+    },
+    {
+      "inode": "66306:3294177",
+      "paths": [
+        "target/debug/deps/selected_subscription-59a6c5f8fbd4296a"
+      ],
+      "file_links_observed": 1,
+      "nlink": 1,
+      "size": 242474448,
+      "allocated_bytes": 242483200,
+      "package_id": "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0",
+      "candidate_ids": [
+        "path+file:///home/hare/Projects/yoi/crates/standalone#0.1.0"
+      ],
+      "categories": [
+        "executable-test-or-bin"
+      ],
+      "primary_category": "executable-test-or-bin",
+      "mtime": "2026-12-08T18:09:53.154Z"
+    }
+  ],
+  "limits": [
+    "inode dedup handles hardlinks only within this target scan; nlink may include links outside scope",
+    "st_blocks*512 measures inode allocation, NOT unique filesystem extents; reflink/shared blocks/compression cannot be deduplicated without FIEMAP; total is not physical-exclusive disk usage",
+    "all existing hash/feature/profile variants kept as distinct allocated artifacts; no claim all came from supplied timing build",
+    "rmeta may duplicate metadata embedded in rlib; these are distinct files, not final binary contributions",
+    "fingerprint profile hashes are opaque, compile_kind alone not a guaranteed host/target split",
+    "ELF .debug sections embedded in executables included in executable size; not separately counted",
+    "missing matches are unknown, never 0B; target may change concurrently; not an atomic snapshot",
+    "outside target including .kache.local cache and other Workdirs not traversed; no global duplicate disk total"
+  ]
+}

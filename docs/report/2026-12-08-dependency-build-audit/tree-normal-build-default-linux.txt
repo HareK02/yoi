@@ -1,0 +1,2416 @@
+0agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default
+1agen-macros v0.2.0 (proc-macro) (/home/hare/Projects/yoi/crates/agen-macros)|
+2proc-macro2 v1.0.106|default,proc-macro
+3unicode-ident v1.0.24|
+2quote v1.0.45|default,proc-macro
+3proc-macro2 v1.0.106|default,proc-macro (*)
+2syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut
+3proc-macro2 v1.0.106|default,proc-macro (*)
+3quote v1.0.45|default,proc-macro (*)
+3unicode-ident v1.0.24|
+1async-trait v0.1.89 (proc-macro)|
+2proc-macro2 v1.0.106|default,proc-macro (*)
+2quote v1.0.45|default,proc-macro (*)
+2syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+1base64 v0.22.1|alloc,default,std
+1chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link
+2iana-time-zone v0.1.65|fallback
+2num-traits v0.2.19|default,i128,std
+3autocfg v1.5.0|
+2serde v1.0.228|alloc,default,derive,serde_derive,std
+3serde_core v1.0.228|alloc,default,result,std
+3serde_derive v1.0.228 (proc-macro)|default
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4quote v1.0.45|default,proc-macro (*)
+4syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+1eventsource-stream v0.2.3|default,std
+2futures-core v0.3.32|alloc,default,std
+2nom v7.1.3|alloc,default,std
+3memchr v2.8.0|alloc,default,std,use_std
+3minimal-lexical v0.2.1|std
+2pin-project-lite v0.2.17|
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std
+2futures-channel v0.3.32|alloc,default,futures-sink,sink,std
+3futures-core v0.3.32|alloc,default,std
+3futures-sink v0.3.32|alloc,default,std
+2futures-core v0.3.32|alloc,default,std
+2futures-executor v0.3.32|std
+3futures-core v0.3.32|alloc,default,std
+3futures-task v0.3.32|alloc,std
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std
+4futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+4futures-core v0.3.32|alloc,default,std
+4futures-io v0.3.32|std
+4futures-macro v0.3.32 (proc-macro)|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+4futures-sink v0.3.32|alloc,default,std
+4futures-task v0.3.32|alloc,std
+4memchr v2.8.0|alloc,default,std,use_std
+4pin-project-lite v0.2.17|
+4slab v0.4.12|default,std
+2futures-io v0.3.32|std
+2futures-sink v0.3.32|alloc,default,std
+2futures-task v0.3.32|alloc,std
+2futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+1httpdate v1.0.3|
+1imagesize v0.14.0|aesprite,bmp,dds,default,exr,farbfeld,gif,hdr,heif,ico,ilbm,jpeg,jxl,ktx2,mod,png,pnm,psd,qoi,tga,tiff,vtf,webp
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream
+2base64 v0.22.1|alloc,default,std
+2bytes v1.11.1|default,std
+2futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+2futures-core v0.3.32|alloc,default,std
+2futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+2h2 v0.4.13|
+3atomic-waker v1.1.2|
+3bytes v1.11.1|default,std
+3fnv v1.0.7|default,std
+3futures-core v0.3.32|alloc,default,std
+3futures-sink v0.3.32|alloc,default,std
+3http v1.4.0|default,std
+4bytes v1.11.1|default,std
+4itoa v1.0.18|
+3indexmap v2.14.0|default,serde,std
+4equivalent v1.0.2|
+4hashbrown v0.17.1|
+4serde_core v1.0.228|alloc,default,result,std
+3slab v0.4.12|default,std
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros
+4bytes v1.11.1|default,std
+4libc v0.2.186|default,std
+4mio v1.2.0|default,log,net,os-ext,os-poll
+5libc v0.2.186|default,std
+5log v0.4.29|std
+4pin-project-lite v0.2.17|
+4signal-hook-registry v1.4.8|
+5errno v0.3.14|default,std
+6libc v0.2.186|default,std
+5libc v0.2.186|default,std
+4socket2 v0.6.3|all
+5libc v0.2.186|default,std
+4tokio-macros v2.7.0 (proc-macro)|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3tokio-util v0.7.18|codec,default,futures-util,io,rt
+4bytes v1.11.1|default,std
+4futures-core v0.3.32|alloc,default,std
+4futures-sink v0.3.32|alloc,default,std
+4futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+4pin-project-lite v0.2.17|
+4tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes
+4log v0.4.29|std
+4pin-project-lite v0.2.17|
+4tracing-attributes v0.1.31 (proc-macro)|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+4tracing-core v0.1.36|default,once_cell,std
+5once_cell v1.21.4|alloc,default,race,std
+2http v1.4.0|default,std (*)
+2http-body v1.0.1|
+3bytes v1.11.1|default,std
+3http v1.4.0|default,std (*)
+2http-body-util v0.1.3|default
+3bytes v1.11.1|default,std
+3futures-core v0.3.32|alloc,default,std
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3pin-project-lite v0.2.17|
+2hyper v1.9.0|client,default,http1,http2,server
+3atomic-waker v1.1.2|
+3bytes v1.11.1|default,std
+3futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+3futures-core v0.3.32|alloc,default,std
+3h2 v0.4.13| (*)
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3httparse v1.10.1|default,std
+3httpdate v1.0.3|
+3itoa v1.0.18|
+3pin-project-lite v0.2.17|
+3smallvec v1.15.1|const_generics,const_new,serde,union
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3want v0.3.1|
+4try-lock v0.2.5|
+2hyper-rustls v0.27.7|aws-lc-rs,http1,http2,tls12
+3http v1.4.0|default,std (*)
+3hyper v1.9.0|client,default,http1,http2,server (*)
+3hyper-util v0.1.20|client,client-legacy,client-proxy,default,http1,http2,server,service,tokio
+4base64 v0.22.1|alloc,default,std
+4bytes v1.11.1|default,std
+4futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+4futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+4http v1.4.0|default,std (*)
+4http-body v1.0.1| (*)
+4hyper v1.9.0|client,default,http1,http2,server (*)
+4ipnet v2.12.0|default,std
+4libc v0.2.186|default,std
+4percent-encoding v2.3.2|alloc,default,std
+4pin-project-lite v0.2.17|
+4socket2 v0.6.3|all (*)
+4tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+4tower-service v0.3.3|
+4tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+3rustls v0.23.37|aws-lc-rs,aws_lc_rs,std,tls12
+4aws-lc-rs v1.15.2|aws-lc-sys,prebuilt-nasm
+5aws-lc-sys v0.35.0|prebuilt-nasm
+6cc v1.2.59|parallel
+7find-msvc-tools v0.1.9|
+7jobserver v0.1.34|
+8libc v0.2.186|default,std
+7libc v0.2.186|default,std
+7shlex v1.3.0|default,std
+6cmake v0.1.57|
+7cc v1.2.59|parallel (*)
+6dunce v1.0.5|
+6fs_extra v1.3.0|
+5zeroize v1.8.2|alloc,default
+4once_cell v1.21.4|alloc,default,race,std
+4rustls-pki-types v1.14.0|alloc,default,std
+5zeroize v1.8.2|alloc,default
+4rustls-webpki v0.103.10|alloc,aws-lc-rs,std
+5aws-lc-rs v1.15.2|aws-lc-sys,prebuilt-nasm (*)
+5rustls-pki-types v1.14.0|alloc,default,std (*)
+5untrusted v0.9.0|
+4subtle v2.6.1|
+4zeroize v1.8.2|alloc,default
+3rustls-pki-types v1.14.0|alloc,default,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tokio-rustls v0.26.4|aws-lc-rs,aws_lc_rs,tls12
+4rustls v0.23.37|aws-lc-rs,aws_lc_rs,std,tls12 (*)
+4tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tower-service v0.3.3|
+2hyper-tls v0.6.0|alpn
+3bytes v1.11.1|default,std
+3http-body-util v0.1.3|default (*)
+3hyper v1.9.0|client,default,http1,http2,server (*)
+3hyper-util v0.1.20|client,client-legacy,client-proxy,default,http1,http2,server,service,tokio (*)
+3native-tls v0.2.18|alpn,default
+4log v0.4.29|std
+4openssl v0.10.76|default
+5bitflags v2.11.0|std
+5cfg-if v1.0.4|
+5foreign-types v0.3.2|
+6foreign-types-shared v0.1.1|
+5libc v0.2.186|default,std
+5once_cell v1.21.4|alloc,default,race,std
+5openssl-macros v0.1.1 (proc-macro)|
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+5openssl-sys v0.9.112|
+6libc v0.2.186|default,std
+6cc v1.2.59|parallel (*)
+6pkg-config v0.3.32|
+6vcpkg v0.2.15|
+4openssl-probe v0.2.1|
+4openssl-sys v0.9.112| (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tokio-native-tls v0.3.1|
+4native-tls v0.2.18|alpn,default (*)
+4tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tower-service v0.3.3|
+2hyper-util v0.1.20|client,client-legacy,client-proxy,default,http1,http2,server,service,tokio (*)
+2log v0.4.29|std
+2native-tls v0.2.18|alpn,default (*)
+2percent-encoding v2.3.2|alloc,default,std
+2pin-project-lite v0.2.17|
+2rustls v0.23.37|aws-lc-rs,aws_lc_rs,std,tls12 (*)
+2rustls-pki-types v1.14.0|alloc,default,std (*)
+2rustls-platform-verifier v0.6.2|
+3log v0.4.29|std
+3rustls v0.23.37|aws-lc-rs,aws_lc_rs,std,tls12 (*)
+3rustls-native-certs v0.8.3|
+4openssl-probe v0.2.1|
+4rustls-pki-types v1.14.0|alloc,default,std (*)
+3rustls-webpki v0.103.10|alloc,aws-lc-rs,std (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std
+3itoa v1.0.18|
+3memchr v2.8.0|alloc,default,std,use_std
+3serde_core v1.0.228|alloc,default,result,std
+3zmij v1.0.21|
+2sync_wrapper v1.0.2|futures,futures-core
+3futures-core v0.3.32|alloc,default,std
+2tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+2tokio-native-tls v0.3.1| (*)
+2tokio-rustls v0.26.4|aws-lc-rs,aws_lc_rs,tls12 (*)
+2tokio-util v0.7.18|codec,default,futures-util,io,rt (*)
+2tower v0.5.3|futures-core,futures-util,log,make,pin-project-lite,retry,sync_wrapper,timeout,tokio,tracing,util
+3futures-core v0.3.32|alloc,default,std
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+3pin-project-lite v0.2.17|
+3sync_wrapper v1.0.2|futures,futures-core (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tower-layer v0.3.3|
+3tower-service v0.3.3|
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+2tower-http v0.6.8|follow-redirect,futures-util,iri-string,tower
+3bitflags v2.11.0|std
+3bytes v1.11.1|default,std
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3iri-string v0.7.12|alloc,default,std
+3pin-project-lite v0.2.17|
+3tower v0.5.3|futures-core,futures-util,log,make,pin-project-lite,retry,sync_wrapper,timeout,tokio,tracing,util (*)
+3tower-layer v0.3.3|
+3tower-service v0.3.3|
+2tower-service v0.3.3|
+2url v2.5.8|default,serde,std
+3form_urlencoded v1.2.2|alloc,default,std
+4percent-encoding v2.3.2|alloc,default,std
+3idna v1.1.0|alloc,compiled_data,default,std
+4idna_adapter v1.2.1|compiled_data
+5icu_normalizer v2.2.0|compiled_data
+6icu_collections v2.2.0|
+7displaydoc v0.2.5 (proc-macro)|default,std
+8proc-macro2 v1.0.106|default,proc-macro (*)
+8quote v1.0.45|default,proc-macro (*)
+8syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+7potential_utf v0.1.5|zerovec
+8zerovec v0.11.6|derive,yoke
+9yoke v0.8.2|derive,zerofrom
+10stable_deref_trait v1.2.1|
+10yoke-derive v0.8.2 (proc-macro)|
+11proc-macro2 v1.0.106|default,proc-macro (*)
+11quote v1.0.45|default,proc-macro (*)
+11syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+11synstructure v0.13.2|default,proc-macro
+12proc-macro2 v1.0.106|default,proc-macro (*)
+12quote v1.0.45|default,proc-macro (*)
+12syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+10zerofrom v0.1.7|derive
+11zerofrom-derive v0.1.7 (proc-macro)|
+12proc-macro2 v1.0.106|default,proc-macro (*)
+12quote v1.0.45|default,proc-macro (*)
+12syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+12synstructure v0.13.2|default,proc-macro (*)
+9zerofrom v0.1.7|derive (*)
+9zerovec-derive v0.11.3 (proc-macro)|
+10proc-macro2 v1.0.106|default,proc-macro (*)
+10quote v1.0.45|default,proc-macro (*)
+10syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+7utf8_iter v1.0.4|
+7yoke v0.8.2|derive,zerofrom (*)
+7zerofrom v0.1.7|derive (*)
+7zerovec v0.11.6|derive,yoke (*)
+6icu_normalizer_data v2.2.0|
+6icu_provider v2.2.0|baked
+7displaydoc v0.2.5 (proc-macro)|default,std (*)
+7icu_locale_core v2.2.0|zerovec
+8displaydoc v0.2.5 (proc-macro)|default,std (*)
+8litemap v0.8.2|
+8tinystr v0.8.3|zerovec
+9displaydoc v0.2.5 (proc-macro)|default,std (*)
+9zerovec v0.11.6|derive,yoke (*)
+8writeable v0.6.3|
+8zerovec v0.11.6|derive,yoke (*)
+7writeable v0.6.3|
+7yoke v0.8.2|derive,zerofrom (*)
+7zerofrom v0.1.7|derive (*)
+7zerotrie v0.2.4|yoke,zerofrom
+8displaydoc v0.2.5 (proc-macro)|default,std (*)
+8yoke v0.8.2|derive,zerofrom (*)
+8zerofrom v0.1.7|derive (*)
+7zerovec v0.11.6|derive,yoke (*)
+6smallvec v1.15.1|const_generics,const_new,serde,union (*)
+6zerovec v0.11.6|derive,yoke (*)
+5icu_properties v2.2.0|compiled_data
+6icu_collections v2.2.0| (*)
+6icu_locale_core v2.2.0|zerovec (*)
+6icu_properties_data v2.2.0|
+6icu_provider v2.2.0|baked (*)
+6zerotrie v0.2.4|yoke,zerofrom (*)
+6zerovec v0.11.6|derive,yoke (*)
+4smallvec v1.15.1|const_generics,const_new,serde,union (*)
+4utf8_iter v1.0.4|
+3percent-encoding v2.3.2|alloc,default,std
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_derive v1.0.228 (proc-macro)|default (*)
+1schemars v1.2.1|chrono04,default,derive,schemars_derive,std
+2chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+2dyn-clone v1.0.20|
+2ref-cast v1.0.25|
+3ref-cast-impl v1.0.25 (proc-macro)|
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4quote v1.0.45|default,proc-macro (*)
+4syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+2schemars_derive v1.2.1 (proc-macro)|
+3proc-macro2 v1.0.106|default,proc-macro (*)
+3quote v1.0.45|default,proc-macro (*)
+3serde_derive_internals v0.29.1|
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4quote v1.0.45|default,proc-macro (*)
+4syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1thiserror v2.0.18|default,std
+2thiserror-impl v2.0.18 (proc-macro)|
+3proc-macro2 v1.0.106|default,proc-macro (*)
+3quote v1.0.45|default,proc-macro (*)
+3syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1tokio-util v0.7.18|codec,default,futures-util,io,rt (*)
+1tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+1zstd v0.13.3|arrays,default,legacy,zdict_builder
+2zstd-safe v7.2.4|arrays,legacy,std,zdict_builder
+3zstd-sys v2.0.16+zstd.1.5.7|legacy,std,zdict_builder
+4cc v1.2.59|parallel (*)
+4pkg-config v0.3.32|
+
+0agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|default
+1agen-macros v0.2.0 (proc-macro) (/home/hare/Projects/yoi/crates/agen-macros)| (*)
+1async-trait v0.1.89 (proc-macro)| (*)
+1base64 v0.22.1|alloc,default,std
+1eventsource-stream v0.2.3|default,std
+2futures-core v0.3.32|alloc,default,std
+2nom v7.1.3|alloc,std
+3memchr v2.8.0|alloc,default,std
+3minimal-lexical v0.2.1|std
+2pin-project-lite v0.2.17|
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std
+2futures-channel v0.3.32|alloc,default,futures-sink,sink,std
+3futures-core v0.3.32|alloc,default,std
+3futures-sink v0.3.32|alloc,default,std
+2futures-core v0.3.32|alloc,default,std
+2futures-executor v0.3.32|std
+3futures-core v0.3.32|alloc,default,std
+3futures-task v0.3.32|alloc,std
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std
+4futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+4futures-core v0.3.32|alloc,default,std
+4futures-io v0.3.32|std
+4futures-macro v0.3.32 (proc-macro)| (*)
+4futures-sink v0.3.32|alloc,default,std
+4futures-task v0.3.32|alloc,std
+4memchr v2.8.0|alloc,default,std
+4pin-project-lite v0.2.17|
+4slab v0.4.12|default,std
+2futures-io v0.3.32|std
+2futures-sink v0.3.32|alloc,default,std
+2futures-task v0.3.32|alloc,std
+2futures-util v0.3.32|alloc,async-await,async-await-macro,channel,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+1httpdate v1.0.3|
+1imagesize v0.14.0|aesprite,bmp,dds,default,exr,farbfeld,gif,hdr,heif,ico,ilbm,jpeg,jxl,ktx2,mod,png,pnm,psd,qoi,tga,tiff,vtf,webp
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__tls,http2,json,native-tls,stream
+2base64 v0.22.1|alloc,default,std
+2bytes v1.11.1|default,std
+2futures-core v0.3.32|alloc,default,std
+2futures-util v0.3.32|alloc,async-await,async-await-macro,channel,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+2h2 v0.4.13|
+3atomic-waker v1.1.2|
+3bytes v1.11.1|default,std
+3fnv v1.0.7|default,std
+3futures-core v0.3.32|alloc,default,std
+3futures-sink v0.3.32|alloc,default,std
+3http v1.4.0|default,std
+4bytes v1.11.1|default,std
+4itoa v1.0.18|
+3indexmap v2.14.0|default,serde,std
+4equivalent v1.0.2|
+4hashbrown v0.17.1|
+4serde_core v1.0.228|alloc,result,std
+3slab v0.4.12|default,std
+3tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros
+4bytes v1.11.1|default,std
+4libc v0.2.186|default,std
+4mio v1.2.0|net,os-ext,os-poll
+5libc v0.2.186|default,std
+4pin-project-lite v0.2.17|
+4socket2 v0.6.3|all
+5libc v0.2.186|default,std
+4tokio-macros v2.7.0 (proc-macro)| (*)
+3tokio-util v0.7.18|codec,default,io
+4bytes v1.11.1|default,std
+4futures-core v0.3.32|alloc,default,std
+4futures-sink v0.3.32|alloc,default,std
+4pin-project-lite v0.2.17|
+4tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+3tracing v0.1.44|attributes,default,std,tracing-attributes
+4pin-project-lite v0.2.17|
+4tracing-attributes v0.1.31 (proc-macro)| (*)
+4tracing-core v0.1.36|once_cell,std
+5once_cell v1.21.4|alloc,default,race,std
+2http v1.4.0|default,std (*)
+2http-body v1.0.1|
+3bytes v1.11.1|default,std
+3http v1.4.0|default,std (*)
+2http-body-util v0.1.3|default
+3bytes v1.11.1|default,std
+3futures-core v0.3.32|alloc,default,std
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3pin-project-lite v0.2.17|
+2hyper v1.9.0|client,default,http1,http2
+3atomic-waker v1.1.2|
+3bytes v1.11.1|default,std
+3futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+3futures-core v0.3.32|alloc,default,std
+3h2 v0.4.13| (*)
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3httparse v1.10.1|default,std
+3itoa v1.0.18|
+3pin-project-lite v0.2.17|
+3smallvec v1.15.1|const_generics,const_new
+3tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+3want v0.3.1|
+4try-lock v0.2.5|
+2hyper-tls v0.6.0|alpn
+3bytes v1.11.1|default,std
+3http-body-util v0.1.3|default (*)
+3hyper v1.9.0|client,default,http1,http2 (*)
+3hyper-util v0.1.20|client,client-legacy,client-proxy,default,http1,http2,tokio
+4base64 v0.22.1|alloc,default,std
+4bytes v1.11.1|default,std
+4futures-channel v0.3.32|alloc,default,futures-sink,sink,std (*)
+4futures-util v0.3.32|alloc,async-await,async-await-macro,channel,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+4http v1.4.0|default,std (*)
+4http-body v1.0.1| (*)
+4hyper v1.9.0|client,default,http1,http2 (*)
+4ipnet v2.12.0|default,std
+4libc v0.2.186|default,std
+4percent-encoding v2.3.2|alloc,default,std
+4pin-project-lite v0.2.17|
+4socket2 v0.6.3|all (*)
+4tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+4tower-service v0.3.3|
+4tracing v0.1.44|attributes,default,std,tracing-attributes (*)
+3native-tls v0.2.18|alpn,default
+4log v0.4.29|
+4openssl v0.10.76|default
+5bitflags v2.11.0|std
+5cfg-if v1.0.4|
+5foreign-types v0.3.2|
+6foreign-types-shared v0.1.1|
+5libc v0.2.186|default,std
+5once_cell v1.21.4|alloc,default,race,std
+5openssl-macros v0.1.1 (proc-macro)| (*)
+5openssl-sys v0.9.112|
+6libc v0.2.186|default,std
+6cc v1.2.59|parallel (*)
+6pkg-config v0.3.32|
+6vcpkg v0.2.15|
+4openssl-probe v0.2.1|
+4openssl-sys v0.9.112| (*)
+3tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+3tokio-native-tls v0.3.1|
+4native-tls v0.2.18|alpn,default (*)
+4tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+3tower-service v0.3.3|
+2hyper-util v0.1.20|client,client-legacy,client-proxy,default,http1,http2,tokio (*)
+2log v0.4.29|
+2native-tls v0.2.18|alpn,default (*)
+2percent-encoding v2.3.2|alloc,default,std
+2pin-project-lite v0.2.17|
+2rustls-pki-types v1.14.0|alloc,default,std
+3zeroize v1.8.2|alloc,default
+2serde v1.0.228|alloc,default,derive,serde_derive,std
+3serde_core v1.0.228|alloc,result,std
+3serde_derive v1.0.228 (proc-macro)|default (*)
+2serde_json v1.0.149|alloc,default,std
+3itoa v1.0.18|
+3memchr v2.8.0|alloc,default,std
+3serde_core v1.0.228|alloc,result,std
+3zmij v1.0.21|
+2sync_wrapper v1.0.2|futures,futures-core
+3futures-core v0.3.32|alloc,default,std
+2tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+2tokio-native-tls v0.3.1| (*)
+2tokio-util v0.7.18|codec,default,io (*)
+2tower v0.5.3|futures-core,futures-util,pin-project-lite,retry,sync_wrapper,timeout,tokio,util
+3futures-core v0.3.32|alloc,default,std
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+3pin-project-lite v0.2.17|
+3sync_wrapper v1.0.2|futures,futures-core (*)
+3tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+3tower-layer v0.3.3|
+3tower-service v0.3.3|
+2tower-http v0.6.8|follow-redirect,futures-util,iri-string,tower
+3bitflags v2.11.0|std
+3bytes v1.11.1|default,std
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3iri-string v0.7.12|alloc,default,std
+3pin-project-lite v0.2.17|
+3tower v0.5.3|futures-core,futures-util,pin-project-lite,retry,sync_wrapper,timeout,tokio,util (*)
+3tower-layer v0.3.3|
+3tower-service v0.3.3|
+2tower-service v0.3.3|
+2url v2.5.8|default,std
+3form_urlencoded v1.2.2|alloc,std
+4percent-encoding v2.3.2|alloc,default,std
+3idna v1.1.0|alloc,compiled_data,default,std
+4idna_adapter v1.2.1|compiled_data
+5icu_normalizer v2.2.0|compiled_data
+6icu_collections v2.2.0|
+7displaydoc v0.2.5 (proc-macro)|default,std (*)
+7potential_utf v0.1.5|zerovec
+8zerovec v0.11.6|derive,yoke
+9yoke v0.8.2|derive,zerofrom
+10stable_deref_trait v1.2.1|
+10yoke-derive v0.8.2 (proc-macro)| (*)
+10zerofrom v0.1.7|derive
+11zerofrom-derive v0.1.7 (proc-macro)| (*)
+9zerofrom v0.1.7|derive (*)
+9zerovec-derive v0.11.3 (proc-macro)| (*)
+7utf8_iter v1.0.4|
+7yoke v0.8.2|derive,zerofrom (*)
+7zerofrom v0.1.7|derive (*)
+7zerovec v0.11.6|derive,yoke (*)
+6icu_normalizer_data v2.2.0|
+6icu_provider v2.2.0|baked
+7displaydoc v0.2.5 (proc-macro)|default,std (*)
+7icu_locale_core v2.2.0|zerovec
+8displaydoc v0.2.5 (proc-macro)|default,std (*)
+8litemap v0.8.2|
+8tinystr v0.8.3|zerovec
+9displaydoc v0.2.5 (proc-macro)|default,std (*)
+9zerovec v0.11.6|derive,yoke (*)
+8writeable v0.6.3|
+8zerovec v0.11.6|derive,yoke (*)
+7writeable v0.6.3|
+7yoke v0.8.2|derive,zerofrom (*)
+7zerofrom v0.1.7|derive (*)
+7zerotrie v0.2.4|yoke,zerofrom
+8displaydoc v0.2.5 (proc-macro)|default,std (*)
+8yoke v0.8.2|derive,zerofrom (*)
+8zerofrom v0.1.7|derive (*)
+7zerovec v0.11.6|derive,yoke (*)
+6smallvec v1.15.1|const_generics,const_new
+6zerovec v0.11.6|derive,yoke (*)
+5icu_properties v2.2.0|compiled_data
+6icu_collections v2.2.0| (*)
+6icu_locale_core v2.2.0|zerovec (*)
+6icu_properties_data v2.2.0|
+6icu_provider v2.2.0|baked (*)
+6zerotrie v0.2.4|yoke,zerofrom (*)
+6zerovec v0.11.6|derive,yoke (*)
+4smallvec v1.15.1|const_generics,const_new
+4utf8_iter v1.0.4|
+3percent-encoding v2.3.2|alloc,default,std
+1schemars v1.2.1|default,derive,schemars_derive,std
+2dyn-clone v1.0.20|
+2ref-cast v1.0.25|
+3ref-cast-impl v1.0.25 (proc-macro)| (*)
+2schemars_derive v1.2.1 (proc-macro)| (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,std (*)
+1thiserror v2.0.18|default,std
+2thiserror-impl v2.0.18 (proc-macro)| (*)
+1tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+1tokio-util v0.7.18|codec,default,io (*)
+1tracing v0.1.44|attributes,default,std,tracing-attributes (*)
+1zstd v0.13.3|arrays,default,legacy,zdict_builder
+2zstd-safe v7.2.4|arrays,legacy,std,zdict_builder
+3zstd-sys v2.0.16+zstd.1.5.7|legacy,std,zdict_builder
+4cc v1.2.59|parallel (*)
+4pkg-config v0.3.32|
+
+0agen-macros v0.2.0 (proc-macro) (/home/hare/Projects/yoi/crates/agen-macros)| (*)
+
+0api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)|axum,default,error-contract,openapi,reqwest
+1api-macros-impl v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/api-macros-impl)|default,openapi
+2proc-macro-crate v3.5.0|
+3toml_edit v0.25.13+spec-1.1.0|parse
+4indexmap v2.14.0|default,serde,std (*)
+4toml_datetime v1.1.1+spec-1.1.0|alloc,default,serde,std
+5serde_core v1.0.228|alloc,result,std
+4toml_parser v1.1.2+spec-1.1.0|alloc,default,std
+5winnow v1.0.1|alloc,ascii,binary,default,parser,std
+4winnow v1.0.1|alloc,ascii,binary,default,parser,std
+2proc-macro2 v1.0.106|default,proc-macro (*)
+2quote v1.0.45|default,proc-macro (*)
+2syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+1axum v0.8.9|default,form,http1,json,matched-path,original-uri,query,tokio,tower-log,tracing,ws
+2axum-core v0.5.6|tracing
+3bytes v1.11.1|default,std
+3futures-core v0.3.32|alloc,default,std
+3http v1.4.0|default,std (*)
+3http-body v1.0.1| (*)
+3http-body-util v0.1.3|default (*)
+3mime v0.3.17|
+3pin-project-lite v0.2.17|
+3sync_wrapper v1.0.2|futures,futures-core (*)
+3tower-layer v0.3.3|
+3tower-service v0.3.3|
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+2base64 v0.22.1|alloc,default,std
+2bytes v1.11.1|default,std
+2form_urlencoded v1.2.2|alloc,default,std (*)
+2futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+2http v1.4.0|default,std (*)
+2http-body v1.0.1| (*)
+2http-body-util v0.1.3|default (*)
+2hyper v1.9.0|client,default,http1,http2,server (*)
+2hyper-util v0.1.20|client,client-legacy,client-proxy,default,http1,http2,server,service,tokio (*)
+2itoa v1.0.18|
+2matchit v0.8.4|default
+2memchr v2.8.0|alloc,default,std,use_std
+2mime v0.3.17|
+2percent-encoding v2.3.2|alloc,default,std
+2pin-project-lite v0.2.17|
+2serde_core v1.0.228|alloc,default,result,std
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2serde_path_to_error v0.1.20|
+3itoa v1.0.18|
+3serde_core v1.0.228|alloc,default,result,std
+2serde_urlencoded v0.7.1|
+3form_urlencoded v1.2.2|alloc,default,std (*)
+3itoa v1.0.18|
+3ryu v1.0.23|
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2sha1 v0.10.6|default,std
+3cfg-if v1.0.4|
+3cpufeatures v0.2.17|
+3digest v0.10.7|alloc,block-buffer,core-api,default,mac,std,subtle
+4block-buffer v0.10.4|
+5generic-array v0.14.7|more_lengths
+6typenum v1.19.0|const-generics
+6version_check v0.9.5|
+4crypto-common v0.1.7|std
+5generic-array v0.14.7|more_lengths (*)
+5typenum v1.19.0|const-generics
+4subtle v2.6.1|
+2sync_wrapper v1.0.2|futures,futures-core (*)
+2tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+2tokio-tungstenite v0.29.0|__rustls-tls,connect,default,handshake,rustls,rustls-pki-types,rustls-tls-webpki-roots,stream,tokio-rustls,webpki-roots
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+3log v0.4.29|std
+3rustls v0.23.37|aws-lc-rs,aws_lc_rs,std,tls12 (*)
+3rustls-pki-types v1.14.0|alloc,default,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tokio-rustls v0.26.4|aws-lc-rs,aws_lc_rs,tls12 (*)
+3tungstenite v0.29.0|__rustls-tls,data-encoding,handshake,http,httparse,rustls,rustls-pki-types,sha1
+4bytes v1.11.1|default,std
+4data-encoding v2.11.0|alloc,default,std
+4http v1.4.0|default,std (*)
+4httparse v1.10.1|default,std
+4log v0.4.29|std
+4rand v0.9.4|alloc,default,os_rng,small_rng,std,std_rng,thread_rng
+5rand_chacha v0.9.0|default,std
+6ppv-lite86 v0.2.21|simd,std
+7zerocopy v0.8.48|derive,simd,zerocopy-derive
+8zerocopy-derive v0.8.48 (proc-macro)|
+9proc-macro2 v1.0.106|default,proc-macro (*)
+9quote v1.0.45|default,proc-macro (*)
+9syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+6rand_core v0.9.5|os_rng,std
+7getrandom v0.3.4|std
+8cfg-if v1.0.4|
+8libc v0.2.186|default,std
+5rand_core v0.9.5|os_rng,std (*)
+4rustls v0.23.37|aws-lc-rs,aws_lc_rs,std,tls12 (*)
+4rustls-pki-types v1.14.0|alloc,default,std (*)
+4sha1 v0.10.6|default,std (*)
+4thiserror v2.0.18|default,std (*)
+3webpki-roots v0.26.11|
+4webpki-roots v1.0.9|
+5rustls-pki-types v1.14.0|alloc,default,std (*)
+2tower v0.5.3|futures-core,futures-util,log,make,pin-project-lite,retry,sync_wrapper,timeout,tokio,tracing,util (*)
+2tower-layer v0.3.3|
+2tower-service v0.3.3|
+2tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+1bytes v1.11.1|default,std
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema
+2iri-string v0.7.12|alloc,default,std
+2schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2thiserror v2.0.18|default,std (*)
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std (*)
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+1schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1serde_urlencoded v0.7.1| (*)
+1url v2.5.8|default,serde,std (*)
+
+0api-macros-impl v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/api-macros-impl)|default,openapi (*)
+
+0builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)|
+1sha2 v0.11.0|alloc,default,oid
+2cfg-if v1.0.4|
+2cpufeatures v0.3.0|
+2digest v0.11.2|alloc,block-api,default,oid
+3block-buffer v0.12.0|
+4hybrid-array v0.4.10|
+5typenum v1.19.0|const-generics
+3const-oid v0.10.2|
+3crypto-common v0.2.1|
+4hybrid-array v0.4.10| (*)
+
+0builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)|
+1sha2 v0.11.0|alloc,default,oid
+2cfg-if v1.0.4|
+2cpufeatures v0.3.0|
+2digest v0.11.2|alloc,block-api,default,oid
+3block-buffer v0.12.0|
+4hybrid-array v0.4.10|
+5typenum v1.19.0|const-generics
+3const-oid v0.10.2|
+3crypto-common v0.2.1|
+4hybrid-array v0.4.10| (*)
+
+0client v0.1.0 (/home/hare/Projects/yoi/crates/client)|
+1async-trait v0.1.89 (proc-macro)| (*)
+1chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+2schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi
+3api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)|axum,default,error-contract,openapi,reqwest (*)
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+2thiserror v2.0.18|default,std (*)
+2tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+2uuid v1.23.1|default,rng,serde,std,v4,v7
+3getrandom v0.4.2|
+4cfg-if v1.0.4|
+4libc v0.2.186|default,std
+3serde_core v1.0.228|alloc,default,result,std
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+1runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)|
+2api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)|axum,default,error-contract,openapi,reqwest (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)|
+3agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+3arc-swap v1.9.1|
+4rustversion v1.0.22 (proc-macro)|
+3builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)| (*)
+3config-schema-derive v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/config-schema-derive)|
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4quote v1.0.45|default,proc-macro (*)
+4syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3crc32fast v1.5.0|default,std
+4cfg-if v1.0.4|
+3decodal v0.4.1|default,derive,std
+4decodal-derive v0.2.0 (proc-macro)|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)|
+4schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4thiserror v2.0.18|default,std (*)
+4ts-rs v12.0.1|default,serde-compat
+5thiserror v2.0.18|default,std (*)
+5ts-rs-macros v12.0.1 (proc-macro)|serde-compat,termcolor
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+6termcolor v1.4.1|
+3jsonschema v0.33.0|
+4ahash v0.8.12|default,getrandom,runtime-rng,serde,std
+5cfg-if v1.0.4|
+5getrandom v0.3.4|std (*)
+5once_cell v1.21.4|alloc,default,race,std
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+5zerocopy v0.8.48|derive,simd,zerocopy-derive (*)
+5version_check v0.9.5|
+4base64 v0.22.1|alloc,default,std
+4bytecount v0.6.9|runtime-dispatch-simd
+4email_address v0.2.9|default,serde,serde_support
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4fancy-regex v0.16.2|default,perf,std,unicode
+5bit-set v0.8.0|std
+6bit-vec v0.8.0|std
+5regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary
+6aho-corasick v1.1.4|default,perf-literal,std
+7memchr v2.8.0|alloc,default,std,use_std
+6memchr v2.8.0|alloc,default,std,use_std
+6regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+5regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+4fraction v0.15.4|lazy_static,with-bigint
+5lazy_static v1.5.0|
+5num v0.4.3|num-bigint,std
+6num-bigint v0.4.8|default,std
+7num-integer v0.1.46|i128,std
+8num-traits v0.2.19|default,i128,std (*)
+7num-traits v0.2.19|default,i128,std (*)
+6num-complex v0.4.6|std
+7num-traits v0.2.19|default,i128,std (*)
+6num-integer v0.1.46|i128,std (*)
+6num-iter v0.1.46|i128,std
+7num-integer v0.1.46|i128,std (*)
+7num-traits v0.2.19|default,i128,std (*)
+6num-rational v0.4.2|num-bigint,num-bigint-std,std
+7num-bigint v0.4.8|default,std (*)
+7num-integer v0.1.46|i128,std (*)
+7num-traits v0.2.19|default,i128,std (*)
+6num-traits v0.2.19|default,i128,std (*)
+4idna v1.1.0|alloc,compiled_data,default,std (*)
+4itoa v1.0.18|
+4num-cmp v0.1.0|
+4num-traits v0.2.19|default,i128,std (*)
+4once_cell v1.21.4|alloc,default,race,std
+4percent-encoding v2.3.2|alloc,default,std
+4referencing v0.33.0|default
+5ahash v0.8.12|default,getrandom,runtime-rng,serde,std (*)
+5fluent-uri v0.3.2|default,serde,std
+6borrow-or-share v0.2.4|alloc,default
+6ref-cast v1.0.25| (*)
+6serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+5once_cell v1.21.4|alloc,default,race,std
+5parking_lot v0.12.5|default
+6lock_api v0.4.14|atomic_usize,default
+7scopeguard v1.2.0|
+6parking_lot_core v0.9.12|
+7cfg-if v1.0.4|
+7libc v0.2.186|default,std
+7smallvec v1.15.1|const_generics,const_new,serde,union (*)
+5percent-encoding v2.3.2|alloc,default,std
+5serde_json v1.0.149|alloc,default,raw_value,std (*)
+4regex v1.12.3|default,perf,perf-backtrack,perf-cache,perf-dfa,perf-inline,perf-literal,perf-onepass,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+5aho-corasick v1.1.4|default,perf-literal,std (*)
+5memchr v2.8.0|alloc,default,std,use_std
+5regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+5regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+4regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_json v1.0.149|alloc,default,raw_value,std (*)
+4uuid-simd v0.8.0|alloc,default,detect,std,uuid
+5outref v0.5.2|
+5uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+5vsimd v0.8.0|alloc,detect,std
+3protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+3secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)|
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_json v1.0.149|alloc,default,raw_value,std (*)
+4sha2 v0.11.0|alloc,default,oid (*)
+4thiserror v2.0.18|default,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_ignored v0.1.14|
+4serde_core v1.0.228|alloc,default,result,std
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3sha2 v0.10.9|default,std
+4cfg-if v1.0.4|
+4cpufeatures v0.2.17|
+4digest v0.10.7|alloc,block-buffer,core-api,default,mac,std,subtle (*)
+3thiserror v2.0.18|default,std (*)
+3toml v1.1.2+spec-1.1.0|default,display,parse,serde,std
+4serde_core v1.0.228|alloc,default,result,std
+4serde_spanned v1.1.1|alloc,serde,std
+5serde_core v1.0.228|alloc,default,result,std
+4toml_datetime v1.1.1+spec-1.1.0|alloc,default,serde,std
+5serde_core v1.0.228|alloc,default,result,std
+4toml_parser v1.1.2+spec-1.1.0|alloc,default,std
+5winnow v1.0.1|alloc,ascii,binary,default,parser,std
+4toml_writer v1.1.1+spec-1.1.0|alloc,std
+4winnow v1.0.1|alloc,ascii,binary,default,parser,std
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+3wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate
+4bitflags v2.11.0|std
+4hashbrown v0.15.5|default-hasher,inline-more,serde
+5foldhash v0.1.5|
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4indexmap v2.14.0|default,serde,std (*)
+4semver v1.0.27|serde
+5serde_core v1.0.228|alloc,default,result,std
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3wit-component v0.244.0|
+4anyhow v1.0.102|default,std
+4bitflags v2.11.0|std
+4indexmap v2.14.0|default,serde,std (*)
+4log v0.4.29|std
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_derive v1.0.228 (proc-macro)|default (*)
+4serde_json v1.0.149|alloc,default,raw_value,std (*)
+4wasm-encoder v0.244.0|component-model,std,wasmparser
+5leb128fmt v0.1.0|
+5wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+4wasm-metadata v0.244.0|
+5anyhow v1.0.102|default,std
+5indexmap v2.14.0|default,serde,std (*)
+5wasm-encoder v0.244.0|component-model,std,wasmparser (*)
+5wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+4wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+4wit-parser v0.244.0|decoding,default,serde,serde_json
+5anyhow v1.0.102|default,std
+5id-arena v2.3.0|default,std
+5indexmap v2.14.0|default,serde,std (*)
+5log v0.4.29|std
+5semver v1.0.27|serde (*)
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+5serde_derive v1.0.228 (proc-macro)|default (*)
+5serde_json v1.0.149|alloc,default,raw_value,std (*)
+5unicode-xid v0.2.6|default
+5wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+3wit-parser v0.244.0|decoding,default,serde,serde_json (*)
+2plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan)|
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3sha2 v0.11.0|alloc,default,oid (*)
+3thiserror v2.0.18|default,std (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+2schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default
+3agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+3base64 v0.22.1|alloc,default,std
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+3fs4 v0.13.1|default,sync
+4rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios
+5bitflags v2.11.0|std
+5linux-raw-sys v0.12.1|auxvec,elf,errno,general,ioctl,no_std
+3libc v0.2.186|default,std
+3protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3sha2 v0.11.0|alloc,default,oid (*)
+3thiserror v2.0.18|default,std (*)
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+3unicode-normalization v0.1.25|default,std
+4tinyvec v1.11.0|alloc,default,tinyvec_macros
+5tinyvec_macros v0.1.1|
+3unicode-properties v0.1.4|default,emoji,general-category
+3unicode-security v0.1.2|default
+4unicode-normalization v0.1.25|default,std (*)
+4unicode-script v0.5.8|
+3uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client
+3async-trait v0.1.89 (proc-macro)| (*)
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+3fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation)|
+4globset v0.4.18|default,log
+5aho-corasick v1.1.4|default,perf-literal,std (*)
+5bstr v1.12.1|alloc,default,std,unicode
+6memchr v2.8.0|alloc,default,std,use_std
+6regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+5log v0.4.29|std
+5regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+5regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+4grep-matcher v0.1.8|
+5memchr v2.8.0|alloc,default,std,use_std
+4grep-regex v0.1.14|
+5bstr v1.12.1|alloc,default,std,unicode (*)
+5grep-matcher v0.1.8| (*)
+5log v0.4.29|std
+5regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+5regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+4grep-searcher v0.1.16|
+5bstr v1.12.1|alloc,default,std,unicode (*)
+5encoding_rs v0.8.35|alloc,default
+6cfg-if v1.0.4|
+5encoding_rs_io v0.1.7|
+6encoding_rs v0.8.35|alloc,default (*)
+5grep-matcher v0.1.8| (*)
+5log v0.4.29|std
+5memchr v2.8.0|alloc,default,std,use_std
+5memmap2 v0.9.10|
+6libc v0.2.186|default,std
+4ignore v0.4.25|
+5crossbeam-deque v0.8.6|default,std
+6crossbeam-epoch v0.9.18|alloc,std
+7crossbeam-utils v0.8.21|std
+6crossbeam-utils v0.8.21|std
+5globset v0.4.18|default,log (*)
+5log v0.4.29|std
+5memchr v2.8.0|alloc,default,std,use_std
+5regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+5same-file v1.0.6|
+5walkdir v2.5.0|
+6same-file v1.0.6|
+4libc v0.2.186|default,std
+4schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_json v1.0.149|alloc,default,raw_value,std (*)
+4sha2 v0.10.9|default,std (*)
+4tempfile v3.27.0|default,getrandom
+5fastrand v2.3.0|alloc,default,std
+5getrandom v0.4.2| (*)
+5once_cell v1.21.4|alloc,default,race,std
+5rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios (*)
+4thiserror v2.0.18|default,std (*)
+3libc v0.2.186|default,std
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+3reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3sha2 v0.11.0|alloc,default,oid (*)
+3tempfile v3.27.0|default,getrandom (*)
+3thiserror v2.0.18|default,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+3uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default
+2api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)|axum,default,error-contract,openapi,reqwest (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)|
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2merge-request v0.1.0 (/home/hare/Projects/yoi/crates/merge-request)|
+3chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+3rusqlite v0.37.0|backup,bundled,functions,modern_sqlite
+4bitflags v2.11.0|std
+4fallible-iterator v0.3.0|alloc,default
+4fallible-streaming-iterator v0.1.9|
+4hashlink v0.10.0|
+5hashbrown v0.15.5|default-hasher,inline-more,serde (*)
+4libsqlite3-sys v0.35.0|bundled,bundled_bindings,cc,default,min_sqlite_version_3_14_0,pkg-config,vcpkg
+5cc v1.2.59|parallel (*)
+5pkg-config v0.3.32|
+5vcpkg v0.2.15|
+4smallvec v1.15.1|const_generics,const_new,serde,union (*)
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3thiserror v2.0.18|default,std (*)
+3ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)|
+4agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+4async-trait v0.1.89 (proc-macro)| (*)
+4chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+4project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)|
+4rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+4schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_json v1.0.149|alloc,default,raw_value,std (*)
+4sha2 v0.11.0|alloc,default,oid (*)
+4thiserror v2.0.18|default,std (*)
+3uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+2plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan)| (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+2runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)| (*)
+2schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi (*)
+2ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+2url v2.5.8|default,serde,std (*)
+2webauthn-rs-proto v0.5.5|default
+3base64 v0.21.7|alloc,default,std
+3base64urlsafedata v0.5.5|
+4base64 v0.21.7|alloc,default,std
+4pastey v0.1.1 (proc-macro)|
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3url v2.5.8|default,serde,std (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+2workspace-drive v0.1.0 (/home/hare/Projects/yoi/crates/workspace-drive)|
+3bytes v1.11.1|default,std
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+3feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage)|
+4rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+4thiserror v2.0.18|default,std (*)
+4uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+3futures v0.3.32|alloc,async-await,default,executor,futures-executor,std (*)
+3object_store v0.13.2|fs,tokio,walkdir
+4async-trait v0.1.89 (proc-macro)| (*)
+4bytes v1.11.1|default,std
+4chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+4futures-core v0.3.32|alloc,default,std
+4futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+4http v1.4.0|default,std (*)
+4humantime v2.4.0|
+4itertools v0.14.0|default,use_alloc,use_std
+5either v1.15.0|std,use_std
+4parking_lot v0.12.5|default (*)
+4percent-encoding v2.3.2|alloc,default,std
+4thiserror v2.0.18|default,std (*)
+4tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+4tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+4url v2.5.8|default,serde,std (*)
+4walkdir v2.5.0| (*)
+3rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3sha2 v0.11.0|alloc,default,oid (*)
+3thiserror v2.0.18|default,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1thiserror v2.0.18|default,std (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1tokio-tungstenite v0.29.0|__rustls-tls,connect,default,handshake,rustls,rustls-pki-types,rustls-tls-webpki-roots,stream,tokio-rustls,webpki-roots (*)
+1uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+
+0config-schema-derive v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/config-schema-derive)| (*)
+
+0config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source)|
+1builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)| (*)
+1decodal v0.4.1|default,derive,std (*)
+1decodal-language-service v0.4.1|
+2decodal v0.4.1|default,derive,std (*)
+1decodal-language-tools v0.4.1|
+2decodal v0.4.1|default,derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2wasm-bindgen v0.2.117|default,std
+3cfg-if v1.0.4|
+3once_cell v1.21.4|alloc,default,race,std
+3wasm-bindgen-macro v0.2.117 (proc-macro)|
+4quote v1.0.45|default,proc-macro (*)
+4wasm-bindgen-macro-support v0.2.117|
+5bumpalo v3.20.2|default
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+5wasm-bindgen-shared v0.2.117|
+6unicode-ident v1.0.24|
+3wasm-bindgen-shared v0.2.117|
+4unicode-ident v1.0.24|
+3rustversion v1.0.22 (proc-macro)|
+1minijinja v2.19.0|adjacent_loop_items,builtins,debug,default,deserialization,macros,multi_template,serde,std_collections
+2memo-map v0.3.3|
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1serde_yaml v0.9.34+deprecated|
+2indexmap v2.14.0|default,serde,std (*)
+2itoa v1.0.18|
+2ryu v1.0.23|
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2unsafe-libyaml v0.2.11|
+1sha2 v0.11.0|alloc,default,oid (*)
+1thiserror v2.0.18|default,std (*)
+1ts-rs v12.0.1|default,serde-compat (*)
+
+0config-source-wasm v0.1.0 (/home/hare/Projects/yoi/crates/config-source-wasm)|
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde-wasm-bindgen v0.6.5|
+2js-sys v0.3.94|default,std,unsafe-eval
+3once_cell v1.21.4|alloc,default,race,std
+3wasm-bindgen v0.2.117|default,std (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2wasm-bindgen v0.2.117|default,std (*)
+1wasm-bindgen v0.2.117|default,std (*)
+
+0content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history)|
+1sha2 v0.11.0|alloc,default,oid (*)
+1thiserror v2.0.18|default,std (*)
+
+0content-history-adapters v0.1.0 (/home/hare/Projects/yoi/crates/content-history-adapters)|
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source)| (*)
+1content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history)| (*)
+1thiserror v2.0.18|default,std (*)
+
+0content-history-store v0.1.0 (/home/hare/Projects/yoi/crates/content-history-store)|
+1content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history)| (*)
+1rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+1thiserror v2.0.18|default,std (*)
+
+0error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default
+1iri-string v0.7.12|alloc,default,std
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,std (*)
+1thiserror v2.0.18|default,std (*)
+
+0error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+
+0feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)|
+1schemars v1.2.1|default,derive,schemars_derive,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1thiserror v2.0.18|default,std (*)
+1ts-rs v12.0.1|default,serde-compat
+2thiserror v2.0.18|default,std (*)
+2ts-rs-macros v12.0.1 (proc-macro)|serde-compat,termcolor (*)
+
+0feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+
+0feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage)| (*)
+
+0flow v0.1.0 (/home/hare/Projects/yoi/crates/flow)|
+1decodal v0.4.1|default,derive,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1sha2 v0.11.0|alloc,default,oid (*)
+1thiserror v2.0.18|default,std (*)
+
+0fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation)| (*)
+
+0job v0.1.0 (/home/hare/Projects/yoi/crates/job)|
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1sha2 v0.11.0|alloc,default,oid (*)
+1thiserror v2.0.18|default,std (*)
+
+0lint-common v0.1.0 (/home/hare/Projects/yoi/crates/lint-common)|
+1chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1thiserror v2.0.18|default,std (*)
+
+0manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)|
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|default (*)
+1arc-swap v1.9.1|
+2rustversion v1.0.22 (proc-macro)|
+1builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)| (*)
+1config-schema-derive v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/config-schema-derive)| (*)
+1crc32fast v1.5.0|default,std
+2cfg-if v1.0.4|
+1decodal v0.4.1|default,derive,std
+2decodal-derive v0.2.0 (proc-macro)| (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+1jsonschema v0.33.0|
+2ahash v0.8.12|default,getrandom,runtime-rng,serde,std
+3cfg-if v1.0.4|
+3getrandom v0.3.4|
+4cfg-if v1.0.4|
+4libc v0.2.186|default,std
+3once_cell v1.21.4|alloc,default,race,std
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3zerocopy v0.8.48|simd
+3version_check v0.9.5|
+2base64 v0.22.1|alloc,default,std
+2bytecount v0.6.9|runtime-dispatch-simd
+2email_address v0.2.9|default,serde,serde_support
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2fancy-regex v0.16.2|default,perf,std,unicode
+3bit-set v0.8.0|std
+4bit-vec v0.8.0|std
+3regex-automata v0.4.14|alloc,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary
+4aho-corasick v1.1.4|perf-literal,std
+5memchr v2.8.0|alloc,default,std
+4memchr v2.8.0|alloc,default,std
+4regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+3regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+2fraction v0.15.4|lazy_static,with-bigint
+3lazy_static v1.5.0|
+3num v0.4.3|num-bigint,std
+4num-bigint v0.4.8|std
+5num-integer v0.1.46|i128,std
+6num-traits v0.2.19|default,i128,std
+7autocfg v1.5.0|
+5num-traits v0.2.19|default,i128,std (*)
+4num-complex v0.4.6|std
+5num-traits v0.2.19|default,i128,std (*)
+4num-integer v0.1.46|i128,std (*)
+4num-iter v0.1.46|i128,std
+5num-integer v0.1.46|i128,std (*)
+5num-traits v0.2.19|default,i128,std (*)
+4num-rational v0.4.2|num-bigint,num-bigint-std,std
+5num-bigint v0.4.8|std (*)
+5num-integer v0.1.46|i128,std (*)
+5num-traits v0.2.19|default,i128,std (*)
+4num-traits v0.2.19|default,i128,std (*)
+2idna v1.1.0|alloc,compiled_data,default,std (*)
+2itoa v1.0.18|
+2num-cmp v0.1.0|
+2num-traits v0.2.19|default,i128,std (*)
+2once_cell v1.21.4|alloc,default,race,std
+2percent-encoding v2.3.2|alloc,default,std
+2referencing v0.33.0|default
+3ahash v0.8.12|default,getrandom,runtime-rng,serde,std (*)
+3fluent-uri v0.3.2|default,serde,std
+4borrow-or-share v0.2.4|alloc,default
+4ref-cast v1.0.25| (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3once_cell v1.21.4|alloc,default,race,std
+3parking_lot v0.12.5|default
+4lock_api v0.4.14|atomic_usize,default
+5scopeguard v1.2.0|
+4parking_lot_core v0.9.12|
+5cfg-if v1.0.4|
+5libc v0.2.186|default,std
+5smallvec v1.15.1|const_generics,const_new
+3percent-encoding v2.3.2|alloc,default,std
+3serde_json v1.0.149|alloc,default,std (*)
+2regex v1.12.3|default,perf,perf-backtrack,perf-cache,perf-dfa,perf-inline,perf-literal,perf-onepass,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+3aho-corasick v1.1.4|perf-literal,std (*)
+3memchr v2.8.0|alloc,default,std
+3regex-automata v0.4.14|alloc,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+3regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+2regex-syntax v0.8.10|default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,std (*)
+2uuid-simd v0.8.0|alloc,default,detect,std,uuid
+3outref v0.5.2|
+3uuid v1.23.1|default,rng,serde,std,v7
+4getrandom v0.4.2|
+5cfg-if v1.0.4|
+5libc v0.2.186|default,std
+4serde_core v1.0.228|alloc,result,std
+3vsimd v0.8.0|alloc,detect,std
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,stream
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,std (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default
+3schemars v1.2.1|default,derive,schemars_derive,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,std (*)
+2thiserror v2.0.18|default,std (*)
+2tokio v1.52.1|bytes,default,fs,io-util,libc,macros,mio,net,rt,rt-multi-thread,socket2,sync,time,tokio-macros (*)
+2uuid v1.23.1|default,rng,serde,std,v7 (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)|
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,std (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2thiserror v2.0.18|default,std (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_ignored v0.1.14|
+2serde_core v1.0.228|alloc,result,std
+1serde_json v1.0.149|alloc,default,std (*)
+1sha2 v0.10.9|default,std
+2cfg-if v1.0.4|
+2cpufeatures v0.2.17|
+2digest v0.10.7|alloc,block-buffer,core-api,default,std
+3block-buffer v0.10.4|
+4generic-array v0.14.7|more_lengths
+5typenum v1.19.0|const-generics
+5version_check v0.9.5|
+3crypto-common v0.1.7|std
+4generic-array v0.14.7|more_lengths (*)
+4typenum v1.19.0|const-generics
+1thiserror v2.0.18|default,std (*)
+1toml v1.1.2+spec-1.1.0|default,display,parse,serde,std
+2serde_core v1.0.228|alloc,result,std
+2serde_spanned v1.1.1|alloc,serde,std
+3serde_core v1.0.228|alloc,result,std
+2toml_datetime v1.1.1+spec-1.1.0|alloc,default,serde,std (*)
+2toml_parser v1.1.2+spec-1.1.0|alloc,default,std (*)
+2toml_writer v1.1.1+spec-1.1.0|alloc,std
+2winnow v1.0.1|alloc,ascii,binary,default,parser,std
+1tracing v0.1.44|attributes,default,std,tracing-attributes (*)
+1wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate
+2bitflags v2.11.0|std
+2hashbrown v0.15.5|default-hasher,serde
+3foldhash v0.1.5|
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2indexmap v2.14.0|default,serde,std (*)
+2semver v1.0.27|default,std
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1wit-component v0.244.0|
+2anyhow v1.0.102|default,std
+2bitflags v2.11.0|std
+2indexmap v2.14.0|default,serde,std (*)
+2log v0.4.29|
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_derive v1.0.228 (proc-macro)|default (*)
+2serde_json v1.0.149|alloc,default,std (*)
+2wasm-encoder v0.244.0|component-model,std,wasmparser
+3leb128fmt v0.1.0|
+3wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+2wasm-metadata v0.244.0|
+3anyhow v1.0.102|default,std
+3indexmap v2.14.0|default,serde,std (*)
+3wasm-encoder v0.244.0|component-model,std,wasmparser (*)
+3wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+2wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+2wit-parser v0.244.0|decoding,default,serde,serde_json
+3anyhow v1.0.102|default,std
+3id-arena v2.3.0|default,std
+3indexmap v2.14.0|default,serde,std (*)
+3log v0.4.29|
+3semver v1.0.27|default,std
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_derive v1.0.228 (proc-macro)|default (*)
+3serde_json v1.0.149|alloc,default,std (*)
+3unicode-xid v0.2.6|default
+3wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+1wit-parser v0.244.0|decoding,default,serde,serde_json (*)
+
+0manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+
+0mcp v0.1.0 (/home/hare/Projects/yoi/crates/mcp)|
+1libc v0.2.186|default,std
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1thiserror v2.0.18|default,std (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+
+0memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)| (*)
+
+0merge-request v0.1.0 (/home/hare/Projects/yoi/crates/merge-request)| (*)
+
+0plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan)| (*)
+
+0project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)|
+
+0protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+
+0protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,stream (*)
+
+0runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)| (*)
+
+0secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+
+0secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+
+0server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+
+0session-analytics v0.1.0 (/home/hare/Projects/yoi/crates/session-analytics)|
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1thiserror v2.0.18|default,std (*)
+
+0session-metrics v0.1.0 (/home/hare/Projects/yoi/crates/session-metrics)|
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+
+0session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+
+0standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone)|
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+1async-trait v0.1.89 (proc-macro)| (*)
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client)| (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+1feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage)| (*)
+1fs4 v0.13.1|default,sync (*)
+1job v0.1.0 (/home/hare/Projects/yoi/crates/job)| (*)
+1libc v0.2.186|default,std
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)| (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+1rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+1subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv)|
+2chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+2feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage)| (*)
+2job v0.1.0 (/home/hare/Projects/yoi/crates/job)| (*)
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)| (*)
+2rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi (*)
+2thiserror v2.0.18|default,std (*)
+2uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1thiserror v2.0.18|default,std (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1worker v0.1.0 (/home/hare/Projects/yoi/crates/worker)|default
+2agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+2arc-swap v1.9.1| (*)
+2async-trait v0.1.89 (proc-macro)| (*)
+2base64 v0.22.1|alloc,default,std
+2chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+2client v0.1.0 (/home/hare/Projects/yoi/crates/client)| (*)
+2config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source)| (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+2flow v0.1.0 (/home/hare/Projects/yoi/crates/flow)| (*)
+2fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation)| (*)
+2fs4 v0.13.1|default,sync (*)
+2futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+2http v1.4.0|default,std (*)
+2include_dir v0.7.4|default
+3include_dir_macros v0.7.4 (proc-macro)|
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4quote v1.0.45|default,proc-macro (*)
+2job v0.1.0 (/home/hare/Projects/yoi/crates/job)| (*)
+2jsonschema v0.33.0| (*)
+2libc v0.2.186|default,std
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+2mcp v0.1.0 (/home/hare/Projects/yoi/crates/mcp)| (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)| (*)
+2minijinja v2.19.0|adjacent_loop_items,builtins,debug,default,deserialization,macros,multi_template,serde,std_collections (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+2reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+2runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)| (*)
+2schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+2secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2serde_yaml v0.9.34+deprecated| (*)
+2server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+2session-metrics v0.1.0 (/home/hare/Projects/yoi/crates/session-metrics)| (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+2sha2 v0.11.0|alloc,default,oid (*)
+2subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv)| (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi (*)
+2thiserror v2.0.18|default,std (*)
+2ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+2tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+2tokio-tungstenite v0.28.0|connect,handshake,native-tls,native-tls-crate,stream,tokio-native-tls
+3futures-util v0.3.32|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+3log v0.4.29|std
+3native-tls v0.2.18|alpn,default (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tokio-native-tls v0.3.1| (*)
+3tungstenite v0.28.0|data-encoding,handshake,http,httparse,native-tls,native-tls-crate,sha1,url
+4bytes v1.11.1|default,std
+4data-encoding v2.11.0|alloc,default,std
+4http v1.4.0|default,std (*)
+4httparse v1.10.1|default,std
+4log v0.4.29|std
+4native-tls v0.2.18|alpn,default (*)
+4rand v0.9.4|alloc,default,os_rng,small_rng,std,std_rng,thread_rng (*)
+4sha1 v0.10.6|default,std (*)
+4thiserror v2.0.18|default,std (*)
+4url v2.5.8|default,serde,std (*)
+4utf-8 v0.7.6|
+2toml v1.1.2+spec-1.1.0|default,display,parse,serde,std (*)
+2tools v0.1.0 (/home/hare/Projects/yoi/crates/tools)|
+3agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+3async-trait v0.1.89 (proc-macro)| (*)
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+3fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation)| (*)
+3html5ever v0.26.0|
+4log v0.4.29|std
+4mac v0.1.1|
+4markup5ever v0.11.0|
+5log v0.4.29|std
+5phf v0.10.1|default,std
+6phf_shared v0.10.0|std
+7siphasher v0.3.11|default,std
+5string_cache v0.8.9|default,serde,serde_support
+6new_debug_unreachable v1.0.6|
+6parking_lot v0.12.5|default (*)
+6phf_shared v0.11.3|default,std
+7siphasher v1.0.2|default,std
+6precomputed-hash v0.1.1|
+6serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+5tendril v0.4.3|
+6futf v0.1.5|
+7mac v0.1.1|
+7new_debug_unreachable v1.0.6|
+6mac v0.1.1|
+6utf-8 v0.7.6|
+5phf_codegen v0.10.0|
+6phf_generator v0.10.0|
+7phf_shared v0.10.0|default,std
+8siphasher v0.3.11|default,std
+7rand v0.8.5|alloc,default,getrandom,libc,rand_chacha,small_rng,std,std_rng
+8libc v0.2.186|default,std
+8rand_chacha v0.3.1|std
+9ppv-lite86 v0.2.21|simd,std
+10zerocopy v0.8.48|simd
+9rand_core v0.6.4|alloc,getrandom,std
+10getrandom v0.2.17|std
+11cfg-if v1.0.4|
+11libc v0.2.186|default,std
+8rand_core v0.6.4|alloc,getrandom,std (*)
+6phf_shared v0.10.0|default,std (*)
+5string_cache_codegen v0.5.4|
+6phf_generator v0.11.3|
+7phf_shared v0.11.3|default,std
+8siphasher v1.0.2|default,std
+7rand v0.8.5|alloc,default,getrandom,libc,rand_chacha,small_rng,std,std_rng (*)
+6phf_shared v0.11.3|default,std (*)
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4quote v1.0.45|default,proc-macro (*)
+4syn v1.0.109|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,quote
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5unicode-ident v1.0.24|
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+3markup5ever_rcdom v0.2.0|
+4html5ever v0.26.0| (*)
+4markup5ever v0.11.0| (*)
+4tendril v0.4.3| (*)
+4xml5ever v0.17.0|
+5log v0.4.29|std
+5mac v0.1.1|
+5markup5ever v0.11.0| (*)
+3pdf-extract v0.10.0|
+4adobe-cmap-parser v0.4.1|
+5pom v1.1.0|
+4cff-parser v0.1.0|
+4encoding_rs v0.8.35|alloc,default (*)
+4euclid v0.20.14|default,std
+5num-traits v0.2.19|default,i128,std (*)
+4log v0.4.29|std
+4lopdf v0.38.0|
+5aes v0.8.4|
+6cfg-if v1.0.4|
+6cipher v0.4.4|block-padding
+7crypto-common v0.1.7|std (*)
+7inout v0.1.4|block-padding
+8block-padding v0.3.3|
+9generic-array v0.14.7|more_lengths (*)
+8generic-array v0.14.7|more_lengths (*)
+6cpufeatures v0.2.17|
+5bitflags v2.11.0|std
+5cbc v0.1.2|block-padding,default
+6cipher v0.4.4|block-padding (*)
+5ecb v0.1.2|block-padding,default
+6cipher v0.4.4|block-padding (*)
+5encoding_rs v0.8.35|alloc,default (*)
+5flate2 v1.1.9|any_impl,default,miniz_oxide,rust_backend
+6crc32fast v1.5.0|default,std (*)
+6miniz_oxide v0.8.9|simd,simd-adler32,with-alloc
+7adler2 v2.0.1|
+7simd-adler32 v0.3.9|
+5getrandom v0.3.4|std (*)
+5indexmap v2.14.0|default,serde,std (*)
+5itoa v1.0.18|
+5log v0.4.29|std
+5md-5 v0.10.6|default,std
+6cfg-if v1.0.4|
+6digest v0.10.7|alloc,block-buffer,core-api,default,mac,std,subtle (*)
+5nom v8.0.0|alloc,default,std
+6memchr v2.8.0|alloc,default,std,use_std
+5nom_locate v5.0.0|alloc,default,std
+6bytecount v0.6.9|runtime-dispatch-simd
+6memchr v2.8.0|alloc,default,std,use_std
+6nom v8.0.0|alloc,default,std (*)
+5rand v0.9.4|alloc,default,os_rng,small_rng,std,std_rng,thread_rng (*)
+5rangemap v1.7.1|
+5sha2 v0.10.9|default,std (*)
+5stringprep v0.1.5|
+6unicode-bidi v0.3.18|default,hardcoded-data,std
+6unicode-normalization v0.1.25|default,std (*)
+6unicode-properties v0.1.4|default,emoji,general-category
+5thiserror v2.0.18|default,std (*)
+5ttf-parser v0.25.1|apple-layout,default,glyph-names,opentype-layout,std,variable-fonts
+5weezl v0.1.12|alloc,default,std
+4postscript v0.14.1|
+4type1-encoding-parser v0.1.1|
+5pom v1.1.0|
+4unicode-normalization v0.1.25|default,std (*)
+3reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+3schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+3secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3sha2 v0.11.0|alloc,default,oid (*)
+3tempfile v3.27.0|default,getrandom (*)
+3thiserror v2.0.18|default,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+3uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+3workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+2tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+2tungstenite v0.28.0|data-encoding,handshake,http,httparse,native-tls,native-tls-crate,sha1,url (*)
+2uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+2wip-client v0.2.0|
+3wip-http v0.2.0|
+4base64 v0.22.1|alloc,default,std
+4http v1.4.0|default,std (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_json v1.0.149|alloc,default,raw_value,std (*)
+4url v2.5.8|default,serde,std (*)
+4wip-protocol v0.2.0|
+3wip-protocol v0.2.0|
+2wip-http v0.2.0| (*)
+2wip-protocol v0.2.0|
+2wip-text-view v0.2.0|
+3wip-protocol v0.2.0|
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+2yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime)|
+3async-trait v0.1.89 (proc-macro)| (*)
+3fs4 v0.13.1|default,sync (*)
+3jsonschema v0.33.0| (*)
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+3sha2 v0.11.0|alloc,default,oid (*)
+3tempfile v3.27.0|default,getrandom (*)
+3thiserror v2.0.18|default,std (*)
+3tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+3tokio-util v0.7.18|codec,default,futures-util,io,rt (*)
+3wasmparser v0.244.0|component-model,default,features,hash-collections,serde,simd,std,validate (*)
+3wasmtime v38.0.4|async,component-model,cranelift,once_cell,runtime,std,threads,wasmtime-jit-icache-coherence
+4anyhow v1.0.102|default,std
+4async-trait v0.1.89 (proc-macro)| (*)
+4bitflags v2.11.0|std
+4bumpalo v3.20.2|allocator-api2,default
+5allocator-api2 v0.2.21|alloc
+4cfg-if v1.0.4|
+4encoding_rs v0.8.35|alloc,default (*)
+4hashbrown v0.15.5|default-hasher,inline-more,serde (*)
+4indexmap v2.14.0|default,serde,std (*)
+4libc v0.2.186|default,std
+4log v0.4.29|std
+4memfd v0.6.6|
+5rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios (*)
+4object v0.37.3|coff,elf,macho,pe,read_core,std,unaligned,write,write_core,write_std,xcoff
+5crc32fast v1.5.0|default,std (*)
+5hashbrown v0.15.5|default-hasher,inline-more,serde (*)
+5indexmap v2.14.0|default,serde,std (*)
+5memchr v2.8.0|alloc,default,std,use_std
+4once_cell v1.21.4|alloc,default,race,std
+4postcard v1.1.3|alloc,use-std
+5cobs v0.3.0|
+6thiserror v2.0.18|default,std (*)
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4pulley-interpreter v38.0.4|decode,disas,encode,interp,std
+5cranelift-bitset v0.125.4|enable-serde
+6serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+6serde_derive v1.0.228 (proc-macro)|default (*)
+5log v0.4.29|std
+5pulley-macros v38.0.4 (proc-macro)|
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+5wasmtime-internal-math v38.0.4|std
+6libm v0.2.16|arch,default
+4rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios (*)
+4semver v1.0.27|serde (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4serde_derive v1.0.228 (proc-macro)|default (*)
+4smallvec v1.15.1|const_generics,const_new,serde,union (*)
+4target-lexicon v0.13.5|default
+4wasmparser v0.239.0|component-model,features,serde,simd,std,validate
+5bitflags v2.11.0|std
+5semver v1.0.27|serde (*)
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4wasmtime-environ v38.0.4|compile,component-model,std,threads
+5anyhow v1.0.102|default,std
+5cranelift-bitset v0.125.4|enable-serde (*)
+5cranelift-entity v0.125.4|enable-serde,serde,serde_derive
+6cranelift-bitset v0.125.4|enable-serde (*)
+6serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+6serde_derive v1.0.228 (proc-macro)|default (*)
+5gimli v0.32.3|read,read-core,std,write
+6indexmap v2.14.0|default,serde,std (*)
+5indexmap v2.14.0|default,serde,std (*)
+5log v0.4.29|std
+5object v0.37.3|coff,elf,macho,pe,read_core,std,unaligned,write,write_core,write_std,xcoff (*)
+5postcard v1.1.3|alloc,use-std (*)
+5semver v1.0.27|serde (*)
+5serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+5serde_derive v1.0.228 (proc-macro)|default (*)
+5smallvec v1.15.1|const_generics,const_new,serde,union (*)
+5target-lexicon v0.13.5|default
+5wasm-encoder v0.239.0|component-model,default,std
+6leb128fmt v0.1.0|
+5wasmparser v0.239.0|component-model,features,serde,simd,std,validate (*)
+5wasmprinter v0.239.0|component-model,default,validate
+6anyhow v1.0.102|default,std
+6termcolor v1.4.1|
+6wasmparser v0.239.0|component-model,features,serde,simd,std,validate (*)
+5wasmtime-internal-component-util v38.0.4|
+4wasmtime-internal-component-macro v38.0.4 (proc-macro)|async
+5anyhow v1.0.102|default,std
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+5wasmtime-internal-component-util v38.0.4|
+5wasmtime-internal-wit-bindgen v38.0.4|async
+6anyhow v1.0.102|default,std
+6bitflags v2.11.0|std
+6heck v0.5.0|
+6indexmap v2.14.0|default,serde,std (*)
+6wit-parser v0.239.0|decoding,default,serde,serde_json
+7anyhow v1.0.102|default,std
+7id-arena v2.3.0|default,std
+7indexmap v2.14.0|default,serde,std (*)
+7log v0.4.29|
+7semver v1.0.27|default,std
+7serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+7serde_derive v1.0.228 (proc-macro)|default (*)
+7serde_json v1.0.149|alloc,default,std (*)
+7unicode-xid v0.2.6|default
+7wasmparser v0.239.0|component-model,features,simd,std,validate
+8bitflags v2.11.0|std
+8semver v1.0.27|default,std
+5wit-parser v0.239.0|decoding,default,serde,serde_json (*)
+4wasmtime-internal-component-util v38.0.4|
+4wasmtime-internal-cranelift v38.0.4|component-model,pulley,threads
+5anyhow v1.0.102|default,std
+5cfg-if v1.0.4|
+5cranelift-codegen v0.125.4|gimli,host-arch,pulley,std,timing,unwind
+6bumpalo v3.20.2|allocator-api2,default (*)
+6cranelift-assembler-x64 v0.125.4|
+7cranelift-assembler-x64-meta v0.125.4|
+8cranelift-srcgen v0.125.4|
+6cranelift-bforest v0.125.4|
+7cranelift-entity v0.125.4|enable-serde,serde,serde_derive (*)
+6cranelift-bitset v0.125.4|enable-serde (*)
+6cranelift-codegen-shared v0.125.4|
+6cranelift-control v0.125.4|default,fuzz
+7arbitrary v1.5.0|
+6cranelift-entity v0.125.4|enable-serde,serde,serde_derive (*)
+6gimli v0.32.3|read,read-core,std,write (*)
+6hashbrown v0.15.5|default-hasher,inline-more,serde (*)
+6log v0.4.29|std
+6pulley-interpreter v38.0.4|decode,disas,encode,interp,std (*)
+6regalloc2 v0.13.5|checker,default,std
+7allocator-api2 v0.2.21|alloc
+7bumpalo v3.20.2|allocator-api2,default (*)
+7hashbrown v0.15.5|default-hasher,inline-more,serde (*)
+7log v0.4.29|std
+7rustc-hash v2.1.2|default,std
+7smallvec v1.15.1|const_generics,const_new,serde,union (*)
+6rustc-hash v2.1.2|default,std
+6smallvec v1.15.1|const_generics,const_new,serde,union (*)
+6target-lexicon v0.13.5|default
+6wasmtime-internal-math v38.0.4|std (*)
+6cranelift-codegen-meta v0.125.4|pulley
+7cranelift-assembler-x64-meta v0.125.4| (*)
+7cranelift-codegen-shared v0.125.4|
+7cranelift-srcgen v0.125.4|
+7heck v0.5.0|
+7pulley-interpreter v38.0.4|
+8cranelift-bitset v0.125.4|
+8log v0.4.29|
+8pulley-macros v38.0.4 (proc-macro)| (*)
+6cranelift-isle v0.125.4|default
+5cranelift-control v0.125.4|default,fuzz (*)
+5cranelift-entity v0.125.4|enable-serde,serde,serde_derive (*)
+5cranelift-frontend v0.125.4|default,std
+6cranelift-codegen v0.125.4|gimli,host-arch,pulley,std,timing,unwind (*)
+6log v0.4.29|std
+6smallvec v1.15.1|const_generics,const_new,serde,union (*)
+6target-lexicon v0.13.5|default
+5cranelift-native v0.125.4|default,std
+6cranelift-codegen v0.125.4|gimli,host-arch,pulley,std,timing,unwind (*)
+6target-lexicon v0.13.5|default
+5gimli v0.32.3|read,read-core,std,write (*)
+5itertools v0.14.0|default,use_alloc,use_std (*)
+5log v0.4.29|std
+5object v0.37.3|coff,elf,macho,pe,read_core,std,unaligned,write,write_core,write_std,xcoff (*)
+5pulley-interpreter v38.0.4|decode,disas,encode,interp,std (*)
+5smallvec v1.15.1|const_generics,const_new,serde,union (*)
+5target-lexicon v0.13.5|default
+5thiserror v2.0.18|default,std (*)
+5wasmparser v0.239.0|component-model,features,serde,simd,std,validate (*)
+5wasmtime-environ v38.0.4|compile,component-model,std,threads (*)
+5wasmtime-internal-math v38.0.4|std (*)
+5wasmtime-internal-unwinder v38.0.4|cranelift,default
+6anyhow v1.0.102|default,std
+6cfg-if v1.0.4|
+6cranelift-codegen v0.125.4|gimli,host-arch,pulley,std,timing,unwind (*)
+6log v0.4.29|std
+6object v0.37.3|coff,elf,macho,pe,read_core,std,unaligned,write,write_core,write_std,xcoff (*)
+5wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro)|
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+4wasmtime-internal-fiber v38.0.4|std
+5anyhow v1.0.102|default,std
+5cfg-if v1.0.4|
+5libc v0.2.186|default,std
+5rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios (*)
+5wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro)| (*)
+5cc v1.2.59|parallel (*)
+5wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro)| (*)
+4wasmtime-internal-jit-icache-coherence v38.0.4|
+5anyhow v1.0.102|default,std
+5cfg-if v1.0.4|
+5libc v0.2.186|default,std
+4wasmtime-internal-math v38.0.4|std (*)
+4wasmtime-internal-slab v38.0.4|
+4wasmtime-internal-unwinder v38.0.4|cranelift,default (*)
+4wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro)| (*)
+4cc v1.2.59|parallel (*)
+4wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro)| (*)
+
+0subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv)| (*)
+
+0subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default (*)
+
+0subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi (*)
+
+0ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+
+0tools v0.1.0 (/home/hare/Projects/yoi/crates/tools)| (*)
+
+0tui v0.1.0 (/home/hare/Projects/yoi/crates/tui)|default
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+1async-trait v0.1.89 (proc-macro)| (*)
+1base64 v0.22.1|alloc,default,std
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client)| (*)
+1crossterm v0.28.1|bracketed-paste,default,events,windows
+2bitflags v2.11.0|std
+2mio v1.2.0|default,log,net,os-ext,os-poll (*)
+2parking_lot v0.12.5|default (*)
+2rustix v0.38.44|alloc,libc-extra-traits,std,stdio,termios
+3bitflags v2.11.0|std
+3linux-raw-sys v0.4.15|elf,errno,general,ioctl,no_std
+2signal-hook v0.3.18|channel,default,iterator
+3libc v0.2.186|default,std
+3signal-hook-registry v1.4.8| (*)
+2signal-hook-mio v0.2.5|mio-1_0,support-v1_0
+3libc v0.2.186|default,std
+3mio v1.2.0|default,log,net,os-ext,os-poll (*)
+3signal-hook v0.3.18|channel,default,iterator (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+1pulldown-cmark v0.13.3|
+2bitflags v2.11.0|std
+2memchr v2.8.0|alloc,default,std,use_std
+2unicase v2.9.0|
+1ratatui v0.30.0|all-widgets,crossterm,default,layout-cache,macros,scrolling-regions,std,underline-color,widget-calendar
+2instability v0.3.12 (proc-macro)|
+3darling v0.23.0|default,suggestions
+4darling_core v0.23.0|strsim,suggestions
+5ident_case v1.0.1|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5strsim v0.11.1|
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+4darling_macro v0.23.0 (proc-macro)|
+5darling_core v0.23.0|strsim,suggestions (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3indoc v2.0.7 (proc-macro)|
+4rustversion v1.0.22 (proc-macro)|
+3proc-macro2 v1.0.106|default,proc-macro (*)
+3quote v1.0.45|default,proc-macro (*)
+3syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+2ratatui-core v0.1.0|default,layout-cache,scrolling-regions,std,underline-color
+3bitflags v2.11.0|std
+3compact_str v0.9.0|std
+4castaway v0.2.4|alloc
+5rustversion v1.0.22 (proc-macro)|
+4cfg-if v1.0.4|
+4itoa v1.0.18|
+4rustversion v1.0.22 (proc-macro)|
+4ryu v1.0.23|
+4static_assertions v1.1.0|
+3hashbrown v0.16.1|allocator-api2,default,default-hasher,equivalent,inline-more,raw-entry
+4allocator-api2 v0.2.21|alloc
+4equivalent v1.0.2|
+4foldhash v0.2.0|
+3indoc v2.0.7 (proc-macro)| (*)
+3itertools v0.14.0|default,use_alloc,use_std (*)
+3kasuari v0.4.12|std
+4hashbrown v0.16.1|allocator-api2,default,default-hasher,equivalent,inline-more,raw-entry (*)
+4thiserror v2.0.18|default,std (*)
+3lru v0.16.3|default,hashbrown
+4hashbrown v0.16.1|allocator-api2,default,default-hasher,equivalent,inline-more,raw-entry (*)
+3strum v0.27.2|derive,std,strum_macros
+4strum_macros v0.27.2 (proc-macro)|
+5heck v0.5.0|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3thiserror v2.0.18|default,std (*)
+3unicode-segmentation v1.13.2|
+3unicode-truncate v2.0.1|std
+4itertools v0.14.0|default,use_alloc,use_std (*)
+4unicode-segmentation v1.13.2|
+4unicode-width v0.2.2|cjk,default
+3unicode-width v0.2.2|cjk,default
+2ratatui-crossterm v0.1.0|crossterm_0_29,default,scrolling-regions,underline-color
+3cfg-if v1.0.4|
+3crossterm v0.29.0|bracketed-paste,default,derive-more,events,windows
+4bitflags v2.11.0|std
+4derive_more v2.1.1|default,is_variant,std
+5derive_more-impl v2.1.1 (proc-macro)|default,is_variant
+6convert_case v0.10.0|
+7unicode-segmentation v1.13.2|
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+6rustc_version v0.4.1|
+7semver v1.0.27|default,std
+4document-features v0.2.12 (proc-macro)|default
+5litrs v1.0.0|
+4mio v1.2.0|default,log,net,os-ext,os-poll (*)
+4parking_lot v0.12.5|default (*)
+4rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios (*)
+4signal-hook v0.3.18|channel,default,iterator (*)
+4signal-hook-mio v0.2.5|mio-1_0,support-v1_0 (*)
+3instability v0.3.12 (proc-macro)| (*)
+3ratatui-core v0.1.0|default,layout-cache,scrolling-regions,std,underline-color (*)
+2ratatui-macros v0.7.0|
+3ratatui-core v0.1.0|default,layout-cache,scrolling-regions,std,underline-color (*)
+3ratatui-widgets v0.3.0|all-widgets,calendar,default,std
+4bitflags v2.11.0|std
+4hashbrown v0.16.1|allocator-api2,default,default-hasher,equivalent,inline-more,raw-entry (*)
+4indoc v2.0.7 (proc-macro)| (*)
+4instability v0.3.12 (proc-macro)| (*)
+4itertools v0.14.0|default,use_alloc,use_std (*)
+4line-clipping v0.3.7|
+5bitflags v2.11.0|std
+4ratatui-core v0.1.0|default,layout-cache,scrolling-regions,std,underline-color (*)
+4strum v0.27.2|derive,std,strum_macros (*)
+4time v0.3.47|alloc,default,formatting,local-offset,macros,parsing,std
+5deranged v0.5.8|default,powerfmt
+6powerfmt v0.2.0|
+5itoa v1.0.18|
+5libc v0.2.186|default,std
+5num-conv v0.2.1|
+5num_threads v0.1.7|
+5powerfmt v0.2.0|
+5time-core v0.1.8|
+5time-macros v0.2.27 (proc-macro)|formatting,parsing
+6num-conv v0.2.1|
+6time-core v0.1.8|
+4unicode-segmentation v1.13.2|
+4unicode-width v0.2.2|cjk,default
+2ratatui-widgets v0.3.0|all-widgets,calendar,default,std (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+1standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone)| (*)
+1thiserror v2.0.18|default,std (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1toml v1.1.2+spec-1.1.0|default,display,parse,serde,std (*)
+1unicode-width v0.2.2|cjk,default
+1uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+
+0workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+
+0worker v0.1.0 (/home/hare/Projects/yoi/crates/worker)|default (*)
+
+0worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime)|default,fs-store,http-server,ws-server
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)|codex,default (*)
+1api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)|axum,default,error-contract,openapi,reqwest (*)
+1async-trait v0.1.89 (proc-macro)| (*)
+1axum v0.8.9|default,form,http1,json,matched-path,original-uri,query,tokio,tower-log,tracing,ws (*)
+1base64 v0.22.1|alloc,default,std
+1chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+1decodal v0.4.1|default,derive,std (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+1flow v0.1.0 (/home/hare/Projects/yoi/crates/flow)| (*)
+1fs4 v0.13.1|default,sync (*)
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std (*)
+1libc v0.2.186|default,std
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan)| (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+1ring v0.17.14|alloc,default,dev_urandom_fallback
+2cfg-if v1.0.4|
+2getrandom v0.2.17|
+3cfg-if v1.0.4|
+3libc v0.2.186|default,std
+2untrusted v0.9.0|
+2cc v1.2.59|parallel (*)
+1runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+1sha2 v0.11.0|alloc,default,oid (*)
+1subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi (*)
+1tar v0.4.46|default,xattr
+2filetime v0.2.27|
+3cfg-if v1.0.4|
+3libc v0.2.186|default,std
+2libc v0.2.186|default,std
+2xattr v1.6.1|default,unsupported
+3rustix v1.1.4|alloc,default,fs,mm,param,std,stdio,termios (*)
+1thiserror v2.0.18|default,std (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1tokio-util v0.7.18|codec,default,futures-util,io,rt (*)
+1toml v1.1.2+spec-1.1.0|default,display,parse,serde,std (*)
+1tower v0.5.3|futures-core,futures-util,log,make,pin-project-lite,retry,sync_wrapper,timeout,tokio,tracing,util (*)
+1tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+1tracing-subscriber v0.3.23|alloc,ansi,default,env-filter,fmt,json,matchers,nu-ansi-term,once_cell,registry,serde,serde_json,sharded-slab,smallvec,std,thread_local,tracing,tracing-log,tracing-serde
+2matchers v0.2.0|
+3regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+2nu-ansi-term v0.50.3|default,std
+2once_cell v1.21.4|alloc,default,race,std
+2regex-automata v0.4.14|alloc,default,dfa,dfa-build,dfa-onepass,dfa-search,hybrid,meta,nfa,nfa-backtrack,nfa-pikevm,nfa-thompson,perf,perf-inline,perf-literal,perf-literal-multisubstring,perf-literal-substring,std,syntax,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment,unicode-word-boundary (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2serde_json v1.0.149|alloc,default,raw_value,std (*)
+2sharded-slab v0.1.7|
+3lazy_static v1.5.0|
+2smallvec v1.15.1|const_generics,const_new,serde,union (*)
+2thread_local v1.1.9|
+3cfg-if v1.0.4|
+2tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+2tracing-core v0.1.36|default,once_cell,std (*)
+2tracing-log v0.2.0|log-tracer,std
+3log v0.4.29|std
+3once_cell v1.21.4|alloc,default,race,std
+3tracing-core v0.1.36|default,once_cell,std (*)
+2tracing-serde v0.2.0|
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3tracing-core v0.1.36|default,once_cell,std (*)
+1url v2.5.8|default,serde,std (*)
+1uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+1worker v0.1.0 (/home/hare/Projects/yoi/crates/worker)|default (*)
+1yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime)| (*)
+1zeroize v1.8.2|alloc,default
+1decodal v0.4.1|default,derive,std (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,std (*)
+1sha2 v0.11.0|alloc,default,oid (*)
+1tar v0.4.46|default,xattr
+2filetime v0.2.27|
+3cfg-if v1.0.4|
+3libc v0.2.186|default,std
+2libc v0.2.186|default,std
+2xattr v1.6.1|default,unsupported
+3rustix v1.1.4|alloc,fs,std
+4bitflags v2.11.0|std
+4linux-raw-sys v0.12.1|auxvec,elf,errno,general,ioctl,no_std
+1thiserror v2.0.18|default,std (*)
+
+0workspace-drive v0.1.0 (/home/hare/Projects/yoi/crates/workspace-drive)| (*)
+
+0yoi v0.1.0 (/home/hare/Projects/yoi/crates/yoi)|default
+1chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client)| (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+1fs4 v0.13.1|default,sync (*)
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)|
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+1session-analytics v0.1.0 (/home/hare/Projects/yoi/crates/session-analytics)| (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+1standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone)| (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1tokio-tungstenite v0.29.0|__rustls-tls,connect,default,handshake,rustls,rustls-pki-types,rustls-tls-webpki-roots,stream,tokio-rustls,webpki-roots (*)
+1toml v1.1.2+spec-1.1.0|default,display,parse,serde,std (*)
+1tui v0.1.0 (/home/hare/Projects/yoi/crates/tui)|default (*)
+1uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+
+0yoi-plugin-pdk v0.1.0 (/home/hare/Projects/yoi/crates/plugin-pdk)|
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1thiserror v2.0.18|default,std (*)
+1wit-bindgen v0.51.0|async,bitflags,default,macros,realloc,std
+2bitflags v2.11.0|std
+2wit-bindgen-rust-macro v0.51.0 (proc-macro)|async
+3anyhow v1.0.102|default,std
+3prettyplease v0.2.37|
+4proc-macro2 v1.0.106|default,proc-macro (*)
+4syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3proc-macro2 v1.0.106|default,proc-macro (*)
+3quote v1.0.45|default,proc-macro (*)
+3syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+3wit-bindgen-core v0.51.0|
+4anyhow v1.0.102|default,std
+4heck v0.5.0|
+4wit-parser v0.244.0|decoding,default,serde,serde_json (*)
+3wit-bindgen-rust v0.51.0|
+4anyhow v1.0.102|default,std
+4heck v0.5.0|
+4indexmap v2.14.0|default,serde,std (*)
+4prettyplease v0.2.37| (*)
+4syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+4wasm-metadata v0.244.0| (*)
+4wit-bindgen-core v0.51.0| (*)
+4wit-component v0.244.0| (*)
+
+0yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime)| (*)
+
+0yoi-workspace-server v0.1.0 (/home/hare/Projects/yoi/crates/workspace-server)|
+1api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)|axum,default,error-contract,openapi,reqwest (*)
+1async-trait v0.1.89 (proc-macro)| (*)
+1axum v0.8.9|default,form,http1,json,matched-path,original-uri,query,tokio,tower-log,tracing,ws (*)
+1base64 v0.22.1|alloc,default,std
+1chrono v0.4.44|alloc,clock,default,iana-time-zone,js-sys,now,oldtime,serde,std,wasm-bindgen,wasmbind,winapi,windows-link (*)
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source)| (*)
+1content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history)| (*)
+1content-history-adapters v0.1.0 (/home/hare/Projects/yoi/crates/content-history-adapters)| (*)
+1content-history-store v0.1.0 (/home/hare/Projects/yoi/crates/content-history-store)| (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)|default,json-schema (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)| (*)
+1feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage)| (*)
+1flate2 v1.1.9|any_impl,default,miniz_oxide,rust_backend (*)
+1flow v0.1.0 (/home/hare/Projects/yoi/crates/flow)| (*)
+1futures v0.3.32|alloc,async-await,default,executor,futures-executor,std (*)
+1job v0.1.0 (/home/hare/Projects/yoi/crates/job)| (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)| (*)
+1memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)| (*)
+1merge-request v0.1.0 (/home/hare/Projects/yoi/crates/merge-request)| (*)
+1plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan)| (*)
+1project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)|
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)|default,json-schema,stream (*)
+1reqwest v0.13.2|__native-tls,__native-tls-alpn,__rustls,__rustls-aws-lc-rs,__tls,blocking,http2,json,native-tls,rustls,stream (*)
+1ring v0.17.14|alloc,default,dev_urandom_fallback (*)
+1runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)| (*)
+1rusqlite v0.37.0|backup,bundled,functions,modern_sqlite (*)
+1schemars v1.2.1|chrono04,default,derive,schemars_derive,std (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)| (*)
+1serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+1serde_json v1.0.149|alloc,default,raw_value,std (*)
+1serde_yaml v0.9.34+deprecated| (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)|default (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)|default (*)
+1sha2 v0.11.0|alloc,default,oid (*)
+1ssh-key v0.6.7|alloc,default,ecdsa,ed25519,encryption,rand_core,std
+2bcrypt-pbkdf v0.10.0|alloc
+3blowfish v0.9.1|bcrypt
+4byteorder v1.5.0|
+4cipher v0.4.4|block-padding (*)
+3pbkdf2 v0.12.2|
+4digest v0.10.7|alloc,block-buffer,core-api,default,mac,std,subtle (*)
+3sha2 v0.10.9|default,std (*)
+2ed25519-dalek v2.2.0|
+3curve25519-dalek v4.1.3|digest
+4cfg-if v1.0.4|
+4cpufeatures v0.2.17|
+4curve25519-dalek-derive v0.1.1 (proc-macro)|
+5proc-macro2 v1.0.106|default,proc-macro (*)
+5quote v1.0.45|default,proc-macro (*)
+5syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+4digest v0.10.7|alloc,block-buffer,core-api,default,mac,std,subtle (*)
+4subtle v2.6.1|
+4rustc_version v0.4.1| (*)
+3ed25519 v2.2.3|
+4signature v2.2.0|alloc,std
+3sha2 v0.10.9|default,std (*)
+3subtle v2.6.1|
+2rand_core v0.6.4|
+2sec1 v0.7.3|alloc,point,std
+3base16ct v0.2.0|
+3generic-array v0.14.7|more_lengths (*)
+2sha2 v0.10.9|default,std (*)
+2signature v2.2.0|alloc,std
+2ssh-cipher v0.2.0|aes-cbc,aes-ctr,aes-gcm,chacha20poly1305
+3aes v0.8.4| (*)
+3aes-gcm v0.10.3|aes
+4aead v0.5.2|
+5crypto-common v0.1.7|std (*)
+5generic-array v0.14.7|more_lengths (*)
+4aes v0.8.4| (*)
+4cipher v0.4.4|block-padding (*)
+4ctr v0.9.2|
+5cipher v0.4.4|block-padding (*)
+4ghash v0.5.1|
+5opaque-debug v0.3.1|
+5polyval v0.6.2|
+6cfg-if v1.0.4|
+6cpufeatures v0.2.17|
+6opaque-debug v0.3.1|
+6universal-hash v0.5.1|
+7crypto-common v0.1.7|std (*)
+7subtle v2.6.1|
+4subtle v2.6.1|
+3cbc v0.1.2|block-padding,default (*)
+3chacha20 v0.9.1|
+4cfg-if v1.0.4|
+4cipher v0.4.4|block-padding (*)
+4cpufeatures v0.2.17|
+3cipher v0.4.4|block-padding (*)
+3ctr v0.9.2| (*)
+3poly1305 v0.8.0|
+4cpufeatures v0.2.17|
+4opaque-debug v0.3.1|
+4universal-hash v0.5.1| (*)
+3ssh-encoding v0.2.0|alloc,base64,pem,sha2,std
+4base64ct v1.8.3|alloc,std
+4pem-rfc7468 v0.7.0|alloc,std
+5base64ct v1.8.3|alloc,std
+4sha2 v0.10.9|default,std (*)
+3subtle v2.6.1|
+2ssh-encoding v0.2.0|alloc,base64,pem,sha2,std (*)
+2subtle v2.6.1|
+2zeroize v1.8.2|alloc,default
+1subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv)| (*)
+1subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)|default,openapi (*)
+1thiserror v2.0.18|default,std (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)| (*)
+1tokio v1.52.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+1tokio-tungstenite v0.29.0|__rustls-tls,connect,default,handshake,rustls,rustls-pki-types,rustls-tls-webpki-roots,stream,tokio-rustls,webpki-roots (*)
+1tokio-util v0.7.18|codec,default,futures-util,io,rt (*)
+1toml v1.1.2+spec-1.1.0|default,display,parse,serde,std (*)
+1tower v0.5.3|futures-core,futures-util,log,make,pin-project-lite,retry,sync_wrapper,timeout,tokio,tracing,util (*)
+1tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+1tracing-subscriber v0.3.23|alloc,ansi,default,env-filter,fmt,json,matchers,nu-ansi-term,once_cell,registry,serde,serde_json,sharded-slab,smallvec,std,thread_local,tracing,tracing-log,tracing-serde (*)
+1ts-rs v12.0.1|default,serde-compat (*)
+1url v2.5.8|default,serde,std (*)
+1uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+1webauthn-rs v0.5.5|attestation,conditional-ui,danger-allow-state-serialisation,danger-credential-internals,default
+2base64urlsafedata v0.5.5| (*)
+2serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+2tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+2url v2.5.8|default,serde,std (*)
+2uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+2webauthn-rs-core v0.5.5|default
+3base64 v0.21.7|alloc,default,std
+3base64urlsafedata v0.5.5| (*)
+3der-parser v9.0.0|bigint,default,num-bigint,std
+4asn1-rs v0.6.2|datetime,default,std,time
+5asn1-rs-derive v0.5.1 (proc-macro)|
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+6synstructure v0.13.2|default,proc-macro (*)
+5asn1-rs-impl v0.2.0 (proc-macro)|
+6proc-macro2 v1.0.106|default,proc-macro (*)
+6quote v1.0.45|default,proc-macro (*)
+6syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+5displaydoc v0.2.5 (proc-macro)|default,std (*)
+5nom v7.1.3|alloc,default,std (*)
+5num-traits v0.2.19|default,i128,std (*)
+5rusticata-macros v4.1.0|
+6nom v7.1.3|alloc,default,std (*)
+5thiserror v1.0.69|
+6thiserror-impl v1.0.69 (proc-macro)|
+7proc-macro2 v1.0.106|default,proc-macro (*)
+7quote v1.0.45|default,proc-macro (*)
+7syn v2.0.117|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+5time v0.3.47|alloc,default,formatting,local-offset,macros,parsing,std (*)
+4displaydoc v0.2.5 (proc-macro)|default,std (*)
+4nom v7.1.3|alloc,default,std (*)
+4num-bigint v0.4.8|default,std (*)
+4num-traits v0.2.19|default,i128,std (*)
+4rusticata-macros v4.1.0| (*)
+3hex v0.4.3|alloc,default,std
+3nom v7.1.3|alloc,default,std (*)
+3openssl v0.10.76|default (*)
+3openssl-sys v0.9.112| (*)
+3rand v0.9.4|alloc,default,os_rng,small_rng,std,std_rng,thread_rng (*)
+3rand_chacha v0.9.0|default,std (*)
+3serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_cbor_2 v0.13.0|default,std
+4half v2.7.1|
+5cfg-if v1.0.4|
+5zerocopy v0.8.48|derive,simd,zerocopy-derive (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+3serde_json v1.0.149|alloc,default,raw_value,std (*)
+3thiserror v1.0.69| (*)
+3tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+3url v2.5.8|default,serde,std (*)
+3uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+3webauthn-attestation-ca v0.5.5|
+4base64urlsafedata v0.5.5| (*)
+4openssl v0.10.76|default (*)
+4openssl-sys v0.9.112| (*)
+4serde v1.0.228|alloc,default,derive,serde_derive,std (*)
+4tracing v0.1.44|attributes,default,log,std,tracing-attributes (*)
+4uuid v1.23.1|default,rng,serde,std,v4,v7 (*)
+3webauthn-rs-proto v0.5.5|default (*)
+3x509-parser v0.16.0|default
+4asn1-rs v0.6.2|datetime,default,std,time (*)
+4data-encoding v2.11.0|alloc,default,std
+4der-parser v9.0.0|bigint,default,num-bigint,std (*)
+4lazy_static v1.5.0|
+4nom v7.1.3|alloc,default,std (*)
+4oid-registry v0.7.1|crypto,default,kdf,nist_algs,pkcs1,pkcs12,pkcs7,pkcs9,registry,x509,x962
+5asn1-rs v0.6.2|datetime,default,std,time (*)
+4rusticata-macros v4.1.0| (*)
+4thiserror v1.0.69| (*)
+4time v0.3.47|alloc,default,formatting,local-offset,macros,parsing,std (*)
+1webauthn-rs-proto v0.5.5|default (*)
+1workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)|default,http-client (*)
+1worker v0.1.0 (/home/hare/Projects/yoi/crates/worker)|default (*)
+1worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime)|default,fs-store,http-server,ws-server (*)
+1workspace-drive v0.1.0 (/home/hare/Projects/yoi/crates/workspace-drive)| (*)
+1yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime)| (*)
+1zeroize v1.8.2|alloc,default

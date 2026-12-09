@@ -1,0 +1,297 @@
+[
+  {
+    "path": "Cargo.toml",
+    "bytes": 6905,
+    "sha256": "78e6ca20f749684e9b56adf82f91851dfaa9e9a02849a0d72bee5309aa4cf281"
+  },
+  {
+    "path": "crates/agen-macros/Cargo.toml",
+    "bytes": 666,
+    "sha256": "433c7a603c1252b3a3539e988aad1d0ec124178073860aacce48813a216efd0b"
+  },
+  {
+    "path": "crates/agen/Cargo.toml",
+    "bytes": 1811,
+    "sha256": "63e69081f780c3fbc5b78cb8dc3959eb288eda0d334926eff367eabf9b8d4bad"
+  },
+  {
+    "path": "crates/api-macros-impl/Cargo.toml",
+    "bytes": 312,
+    "sha256": "2ee32189353b72d67124ea629ab1e9fa09b4c172e2721922ec0b59681dc4b2a6"
+  },
+  {
+    "path": "crates/api-macros/Cargo.toml",
+    "bytes": 1288,
+    "sha256": "981a66da69f729cb479438e4fdac5839bce120d81cf04a9e4864298d09269c83"
+  },
+  {
+    "path": "crates/builtin-source/Cargo.toml",
+    "bytes": 156,
+    "sha256": "06acc447647ed991f8f21ada58d8d584f2a0b8eb36fdf42043fea756212be15f"
+  },
+  {
+    "path": "crates/client/Cargo.toml",
+    "bytes": 779,
+    "sha256": "4f8cc4638df9f16adf66ab58c789eda60041f54f0cdb3c6004d0275236726fa0"
+  },
+  {
+    "path": "crates/config-schema-derive/Cargo.toml",
+    "bytes": 254,
+    "sha256": "4c3f89e9334a23dc834d068a51ec32357e933780c315be885f2bb4e7de75bb4b"
+  },
+  {
+    "path": "crates/config-source-wasm/Cargo.toml",
+    "bytes": 285,
+    "sha256": "d9b065ef9c2ee25ca022f0903ec71121dc6e22e083f596f7ab352ef377c95d18"
+  },
+  {
+    "path": "crates/config-source/Cargo.toml",
+    "bytes": 537,
+    "sha256": "ffefc469ddd90a98381bb753033d79b9da581bf54a4d6bed8706d8d9b8d1c2d9"
+  },
+  {
+    "path": "crates/content-history-adapters/Cargo.toml",
+    "bytes": 235,
+    "sha256": "6c1c7f98c2f13db9bf7873382062c3b29a672acd85b5ed42096c08355c2104d4"
+  },
+  {
+    "path": "crates/content-history-store/Cargo.toml",
+    "bytes": 346,
+    "sha256": "0fa20ec8705889789987920684687b4a0f82a9706aec06bb17629d5a74bc0387"
+  },
+  {
+    "path": "crates/content-history/Cargo.toml",
+    "bytes": 256,
+    "sha256": "3a50c98ade5d46564464e221c1b949f04ab4c9ede67e3fc47d845a770beb4515"
+  },
+  {
+    "path": "crates/error-contract/Cargo.toml",
+    "bytes": 571,
+    "sha256": "13ca5a0c7e31ecdfe7c7bfcc55625a31063a7a84b084cc101a081cce07de0375"
+  },
+  {
+    "path": "crates/feature-permissions/Cargo.toml",
+    "bytes": 331,
+    "sha256": "1661179f7270902b487731d2ca9a9f7712a33a7dcc56aeb91ac262b21cb13beb"
+  },
+  {
+    "path": "crates/feature-storage/Cargo.toml",
+    "bytes": 311,
+    "sha256": "e27842643c1b56e96067da2dbd56aedc12e7a60dcdc39e6b202c77c89346858b"
+  },
+  {
+    "path": "crates/flow/Cargo.toml",
+    "bytes": 306,
+    "sha256": "687537377614144e56f9c48588d3367215aee62bf8b5bc3bceb991b2a312d515"
+  },
+  {
+    "path": "crates/fs-operation/Cargo.toml",
+    "bytes": 411,
+    "sha256": "6561e8b02382005702d4be2083d37c1cb28d7c3db232c465eb8ddb042f49092b"
+  },
+  {
+    "path": "crates/job/Cargo.toml",
+    "bytes": 278,
+    "sha256": "0ad84381c46b18f3d2b9cccb5d30c04479351652213f3e95232f928fd0fecd9a"
+  },
+  {
+    "path": "crates/lint-common/Cargo.toml",
+    "bytes": 305,
+    "sha256": "7b0d28571fee3d7a834082fec7b17baf1518b4c7c312957e23b87a6c06855def"
+  },
+  {
+    "path": "crates/manifest/Cargo.toml",
+    "bytes": 912,
+    "sha256": "1ad9e8521ad2050b9bc92d2aaebb5450b3c11c7d36d5fd4080e338212a59cbf2"
+  },
+  {
+    "path": "crates/mcp/Cargo.toml",
+    "bytes": 617,
+    "sha256": "f1d23603b10fb6ed53cc9efc72db515a9b077c788afad58513f32e2dafca8891"
+  },
+  {
+    "path": "crates/memory/Cargo.toml",
+    "bytes": 248,
+    "sha256": "0b63ace203a35b7b4f67259c735b5aa6462a90ff5414c45bc820b1d04b786623"
+  },
+  {
+    "path": "crates/merge-request/Cargo.toml",
+    "bytes": 518,
+    "sha256": "e4080b1e6410fdccc346130ec1c86d5220b669ef9913062a7e7741ae891b4551"
+  },
+  {
+    "path": "crates/plugin-pdk/Cargo.toml",
+    "bytes": 485,
+    "sha256": "e87e5dd6800fb4ec1ff67dcbcd51d92aa3525b6c9119532266fd2e4caa4647d8"
+  },
+  {
+    "path": "crates/plugin-plan/Cargo.toml",
+    "bytes": 342,
+    "sha256": "8b448edbc3e53db3b1fee530ba7a5ac4e6aae5be2b57449fda9625c5e4bf91d6"
+  },
+  {
+    "path": "crates/plugin-runtime/Cargo.toml",
+    "bytes": 1036,
+    "sha256": "09a178b0d4bc5014dff6bb78511730b80bb78cebf041e169275d4083ccc9f9ec"
+  },
+  {
+    "path": "crates/plugin-runtime/tests/guest/Cargo.toml",
+    "bytes": 200,
+    "sha256": "7bcedd8b2605e2ecd219a3820aa6454c180f56323aa9cbde5ece860479211973"
+  },
+  {
+    "path": "crates/plugin-runtime/tests/service-guest/Cargo.toml",
+    "bytes": 199,
+    "sha256": "38dc96c0cfd74c76261e3667efabb4ff69944a8de8b8bc71f427e6bf53406e2d"
+  },
+  {
+    "path": "crates/plugin-runtime/tests/ticket-guest/Cargo.toml",
+    "bytes": 198,
+    "sha256": "d6a85f2994dfa921764812fe4a04102fcb35a24731ba7e5de2cdf4d98efd2180"
+  },
+  {
+    "path": "crates/project-record/Cargo.toml",
+    "bytes": 118,
+    "sha256": "4d489d8412d17285409bd592250e55009bad3db85d1dafe1ac8f92326f478c63"
+  },
+  {
+    "path": "crates/protocol/Cargo.toml",
+    "bytes": 755,
+    "sha256": "6d932c380dea28a5a609bff33eca7947234c963da77490c57efffc1735550c75"
+  },
+  {
+    "path": "crates/runtime-api/Cargo.toml",
+    "bytes": 761,
+    "sha256": "ac04e3820d4d731b5264aaaa127ff4ccb687dbe0552d7c86f037278724aeb650"
+  },
+  {
+    "path": "crates/secrets/Cargo.toml",
+    "bytes": 310,
+    "sha256": "4631e8b42236691d4122bc3548ef4bc054eae60f481589c5acd356f5dafd3056"
+  },
+  {
+    "path": "crates/server-api/Cargo.toml",
+    "bytes": 1980,
+    "sha256": "b52a07c4f12be1a5a4e38c22e86d91c1313b86be553365e594576a0f8dd4896b"
+  },
+  {
+    "path": "crates/session-analytics/Cargo.toml",
+    "bytes": 292,
+    "sha256": "b9c6d52aa62a46524fb99abb4c02635b4873caaa3ba517b7d553b679960120ea"
+  },
+  {
+    "path": "crates/session-metrics/Cargo.toml",
+    "bytes": 294,
+    "sha256": "73ede87029e179779b3e3b0029de405ec53b0ed00dc02a2796a6053d878c3901"
+  },
+  {
+    "path": "crates/session-store/Cargo.toml",
+    "bytes": 1093,
+    "sha256": "6a6af55cf374ba152b5f9133839c78eae258b3b10672444f351b01191b120913"
+  },
+  {
+    "path": "crates/standalone/Cargo.toml",
+    "bytes": 1068,
+    "sha256": "4ea40bf6b802371544d761f8cc62545d060a8167ff2e66be2721d3bf7840e830"
+  },
+  {
+    "path": "crates/subjektiv-api/Cargo.toml",
+    "bytes": 524,
+    "sha256": "e00e46ef2261f33ff6c670a017b873fe7714da1935bdc0d7012100289a41ddde"
+  },
+  {
+    "path": "crates/subjektiv/Cargo.toml",
+    "bytes": 702,
+    "sha256": "6cd5f77d83601a552312ddb8cec5debdd50038cd955dafbbf9ea9a4d57a3cb53"
+  },
+  {
+    "path": "crates/ticket/Cargo.toml",
+    "bytes": 598,
+    "sha256": "885cfd9de6c42a33b087619f4263d0e6b9ddffd459f99b587995c984fab56ddd"
+  },
+  {
+    "path": "crates/tools/Cargo.toml",
+    "bytes": 1220,
+    "sha256": "d46346423240a98eb92a6ec0fdd7f11efb2e3ac94c7be5a967e988953264d33c"
+  },
+  {
+    "path": "crates/tui/Cargo.toml",
+    "bytes": 986,
+    "sha256": "6e0d118667ff252b82bb51b8f32c7a9cb3cb93f65ce42c650edc1a91e9395800"
+  },
+  {
+    "path": "crates/workdir/Cargo.toml",
+    "bytes": 913,
+    "sha256": "73f41aec00cea057967c0fd432671f49dfea5e01f7b3d3e6134dc1725e518f10"
+  },
+  {
+    "path": "crates/worker-runtime/Cargo.toml",
+    "bytes": 2896,
+    "sha256": "9f5b0832e8df95cbe82d1aaf7fb505b764ac48d266c8dbcf0735dfa14b540da8"
+  },
+  {
+    "path": "crates/worker/Cargo.toml",
+    "bytes": 2667,
+    "sha256": "5291ecde72c49ac0549b92e1e966faf11ab22b0ce0da306f68056ef3cabe3156"
+  },
+  {
+    "path": "crates/workspace-drive/Cargo.toml",
+    "bytes": 887,
+    "sha256": "d22a989df50ddfb50d3cb03cbb0bcc9b9e1c4f4800dc0810a5b1ac652d87f8e9"
+  },
+  {
+    "path": "crates/workspace-server/Cargo.toml",
+    "bytes": 3040,
+    "sha256": "03d45e3e18c87481d15c2a0b289115e2e160a297dd1512553fc44f5b2e0760a3"
+  },
+  {
+    "path": "crates/yoi/Cargo.toml",
+    "bytes": 1169,
+    "sha256": "eb5a8e2944515c6be7152a624c168a1f723700b26e1d5343c1afc03c34516181"
+  },
+  {
+    "path": "resources/plugin/templates/rust-component-https/Cargo.toml",
+    "bytes": 722,
+    "sha256": "7f6e66a868953e21f950548900bc627804b9626537c01f45bc76a742d94dd2e3"
+  },
+  {
+    "path": "resources/plugin/templates/rust-component-tool/Cargo.toml",
+    "bytes": 721,
+    "sha256": "48369efe64aaa3f5c90aae70368af24de7a19aa90ba4517306d741f8edb0c2cf"
+  },
+  {
+    "path": "tests/e2e/Cargo.toml",
+    "bytes": 2589,
+    "sha256": "f94dbb636f7a8c65fe9f091ad6e6fccd07b0465af9b89b0ab23a68a3e82380a1"
+  },
+  {
+    "path": "Cargo.lock",
+    "bytes": 183845,
+    "sha256": "67a63aae133d9c9a8c2fbf6b29904befd9c6a9978c6e248c94fe9e546d8e1455"
+  },
+  {
+    "path": "crates/plugin-runtime/tests/guest/Cargo.lock",
+    "bytes": 9104,
+    "sha256": "b494faa5f17803b3b71a6d97269916b29e9529d8135758a9ed4e335c6c4b57ba"
+  },
+  {
+    "path": "crates/plugin-runtime/tests/service-guest/Cargo.lock",
+    "bytes": 9103,
+    "sha256": "6fe18ea82170a4dec7b7e203505a901530dd8db71e2e80c36569ab5d06db5bf6"
+  },
+  {
+    "path": "crates/plugin-runtime/tests/ticket-guest/Cargo.lock",
+    "bytes": 9102,
+    "sha256": "18ea72165a20768bb246e5a7e4783ccd01a2d417473528aa1877e9157ef7327e"
+  },
+  {
+    "path": ".cargo/config.toml",
+    "bytes": 427,
+    "sha256": "22084ab179aaa0d0a061b8555ba10796c5c4575d4e12e678558dff7400517403"
+  },
+  {
+    "path": "tools/kache.toml",
+    "bytes": 608,
+    "sha256": "0d38b966eec3da447f4964990605d382c790f2e3f7f7a442f4419028ffc489b8"
+  }
+]

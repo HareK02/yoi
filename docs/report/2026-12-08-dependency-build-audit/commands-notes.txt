@@ -1,0 +1,1 @@
+Initial tool observations: E tool correlation 01a2574b-c4f3-74b0-9885-20231575298f first HTML read; 01a2574c-1cc2-7813-8808-0a7e90e7a866 stat/hash/git/disk (exit 0); 01a2574c-7e9b-7472-a080-d39a7a7ba971 python3 unavailable (exit 127); switched to installed node, no install.

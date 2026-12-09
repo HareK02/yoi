@@ -1,0 +1,6 @@
+cargo tree --offline --locked --workspace --target x86_64-unknown-linux-gnu -e features --prefix depth
+
+real	0m0.247s
+user	0m0.151s
+sys	0m0.083s
+exit=0

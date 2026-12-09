@@ -1,0 +1,1430 @@
+[
+  {
+    "file": "target/debug/deps/yoi_workspace_server-a5169a18f47778e6",
+    "logical_bytes": 855656480,
+    "debug_section_bytes": 356127045,
+    "symbol_string_table_bytes": 182749659,
+    "text_bytes": 233629437,
+    "rodata_bytes": 14076608,
+    "sections": [
+      {
+        "index": 0,
+        "name": "NULL",
+        "type": "0000000000000000",
+        "offset": 0,
+        "bytes": 0,
+        "remaining": "0  0"
+      },
+      {
+        "index": 1,
+        "name": ".interp",
+        "type": "PROGBITS",
+        "offset": 848,
+        "bytes": 83,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 2,
+        "name": ".hash",
+        "type": "HASH",
+        "offset": 936,
+        "bytes": 2668,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 3,
+        "name": ".gnu.hash",
+        "type": "GNU_HASH",
+        "offset": 3608,
+        "bytes": 232,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 4,
+        "name": ".dynsym",
+        "type": "DYNSYM",
+        "offset": 3840,
+        "bytes": 9648,
+        "remaining": "A  5   1  8"
+      },
+      {
+        "index": 5,
+        "name": ".dynstr",
+        "type": "STRTAB",
+        "offset": 13488,
+        "bytes": 6293,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 6,
+        "name": ".gnu.version",
+        "type": "VERSYM",
+        "offset": 19782,
+        "bytes": 804,
+        "remaining": "A  4   0  2"
+      },
+      {
+        "index": 7,
+        "name": ".gnu.version_r",
+        "type": "VERNEED",
+        "offset": 20592,
+        "bytes": 592,
+        "remaining": "A  5   6  8"
+      },
+      {
+        "index": 8,
+        "name": ".rela.dyn",
+        "type": "RELA",
+        "offset": 21184,
+        "bytes": 16299336,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 9,
+        "name": ".rela.plt",
+        "type": "RELA",
+        "offset": 16320520,
+        "bytes": 1080,
+        "remaining": "AI  4  28  8"
+      },
+      {
+        "index": 10,
+        "name": ".init",
+        "type": "PROGBITS",
+        "offset": 16322560,
+        "bytes": 27,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 11,
+        "name": ".plt",
+        "type": "PROGBITS",
+        "offset": 16322592,
+        "bytes": 736,
+        "remaining": "AX  0   0 16"
+      },
+      {
+        "index": 12,
+        "name": ".plt.got",
+        "type": "PROGBITS",
+        "offset": 16323328,
+        "bytes": 288,
+        "remaining": "AX  0   0  8"
+      },
+      {
+        "index": 13,
+        "name": ".text",
+        "type": "PROGBITS",
+        "offset": 16323648,
+        "bytes": 233629437,
+        "remaining": "AX  0   0 64"
+      },
+      {
+        "index": 14,
+        "name": ".fini",
+        "type": "PROGBITS",
+        "offset": 249953088,
+        "bytes": 13,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 15,
+        "name": ".rodata",
+        "type": "PROGBITS",
+        "offset": 249954304,
+        "bytes": 14076608,
+        "remaining": "A  0   0 4096"
+      },
+      {
+        "index": 16,
+        "name": ".debug_gdb_scripts",
+        "type": "PROGBITS",
+        "offset": 264030912,
+        "bytes": 34,
+        "remaining": "AMS  0   0  1"
+      },
+      {
+        "index": 17,
+        "name": ".eh_frame_hdr",
+        "type": "PROGBITS",
+        "offset": 264030948,
+        "bytes": 5518316,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 18,
+        "name": ".eh_frame",
+        "type": "PROGBITS",
+        "offset": 269549264,
+        "bytes": 22636804,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 19,
+        "name": ".gcc_except_table",
+        "type": "PROGBITS",
+        "offset": 292186068,
+        "bytes": 14564092,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 20,
+        "name": ".note.gnu.property",
+        "type": "NOTE",
+        "offset": 306750160,
+        "bytes": 32,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 21,
+        "name": ".note.ABI-tag",
+        "type": "NOTE",
+        "offset": 306750192,
+        "bytes": 32,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 22,
+        "name": ".tdata",
+        "type": "PROGBITS",
+        "offset": 306751120,
+        "bytes": 825,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 23,
+        "name": ".tbss",
+        "type": "NOBITS",
+        "offset": 306751952,
+        "bytes": 1368,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 24,
+        "name": ".init_array",
+        "type": "INIT_ARRAY",
+        "offset": 306751952,
+        "bytes": 24,
+        "remaining": "WAo  0   0  8"
+      },
+      {
+        "index": 25,
+        "name": ".fini_array",
+        "type": "FINI_ARRAY",
+        "offset": 306751976,
+        "bytes": 24,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 26,
+        "name": ".data.rel.ro",
+        "type": "PROGBITS",
+        "offset": 306752000,
+        "bytes": 7268864,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 27,
+        "name": ".dynamic",
+        "type": "DYNAMIC",
+        "offset": 314020864,
+        "bytes": 608,
+        "remaining": "WA  5   0  8"
+      },
+      {
+        "index": 28,
+        "name": ".got",
+        "type": "PROGBITS",
+        "offset": 314021472,
+        "bytes": 2714008,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 29,
+        "name": ".data",
+        "type": "PROGBITS",
+        "offset": 316735488,
+        "bytes": 40960,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 30,
+        "name": ".bss",
+        "type": "NOBITS",
+        "offset": 316776448,
+        "bytes": 14352,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 31,
+        "name": ".comment",
+        "type": "PROGBITS",
+        "offset": 316776448,
+        "bytes": 92,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 32,
+        "name": ".debug_aranges",
+        "type": "PROGBITS",
+        "offset": 316776544,
+        "bytes": 8353840,
+        "remaining": "0   0 16"
+      },
+      {
+        "index": 33,
+        "name": ".debug_info",
+        "type": "PROGBITS",
+        "offset": 325130384,
+        "bytes": 69473172,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 34,
+        "name": ".debug_abbrev",
+        "type": "PROGBITS",
+        "offset": 394603556,
+        "bytes": 101355,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 35,
+        "name": ".debug_line",
+        "type": "PROGBITS",
+        "offset": 394704911,
+        "bytes": 82722704,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 36,
+        "name": ".debug_str",
+        "type": "PROGBITS",
+        "offset": 477427615,
+        "bytes": 152456922,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 37,
+        "name": ".debug_ranges",
+        "type": "PROGBITS",
+        "offset": 629884537,
+        "bytes": 42962944,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 38,
+        "name": ".debug_line_str",
+        "type": "PROGBITS",
+        "offset": 672847481,
+        "bytes": 7297,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 39,
+        "name": ".debug_macro",
+        "type": "PROGBITS",
+        "offset": 672854778,
+        "bytes": 45926,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 40,
+        "name": ".debug_rnglists",
+        "type": "PROGBITS",
+        "offset": 672900704,
+        "bytes": 2851,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 41,
+        "name": ".symtab",
+        "type": "SYMTAB",
+        "offset": 672903560,
+        "bytes": 21633072,
+        "remaining": "42 356070  8"
+      },
+      {
+        "index": 42,
+        "name": ".strtab",
+        "type": "STRTAB",
+        "offset": 694536632,
+        "bytes": 161116587,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 43,
+        "name": ".shstrtab",
+        "type": "STRTAB",
+        "offset": 855653219,
+        "bytes": 440,
+        "remaining": "0   0  1"
+      }
+    ],
+    "limitations": "file section sizes, not crate attribution, runtime RSS, removable build time, or guaranteed savings; header-only readelf inspection"
+  },
+  {
+    "file": "target/debug/deps/worker_runtime-f0b9bec1ea071fa0",
+    "logical_bytes": 754319352,
+    "debug_section_bytes": 249247578,
+    "symbol_string_table_bytes": 279940517,
+    "text_bytes": 168360813,
+    "rodata_bytes": 5601360,
+    "sections": [
+      {
+        "index": 0,
+        "name": "NULL",
+        "type": "0000000000000000",
+        "offset": 0,
+        "bytes": 0,
+        "remaining": "0  0"
+      },
+      {
+        "index": 1,
+        "name": ".interp",
+        "type": "PROGBITS",
+        "offset": 848,
+        "bytes": 83,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 2,
+        "name": ".hash",
+        "type": "HASH",
+        "offset": 936,
+        "bytes": 2184,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 3,
+        "name": ".gnu.hash",
+        "type": "GNU_HASH",
+        "offset": 3120,
+        "bytes": 184,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 4,
+        "name": ".dynsym",
+        "type": "DYNSYM",
+        "offset": 3304,
+        "bytes": 6744,
+        "remaining": "A  5   1  8"
+      },
+      {
+        "index": 5,
+        "name": ".dynstr",
+        "type": "STRTAB",
+        "offset": 10048,
+        "bytes": 4335,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 6,
+        "name": ".gnu.version",
+        "type": "VERSYM",
+        "offset": 14384,
+        "bytes": 562,
+        "remaining": "A  4   0  2"
+      },
+      {
+        "index": 7,
+        "name": ".gnu.version_r",
+        "type": "VERNEED",
+        "offset": 14952,
+        "bytes": 608,
+        "remaining": "A  5   6  8"
+      },
+      {
+        "index": 8,
+        "name": ".rela.dyn",
+        "type": "RELA",
+        "offset": 15560,
+        "bytes": 8817720,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 9,
+        "name": ".rela.plt",
+        "type": "RELA",
+        "offset": 8833280,
+        "bytes": 528,
+        "remaining": "AI  4  28  8"
+      },
+      {
+        "index": 10,
+        "name": ".init",
+        "type": "PROGBITS",
+        "offset": 8835072,
+        "bytes": 27,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 11,
+        "name": ".plt",
+        "type": "PROGBITS",
+        "offset": 8835104,
+        "bytes": 368,
+        "remaining": "AX  0   0 16"
+      },
+      {
+        "index": 12,
+        "name": ".plt.got",
+        "type": "PROGBITS",
+        "offset": 8835472,
+        "bytes": 224,
+        "remaining": "AX  0   0  8"
+      },
+      {
+        "index": 13,
+        "name": ".text",
+        "type": "PROGBITS",
+        "offset": 8835712,
+        "bytes": 168360813,
+        "remaining": "AX  0   0 64"
+      },
+      {
+        "index": 14,
+        "name": ".fini",
+        "type": "PROGBITS",
+        "offset": 177196528,
+        "bytes": 13,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 15,
+        "name": ".rodata",
+        "type": "PROGBITS",
+        "offset": 177197056,
+        "bytes": 5601360,
+        "remaining": "A  0   0 4096"
+      },
+      {
+        "index": 16,
+        "name": ".debug_gdb_scripts",
+        "type": "PROGBITS",
+        "offset": 182798416,
+        "bytes": 34,
+        "remaining": "AMS  0   0  1"
+      },
+      {
+        "index": 17,
+        "name": ".eh_frame_hdr",
+        "type": "PROGBITS",
+        "offset": 182798452,
+        "bytes": 6474892,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 18,
+        "name": ".eh_frame",
+        "type": "PROGBITS",
+        "offset": 189273344,
+        "bytes": 21682044,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 19,
+        "name": ".gcc_except_table",
+        "type": "PROGBITS",
+        "offset": 210955388,
+        "bytes": 8774780,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 20,
+        "name": ".note.gnu.property",
+        "type": "NOTE",
+        "offset": 219730168,
+        "bytes": 32,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 21,
+        "name": ".note.ABI-tag",
+        "type": "NOTE",
+        "offset": 219730200,
+        "bytes": 32,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 22,
+        "name": ".tdata",
+        "type": "PROGBITS",
+        "offset": 219731544,
+        "bytes": 753,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 23,
+        "name": ".tbss",
+        "type": "NOBITS",
+        "offset": 219732304,
+        "bytes": 560,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 24,
+        "name": ".init_array",
+        "type": "INIT_ARRAY",
+        "offset": 219732304,
+        "bytes": 24,
+        "remaining": "WAo  0   0  8"
+      },
+      {
+        "index": 25,
+        "name": ".fini_array",
+        "type": "FINI_ARRAY",
+        "offset": 219732328,
+        "bytes": 24,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 26,
+        "name": ".data.rel.ro",
+        "type": "PROGBITS",
+        "offset": 219732352,
+        "bytes": 4013664,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 27,
+        "name": ".dynamic",
+        "type": "DYNAMIC",
+        "offset": 223746016,
+        "bytes": 608,
+        "remaining": "WA  5   0  8"
+      },
+      {
+        "index": 28,
+        "name": ".got",
+        "type": "PROGBITS",
+        "offset": 223746624,
+        "bytes": 1361344,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 29,
+        "name": ".data",
+        "type": "PROGBITS",
+        "offset": 225107968,
+        "bytes": 19968,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 30,
+        "name": ".bss",
+        "type": "NOBITS",
+        "offset": 225127936,
+        "bytes": 12552,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 31,
+        "name": ".comment",
+        "type": "PROGBITS",
+        "offset": 225127936,
+        "bytes": 92,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 32,
+        "name": ".debug_aranges",
+        "type": "PROGBITS",
+        "offset": 225128032,
+        "bytes": 12388016,
+        "remaining": "0   0 16"
+      },
+      {
+        "index": 33,
+        "name": ".debug_info",
+        "type": "PROGBITS",
+        "offset": 237516048,
+        "bytes": 21918936,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 34,
+        "name": ".debug_abbrev",
+        "type": "PROGBITS",
+        "offset": 259434984,
+        "bytes": 79298,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 35,
+        "name": ".debug_line",
+        "type": "PROGBITS",
+        "offset": 259514282,
+        "bytes": 70398414,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 36,
+        "name": ".debug_str",
+        "type": "PROGBITS",
+        "offset": 329912696,
+        "bytes": 129812566,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 37,
+        "name": ".debug_ranges",
+        "type": "PROGBITS",
+        "offset": 459725262,
+        "bytes": 14594240,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 38,
+        "name": ".debug_line_str",
+        "type": "PROGBITS",
+        "offset": 474319502,
+        "bytes": 7297,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 39,
+        "name": ".debug_macro",
+        "type": "PROGBITS",
+        "offset": 474326799,
+        "bytes": 45926,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 40,
+        "name": ".debug_rnglists",
+        "type": "PROGBITS",
+        "offset": 474372725,
+        "bytes": 2851,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 41,
+        "name": ".symtab",
+        "type": "SYMTAB",
+        "offset": 474375576,
+        "bytes": 23718864,
+        "remaining": "42 679610  8"
+      },
+      {
+        "index": 42,
+        "name": ".strtab",
+        "type": "STRTAB",
+        "offset": 498094440,
+        "bytes": 256221653,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 43,
+        "name": ".shstrtab",
+        "type": "STRTAB",
+        "offset": 754316093,
+        "bytes": 440,
+        "remaining": "0   0  1"
+      }
+    ],
+    "limitations": "file section sizes, not crate attribution, runtime RSS, removable build time, or guaranteed savings; header-only readelf inspection"
+  },
+  {
+    "file": "target/debug/deps/worker-677cd3c4c3b1590b",
+    "logical_bytes": 431051776,
+    "debug_section_bytes": 107277558,
+    "symbol_string_table_bytes": 134982070,
+    "text_bytes": 141229197,
+    "rodata_bytes": 7368232,
+    "sections": [
+      {
+        "index": 0,
+        "name": "NULL",
+        "type": "0000000000000000",
+        "offset": 0,
+        "bytes": 0,
+        "remaining": "0  0"
+      },
+      {
+        "index": 1,
+        "name": ".interp",
+        "type": "PROGBITS",
+        "offset": 848,
+        "bytes": 83,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 2,
+        "name": ".hash",
+        "type": "HASH",
+        "offset": 936,
+        "bytes": 2284,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 3,
+        "name": ".gnu.hash",
+        "type": "GNU_HASH",
+        "offset": 3224,
+        "bytes": 220,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 4,
+        "name": ".dynsym",
+        "type": "DYNSYM",
+        "offset": 3448,
+        "bytes": 7344,
+        "remaining": "A  5   1  8"
+      },
+      {
+        "index": 5,
+        "name": ".dynstr",
+        "type": "STRTAB",
+        "offset": 10792,
+        "bytes": 4570,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 6,
+        "name": ".gnu.version",
+        "type": "VERSYM",
+        "offset": 15362,
+        "bytes": 612,
+        "remaining": "A  4   0  2"
+      },
+      {
+        "index": 7,
+        "name": ".gnu.version_r",
+        "type": "VERNEED",
+        "offset": 15976,
+        "bytes": 560,
+        "remaining": "A  5   6  8"
+      },
+      {
+        "index": 8,
+        "name": ".rela.dyn",
+        "type": "RELA",
+        "offset": 16536,
+        "bytes": 9625416,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 9,
+        "name": ".rela.plt",
+        "type": "RELA",
+        "offset": 9641952,
+        "bytes": 1152,
+        "remaining": "AI  4  28  8"
+      },
+      {
+        "index": 10,
+        "name": ".init",
+        "type": "PROGBITS",
+        "offset": 9646080,
+        "bytes": 27,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 11,
+        "name": ".plt",
+        "type": "PROGBITS",
+        "offset": 9646112,
+        "bytes": 784,
+        "remaining": "AX  0   0 16"
+      },
+      {
+        "index": 12,
+        "name": ".plt.got",
+        "type": "PROGBITS",
+        "offset": 9646896,
+        "bytes": 264,
+        "remaining": "AX  0   0  8"
+      },
+      {
+        "index": 13,
+        "name": ".text",
+        "type": "PROGBITS",
+        "offset": 9647168,
+        "bytes": 141229197,
+        "remaining": "AX  0   0 64"
+      },
+      {
+        "index": 14,
+        "name": ".fini",
+        "type": "PROGBITS",
+        "offset": 150876368,
+        "bytes": 13,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 15,
+        "name": ".rodata",
+        "type": "PROGBITS",
+        "offset": 150880256,
+        "bytes": 7368232,
+        "remaining": "A  0   0 4096"
+      },
+      {
+        "index": 16,
+        "name": ".debug_gdb_scripts",
+        "type": "PROGBITS",
+        "offset": 158248488,
+        "bytes": 34,
+        "remaining": "AMS  0   0  1"
+      },
+      {
+        "index": 17,
+        "name": ".eh_frame_hdr",
+        "type": "PROGBITS",
+        "offset": 158248524,
+        "bytes": 4189844,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 18,
+        "name": ".eh_frame",
+        "type": "PROGBITS",
+        "offset": 162438368,
+        "bytes": 14042012,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 19,
+        "name": ".gcc_except_table",
+        "type": "PROGBITS",
+        "offset": 176480380,
+        "bytes": 6217176,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 20,
+        "name": ".note.gnu.property",
+        "type": "NOTE",
+        "offset": 182697560,
+        "bytes": 32,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 21,
+        "name": ".note.ABI-tag",
+        "type": "NOTE",
+        "offset": 182697592,
+        "bytes": 32,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 22,
+        "name": ".tdata",
+        "type": "PROGBITS",
+        "offset": 182699856,
+        "bytes": 569,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 23,
+        "name": ".tbss",
+        "type": "NOBITS",
+        "offset": 182700432,
+        "bytes": 1344,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 24,
+        "name": ".init_array",
+        "type": "INIT_ARRAY",
+        "offset": 182700432,
+        "bytes": 24,
+        "remaining": "WAo  0   0  8"
+      },
+      {
+        "index": 25,
+        "name": ".fini_array",
+        "type": "FINI_ARRAY",
+        "offset": 182700456,
+        "bytes": 24,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 26,
+        "name": ".data.rel.ro",
+        "type": "PROGBITS",
+        "offset": 182700480,
+        "bytes": 4523088,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 27,
+        "name": ".dynamic",
+        "type": "DYNAMIC",
+        "offset": 187223568,
+        "bytes": 608,
+        "remaining": "WA  5   0  8"
+      },
+      {
+        "index": 28,
+        "name": ".got",
+        "type": "PROGBITS",
+        "offset": 187224176,
+        "bytes": 1531792,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 29,
+        "name": ".data",
+        "type": "PROGBITS",
+        "offset": 188755968,
+        "bytes": 33096,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 30,
+        "name": ".bss",
+        "type": "NOBITS",
+        "offset": 188789064,
+        "bytes": 14288,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 31,
+        "name": ".comment",
+        "type": "PROGBITS",
+        "offset": 188789064,
+        "bytes": 92,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 32,
+        "name": ".debug_aranges",
+        "type": "PROGBITS",
+        "offset": 188789156,
+        "bytes": 6087008,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 33,
+        "name": ".debug_info",
+        "type": "PROGBITS",
+        "offset": 194876164,
+        "bytes": 13411764,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 34,
+        "name": ".debug_abbrev",
+        "type": "PROGBITS",
+        "offset": 208287928,
+        "bytes": 69498,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 35,
+        "name": ".debug_line",
+        "type": "PROGBITS",
+        "offset": 208357426,
+        "bytes": 44364489,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 36,
+        "name": ".debug_str",
+        "type": "PROGBITS",
+        "offset": 252721915,
+        "bytes": 35524797,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 37,
+        "name": ".debug_ranges",
+        "type": "PROGBITS",
+        "offset": 288246712,
+        "bytes": 7819968,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 38,
+        "name": ".symtab",
+        "type": "SYMTAB",
+        "offset": 296066680,
+        "bytes": 14895768,
+        "remaining": "39 335866  8"
+      },
+      {
+        "index": 39,
+        "name": ".strtab",
+        "type": "STRTAB",
+        "offset": 310962448,
+        "bytes": 120086302,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 40,
+        "name": ".shstrtab",
+        "type": "STRTAB",
+        "offset": 431048750,
+        "bytes": 395,
+        "remaining": "0   0  1"
+      }
+    ],
+    "limitations": "file section sizes, not crate attribution, runtime RSS, removable build time, or guaranteed savings; header-only readelf inspection"
+  },
+  {
+    "file": "target/debug/yoi-server",
+    "logical_bytes": 557955608,
+    "debug_section_bytes": 203385278,
+    "symbol_string_table_bytes": 141359724,
+    "text_bytes": 158142717,
+    "rodata_bytes": 6659088,
+    "sections": [
+      {
+        "index": 0,
+        "name": "NULL",
+        "type": "0000000000000000",
+        "offset": 0,
+        "bytes": 0,
+        "remaining": "0  0"
+      },
+      {
+        "index": 1,
+        "name": ".interp",
+        "type": "PROGBITS",
+        "offset": 848,
+        "bytes": 83,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 2,
+        "name": ".hash",
+        "type": "HASH",
+        "offset": 936,
+        "bytes": 2596,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 3,
+        "name": ".gnu.hash",
+        "type": "GNU_HASH",
+        "offset": 3536,
+        "bytes": 228,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 4,
+        "name": ".dynsym",
+        "type": "DYNSYM",
+        "offset": 3768,
+        "bytes": 9216,
+        "remaining": "A  5   1  8"
+      },
+      {
+        "index": 5,
+        "name": ".dynstr",
+        "type": "STRTAB",
+        "offset": 12984,
+        "bytes": 6034,
+        "remaining": "A  0   0  1"
+      },
+      {
+        "index": 6,
+        "name": ".gnu.version",
+        "type": "VERSYM",
+        "offset": 19018,
+        "bytes": 768,
+        "remaining": "A  4   0  2"
+      },
+      {
+        "index": 7,
+        "name": ".gnu.version_r",
+        "type": "VERNEED",
+        "offset": 19792,
+        "bytes": 592,
+        "remaining": "A  5   6  8"
+      },
+      {
+        "index": 8,
+        "name": ".rela.dyn",
+        "type": "RELA",
+        "offset": 20384,
+        "bytes": 12793416,
+        "remaining": "A  4   0  8"
+      },
+      {
+        "index": 9,
+        "name": ".rela.plt",
+        "type": "RELA",
+        "offset": 12813800,
+        "bytes": 1104,
+        "remaining": "AI  4  28  8"
+      },
+      {
+        "index": 10,
+        "name": ".init",
+        "type": "PROGBITS",
+        "offset": 12816384,
+        "bytes": 27,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 11,
+        "name": ".plt",
+        "type": "PROGBITS",
+        "offset": 12816416,
+        "bytes": 752,
+        "remaining": "AX  0   0 16"
+      },
+      {
+        "index": 12,
+        "name": ".plt.got",
+        "type": "PROGBITS",
+        "offset": 12817168,
+        "bytes": 280,
+        "remaining": "AX  0   0  8"
+      },
+      {
+        "index": 13,
+        "name": ".text",
+        "type": "PROGBITS",
+        "offset": 12817472,
+        "bytes": 158142717,
+        "remaining": "AX  0   0 64"
+      },
+      {
+        "index": 14,
+        "name": ".fini",
+        "type": "PROGBITS",
+        "offset": 170960192,
+        "bytes": 13,
+        "remaining": "AX  0   0  4"
+      },
+      {
+        "index": 15,
+        "name": ".rodata",
+        "type": "PROGBITS",
+        "offset": 170962944,
+        "bytes": 6659088,
+        "remaining": "A  0   0 4096"
+      },
+      {
+        "index": 16,
+        "name": ".debug_gdb_scripts",
+        "type": "PROGBITS",
+        "offset": 177622032,
+        "bytes": 34,
+        "remaining": "AMS  0   0  1"
+      },
+      {
+        "index": 17,
+        "name": ".eh_frame_hdr",
+        "type": "PROGBITS",
+        "offset": 177622068,
+        "bytes": 4485428,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 18,
+        "name": ".eh_frame",
+        "type": "PROGBITS",
+        "offset": 182107496,
+        "bytes": 16528452,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 19,
+        "name": ".gcc_except_table",
+        "type": "PROGBITS",
+        "offset": 198635948,
+        "bytes": 7655120,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 20,
+        "name": ".note.gnu.property",
+        "type": "NOTE",
+        "offset": 206291072,
+        "bytes": 32,
+        "remaining": "A  0   0  8"
+      },
+      {
+        "index": 21,
+        "name": ".note.ABI-tag",
+        "type": "NOTE",
+        "offset": 206291104,
+        "bytes": 32,
+        "remaining": "A  0   0  4"
+      },
+      {
+        "index": 22,
+        "name": ".tdata",
+        "type": "PROGBITS",
+        "offset": 206293520,
+        "bytes": 665,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 23,
+        "name": ".tbss",
+        "type": "NOBITS",
+        "offset": 206294192,
+        "bytes": 1360,
+        "remaining": "WAT  0   0  8"
+      },
+      {
+        "index": 24,
+        "name": ".init_array",
+        "type": "INIT_ARRAY",
+        "offset": 206294192,
+        "bytes": 24,
+        "remaining": "WAo  0   0  8"
+      },
+      {
+        "index": 25,
+        "name": ".fini_array",
+        "type": "FINI_ARRAY",
+        "offset": 206294216,
+        "bytes": 24,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 26,
+        "name": ".data.rel.ro",
+        "type": "PROGBITS",
+        "offset": 206294240,
+        "bytes": 4237352,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 27,
+        "name": ".dynamic",
+        "type": "DYNAMIC",
+        "offset": 210531592,
+        "bytes": 608,
+        "remaining": "WA  5   0  8"
+      },
+      {
+        "index": 28,
+        "name": ".got",
+        "type": "PROGBITS",
+        "offset": 210532200,
+        "bytes": 2635920,
+        "remaining": "WA  0   0  8"
+      },
+      {
+        "index": 29,
+        "name": ".data",
+        "type": "PROGBITS",
+        "offset": 213168128,
+        "bytes": 39144,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 30,
+        "name": ".bss",
+        "type": "NOBITS",
+        "offset": 213207272,
+        "bytes": 14352,
+        "remaining": "WA  0   0 32"
+      },
+      {
+        "index": 31,
+        "name": ".comment",
+        "type": "PROGBITS",
+        "offset": 213207272,
+        "bytes": 92,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 32,
+        "name": ".debug_aranges",
+        "type": "PROGBITS",
+        "offset": 213207376,
+        "bytes": 7155200,
+        "remaining": "0   0 16"
+      },
+      {
+        "index": 33,
+        "name": ".debug_info",
+        "type": "PROGBITS",
+        "offset": 220362576,
+        "bytes": 38855539,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 34,
+        "name": ".debug_abbrev",
+        "type": "PROGBITS",
+        "offset": 259218115,
+        "bytes": 98234,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 35,
+        "name": ".debug_line",
+        "type": "PROGBITS",
+        "offset": 259316349,
+        "bytes": 57580880,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 36,
+        "name": ".debug_str",
+        "type": "PROGBITS",
+        "offset": 316897229,
+        "bytes": 77432805,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 37,
+        "name": ".debug_ranges",
+        "type": "PROGBITS",
+        "offset": 394330034,
+        "bytes": 22206512,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 38,
+        "name": ".debug_line_str",
+        "type": "PROGBITS",
+        "offset": 416536546,
+        "bytes": 7297,
+        "remaining": "MS  0   0  1"
+      },
+      {
+        "index": 39,
+        "name": ".debug_macro",
+        "type": "PROGBITS",
+        "offset": 416543843,
+        "bytes": 45926,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 40,
+        "name": ".debug_rnglists",
+        "type": "PROGBITS",
+        "offset": 416589769,
+        "bytes": 2851,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 41,
+        "name": ".symtab",
+        "type": "SYMTAB",
+        "offset": 416592624,
+        "bytes": 16675488,
+        "remaining": "42 204306  8"
+      },
+      {
+        "index": 42,
+        "name": ".strtab",
+        "type": "STRTAB",
+        "offset": 433268112,
+        "bytes": 124684236,
+        "remaining": "0   0  1"
+      },
+      {
+        "index": 43,
+        "name": ".shstrtab",
+        "type": "STRTAB",
+        "offset": 557952348,
+        "bytes": 440,
+        "remaining": "0   0  1"
+      }
+    ],
+    "limitations": "file section sizes, not crate attribution, runtime RSS, removable build time, or guaranteed savings; header-only readelf inspection"
+  }
+]

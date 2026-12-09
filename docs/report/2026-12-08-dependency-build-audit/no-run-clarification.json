@@ -1,0 +1,82 @@
+{
+  "observed": "2026-12-08T21:00:54.585Z",
+  "scope": "documentation clarification only; no new Cargo/build/test execution",
+  "original_html_sha256": "652bacca76efba4251e27646aecf9af05f7ddc74cc582738d929dee03d95cdaf",
+  "raw_unit": {
+    "i": 983,
+    "name": "yoi-workspace-server",
+    "version": "0.1.0",
+    "mode": "todo",
+    "target": " yoi_workspace_server \"lib\" (test)",
+    "features": [],
+    "start": 205.86,
+    "duration": 388.9,
+    "unblocked_units": [],
+    "unblocked_rmeta_units": [],
+    "sections": null
+  },
+  "kind_field_present": false,
+  "unit_data_line": 34433,
+  "changes": [
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit.md",
+      "before_sha256": "70be8ff636f92adca88f7e93762ad101f008446aba9cc5ba92d87bf63708414a",
+      "after_sha256": "16dc4a271ad3a2cd6a3427945f1c88092da59408a93c8ac10453f793b7e0696c",
+      "bytes": 45255
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/generate-report.cjs",
+      "before_sha256": "a4c084c5cafe9765c88bb9f372599d92cf1bb158841283e5258212c7e7c4aa2f",
+      "after_sha256": "a4393f75cec0ac408eb97d99db6a0d056dfe491a899d54d10895c34499afba54",
+      "bytes": 43075
+    }
+  ],
+  "preserved_files": [
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/dependency-inventory.json",
+      "sha256": "b64df0bda6d0256e40e3ece32431d07f95a1e315edb8a29aaf74b9cdb6557e0f",
+      "unchanged": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/dependency-inventory.csv",
+      "sha256": "caf58454e6707f6da278af614603e4571752a143872590abbb0350cec7d3dcac",
+      "unchanged": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-units.json",
+      "sha256": "fefd6db17bd6161091f2190ceb5aef2816eb199f44b2538d7415820dd0ffd234",
+      "unchanged": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-units.csv",
+      "sha256": "9d365d40a5877926b07518057119d51465225d177e31ed4f2aae02457c6dfde1",
+      "unchanged": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-unit-package-map.json",
+      "sha256": "e72a6aa8e432a0b2ccfaf4dead7f498c46d35535b78687900a6147371ebf9ad8",
+      "unchanged": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-unit-package-map.csv",
+      "sha256": "ae0d7a2aedd4f58fe169bf351279762122bb118e68f9ac42528e486780dcdbd2",
+      "unchanged": true
+    }
+  ],
+  "measurement_values_unchanged": true,
+  "product_source_config_lock_not_written": true,
+  "final_verification": {
+    "all_pass": true,
+    "report": {
+      "path": "docs/report/2026-12-08-dependency-build-audit.md",
+      "bytes": 45255,
+      "sha256": "16dc4a271ad3a2cd6a3427945f1c88092da59408a93c8ac10453f793b7e0696c",
+      "physical_lines": 349,
+      "head_excerpt": "# 依存・ビルド時間・既存生成物監査（2026-12-08）\n\n## 0. 結論\n\n**測定は `cargo test --timings --no-run` で、テストケース実行時間は含まない。`lib test` はテスト用バイナリのコンパイル／コード生成／リンクを行うビルド単位であり、そのテストケースを実行した時間ではない。388.90秒もこのビルドunitの経過時間で、内部の各工程は未分離である。**\n\n`--no-run` でもビルドに必要なbuild-scriptの実行や、コンパイル中のproc-macro展開は起こり得る。「テストケース未実行」と「ビルド中にプログラムを一切実行しない」は異なる。\n\n**最大の観測ボトルネックは「外部依存を大量に順次コンパイルすること」だけではなく、巨大なテスト用バイナリのビルドunit、とくに yoi-workspace-server のlib testのビルドです。** 既存測定は **594.8秒（9分54.8秒）、969 unit、574 crate/name-version**。最長unitは **388.90秒**、205.86秒から594.76秒まで実行され、最後の221.13秒はCargo active unitが1です。",
+      "excerpt_may_be_truncated": false
+    },
+    "summary_sha256": "ea007bd3ceb599a3f9c62bc7bc1c73c068d27cd6a1ba094a3061cd94570a90f8",
+    "inventory_preserved": true,
+    "note": "verify.log / verify.command.txt exit 0; checksums generated and checked after this annotation"
+  }
+}

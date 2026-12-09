@@ -1,0 +1,6 @@
+timeout 30s node final-data.cjs
+
+real	0m0.116s
+user	0m0.094s
+sys	0m0.046s
+exit=0

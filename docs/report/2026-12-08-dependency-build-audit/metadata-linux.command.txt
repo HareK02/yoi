@@ -1,0 +1,6 @@
+cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu
+
+real	0m0.339s
+user	0m0.194s
+sys	0m0.086s
+exit=0

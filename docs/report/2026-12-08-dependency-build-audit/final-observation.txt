@@ -1,0 +1,13 @@
+2026-12-08T21:01:31.510Z
+branch=dogfooding
+HEAD=2d41d7687ff5d9573c10640b49061a3c440a87f2
+tree=0cf8985903bb770880557b2b9e485c5083e68aff
+git_status_porcelain:
+?? docs/report/2026-12-08-dependency-build-audit.md
+?? docs/report/2026-12-08-dependency-build-audit/
+git_diff_stat_exit=0
+git_diff_cached_quiet_exit=0
+original_html_sha256=652bacca76efba4251e27646aecf9af05f7ddc74cc582738d929dee03d95cdaf
+original_html_bytes=784957
+Filesystem     Type    1B-blocks         Used    Available Use% Mounted on
+/dev/nvme0n1p2 ext4 982817943552 744724598784 188093407232  80% /

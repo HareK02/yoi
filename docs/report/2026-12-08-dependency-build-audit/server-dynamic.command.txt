@@ -1,0 +1,6 @@
+timeout 15s readelf --wide --dynamic target/debug/yoi-server
+
+real	0m0.002s
+user	0m0.002s
+sys	0m0.000s
+exit=0

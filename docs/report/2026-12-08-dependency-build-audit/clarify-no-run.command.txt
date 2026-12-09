@@ -1,0 +1,6 @@
+timeout 20s node clarify-no-run.cjs (documentation only, static original HTML recheck)
+
+real	0m0.067s
+user	0m0.037s
+sys	0m0.034s
+exit=0

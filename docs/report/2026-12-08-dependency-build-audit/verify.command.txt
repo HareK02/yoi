@@ -1,0 +1,6 @@
+timeout 25s node verify.cjs (no-run wording clarification; no build/test)
+
+real	0m0.225s
+user	0m0.181s
+sys	0m0.088s
+exit=0

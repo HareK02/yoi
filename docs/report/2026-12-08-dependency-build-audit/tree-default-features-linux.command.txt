@@ -1,0 +1,6 @@
+cargo tree --offline --locked --target x86_64-unknown-linux-gnu -e normal,build,dev --prefix depth --format '{p}|{f}'
+
+real	0m0.316s
+user	0m0.177s
+sys	0m0.091s
+exit=0

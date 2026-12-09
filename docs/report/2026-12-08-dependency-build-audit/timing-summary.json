@@ -1,0 +1,1895 @@
+{
+  "input": "target/cargo-timings/cargo-timing.html",
+  "size": 784957,
+  "mtime": "2026-12-08T18:16:35.742Z",
+  "birthtime": "2026-12-08T18:16:35.732Z",
+  "ctime": "2026-12-08T18:16:35.753Z",
+  "nlink": 2,
+  "sha256": "652bacca76efba4251e27646aecf9af05f7ddc74cc582738d929dee03d95cdaf",
+  "html_summary": {
+    "Targets:": "agen 0.2.1 (lib); agen 0.2.1 (lib); agen 0.2.1 ( annotated_history_test \"test\"); agen 0.2.1 ( anthropic_fixtures \"test\"); agen 0.2.1 ( callback_test \"test\"); agen 0.2.1 ( compile_fail \"test\"); agen 0.2.1 ( engine_fixtures \"test\"); agen 0.2.1 ( engine_state_test \"test\"); agen 0.2.1 ( gemini_fixtures \"test\"); agen 0.2.1 ( image_recovery_test \"test\"); agen 0.2.1 ( ollama_fixtures \"test\"); agen 0.2.1 ( openai_fixtures \"test\"); agen 0.2.1 ( parallel_execution_test \"test\"); agen 0.2.1 ( reasoning_round_trip_test \"test\"); agen 0.2.1 ( response_completion_compatibility_test \"test\"); agen 0.2.1 ( tool_macro_test \"test\"); agen 0.2.1 ( transport_retry_test \"test\"); agen 0.2.1 ( engine_cancel_demo \"example\"); agen 0.2.1 ( engine_cli \"example\"); agen-macros 0.2.0 (lib); agen-macros 0.2.0 (lib); api-macros 0.1.0 (lib); api-macros 0.1.0 (lib); api-macros 0.1.0 ( binary_responses \"test\"); api-macros 0.1.0 ( compile_fail \"test\"); api-macros 0.1.0 ( error_hooks \"test\"); api-macros 0.1.0 ( error_metadata \"test\"); api-macros 0.1.0 ( expansion \"test\"); api-macros 0.1.0 ( http_adapters \"test\"); api-macros 0.1.0 ( openapi \"test\"); api-macros 0.1.0 ( renamed_dependency \"test\"); api-macros-impl 0.1.0 (lib); api-macros-impl 0.1.0 (lib); builtin-source 0.1.0 (lib); builtin-source 0.1.0 (lib); builtin-source 0.1.0 ( catalog \"test\"); client 0.1.0 (lib); client 0.1.0 (lib); client 0.1.0 ( backend_workspace \"test\"); config-schema-derive 0.1.0 (lib); config-schema-derive 0.1.0 (lib); config-source 0.1.0 (lib); config-source 0.1.0 (lib); config-source 0.1.0 ( unicode_parity \"example\"); config-source-wasm 0.1.0 (lib); config-source-wasm 0.1.0 (lib); content-history 0.1.0 (lib); content-history 0.1.0 (lib); content-history 0.1.0 ( contracts \"test\"); content-history 0.1.0 ( wasm_parity \"example\"); content-history-adapters 0.1.0 (lib); content-history-adapters 0.1.0 (lib); content-history-adapters 0.1.0 ( contracts \"test\"); content-history-adapters 0.1.0 ( candidates \"example\"); content-history-store 0.1.0 (lib); content-history-store 0.1.0 (lib); content-history-store 0.1.0 ( transactions \"test\"); error-contract 0.1.0 (lib); error-contract 0.1.0 (lib); error-contract 0.1.0 ( contracts \"test\"); error-contract 0.1.0 ( two_domains \"example\"); feature-permissions 0.1.0 (lib); feature-permissions 0.1.0 (lib); feature-permissions 0.1.0 ( generated_contract \"test\"); feature-permissions 0.1.0 ( resolution \"test\"); feature-permissions 0.1.0 ( wire_contract \"test\"); feature-permissions 0.1.0 ( generate_typescript \"example\"); feature-storage 0.1.0 (lib); feature-storage 0.1.0 (lib); flow 0.1.0 (lib); flow 0.1.0 (lib); fs-operation 0.1.0 (lib); fs-operation 0.1.0 (lib); fs-operation 0.1.0 ( list_pagination \"test\"); job 0.1.0 (lib); job 0.1.0 (lib); job 0.1.0 ( contract \"test\"); lint-common 0.1.0 (lib); lint-common 0.1.0 (lib); manifest 0.1.0 (lib); manifest 0.1.0 (lib); manifest 0.1.0 ( profile_authoring_schema \"example\"); mcp 0.1.0 (lib); mcp 0.1.0 (lib); mcp 0.1.0 ( stdio_lifecycle \"test\"); memory 0.1.0 (lib); memory 0.1.0 (lib); merge-request 0.1.0 (lib); merge-request 0.1.0 (lib); merge-request 0.1.0 ( evidence \"test\"); merge-request 0.1.0 ( store \"test\"); plugin-plan 0.1.0 (lib); plugin-plan 0.1.0 (lib); project-record 0.1.0 (lib); project-record 0.1.0 (lib); protocol 0.1.0 (lib); protocol 0.1.0 (lib); protocol 0.1.0 ( generate_typescript \"example\"); runtime-api 0.1.0 (lib); runtime-api 0.1.0 (lib); runtime-api 0.1.0 ( lifecycle_contract \"test\"); runtime-api 0.1.0 ( startup_contract \"test\"); runtime-api 0.1.0 ( startup_http \"test\"); runtime-api 0.1.0 ( startup_storage \"test\"); secrets 0.1.0 (lib); secrets 0.1.0 (lib); server-api 0.1.0 (lib); server-api 0.1.0 (lib); server-api 0.1.0 ( error_schema_identity \"test\"); server-api 0.1.0 ( merge_request_lifecycle_contract \"test\"); server-api 0.1.0 ( runtime_enrollment_contract \"test\"); server-api 0.1.0 ( subject_delete_contract \"test\"); server-api 0.1.0 ( ticket_subject_contract \"test\"); server-api 0.1.0 ( worker_create_contract \"test\"); server-api 0.1.0 ( export_openapi \"example\"); server-api 0.1.0 ( generate_companion_api_types \"example\"); server-api 0.1.0 ( generate_configuration_adoption_openapi \"example\"); server-api 0.1.0 ( generate_configuration_adoption_types \"example\"); server-api 0.1.0 ( generate_feature_permissions_openapi \"example\"); server-api 0.1.0 ( generate_repository_openapi_types \"example\"); server-api 0.1.0 ( generate_runtime_api_types \"example\"); server-api 0.1.0 ( generate_ticket_api_types \"example\"); server-api 0.1.0 ( generate_workdir_api_types \"example\"); server-api 0.1.0 ( generate_worker_launch_api_types \"example\"); session-analytics 0.1.0 (lib); session-analytics 0.1.0 (lib); session-metrics 0.1.0 (lib); session-metrics 0.1.0 (lib); session-store 0.1.0 (lib); session-store 0.1.0 (lib); session-store 0.1.0 ( capture_contract \"test\"); session-store 0.1.0 ( fs_store_test \"test\"); session-store 0.1.0 ( session_test \"test\"); standalone 0.1.0 (lib); standalone 0.1.0 (lib); standalone 0.1.0 ( host \"test\"); standalone 0.1.0 ( jobs \"test\"); standalone 0.1.0 ( selected_subscription \"test\"); standalone 0.1.0 ( subjektiv \"test\"); subjektiv 0.1.0 (lib); subjektiv 0.1.0 (lib); subjektiv-api 0.1.0 (lib); subjektiv-api 0.1.0 (lib); ticket 0.1.0 (lib); ticket 0.1.0 (lib); ticket 0.1.0 ( case \"test\"); ticket 0.1.0 ( migration \"test\"); ticket 0.1.0 ( posts \"test\"); tools 0.1.0 (lib); tools 0.1.0 (lib); tools 0.1.0 ( edge_cases \"test\"); tools 0.1.0 ( integration \"test\"); tui 0.1.0 (lib); tui 0.1.0 (lib); workdir 0.1.0 (lib); workdir 0.1.0 (lib); workdir 0.1.0 ( command_denial_diagnostics \"test\"); workdir 0.1.0 ( denial_reasons \"test\"); workdir 0.1.0 ( failure_diagnostics \"test\"); workdir 0.1.0 ( filesystem_capacity \"test\"); workdir 0.1.0 ( fs_denial_origins \"test\"); workdir 0.1.0 ( list_pagination \"test\"); workdir 0.1.0 ( remote_capacity \"test\"); workdir 0.1.0 ( remote_close \"test\"); workdir 0.1.0 ( remote_denial_reasons \"test\"); worker 0.1.0 (lib); worker 0.1.0 (lib); worker 0.1.0 ( compact_events_test \"test\"); worker 0.1.0 ( controller_test \"test\"); worker 0.1.0 ( failure_results \"test\"); worker 0.1.0 ( feature_invocation_test \"test\"); worker 0.1.0 ( internal_subworker_restore_test \"test\"); worker 0.1.0 ( restore_test \"test\"); worker 0.1.0 ( service_contract_architecture_test \"test\"); worker 0.1.0 ( session_metrics_test \"test\"); worker 0.1.0 ( system_prompt_template_test \"test\"); worker 0.1.0 ( worker_events_test \"test\"); worker 0.1.0 ( worker_cli \"example\"); worker 0.1.0 ( worker_protocol \"example\"); worker-runtime 0.1.0 (lib); worker-runtime 0.1.0 (lib); worker-runtime 0.1.0 ( worker-runtime \"bin\"); worker-runtime 0.1.0 ( yoi-runtime \"bin\"); workspace-drive 0.1.0 (lib); workspace-drive 0.1.0 (lib); workspace-drive 0.1.0 ( catalog_authority \"test\"); workspace-drive 0.1.0 ( storage \"test\"); yoi 0.1.0 (lib); yoi 0.1.0 (lib); yoi 0.1.0 ( yoi \"bin\"); yoi-plugin-pdk 0.1.0 (lib); yoi-plugin-pdk 0.1.0 (lib); yoi-plugin-pdk 0.1.0 ( service_bindings \"test\"); yoi-plugin-pdk 0.1.0 ( template \"test\"); yoi-plugin-pdk 0.1.0 ( ticket_bindgen_probe \"test\"); yoi-plugin-pdk 0.1.0 ( wit_bindgen_probe \"test\"); yoi-plugin-runtime 0.1.0 (lib); yoi-plugin-runtime 0.1.0 (lib); yoi-plugin-runtime 0.1.0 ( executor \"test\"); yoi-plugin-runtime 0.1.0 ( service_component \"test\"); yoi-plugin-runtime 0.1.0 ( ticket_component \"test\"); yoi-workspace-server 0.1.0 (lib); yoi-workspace-server 0.1.0 (lib); yoi-workspace-server 0.1.0 ( yoi-server \"bin\"); yoi-workspace-server 0.1.0 ( server_config_cli \"test\"); yoi-workspace-server 0.1.0 ( generate_domain_failure_types \"example\")",
+    "Profile:": "test",
+    "Fresh units:": "0",
+    "Dirty units:": "969",
+    "Total units:": "969",
+    "Max concurrency:": "26 (jobs=24 ncpu=24)",
+    "Build start:": "2026-12-08T18:06:40.972727704Z",
+    "Total time:": "594.8s (9m 54.8s)",
+    "rustc:": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (built from a source tarball); Host: x86_64-unknown-linux-gnu; Target: x86_64-unknown-linux-gnu"
+  },
+  "source_identity": "unknown: no commit/tree/dirty fingerprint in HTML",
+  "html_closed": true,
+  "html_error_elements": [],
+  "data_lines": {
+    "UNIT_DATA": 8970,
+    "CONCURRENCY_DATA": 34498
+  },
+  "units": 969,
+  "unique_name_versions": 574,
+  "wall_seconds": 594.8,
+  "unit_seconds": 3125.85,
+  "categories": {
+    "build-script-compile": {
+      "units": 75,
+      "unit_seconds": 56.06999999999999
+    },
+    "lib-or-proc-macro": {
+      "units": 657,
+      "unit_seconds": 1150.75
+    },
+    "build-script-run": {
+      "units": 75,
+      "unit_seconds": 143.73000000000002
+    },
+    "example": {
+      "units": 22,
+      "unit_seconds": 123.94999999999999
+    },
+    "test": {
+      "units": 138,
+      "unit_seconds": 1628.62
+    },
+    "bin": {
+      "units": 2,
+      "unit_seconds": 22.729999999999997
+    }
+  },
+  "sections": {
+    "frontend": {
+      "units": 613,
+      "seconds": 744.6699999999998
+    },
+    "codegen": {
+      "units": 613,
+      "seconds": 332.09000000000003
+    }
+  },
+  "sections_missing": 356,
+  "concurrency_samples": 1384,
+  "concurrency_integrated_left_step": {
+    "active_unit_seconds": 3125.8499999999985,
+    "waiting_unit_seconds": 1827.7799999999972,
+    "inactive_unit_seconds": 26366.74000000003,
+    "seconds_active_lt_4": 382.81999999999994,
+    "seconds_active_eq_1": 221.13000000000005,
+    "seconds_waiting_gt_0": 45.37
+  },
+  "avg_active": 5.255295897780765,
+  "max_active": 26,
+  "max_waiting": 74,
+  "last_concurrency": {
+    "t": 594.76,
+    "active": 0,
+    "waiting": 0,
+    "inactive": 0
+  },
+  "first_unit_start": 1.04,
+  "last_unit_end": 594.76,
+  "terminal": {
+    "i": 983,
+    "name": "yoi-workspace-server",
+    "version": "0.1.0",
+    "mode": "todo",
+    "target": " yoi_workspace_server \"lib\" (test)",
+    "features": [],
+    "start": 205.86,
+    "duration": 388.9,
+    "unblocked_units": [],
+    "unblocked_rmeta_units": [],
+    "sections": null
+  },
+  "terminal_observed_chain": [
+    {
+      "i": 378,
+      "name": "libc",
+      "version": "0.2.186",
+      "target": " build-script",
+      "start": 1.04,
+      "duration": 1.89,
+      "incoming": null
+    },
+    {
+      "i": 377,
+      "name": "libc",
+      "version": "0.2.186",
+      "target": " build-script (run)",
+      "start": 2.93,
+      "duration": 0.06,
+      "incoming": {
+        "from": 378,
+        "to": 377,
+        "kind": "unblocked_units",
+        "release_offset": 1.89,
+        "release_time": 2.9299999999999997,
+        "gap": 2.220446049250313e-16,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 376,
+      "name": "libc",
+      "version": "0.2.186",
+      "target": "",
+      "start": 2.99,
+      "duration": 0.4,
+      "incoming": {
+        "from": 377,
+        "to": 376,
+        "kind": "unblocked_units",
+        "release_offset": 0.06,
+        "release_time": 2.99,
+        "gap": 5.551115123125783e-17,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 369,
+      "name": "jobserver",
+      "version": "0.1.34",
+      "target": "",
+      "start": 3.39,
+      "duration": 0.23,
+      "incoming": {
+        "from": 376,
+        "to": 369,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.37,
+        "release_time": 3.3600000000000003,
+        "gap": 0.029999999999999916,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 103,
+      "name": "cc",
+      "version": "1.2.59",
+      "target": "",
+      "start": 3.57,
+      "duration": 0.18,
+      "incoming": {
+        "from": 369,
+        "to": 103,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.16,
+        "release_time": 3.5500000000000003,
+        "gap": 0.019999999999999712,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 117,
+      "name": "cmake",
+      "version": "0.1.57",
+      "target": "",
+      "start": 3.75,
+      "duration": 0.17,
+      "incoming": {
+        "from": 103,
+        "to": 117,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.16,
+        "release_time": 3.73,
+        "gap": 0.020000000000000157,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 73,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "target": " build-script",
+      "start": 3.96,
+      "duration": 1.13,
+      "incoming": {
+        "from": 117,
+        "to": 73,
+        "kind": "unblocked_units",
+        "release_offset": 0.17,
+        "release_time": 3.92,
+        "gap": 0.03999999999999995,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 72,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "target": " build-script (run)",
+      "start": 5.09,
+      "duration": 37.44,
+      "incoming": {
+        "from": 73,
+        "to": 72,
+        "kind": "unblocked_units",
+        "release_offset": 1.13,
+        "release_time": 5.09,
+        "gap": 0,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 71,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "target": "",
+      "start": 42.53,
+      "duration": 0.63,
+      "incoming": {
+        "from": 72,
+        "to": 71,
+        "kind": "unblocked_units",
+        "release_offset": 37.44,
+        "release_time": 42.53,
+        "gap": 0,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 68,
+      "name": "aws-lc-rs",
+      "version": "1.15.2",
+      "target": "",
+      "start": 43.11,
+      "duration": 1.22,
+      "incoming": {
+        "from": 71,
+        "to": 68,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.57,
+        "release_time": 43.1,
+        "gap": 0.009999999999998344,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 593,
+      "name": "rustls-webpki",
+      "version": "0.103.10",
+      "target": "",
+      "start": 44.2,
+      "duration": 0.12,
+      "incoming": {
+        "from": 68,
+        "to": 593,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 1.09,
+        "release_time": 44.2,
+        "gap": 3.3306690738754696e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 587,
+      "name": "rustls",
+      "version": "0.23.37",
+      "target": "",
+      "start": 44.32,
+      "duration": 3.3,
+      "incoming": {
+        "from": 593,
+        "to": 587,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.12,
+        "release_time": 44.32,
+        "gap": -2.55351295663786e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 800,
+      "name": "tungstenite",
+      "version": "0.29.0",
+      "target": "",
+      "start": 47.11,
+      "duration": 0.2,
+      "incoming": {
+        "from": 587,
+        "to": 800,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 2.79,
+        "release_time": 47.11,
+        "gap": -8.881784197001252e-16,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 763,
+      "name": "tokio-tungstenite",
+      "version": "0.29.0",
+      "target": "",
+      "start": 47.3,
+      "duration": 0.14,
+      "incoming": {
+        "from": 800,
+        "to": 763,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.19,
+        "release_time": 47.3,
+        "gap": -2.275957200481571e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 74,
+      "name": "axum",
+      "version": "0.8.9",
+      "target": "",
+      "start": 47.43,
+      "duration": 14.06,
+      "incoming": {
+        "from": 763,
+        "to": 74,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.13,
+        "release_time": 47.43,
+        "gap": 2.55351295663786e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 44,
+      "name": "api-macros",
+      "version": "0.1.0",
+      "target": "",
+      "start": 50.28,
+      "duration": 11.29,
+      "incoming": {
+        "from": 74,
+        "to": 44,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 2.85,
+        "release_time": 50.28,
+        "gap": 1.3322676295501878e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 713,
+      "name": "subjektiv-api",
+      "version": "0.1.0",
+      "target": "",
+      "start": 58.75,
+      "duration": 4.28,
+      "incoming": {
+        "from": 44,
+        "to": 713,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 8.47,
+        "release_time": 58.75,
+        "gap": -1.7763568394002505e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 525,
+      "name": "protocol",
+      "version": "0.1.0",
+      "target": "",
+      "start": 62.65,
+      "duration": 12.69,
+      "incoming": {
+        "from": 713,
+        "to": 525,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 3.77,
+        "release_time": 62.52,
+        "gap": 0.12999999999999856,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 400,
+      "name": "manifest",
+      "version": "0.1.0",
+      "target": "",
+      "start": 71.87,
+      "duration": 7.88,
+      "incoming": {
+        "from": 525,
+        "to": 400,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 9.21,
+        "release_time": 71.86,
+        "gap": 0.010000000000005116,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 920,
+      "name": "workdir",
+      "version": "0.1.0",
+      "target": "",
+      "start": 77.29,
+      "duration": 8.88,
+      "incoming": {
+        "from": 400,
+        "to": 920,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 5.42,
+        "release_time": 77.29,
+        "gap": 1.7763568394002505e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 568,
+      "name": "runtime-api",
+      "version": "0.1.0",
+      "target": "",
+      "start": 84.64,
+      "duration": 7.69,
+      "incoming": {
+        "from": 920,
+        "to": 568,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 7.35,
+        "release_time": 84.64,
+        "gap": -5.329070518200751e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 641,
+      "name": "server-api",
+      "version": "0.1.0",
+      "target": "",
+      "start": 91.76,
+      "duration": 33.9,
+      "incoming": {
+        "from": 568,
+        "to": 641,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 7.11,
+        "release_time": 91.75,
+        "gap": 0.010000000000004228,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 709,
+      "name": "subjektiv",
+      "version": "0.1.0",
+      "target": "",
+      "start": 122.87,
+      "duration": 10.57,
+      "incoming": {
+        "from": 641,
+        "to": 709,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 31.11,
+        "release_time": 122.87,
+        "gap": 0,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 932,
+      "name": "worker",
+      "version": "0.1.0",
+      "target": "",
+      "start": 130.36,
+      "duration": 41.81,
+      "incoming": {
+        "from": 709,
+        "to": 932,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 6.57,
+        "release_time": 129.44,
+        "gap": 0.9200000000000088,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 949,
+      "name": "worker-runtime",
+      "version": "0.1.0",
+      "target": "",
+      "start": 163.84,
+      "duration": 42.02,
+      "incoming": {
+        "from": 932,
+        "to": 949,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 33.47,
+        "release_time": 163.83,
+        "gap": 0.009999999999990905,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 983,
+      "name": "yoi-workspace-server",
+      "version": "0.1.0",
+      "target": " yoi_workspace_server \"lib\" (test)",
+      "start": 205.86,
+      "duration": 388.9,
+      "incoming": {
+        "from": 949,
+        "to": 983,
+        "kind": "unblocked_units",
+        "release_offset": 42.02,
+        "release_time": 205.86,
+        "gap": 7.105427357601002e-15,
+        "rmeta_release_measured": null
+      }
+    }
+  ],
+  "longest_observed_release_chain_seconds": 592.52,
+  "longest_observed_release_chain": [
+    {
+      "i": 378,
+      "name": "libc",
+      "version": "0.2.186",
+      "target": " build-script",
+      "start": 1.04,
+      "duration": 1.89,
+      "incoming": null
+    },
+    {
+      "i": 377,
+      "name": "libc",
+      "version": "0.2.186",
+      "target": " build-script (run)",
+      "start": 2.93,
+      "duration": 0.06,
+      "incoming": {
+        "from": 378,
+        "to": 377,
+        "kind": "unblocked_units",
+        "release_offset": 1.89,
+        "release_time": 2.9299999999999997,
+        "gap": 2.220446049250313e-16,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 376,
+      "name": "libc",
+      "version": "0.2.186",
+      "target": "",
+      "start": 2.99,
+      "duration": 0.4,
+      "incoming": {
+        "from": 377,
+        "to": 376,
+        "kind": "unblocked_units",
+        "release_offset": 0.06,
+        "release_time": 2.99,
+        "gap": 5.551115123125783e-17,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 369,
+      "name": "jobserver",
+      "version": "0.1.34",
+      "target": "",
+      "start": 3.39,
+      "duration": 0.23,
+      "incoming": {
+        "from": 376,
+        "to": 369,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.37,
+        "release_time": 3.3600000000000003,
+        "gap": 0.029999999999999916,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 103,
+      "name": "cc",
+      "version": "1.2.59",
+      "target": "",
+      "start": 3.57,
+      "duration": 0.18,
+      "incoming": {
+        "from": 369,
+        "to": 103,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.16,
+        "release_time": 3.5500000000000003,
+        "gap": 0.019999999999999712,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 117,
+      "name": "cmake",
+      "version": "0.1.57",
+      "target": "",
+      "start": 3.75,
+      "duration": 0.17,
+      "incoming": {
+        "from": 103,
+        "to": 117,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.16,
+        "release_time": 3.73,
+        "gap": 0.020000000000000157,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 73,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "target": " build-script",
+      "start": 3.96,
+      "duration": 1.13,
+      "incoming": {
+        "from": 117,
+        "to": 73,
+        "kind": "unblocked_units",
+        "release_offset": 0.17,
+        "release_time": 3.92,
+        "gap": 0.03999999999999995,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 72,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "target": " build-script (run)",
+      "start": 5.09,
+      "duration": 37.44,
+      "incoming": {
+        "from": 73,
+        "to": 72,
+        "kind": "unblocked_units",
+        "release_offset": 1.13,
+        "release_time": 5.09,
+        "gap": 0,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 71,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "target": "",
+      "start": 42.53,
+      "duration": 0.63,
+      "incoming": {
+        "from": 72,
+        "to": 71,
+        "kind": "unblocked_units",
+        "release_offset": 37.44,
+        "release_time": 42.53,
+        "gap": 0,
+        "rmeta_release_measured": null
+      }
+    },
+    {
+      "i": 68,
+      "name": "aws-lc-rs",
+      "version": "1.15.2",
+      "target": "",
+      "start": 43.11,
+      "duration": 1.22,
+      "incoming": {
+        "from": 71,
+        "to": 68,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.57,
+        "release_time": 43.1,
+        "gap": 0.009999999999998344,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 593,
+      "name": "rustls-webpki",
+      "version": "0.103.10",
+      "target": "",
+      "start": 44.2,
+      "duration": 0.12,
+      "incoming": {
+        "from": 68,
+        "to": 593,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 1.09,
+        "release_time": 44.2,
+        "gap": 3.3306690738754696e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 587,
+      "name": "rustls",
+      "version": "0.23.37",
+      "target": "",
+      "start": 44.32,
+      "duration": 3.3,
+      "incoming": {
+        "from": 593,
+        "to": 587,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.12,
+        "release_time": 44.32,
+        "gap": -2.55351295663786e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 800,
+      "name": "tungstenite",
+      "version": "0.29.0",
+      "target": "",
+      "start": 47.11,
+      "duration": 0.2,
+      "incoming": {
+        "from": 587,
+        "to": 800,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 2.79,
+        "release_time": 47.11,
+        "gap": -8.881784197001252e-16,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 763,
+      "name": "tokio-tungstenite",
+      "version": "0.29.0",
+      "target": "",
+      "start": 47.3,
+      "duration": 0.14,
+      "incoming": {
+        "from": 800,
+        "to": 763,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.19,
+        "release_time": 47.3,
+        "gap": -2.275957200481571e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 74,
+      "name": "axum",
+      "version": "0.8.9",
+      "target": "",
+      "start": 47.43,
+      "duration": 14.06,
+      "incoming": {
+        "from": 763,
+        "to": 74,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 0.13,
+        "release_time": 47.43,
+        "gap": 2.55351295663786e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 44,
+      "name": "api-macros",
+      "version": "0.1.0",
+      "target": "",
+      "start": 50.28,
+      "duration": 11.29,
+      "incoming": {
+        "from": 74,
+        "to": 44,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 2.85,
+        "release_time": 50.28,
+        "gap": 1.3322676295501878e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 713,
+      "name": "subjektiv-api",
+      "version": "0.1.0",
+      "target": "",
+      "start": 58.75,
+      "duration": 4.28,
+      "incoming": {
+        "from": 44,
+        "to": 713,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 8.47,
+        "release_time": 58.75,
+        "gap": -1.7763568394002505e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 525,
+      "name": "protocol",
+      "version": "0.1.0",
+      "target": "",
+      "start": 62.65,
+      "duration": 12.69,
+      "incoming": {
+        "from": 713,
+        "to": 525,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 3.77,
+        "release_time": 62.52,
+        "gap": 0.12999999999999856,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 400,
+      "name": "manifest",
+      "version": "0.1.0",
+      "target": "",
+      "start": 71.87,
+      "duration": 7.88,
+      "incoming": {
+        "from": 525,
+        "to": 400,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 9.21,
+        "release_time": 71.86,
+        "gap": 0.010000000000005116,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 920,
+      "name": "workdir",
+      "version": "0.1.0",
+      "target": "",
+      "start": 77.29,
+      "duration": 8.88,
+      "incoming": {
+        "from": 400,
+        "to": 920,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 5.42,
+        "release_time": 77.29,
+        "gap": 1.7763568394002505e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 568,
+      "name": "runtime-api",
+      "version": "0.1.0",
+      "target": "",
+      "start": 84.64,
+      "duration": 7.69,
+      "incoming": {
+        "from": 920,
+        "to": 568,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 7.35,
+        "release_time": 84.64,
+        "gap": -5.329070518200751e-15,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 641,
+      "name": "server-api",
+      "version": "0.1.0",
+      "target": "",
+      "start": 91.76,
+      "duration": 33.9,
+      "incoming": {
+        "from": 568,
+        "to": 641,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 7.11,
+        "release_time": 91.75,
+        "gap": 0.010000000000004228,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 709,
+      "name": "subjektiv",
+      "version": "0.1.0",
+      "target": "",
+      "start": 122.87,
+      "duration": 10.57,
+      "incoming": {
+        "from": 641,
+        "to": 709,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 31.11,
+        "release_time": 122.87,
+        "gap": 0,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 932,
+      "name": "worker",
+      "version": "0.1.0",
+      "target": "",
+      "start": 130.36,
+      "duration": 41.81,
+      "incoming": {
+        "from": 709,
+        "to": 932,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 6.57,
+        "release_time": 129.44,
+        "gap": 0.9200000000000088,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 949,
+      "name": "worker-runtime",
+      "version": "0.1.0",
+      "target": "",
+      "start": 163.84,
+      "duration": 42.02,
+      "incoming": {
+        "from": 932,
+        "to": 949,
+        "kind": "unblocked_rmeta_units",
+        "release_offset": 33.47,
+        "release_time": 163.83,
+        "gap": 0.009999999999990905,
+        "rmeta_release_measured": true
+      }
+    },
+    {
+      "i": 983,
+      "name": "yoi-workspace-server",
+      "version": "0.1.0",
+      "target": " yoi_workspace_server \"lib\" (test)",
+      "start": 205.86,
+      "duration": 388.9,
+      "incoming": {
+        "from": 949,
+        "to": 983,
+        "kind": "unblocked_units",
+        "release_offset": 42.02,
+        "release_time": 205.86,
+        "gap": 7.105427357601002e-15,
+        "rmeta_release_measured": null
+      }
+    }
+  ],
+  "edge_count": 762,
+  "missing_edge_endpoints": 0,
+  "negative_gap_edges": [],
+  "top_units": [
+    {
+      "i": 983,
+      "name": "yoi-workspace-server",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " yoi_workspace_server \"lib\" (test)",
+      "features": [],
+      "start": 205.86,
+      "duration": 388.9,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 594.76,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 984,
+      "name": "yoi-workspace-server",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": "",
+      "features": [],
+      "start": 197.16,
+      "duration": 154.39,
+      "unblocked_units": [
+        989,
+        987,
+        986,
+        988
+      ],
+      "unblocked_rmeta_units": [],
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0,
+            "end": 71.55
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 71.55,
+            "end": 154.39
+          }
+        ]
+      ],
+      "end": 351.54999999999995,
+      "category": "lib-or-proc-macro",
+      "section_seconds": {
+        "frontend": 71.55,
+        "codegen": 82.83999999999999
+      }
+    },
+    {
+      "i": 948,
+      "name": "worker-runtime",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " worker_runtime \"lib\" (test)",
+      "features": [
+        "default",
+        "fs-store",
+        "http-server",
+        "test-support",
+        "ws-server"
+      ],
+      "start": 172.23,
+      "duration": 147.62,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 319.85,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 931,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " worker \"lib\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 133.45,
+      "duration": 113.88,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 247.32999999999998,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 383,
+      "name": "libsqlite3-sys",
+      "version": "0.35.0",
+      "mode": "run-custom-build",
+      "target": " build-script (run)",
+      "features": [
+        "bundled",
+        "bundled_bindings",
+        "cc",
+        "default",
+        "min_sqlite_version_3_14_0",
+        "pkg-config",
+        "vcpkg"
+      ],
+      "start": 5.76,
+      "duration": 55.78,
+      "unblocked_units": [
+        382
+      ],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 61.54,
+      "category": "build-script-run",
+      "section_seconds": null
+    },
+    {
+      "i": 640,
+      "name": "server-api",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " server_api \"lib\" (test)",
+      "features": [
+        "default"
+      ],
+      "start": 92.33,
+      "duration": 46.55,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 138.88,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 949,
+      "name": "worker-runtime",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": "",
+      "features": [
+        "default",
+        "fs-store",
+        "http-server",
+        "test-support",
+        "ws-server"
+      ],
+      "start": 163.84,
+      "duration": 42.02,
+      "unblocked_units": [
+        952,
+        951,
+        796,
+        983
+      ],
+      "unblocked_rmeta_units": [
+        984
+      ],
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0,
+            "end": 33.31
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 33.31,
+            "end": 42.02
+          }
+        ]
+      ],
+      "end": 205.86,
+      "category": "lib-or-proc-macro",
+      "section_seconds": {
+        "frontend": 33.31,
+        "codegen": 8.71
+      }
+    },
+    {
+      "i": 932,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": "",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 130.36,
+      "duration": 41.81,
+      "unblocked_units": [
+        945,
+        699,
+        940,
+        697,
+        935,
+        942,
+        937,
+        944,
+        939,
+        700,
+        948,
+        698,
+        934,
+        941,
+        936,
+        694,
+        943,
+        938
+      ],
+      "unblocked_rmeta_units": [
+        695,
+        949
+      ],
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0,
+            "end": 33.47
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 33.47,
+            "end": 41.81
+          }
+        ]
+      ],
+      "end": 172.17000000000002,
+      "category": "lib-or-proc-macro",
+      "section_seconds": {
+        "frontend": 33.47,
+        "codegen": 8.340000000000003
+      }
+    },
+    {
+      "i": 72,
+      "name": "aws-lc-sys",
+      "version": "0.35.0",
+      "mode": "run-custom-build",
+      "target": " build-script (run)",
+      "features": [
+        "prebuilt-nasm"
+      ],
+      "start": 5.09,
+      "duration": 37.44,
+      "unblocked_units": [
+        71,
+        69
+      ],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 42.53,
+      "category": "build-script-run",
+      "section_seconds": null
+    },
+    {
+      "i": 641,
+      "name": "server-api",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": "",
+      "features": [
+        "default"
+      ],
+      "start": 91.76,
+      "duration": 33.9,
+      "unblocked_units": [
+        656,
+        646,
+        649,
+        652,
+        655,
+        645,
+        977,
+        658,
+        648,
+        113,
+        651,
+        708,
+        654,
+        644,
+        657,
+        647,
+        650,
+        653,
+        643
+      ],
+      "unblocked_rmeta_units": [
+        978,
+        709,
+        114
+      ],
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0,
+            "end": 31.11
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 31.11,
+            "end": 33.9
+          }
+        ]
+      ],
+      "end": 125.66,
+      "category": "lib-or-proc-macro",
+      "section_seconds": {
+        "frontend": 31.11,
+        "codegen": 2.789999999999999
+      }
+    },
+    {
+      "i": 694,
+      "name": "standalone",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " standalone \"lib\" (test)",
+      "features": [],
+      "start": 172.23,
+      "duration": 29.63,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 201.85999999999999,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 934,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " compact_events_test \"test\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.23,
+      "duration": 25.58,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 197.81,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 969,
+      "name": "yoi",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " yoi \"bin\" (test)",
+      "features": [
+        "default"
+      ],
+      "start": 174.61,
+      "duration": 24.75,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 199.36,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 935,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " controller_test \"test\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.22,
+      "duration": 23.96,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 196.18,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 156,
+      "name": "cranelift-codegen",
+      "version": "0.125.4",
+      "mode": "todo",
+      "target": "",
+      "features": [
+        "gimli",
+        "host-arch",
+        "pulley",
+        "std",
+        "timing",
+        "unwind"
+      ],
+      "start": 23.51,
+      "duration": 22.18,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [
+        875,
+        163,
+        167
+      ],
+      "sections": [
+        [
+          "frontend",
+          {
+            "start": 0,
+            "end": 19.61
+          }
+        ],
+        [
+          "codegen",
+          {
+            "start": 19.61,
+            "end": 22.18
+          }
+        ]
+      ],
+      "end": 45.69,
+      "category": "lib-or-proc-macro",
+      "section_seconds": {
+        "frontend": 19.61,
+        "codegen": 2.5700000000000003
+      }
+    },
+    {
+      "i": 987,
+      "name": "yoi-workspace-server",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " yoi-server \"bin\"",
+      "features": [],
+      "start": 351.55,
+      "duration": 22.08,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 373.63,
+      "category": "bin",
+      "section_seconds": null
+    },
+    {
+      "i": 700,
+      "name": "standalone",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " subjektiv \"test\" (test)",
+      "features": [],
+      "start": 172.28,
+      "duration": 21.47,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 193.75,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 945,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " worker_protocol \"example\"",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.23,
+      "duration": 21.35,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 193.57999999999998,
+      "category": "example",
+      "section_seconds": null
+    },
+    {
+      "i": 697,
+      "name": "standalone",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " host \"test\" (test)",
+      "features": [],
+      "start": 172.24,
+      "duration": 21.33,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 193.57,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 919,
+      "name": "workdir",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " workdir \"lib\" (test)",
+      "features": [
+        "default",
+        "http-client"
+      ],
+      "start": 79.76,
+      "duration": 21.04,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 100.80000000000001,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 952,
+      "name": "worker-runtime",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " yoi-runtime \"bin\" (test)",
+      "features": [
+        "default",
+        "fs-store",
+        "http-server",
+        "test-support",
+        "ws-server"
+      ],
+      "start": 205.86,
+      "duration": 20.92,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 226.78000000000003,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 951,
+      "name": "worker-runtime",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " worker-runtime \"bin\" (test)",
+      "features": [
+        "default",
+        "fs-store",
+        "http-server",
+        "test-support",
+        "ws-server"
+      ],
+      "start": 205.86,
+      "duration": 20.84,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 226.70000000000002,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 698,
+      "name": "standalone",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " jobs \"test\" (test)",
+      "features": [],
+      "start": 172.23,
+      "duration": 20.5,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 192.73,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 699,
+      "name": "standalone",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " selected_subscription \"test\" (test)",
+      "features": [],
+      "start": 172.21,
+      "duration": 20.23,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 192.44,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 937,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " feature_invocation_test \"test\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.23,
+      "duration": 18.95,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 191.17999999999998,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 944,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " worker_cli \"example\"",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.23,
+      "duration": 18.61,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 190.83999999999997,
+      "category": "example",
+      "section_seconds": null
+    },
+    {
+      "i": 936,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " failure_results \"test\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.24,
+      "duration": 18.55,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 190.79000000000002,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 941,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " session_metrics_test \"test\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.23,
+      "duration": 18.5,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 190.73,
+      "category": "test",
+      "section_seconds": null
+    },
+    {
+      "i": 1013,
+      "name": "zstd-sys",
+      "version": "2.0.16+zstd.1.5.7",
+      "mode": "run-custom-build",
+      "target": " build-script (run)",
+      "features": [
+        "legacy",
+        "std",
+        "zdict_builder"
+      ],
+      "start": 4.44,
+      "duration": 18.37,
+      "unblocked_units": [
+        1012,
+        1010
+      ],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 22.810000000000002,
+      "category": "build-script-run",
+      "section_seconds": null
+    },
+    {
+      "i": 942,
+      "name": "worker",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " system_prompt_template_test \"test\" (test)",
+      "features": [
+        "default",
+        "test-support"
+      ],
+      "start": 172.23,
+      "duration": 17.89,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "end": 190.12,
+      "category": "test",
+      "section_seconds": null
+    }
+  ],
+  "target_histogram": {
+    " build-script": 75,
+    "": 657,
+    " build-script (run)": 75,
+    " candidates \"example\"": 1,
+    " contracts \"test\" (test)": 3,
+    " wasm_parity \"example\"": 1,
+    " flow \"lib\" (test)": 1,
+    " content_history_adapters \"lib\" (test)": 1,
+    " list_pagination \"test\" (test)": 2,
+    " generate_typescript \"example\"": 2,
+    " wire_contract \"test\" (test)": 1,
+    " resolution \"test\" (test)": 1,
+    " generated_contract \"test\" (test)": 1,
+    " two_domains \"example\"": 1,
+    " error_contract \"lib\" (test)": 1,
+    " fs_operation \"lib\" (test)": 1,
+    " feature_permissions \"lib\" (test)": 1,
+    " memory \"lib\" (test)": 1,
+    " lint_common \"lib\" (test)": 1,
+    " secrets \"lib\" (test)": 1,
+    " session_analytics \"lib\" (test)": 1,
+    " content_history \"lib\" (test)": 1,
+    " catalog \"test\" (test)": 1,
+    " config_schema_derive \"lib\" (test)": 1,
+    " api_macros_impl \"lib\" (test)": 1,
+    " agen_macros \"lib\" (test)": 1,
+    " builtin_source \"lib\" (test)": 1,
+    " project_record \"lib\" (test)": 1,
+    " yoi_plugin_pdk \"lib\" (test)": 1,
+    " service_bindings \"test\" (test)": 1,
+    " template \"test\" (test)": 1,
+    " wit_bindgen_probe \"test\" (test)": 1,
+    " ticket_bindgen_probe \"test\" (test)": 1,
+    " config_source_wasm \"lib\" (test)": 1,
+    " anthropic_fixtures \"test\" (test)": 1,
+    " response_completion_compatibility_test \"test\" (test)": 1,
+    " compile_fail \"test\" (test)": 2,
+    " binary_responses \"test\" (test)": 1,
+    " callback_test \"test\" (test)": 1,
+    " reasoning_round_trip_test \"test\" (test)": 1,
+    " subjektiv_api \"lib\" (test)": 1,
+    " error_hooks \"test\" (test)": 1,
+    " tool_macro_test \"test\" (test)": 1,
+    " gemini_fixtures \"test\" (test)": 1,
+    " agen \"lib\" (test)": 1,
+    " transport_retry_test \"test\" (test)": 1,
+    " image_recovery_test \"test\" (test)": 1,
+    " engine_state_test \"test\" (test)": 1,
+    " api_macros \"lib\" (test)": 1,
+    " engine_cancel_demo \"example\"": 1,
+    " renamed_dependency \"test\" (test)": 1,
+    " engine_fixtures \"test\" (test)": 1,
+    " openapi \"test\" (test)": 1,
+    " http_adapters \"test\" (test)": 1,
+    " engine_cli \"example\"": 1,
+    " ollama_fixtures \"test\" (test)": 1,
+    " expansion \"test\" (test)": 1,
+    " protocol \"lib\" (test)": 1,
+    " feature_storage \"lib\" (test)": 1,
+    " transactions \"test\" (test)": 1,
+    " ticket \"lib\" (test)": 1,
+    " content_history_store \"lib\" (test)": 1,
+    " openai_fixtures \"test\" (test)": 1,
+    " annotated_history_test \"test\" (test)": 1,
+    " workspace_drive \"lib\" (test)": 1,
+    " parallel_execution_test \"test\" (test)": 1,
+    " error_metadata \"test\" (test)": 1,
+    " catalog_authority \"test\" (test)": 1,
+    " storage \"test\" (test)": 1,
+    " posts \"test\" (test)": 1,
+    " merge_request \"lib\" (test)": 1,
+    " migration \"test\" (test)": 1,
+    " case \"test\" (test)": 1,
+    " evidence \"test\" (test)": 1,
+    " store \"test\" (test)": 1,
+    " session_store \"lib\" (test)": 1,
+    " manifest \"lib\" (test)": 1,
+    " contract \"test\" (test)": 1,
+    " workdir \"lib\" (test)": 1,
+    " stdio_lifecycle \"test\" (test)": 1,
+    " mcp-stdio-mock-server \"bin\"": 1,
+    " mcp \"lib\" (test)": 1,
+    " profile_authoring_schema \"example\"": 1,
+    " plugin_plan \"lib\" (test)": 1,
+    " config_source \"lib\" (test)": 1,
+    " job \"lib\" (test)": 1,
+    " unicode_parity \"example\"": 1,
+    " session_metrics \"lib\" (test)": 1,
+    " session_test \"test\" (test)": 1,
+    " capture_contract \"test\" (test)": 1,
+    " fs_store_test \"test\" (test)": 1,
+    " tools \"lib\" (test)": 1,
+    " filesystem_capacity \"test\" (test)": 1,
+    " denial_reasons \"test\" (test)": 1,
+    " remote_capacity \"test\" (test)": 1,
+    " remote_denial_reasons \"test\" (test)": 1,
+    " runtime_api \"lib\" (test)": 1,
+    " command_denial_diagnostics \"test\" (test)": 1,
+    " failure_diagnostics \"test\" (test)": 1,
+    " fs_denial_origins \"test\" (test)": 1,
+    " remote_close \"test\" (test)": 1,
+    " edge_cases \"test\" (test)": 1,
+    " integration \"test\" (test)": 1,
+    " server_api \"lib\" (test)": 1,
+    " lifecycle_contract \"test\" (test)": 1,
+    " startup_contract \"test\" (test)": 1,
+    " startup_http \"test\" (test)": 1,
+    " startup_storage \"test\" (test)": 1,
+    " generate_runtime_api_types \"example\"": 1,
+    " generate_ticket_api_types \"example\"": 1,
+    " generate_feature_permissions_openapi \"example\"": 1,
+    " generate_repository_openapi_types \"example\"": 1,
+    " generate_configuration_adoption_types \"example\"": 1,
+    " worker_create_contract \"test\" (test)": 1,
+    " generate_companion_api_types \"example\"": 1,
+    " export_openapi \"example\"": 1,
+    " generate_configuration_adoption_openapi \"example\"": 1,
+    " subject_delete_contract \"test\" (test)": 1,
+    " error_schema_identity \"test\" (test)": 1,
+    " merge_request_lifecycle_contract \"test\" (test)": 1,
+    " ticket_subject_contract \"test\" (test)": 1,
+    " runtime_enrollment_contract \"test\" (test)": 1,
+    " yoi_plugin_runtime \"lib\" (test)": 1,
+    " executor \"test\" (test)": 1,
+    " service_component \"test\" (test)": 1,
+    " ticket_component \"test\" (test)": 1,
+    " backend_workspace \"test\" (test)": 1,
+    " subjektiv \"lib\" (test)": 1,
+    " client \"lib\" (test)": 1,
+    " generate_worker_launch_api_types \"example\"": 1,
+    " generate_workdir_api_types \"example\"": 1,
+    " worker \"lib\" (test)": 1,
+    " selected_subscription \"test\" (test)": 1,
+    " internal_subworker_restore_test \"test\" (test)": 1,
+    " controller_test \"test\" (test)": 1,
+    " system_prompt_template_test \"test\" (test)": 1,
+    " jobs \"test\" (test)": 1,
+    " feature_invocation_test \"test\" (test)": 1,
+    " worker_cli \"example\"": 1,
+    " worker_protocol \"example\"": 1,
+    " service_contract_architecture_test \"test\" (test)": 1,
+    " standalone \"lib\" (test)": 1,
+    " worker_runtime \"lib\" (test)": 1,
+    " compact_events_test \"test\" (test)": 1,
+    " session_metrics_test \"test\" (test)": 1,
+    " worker_events_test \"test\" (test)": 1,
+    " restore_test \"test\" (test)": 1,
+    " failure_results \"test\" (test)": 1,
+    " host \"test\" (test)": 1,
+    " subjektiv \"test\" (test)": 1,
+    " yoi \"lib\" (test)": 1,
+    " yoi \"bin\" (test)": 1,
+    " worker-runtime \"bin\" (test)": 1,
+    " tui \"lib\" (test)": 1,
+    " yoi-runtime \"bin\" (test)": 1,
+    " yoi_workspace_server \"lib\" (test)": 1,
+    " server_config_cli \"test\" (test)": 1,
+    " yoi-server \"bin\"": 1,
+    " yoi-server \"bin\" (test)": 1,
+    " generate_domain_failure_types \"example\"": 1
+  },
+  "limitations": [
+    "mode is literally todo in input, not a meaningful compile mode",
+    "unblocked edges are observed scheduling release edges, not a complete dependency graph",
+    "rmeta/frontend offsets and timings rounded to 0.01s; not an exact counterfactual critical path",
+    "integrals use left-step samples; unit seconds are elapsed spans, not CPU seconds or independently removable walltime",
+    "HTML closing and counts support structural completion, not original cargo exit code/test execution proof"
+  ],
+  "measurement_semantics": {
+    "command": "cargo test --timings --no-run (user-confirmed; complete argv not embedded in HTML)",
+    "test_case_execution_included": false,
+    "lib_test_meaning": "Build unit compiling/code-generating/linking a test harness binary for the library; not test-case execution duration.",
+    "unit_983_raw": {
+      "i": 983,
+      "name": "yoi-workspace-server",
+      "version": "0.1.0",
+      "mode": "todo",
+      "target": " yoi_workspace_server \"lib\" (test)",
+      "features": [],
+      "start": 205.86,
+      "duration": 388.9,
+      "unblocked_units": [],
+      "unblocked_rmeta_units": [],
+      "sections": null,
+      "kind_field_present": false
+    },
+    "unit_983_embedded_line": 34433,
+    "internal_stage_allocation": "unknown: sections=null; do not allocate 388.9 seconds to compile/codegen/link separately",
+    "build_time_execution": "Build scripts can execute and proc macros can run during compilation even under --no-run. These are not test-case execution.",
+    "future_runtime_comparison": "Actual test-case execution time is not measured here; any build-plus-test comparison is a future separate measurement."
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "cpu_data_line": 42804,
+  "samples": 1442,
+  "first": [
+    1.05051898,
+    57.19063545150502
+  ],
+  "last": [
+    594.542840491,
+    47.27272727272728
+  ],
+  "max": 100,
+  "min": 19.306930693069305,
+  "whole": {
+    "covered_seconds": 593.492321511,
+    "left_step_mean_reported_percent": 69.98488569012567
+  },
+  "early": {
+    "covered_seconds": 204.80948102,
+    "left_step_mean_reported_percent": 73.59249501760387
+  },
+  "late": {
+    "covered_seconds": 220.912840491,
+    "left_step_mean_reported_percent": 69.45244341871846
+  },
+  "graph_duration_seconds": 595,
+  "note": "Cargo-reported CPU gauge, rendered /100 in HTML; not isolated per-process CPU or crate CPU time. Other host activity and native child parallelism may contribute. Uncovered start/end not imputed."
+}

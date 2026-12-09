@@ -1,0 +1,107 @@
+[
+  {
+    "file": "artifacts.command.txt",
+    "body": "timeout 120s nice -n 15 ionice -c 3 node artifacts.cjs; one target walk, stat only + bounded local depfiles/fingerprints\n\nreal\t0m1.419s\nuser\t0m0.350s\nsys\t0m0.191s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "cache-and-features.command.txt",
+    "body": "timeout 25s nice -n 15 ionice -c 3 node cache-and-features.cjs\n\nreal\t0m1.101s\nuser\t0m0.117s\nsys\t0m0.075s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "clarify-no-run.command.txt",
+    "body": "timeout 20s node clarify-no-run.cjs (documentation only, static original HTML recheck)\n\nreal\t0m0.067s\nuser\t0m0.037s\nsys\t0m0.034s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "elf-sections.command.txt",
+    "body": "timeout 30s readelf --wide --section-headers (3 existing test ELF, existing server ELF); no code execution\n\nreal\t0m0.034s\nuser\t0m0.002s\nsys\t0m0.007s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "enrich.command.txt",
+    "body": "timeout 60s nice -n 15 node enrich.cjs\n\nreal\t0m0.283s\nuser\t0m0.251s\nsys\t0m0.061s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "final-data.command.txt",
+    "body": "timeout 30s node final-data.cjs\n\nreal\t0m0.116s\nuser\t0m0.094s\nsys\t0m0.046s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "generate-report.command.txt",
+    "body": "timeout 30s node generate-report.cjs (new report, wx)\n\nreal\t0m0.068s\nuser\t0m0.044s\nsys\t0m0.032s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "inventory.command.txt",
+    "body": "timeout 120s nice -n 15 ionice -c 3 node inventory.cjs (read-only tracked files + saved metadata)\n\nreal\t0m2.590s\nuser\t0m2.305s\nsys\t0m0.211s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "metadata-linux.command.txt",
+    "body": "cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu\n\nreal\t0m0.339s\nuser\t0m0.194s\nsys\t0m0.086s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "metadata.command.txt",
+    "body": "\nreal\t0m0.419s\nuser\t0m0.123s\nsys\t0m0.056s\nexit=101\n",
+    "exit": 101
+  },
+  {
+    "file": "reconcile-details.command.txt",
+    "body": "timeout 30s node reconcile-details.cjs\n\nreal\t0m0.139s\nuser\t0m0.086s\nsys\t0m0.054s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "script-syntax.command.txt",
+    "body": "timeout 20s: node --check for audit *.cjs only (no execution of generated HTML or Cargo compilation)\n\nreal\t0m0.218s\nuser\t0m0.122s\nsys\t0m0.101s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "server-dynamic.command.txt",
+    "body": "timeout 15s readelf --wide --dynamic target/debug/yoi-server\n\nreal\t0m0.002s\nuser\t0m0.002s\nsys\t0m0.000s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "source-spotchecks.command.txt",
+    "body": "timeout 15s: wc -l server.rs; grep cfg(test)/mod tests; sed repository_access.rs:1610..1670; grep native archive paths from saved artifact data\n\nreal\t0m0.011s\nuser\t0m0.009s\nsys\t0m0.003s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "timing-analysis.command.txt",
+    "body": "\nreal\t0m0.055s\nuser\t0m0.042s\nsys\t0m0.017s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "timing-extra.command.txt",
+    "body": "timeout 30s node timing-extra.cjs (static JSON only)\n\nreal\t0m0.035s\nuser\t0m0.022s\nsys\t0m0.014s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "tree-default-features-linux.command.txt",
+    "body": "cargo tree --offline --locked --target x86_64-unknown-linux-gnu -e normal,build,dev --prefix depth --format '{p}|{f}'\n\nreal\t0m0.316s\nuser\t0m0.177s\nsys\t0m0.091s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "tree-features-linux.command.txt",
+    "body": "cargo tree --offline --locked --workspace --target x86_64-unknown-linux-gnu -e features --prefix depth\n\nreal\t0m0.247s\nuser\t0m0.151s\nsys\t0m0.083s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "tree-linux.command.txt",
+    "body": "cargo tree --offline --locked --workspace --target x86_64-unknown-linux-gnu -e normal,build,dev --prefix depth\n\nreal\t0m0.237s\nuser\t0m0.161s\nsys\t0m0.074s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "tree-normal-build-default-linux.command.txt",
+    "body": "cargo tree --offline --locked --target x86_64-unknown-linux-gnu -e normal,build --prefix depth --format '{p}|{f}'\n\nreal\t0m0.264s\nuser\t0m0.175s\nsys\t0m0.080s\nexit=0\n",
+    "exit": 0
+  },
+  {
+    "file": "tree-reconcile.command.txt",
+    "body": "timeout 60s nice -n 15 node tree-reconcile.cjs\n\nreal\t0m0.437s\nuser\t0m0.376s\nsys\t0m0.122s\nexit=0\n",
+    "exit": 0
+  }
+]

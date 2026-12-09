@@ -1,0 +1,6 @@
+timeout 120s nice -n 15 ionice -c 3 node artifacts.cjs; one target walk, stat only + bounded local depfiles/fingerprints
+
+real	0m1.419s
+user	0m0.350s
+sys	0m0.191s
+exit=0

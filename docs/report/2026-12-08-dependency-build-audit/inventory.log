@@ -1,0 +1,41 @@
+{
+  "root_lock_packages": 723,
+  "root_lock_key_count": 723,
+  "all_lockfiles": [
+    "Cargo.lock",
+    "crates/plugin-runtime/tests/guest/Cargo.lock",
+    "crates/plugin-runtime/tests/service-guest/Cargo.lock",
+    "crates/plugin-runtime/tests/ticket-guest/Cargo.lock"
+  ],
+  "all_lockfile_entries": 840,
+  "manifest_count": 53,
+  "workspace_members": 47,
+  "default_members": 46,
+  "metadata_packages": 646,
+  "metadata_resolve_nodes": 646,
+  "inventory_rows": 723,
+  "metadata_not_in_root_lock": [],
+  "lock_only": 77,
+  "reachable_any": 646,
+  "reachable_defaults": 645,
+  "normal_build_reachable_defaults": 614,
+  "timing_unique_name_versions": 574,
+  "timing_inventory_packages": 574,
+  "timing_units": 969,
+  "timing_unmatched": [],
+  "duplicate_name_groups": 51,
+  "direct_declarations": 672,
+  "direct_lexical_connection": 662,
+  "direct_without_lexical_connection": 10,
+  "source_sizes_known": 47,
+  "source_size_unmeasured": 676,
+  "errors": [],
+  "limits": [
+    "metadata --filter-platform Linux; not a complete cross-platform resolution",
+    "workspace root sets include e2e in all, exclude e2e from defaults; reachability does not reproduce precise cargo test unit selection",
+    "normal/build vs dev reachability is a graph diagnostic; resolver-v2 host-target feature contexts not reconstructed",
+    "code references are token-based evidence, not semantic proof of necessity or non-use",
+    "source tracked package-dir footprints may overlap nested packages; no aggregate source total",
+    "all auxiliary lockfiles inventoried separately; they are not included in root graph counts"
+  ]
+}

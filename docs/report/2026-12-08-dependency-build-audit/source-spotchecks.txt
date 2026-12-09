@@ -1,0 +1,92 @@
+75869 crates/workspace-server/src/server.rs
+37:#[cfg(test)]
+106:#[cfg(test)]
+121:#[cfg(test)]
+207:#[cfg(test)]
+213:#[cfg(test)]
+272:#[cfg(test)]
+2350:#[cfg(test)]
+4882:#[cfg(test)]
+16573:#[cfg(test)]
+17866:#[cfg(test)]
+17895:#[cfg(test)]
+18749:#[cfg(test)]
+19099:#[cfg(test)]
+20264:#[cfg(test)]
+20398:#[cfg(test)]
+22148:#[cfg(test)]
+22826:#[cfg(test)]
+22875:#[cfg(test)]
+23532:#[cfg(test)]
+24043:#[cfg(test)]
+25408:#[cfg(test)]
+28133:#[cfg(test)]
+29373:#[cfg(test)]
+31814:#[cfg(test)]
+31822:#[cfg(test)]
+31830:#[cfg(test)]
+31838:#[cfg(test)]
+31846:#[cfg(test)]
+
+repository_access.rs:1610..1670
+    if private_key.is_empty() || private_key.len() > MAX_SECRET_BYTES {
+        return Err(Error::InvalidInput(
+            "Repository SSH private key is empty or too large".to_string(),
+        ));
+    }
+    let key = PrivateKey::from_openssh(private_key)
+        .map_err(|_| Error::InvalidInput("Repository SSH private key is malformed".to_string()))?;
+    let key = if key.is_encrypted() {
+        let passphrase = passphrase.ok_or_else(|| {
+            Error::InvalidInput(
+                "encrypted Repository SSH private key requires a passphrase".to_string(),
+            )
+        })?;
+        key.decrypt(passphrase).map_err(|_| {
+            Error::InvalidInput("Repository SSH private key passphrase is invalid".to_string())
+        })?
+    } else {
+        if passphrase.is_some() {
+            return Err(Error::InvalidInput(
+                "passphrase was supplied for an unencrypted Repository SSH private key".to_string(),
+            ));
+        }
+        key
+    };
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(Error::InvalidInput(
+            "only ssh-ed25519 Repository private keys are supported".to_string(),
+        ));
+    }
+    let public_key = key.public_key();
+    Ok(ParsedKey {
+        algorithm: public_key.algorithm().to_string(),
+        fingerprint: public_key.fingerprint(HashAlg::Sha256).to_string(),
+        public_key: public_key.to_openssh().map_err(|err| {
+            Error::Store(format!("failed to encode Repository SSH public key: {err}"))
+        })?,
+    })
+}
+
+struct ParsedHostKey {
+    algorithm: String,
+    canonical_key: String,
+    fingerprint: String,
+}
+
+fn parse_host_key(host_key: &str) -> Result<ParsedHostKey> {
+    if host_key.is_empty() || host_key.len() > MAX_SECRET_BYTES {
+        return Err(Error::InvalidInput(
+            "SSH host key is empty or too large".to_string(),
+        ));
+    }
+    let key = PublicKey::from_openssh(host_key)
+        .map_err(|_| Error::InvalidInput("SSH host key is malformed".to_string()))?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(Error::InvalidInput(
+            "only ssh-ed25519 host keys are supported".to_string(),
+        ));
+    }
+    Ok(ParsedHostKey {
+        algorithm: key.algorithm().to_string(),
+        canonical_key: key

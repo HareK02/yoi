@@ -1,0 +1,6 @@
+timeout 15s: wc -l server.rs; grep cfg(test)/mod tests; sed repository_access.rs:1610..1670; grep native archive paths from saved artifact data
+
+real	0m0.011s
+user	0m0.009s
+sys	0m0.003s
+exit=0

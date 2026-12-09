@@ -1,0 +1,17 @@
+# First observations before output directory creation
+
+These are transcribed observations from this session's tool output, not a claim that the historical timing build used this checkout.
+
+- First operation: functions.Read of `target/cargo-timings/cargo-timing.html`, lines 1..85; tool correlation `01a2574b-c4f3-74b0-9885-20231575298f`.
+- First shell observation: UTC `2026-12-08T20:15:36Z`; tool correlation `01a2574c-1cc2-7813-8808-0a7e90e7a866`; exit 0.
+- Branch: `dogfooding`.
+- HEAD: `2d41d7687ff5d9573c10640b49061a3c440a87f2`.
+- HEAD tree: `0cf8985903bb770880557b2b9e485c5083e68aff`.
+- `git status --short`: no output (clean), before creating audit files.
+- HTML size: 784957 bytes; link count 2; inode 3294287.
+- HTML SHA-256: `652bacca76efba4251e27646aecf9af05f7ddc74cc582738d929dee03d95cdaf`.
+- HTML stat local-zone values: mtime `2026-12-09 03:16:35.741670261 +0900`, ctime `2026-12-09 03:16:35.752986506 +0900`, birth `2026-12-09 03:16:35.732288335 +0900`.
+- Initial `df -h .`: `/dev/nvme0n1p2`, size 916G, used 739G, available 131G, use 85% (human-rounded, not exact byte evidence).
+- The exact-byte disk observations retained in `initial-observation.txt` (20:16:24Z) and `disk-mid-observation.txt` (20:28:39Z) were taken later, after audit output creation, and can vary due to other workloads.
+
+The saved `initial-observation.txt` includes the just-created audit directory as untracked; this does not contradict the earlier clean status. No earlier dirty/user output was removed.

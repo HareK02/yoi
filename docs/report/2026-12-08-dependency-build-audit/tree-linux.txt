@@ -1,0 +1,2767 @@
+0agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)
+1agen-macros v0.2.0 (proc-macro) (/home/hare/Projects/yoi/crates/agen-macros)
+2proc-macro2 v1.0.106
+3unicode-ident v1.0.24
+2quote v1.0.45
+3proc-macro2 v1.0.106 (*)
+2syn v2.0.117
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3unicode-ident v1.0.24
+1async-trait v0.1.89 (proc-macro)
+2proc-macro2 v1.0.106 (*)
+2quote v1.0.45 (*)
+2syn v2.0.117 (*)
+1base64 v0.22.1
+1chrono v0.4.44
+2iana-time-zone v0.1.65
+2num-traits v0.2.19
+3autocfg v1.5.0
+2serde v1.0.228
+3serde_core v1.0.228
+3serde_derive v1.0.228 (proc-macro)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+1eventsource-stream v0.2.3
+2futures-core v0.3.32
+2nom v7.1.3
+3memchr v2.8.0
+3minimal-lexical v0.2.1
+2pin-project-lite v0.2.17
+1futures v0.3.32
+2futures-channel v0.3.32
+3futures-core v0.3.32
+3futures-sink v0.3.32
+2futures-core v0.3.32
+2futures-executor v0.3.32
+3futures-core v0.3.32
+3futures-task v0.3.32
+3futures-util v0.3.32
+4futures-channel v0.3.32 (*)
+4futures-core v0.3.32
+4futures-io v0.3.32
+4futures-macro v0.3.32 (proc-macro)
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+4futures-sink v0.3.32
+4futures-task v0.3.32
+4memchr v2.8.0
+4pin-project-lite v0.2.17
+4slab v0.4.12
+2futures-io v0.3.32
+2futures-sink v0.3.32
+2futures-task v0.3.32
+2futures-util v0.3.32 (*)
+1httpdate v1.0.3
+1imagesize v0.14.0
+1reqwest v0.13.2
+2base64 v0.22.1
+2bytes v1.11.1
+2futures-channel v0.3.32 (*)
+2futures-core v0.3.32
+2futures-util v0.3.32 (*)
+2h2 v0.4.13
+3atomic-waker v1.1.2
+3bytes v1.11.1
+3fnv v1.0.7
+3futures-core v0.3.32
+3futures-sink v0.3.32
+3http v1.4.0
+4bytes v1.11.1
+4itoa v1.0.18
+3indexmap v2.14.0
+4equivalent v1.0.2
+4hashbrown v0.17.1
+4serde_core v1.0.228
+3slab v0.4.12
+3tokio v1.52.1
+4bytes v1.11.1
+4libc v0.2.186
+4mio v1.2.0
+5libc v0.2.186
+5log v0.4.29
+4pin-project-lite v0.2.17
+4signal-hook-registry v1.4.8
+5errno v0.3.14
+6libc v0.2.186
+5libc v0.2.186
+4socket2 v0.6.3
+5libc v0.2.186
+4tokio-macros v2.7.0 (proc-macro)
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+3tokio-util v0.7.18
+4bytes v1.11.1
+4futures-core v0.3.32
+4futures-sink v0.3.32
+4futures-util v0.3.32 (*)
+4pin-project-lite v0.2.17
+4tokio v1.52.1 (*)
+3tracing v0.1.44
+4log v0.4.29
+4pin-project-lite v0.2.17
+4tracing-attributes v0.1.31 (proc-macro)
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+4tracing-core v0.1.36
+5once_cell v1.21.4
+2http v1.4.0 (*)
+2http-body v1.0.1
+3bytes v1.11.1
+3http v1.4.0 (*)
+2http-body-util v0.1.3
+3bytes v1.11.1
+3futures-core v0.3.32
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3pin-project-lite v0.2.17
+2hyper v1.9.0
+3atomic-waker v1.1.2
+3bytes v1.11.1
+3futures-channel v0.3.32 (*)
+3futures-core v0.3.32
+3h2 v0.4.13 (*)
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3httparse v1.10.1
+3httpdate v1.0.3
+3itoa v1.0.18
+3pin-project-lite v0.2.17
+3smallvec v1.15.1
+4serde v1.0.228 (*)
+3tokio v1.52.1 (*)
+3want v0.3.1
+4try-lock v0.2.5
+2hyper-rustls v0.27.7
+3http v1.4.0 (*)
+3hyper v1.9.0 (*)
+3hyper-util v0.1.20
+4base64 v0.22.1
+4bytes v1.11.1
+4futures-channel v0.3.32 (*)
+4futures-util v0.3.32 (*)
+4http v1.4.0 (*)
+4http-body v1.0.1 (*)
+4hyper v1.9.0 (*)
+4ipnet v2.12.0
+4libc v0.2.186
+4percent-encoding v2.3.2
+4pin-project-lite v0.2.17
+4socket2 v0.6.3 (*)
+4tokio v1.52.1 (*)
+4tower-service v0.3.3
+4tracing v0.1.44 (*)
+3rustls v0.23.37
+4aws-lc-rs v1.15.2
+5aws-lc-sys v0.35.0
+6cc v1.2.59
+7find-msvc-tools v0.1.9
+7jobserver v0.1.34
+8libc v0.2.186
+7libc v0.2.186
+7shlex v1.3.0
+6cmake v0.1.57
+7cc v1.2.59 (*)
+6dunce v1.0.5
+6fs_extra v1.3.0
+5zeroize v1.8.2
+4once_cell v1.21.4
+4rustls-pki-types v1.14.0
+5zeroize v1.8.2
+4rustls-webpki v0.103.10
+5aws-lc-rs v1.15.2 (*)
+5rustls-pki-types v1.14.0 (*)
+5untrusted v0.9.0
+4subtle v2.6.1
+4zeroize v1.8.2
+3rustls-pki-types v1.14.0 (*)
+3tokio v1.52.1 (*)
+3tokio-rustls v0.26.4
+4rustls v0.23.37 (*)
+4tokio v1.52.1 (*)
+3tower-service v0.3.3
+2hyper-tls v0.6.0
+3bytes v1.11.1
+3http-body-util v0.1.3 (*)
+3hyper v1.9.0 (*)
+3hyper-util v0.1.20 (*)
+3native-tls v0.2.18
+4log v0.4.29
+4openssl v0.10.76
+5bitflags v2.11.0
+5cfg-if v1.0.4
+5foreign-types v0.3.2
+6foreign-types-shared v0.1.1
+5libc v0.2.186
+5once_cell v1.21.4
+5openssl-macros v0.1.1 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+5openssl-sys v0.9.112
+6libc v0.2.186
+6cc v1.2.59 (*)
+6pkg-config v0.3.32
+6vcpkg v0.2.15
+4openssl-probe v0.2.1
+4openssl-sys v0.9.112 (*)
+3tokio v1.52.1 (*)
+3tokio-native-tls v0.3.1
+4native-tls v0.2.18 (*)
+4tokio v1.52.1 (*)
+3tower-service v0.3.3
+2hyper-util v0.1.20 (*)
+2log v0.4.29
+2native-tls v0.2.18 (*)
+2percent-encoding v2.3.2
+2pin-project-lite v0.2.17
+2rustls v0.23.37 (*)
+2rustls-pki-types v1.14.0 (*)
+2rustls-platform-verifier v0.6.2
+3log v0.4.29
+3rustls v0.23.37 (*)
+3rustls-native-certs v0.8.3
+4openssl-probe v0.2.1
+4rustls-pki-types v1.14.0 (*)
+3rustls-webpki v0.103.10 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149
+3itoa v1.0.18
+3memchr v2.8.0
+3serde_core v1.0.228
+3zmij v1.0.21
+2sync_wrapper v1.0.2
+3futures-core v0.3.32
+2tokio v1.52.1 (*)
+2tokio-native-tls v0.3.1 (*)
+2tokio-rustls v0.26.4 (*)
+2tokio-util v0.7.18 (*)
+2tower v0.5.3
+3futures-core v0.3.32
+3futures-util v0.3.32 (*)
+3pin-project-lite v0.2.17
+3sync_wrapper v1.0.2 (*)
+3tokio v1.52.1 (*)
+3tower-layer v0.3.3
+3tower-service v0.3.3
+3tracing v0.1.44 (*)
+2tower-http v0.6.8
+3bitflags v2.11.0
+3bytes v1.11.1
+3futures-util v0.3.32 (*)
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3iri-string v0.7.12
+3pin-project-lite v0.2.17
+3tower v0.5.3 (*)
+3tower-layer v0.3.3
+3tower-service v0.3.3
+2tower-service v0.3.3
+2url v2.5.8
+3form_urlencoded v1.2.2
+4percent-encoding v2.3.2
+3idna v1.1.0
+4idna_adapter v1.2.1
+5icu_normalizer v2.2.0
+6icu_collections v2.2.0
+7displaydoc v0.2.5 (proc-macro)
+8proc-macro2 v1.0.106 (*)
+8quote v1.0.45 (*)
+8syn v2.0.117 (*)
+7potential_utf v0.1.5
+8zerovec v0.11.6
+9yoke v0.8.2
+10stable_deref_trait v1.2.1
+10yoke-derive v0.8.2 (proc-macro)
+11proc-macro2 v1.0.106 (*)
+11quote v1.0.45 (*)
+11syn v2.0.117 (*)
+11synstructure v0.13.2
+12proc-macro2 v1.0.106 (*)
+12quote v1.0.45 (*)
+12syn v2.0.117 (*)
+10zerofrom v0.1.7
+11zerofrom-derive v0.1.7 (proc-macro)
+12proc-macro2 v1.0.106 (*)
+12quote v1.0.45 (*)
+12syn v2.0.117 (*)
+12synstructure v0.13.2 (*)
+9zerofrom v0.1.7 (*)
+9zerovec-derive v0.11.3 (proc-macro)
+10proc-macro2 v1.0.106 (*)
+10quote v1.0.45 (*)
+10syn v2.0.117 (*)
+7utf8_iter v1.0.4
+7yoke v0.8.2 (*)
+7zerofrom v0.1.7 (*)
+7zerovec v0.11.6 (*)
+6icu_normalizer_data v2.2.0
+6icu_provider v2.2.0
+7displaydoc v0.2.5 (proc-macro) (*)
+7icu_locale_core v2.2.0
+8displaydoc v0.2.5 (proc-macro) (*)
+8litemap v0.8.2
+8tinystr v0.8.3
+9displaydoc v0.2.5 (proc-macro) (*)
+9zerovec v0.11.6 (*)
+8writeable v0.6.3
+8zerovec v0.11.6 (*)
+7writeable v0.6.3
+7yoke v0.8.2 (*)
+7zerofrom v0.1.7 (*)
+7zerotrie v0.2.4
+8displaydoc v0.2.5 (proc-macro) (*)
+8yoke v0.8.2 (*)
+8zerofrom v0.1.7 (*)
+7zerovec v0.11.6 (*)
+6smallvec v1.15.1 (*)
+6zerovec v0.11.6 (*)
+5icu_properties v2.2.0
+6icu_collections v2.2.0 (*)
+6icu_locale_core v2.2.0 (*)
+6icu_properties_data v2.2.0
+6icu_provider v2.2.0 (*)
+6zerotrie v0.2.4 (*)
+6zerovec v0.11.6 (*)
+4smallvec v1.15.1 (*)
+4utf8_iter v1.0.4
+3percent-encoding v2.3.2
+3serde v1.0.228 (*)
+3serde_derive v1.0.228 (proc-macro) (*)
+1schemars v1.2.1
+2chrono v0.4.44 (*)
+2dyn-clone v1.0.20
+2ref-cast v1.0.25
+3ref-cast-impl v1.0.25 (proc-macro)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+2schemars_derive v1.2.1 (proc-macro)
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3serde_derive_internals v0.29.1
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+3syn v2.0.117 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1thiserror v2.0.18
+2thiserror-impl v2.0.18 (proc-macro)
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3syn v2.0.117 (*)
+1tokio v1.52.1 (*)
+1tokio-util v0.7.18 (*)
+1tracing v0.1.44 (*)
+1zstd v0.13.3
+2zstd-safe v7.2.4
+3zstd-sys v2.0.16+zstd.1.5.7
+4cc v1.2.59 (*)
+4pkg-config v0.3.32
+1clap v4.6.0
+2clap_builder v4.6.0
+3anstream v1.0.0
+4anstyle v1.0.14
+4anstyle-parse v1.0.0
+5utf8parse v0.2.2
+4anstyle-query v1.1.5
+4colorchoice v1.0.5
+4is_terminal_polyfill v1.70.2
+4utf8parse v0.2.2
+3anstyle v1.0.14
+3clap_lex v1.1.0
+3strsim v0.11.1
+2clap_derive v4.6.0 (proc-macro)
+3heck v0.5.0
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3syn v2.0.117 (*)
+1dotenv v0.15.0
+1tempfile v3.27.0
+2fastrand v2.3.0
+2getrandom v0.4.2
+3cfg-if v1.0.4
+3libc v0.2.186
+2once_cell v1.21.4
+2rustix v1.1.4
+3bitflags v2.11.0
+3linux-raw-sys v0.12.1
+1tokio v1.52.1 (*)
+1tracing-subscriber v0.3.23
+2matchers v0.2.0
+3regex-automata v0.4.14
+4aho-corasick v1.1.4
+5memchr v2.8.0
+4memchr v2.8.0
+4regex-syntax v0.8.10
+2nu-ansi-term v0.50.3
+2once_cell v1.21.4
+2regex-automata v0.4.14 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2sharded-slab v0.1.7
+3lazy_static v1.5.0
+2smallvec v1.15.1 (*)
+2thread_local v1.1.9
+3cfg-if v1.0.4
+2tracing v0.1.44 (*)
+2tracing-core v0.1.36 (*)
+2tracing-log v0.2.0
+3log v0.4.29
+3once_cell v1.21.4
+3tracing-core v0.1.36 (*)
+2tracing-serde v0.2.0
+3serde v1.0.228 (*)
+3tracing-core v0.1.36 (*)
+1trybuild v1.0.116
+2glob v0.3.3
+2serde v1.0.228 (*)
+2serde_derive v1.0.228 (proc-macro) (*)
+2serde_json v1.0.149 (*)
+2target-triple v1.0.0
+2termcolor v1.4.1
+2toml v1.1.2+spec-1.1.0
+3serde_core v1.0.228
+3serde_spanned v1.1.1
+4serde_core v1.0.228
+3toml_datetime v1.1.1+spec-1.1.0
+4serde_core v1.0.228
+3toml_parser v1.1.2+spec-1.1.0
+4winnow v1.0.1
+3toml_writer v1.1.1+spec-1.1.0
+3winnow v1.0.1
+1wiremock v0.6.5
+2assert-json-diff v2.0.2
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+2base64 v0.22.1
+2deadpool v0.12.3
+3deadpool-runtime v0.1.4
+3lazy_static v1.5.0
+3num_cpus v1.17.0
+4libc v0.2.186
+3tokio v1.52.1 (*)
+2futures v0.3.32 (*)
+2http v1.4.0 (*)
+2http-body-util v0.1.3 (*)
+2hyper v1.9.0 (*)
+2hyper-util v0.1.20 (*)
+2log v0.4.29
+2once_cell v1.21.4
+2regex v1.12.3
+3aho-corasick v1.1.4 (*)
+3memchr v2.8.0
+3regex-automata v0.4.14 (*)
+3regex-syntax v0.8.10
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2tokio v1.52.1 (*)
+2url v2.5.8 (*)
+
+0agen v0.2.1 (/home/hare/Projects/yoi/crates/agen)
+1agen-macros v0.2.0 (proc-macro) (/home/hare/Projects/yoi/crates/agen-macros) (*)
+1async-trait v0.1.89 (proc-macro) (*)
+1base64 v0.22.1
+1eventsource-stream v0.2.3
+2futures-core v0.3.32
+2nom v7.1.3
+3memchr v2.8.0
+3minimal-lexical v0.2.1
+2pin-project-lite v0.2.17
+1futures v0.3.32
+2futures-channel v0.3.32
+3futures-core v0.3.32
+3futures-sink v0.3.32
+2futures-core v0.3.32
+2futures-executor v0.3.32
+3futures-core v0.3.32
+3futures-task v0.3.32
+3futures-util v0.3.32
+4futures-channel v0.3.32 (*)
+4futures-core v0.3.32
+4futures-io v0.3.32
+4futures-macro v0.3.32 (proc-macro) (*)
+4futures-sink v0.3.32
+4futures-task v0.3.32
+4memchr v2.8.0
+4pin-project-lite v0.2.17
+4slab v0.4.12
+2futures-io v0.3.32
+2futures-sink v0.3.32
+2futures-task v0.3.32
+2futures-util v0.3.32 (*)
+1httpdate v1.0.3
+1imagesize v0.14.0
+1reqwest v0.13.2
+2base64 v0.22.1
+2bytes v1.11.1
+2futures-core v0.3.32
+2futures-util v0.3.32 (*)
+2h2 v0.4.13
+3atomic-waker v1.1.2
+3bytes v1.11.1
+3fnv v1.0.7
+3futures-core v0.3.32
+3futures-sink v0.3.32
+3http v1.4.0
+4bytes v1.11.1
+4itoa v1.0.18
+3indexmap v2.14.0
+4equivalent v1.0.2
+4hashbrown v0.17.1
+4serde_core v1.0.228
+3slab v0.4.12
+3tokio v1.52.1
+4bytes v1.11.1
+4libc v0.2.186
+4mio v1.2.0
+5libc v0.2.186
+4pin-project-lite v0.2.17
+4socket2 v0.6.3
+5libc v0.2.186
+4tokio-macros v2.7.0 (proc-macro) (*)
+3tokio-util v0.7.18
+4bytes v1.11.1
+4futures-core v0.3.32
+4futures-sink v0.3.32
+4pin-project-lite v0.2.17
+4tokio v1.52.1 (*)
+3tracing v0.1.44
+4pin-project-lite v0.2.17
+4tracing-attributes v0.1.31 (proc-macro) (*)
+4tracing-core v0.1.36
+5once_cell v1.21.4
+2http v1.4.0 (*)
+2http-body v1.0.1
+3bytes v1.11.1
+3http v1.4.0 (*)
+2http-body-util v0.1.3
+3bytes v1.11.1
+3futures-core v0.3.32
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3pin-project-lite v0.2.17
+2hyper v1.9.0
+3atomic-waker v1.1.2
+3bytes v1.11.1
+3futures-channel v0.3.32 (*)
+3futures-core v0.3.32
+3h2 v0.4.13 (*)
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3httparse v1.10.1
+3httpdate v1.0.3
+3itoa v1.0.18
+3pin-project-lite v0.2.17
+3smallvec v1.15.1
+3tokio v1.52.1 (*)
+3want v0.3.1
+4try-lock v0.2.5
+2hyper-tls v0.6.0
+3bytes v1.11.1
+3http-body-util v0.1.3 (*)
+3hyper v1.9.0 (*)
+3hyper-util v0.1.20
+4base64 v0.22.1
+4bytes v1.11.1
+4futures-channel v0.3.32 (*)
+4futures-util v0.3.32 (*)
+4http v1.4.0 (*)
+4http-body v1.0.1 (*)
+4hyper v1.9.0 (*)
+4ipnet v2.12.0
+4libc v0.2.186
+4percent-encoding v2.3.2
+4pin-project-lite v0.2.17
+4socket2 v0.6.3 (*)
+4tokio v1.52.1 (*)
+4tower-service v0.3.3
+4tracing v0.1.44 (*)
+3native-tls v0.2.18
+4log v0.4.29
+4openssl v0.10.76
+5bitflags v2.11.0
+5cfg-if v1.0.4
+5foreign-types v0.3.2
+6foreign-types-shared v0.1.1
+5libc v0.2.186
+5once_cell v1.21.4
+5openssl-macros v0.1.1 (proc-macro) (*)
+5openssl-sys v0.9.112
+6libc v0.2.186
+6cc v1.2.59 (*)
+6pkg-config v0.3.32
+6vcpkg v0.2.15
+4openssl-probe v0.2.1
+4openssl-sys v0.9.112 (*)
+3tokio v1.52.1 (*)
+3tokio-native-tls v0.3.1
+4native-tls v0.2.18 (*)
+4tokio v1.52.1 (*)
+3tower-service v0.3.3
+2hyper-util v0.1.20 (*)
+2log v0.4.29
+2native-tls v0.2.18 (*)
+2percent-encoding v2.3.2
+2pin-project-lite v0.2.17
+2rustls-pki-types v1.14.0
+3zeroize v1.8.2
+2serde v1.0.228
+3serde_core v1.0.228
+3serde_derive v1.0.228 (proc-macro) (*)
+2serde_json v1.0.149
+3itoa v1.0.18
+3memchr v2.8.0
+3serde_core v1.0.228
+3zmij v1.0.21
+2sync_wrapper v1.0.2
+3futures-core v0.3.32
+2tokio v1.52.1 (*)
+2tokio-native-tls v0.3.1 (*)
+2tokio-util v0.7.18 (*)
+2tower v0.5.3
+3futures-core v0.3.32
+3futures-util v0.3.32 (*)
+3pin-project-lite v0.2.17
+3sync_wrapper v1.0.2 (*)
+3tokio v1.52.1 (*)
+3tower-layer v0.3.3
+3tower-service v0.3.3
+2tower-http v0.6.8
+3bitflags v2.11.0
+3bytes v1.11.1
+3futures-util v0.3.32 (*)
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3iri-string v0.7.12
+3pin-project-lite v0.2.17
+3tower v0.5.3 (*)
+3tower-layer v0.3.3
+3tower-service v0.3.3
+2tower-service v0.3.3
+2url v2.5.8
+3form_urlencoded v1.2.2
+4percent-encoding v2.3.2
+3idna v1.1.0
+4idna_adapter v1.2.1
+5icu_normalizer v2.2.0
+6icu_collections v2.2.0
+7displaydoc v0.2.5 (proc-macro) (*)
+7potential_utf v0.1.5
+8zerovec v0.11.6
+9yoke v0.8.2
+10stable_deref_trait v1.2.1
+10yoke-derive v0.8.2 (proc-macro) (*)
+10zerofrom v0.1.7
+11zerofrom-derive v0.1.7 (proc-macro) (*)
+9zerofrom v0.1.7 (*)
+9zerovec-derive v0.11.3 (proc-macro) (*)
+7utf8_iter v1.0.4
+7yoke v0.8.2 (*)
+7zerofrom v0.1.7 (*)
+7zerovec v0.11.6 (*)
+6icu_normalizer_data v2.2.0
+6icu_provider v2.2.0
+7displaydoc v0.2.5 (proc-macro) (*)
+7icu_locale_core v2.2.0
+8displaydoc v0.2.5 (proc-macro) (*)
+8litemap v0.8.2
+8tinystr v0.8.3
+9displaydoc v0.2.5 (proc-macro) (*)
+9zerovec v0.11.6 (*)
+8writeable v0.6.3
+8zerovec v0.11.6 (*)
+7writeable v0.6.3
+7yoke v0.8.2 (*)
+7zerofrom v0.1.7 (*)
+7zerotrie v0.2.4
+8displaydoc v0.2.5 (proc-macro) (*)
+8yoke v0.8.2 (*)
+8zerofrom v0.1.7 (*)
+7zerovec v0.11.6 (*)
+6smallvec v1.15.1
+6zerovec v0.11.6 (*)
+5icu_properties v2.2.0
+6icu_collections v2.2.0 (*)
+6icu_locale_core v2.2.0 (*)
+6icu_properties_data v2.2.0
+6icu_provider v2.2.0 (*)
+6zerotrie v0.2.4 (*)
+6zerovec v0.11.6 (*)
+4smallvec v1.15.1
+4utf8_iter v1.0.4
+3percent-encoding v2.3.2
+1schemars v1.2.1
+2dyn-clone v1.0.20
+2ref-cast v1.0.25
+3ref-cast-impl v1.0.25 (proc-macro) (*)
+2schemars_derive v1.2.1 (proc-macro) (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1thiserror v2.0.18
+2thiserror-impl v2.0.18 (proc-macro) (*)
+1tokio v1.52.1 (*)
+1tokio-util v0.7.18 (*)
+1tracing v0.1.44 (*)
+1zstd v0.13.3
+2zstd-safe v7.2.4
+3zstd-sys v2.0.16+zstd.1.5.7
+4cc v1.2.59 (*)
+4pkg-config v0.3.32
+1clap v4.6.0
+2clap_builder v4.6.0
+3anstream v1.0.0
+4anstyle v1.0.14
+4anstyle-parse v1.0.0
+5utf8parse v0.2.2
+4anstyle-query v1.1.5
+4colorchoice v1.0.5
+4is_terminal_polyfill v1.70.2
+4utf8parse v0.2.2
+3anstyle v1.0.14
+3clap_lex v1.1.0
+3strsim v0.11.1
+2clap_derive v4.6.0 (proc-macro) (*)
+1dotenv v0.15.0
+1tempfile v3.27.0
+2fastrand v2.3.0
+2getrandom v0.4.2
+3cfg-if v1.0.4
+3libc v0.2.186
+2once_cell v1.21.4
+2rustix v1.1.4
+3bitflags v2.11.0
+3linux-raw-sys v0.12.1
+1tokio v1.52.1 (*)
+1tracing-subscriber v0.3.23
+2matchers v0.2.0
+3regex-automata v0.4.14
+4aho-corasick v1.1.4
+5memchr v2.8.0
+4memchr v2.8.0
+4regex-syntax v0.8.10
+2nu-ansi-term v0.50.3
+2once_cell v1.21.4
+2regex-automata v0.4.14 (*)
+2sharded-slab v0.1.7
+3lazy_static v1.5.0
+2smallvec v1.15.1
+2thread_local v1.1.9
+3cfg-if v1.0.4
+2tracing v0.1.44 (*)
+2tracing-core v0.1.36 (*)
+2tracing-log v0.2.0
+3log v0.4.29
+3once_cell v1.21.4
+3tracing-core v0.1.36 (*)
+1trybuild v1.0.116
+2glob v0.3.3
+2serde v1.0.228 (*)
+2serde_derive v1.0.228 (proc-macro) (*)
+2serde_json v1.0.149 (*)
+2target-triple v1.0.0
+2termcolor v1.4.1
+2toml v1.1.2+spec-1.1.0
+3serde_core v1.0.228
+3serde_spanned v1.1.1
+4serde_core v1.0.228
+3toml_datetime v1.1.1+spec-1.1.0
+4serde_core v1.0.228
+3toml_parser v1.1.2+spec-1.1.0
+4winnow v1.0.1
+3toml_writer v1.1.1+spec-1.1.0
+3winnow v1.0.1
+1wiremock v0.6.5
+2assert-json-diff v2.0.2
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+2base64 v0.22.1
+2deadpool v0.12.3
+3deadpool-runtime v0.1.4
+3lazy_static v1.5.0
+3num_cpus v1.17.0
+4libc v0.2.186
+3tokio v1.52.1 (*)
+2futures v0.3.32 (*)
+2http v1.4.0 (*)
+2http-body-util v0.1.3 (*)
+2hyper v1.9.0 (*)
+2hyper-util v0.1.20 (*)
+2log v0.4.29
+2once_cell v1.21.4
+2regex v1.12.3
+3aho-corasick v1.1.4 (*)
+3memchr v2.8.0
+3regex-automata v0.4.14 (*)
+3regex-syntax v0.8.10
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2tokio v1.52.1 (*)
+2url v2.5.8 (*)
+
+0agen-macros v0.2.0 (proc-macro) (/home/hare/Projects/yoi/crates/agen-macros) (*)
+
+0api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros)
+1api-macros-impl v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/api-macros-impl)
+2proc-macro-crate v3.5.0
+3toml_edit v0.25.13+spec-1.1.0
+4indexmap v2.14.0 (*)
+4toml_datetime v1.1.1+spec-1.1.0 (*)
+4toml_parser v1.1.2+spec-1.1.0 (*)
+4winnow v1.0.1
+2proc-macro2 v1.0.106 (*)
+2quote v1.0.45 (*)
+2syn v2.0.117 (*)
+1axum v0.8.9
+2axum-core v0.5.6
+3bytes v1.11.1
+3futures-core v0.3.32
+3http v1.4.0 (*)
+3http-body v1.0.1 (*)
+3http-body-util v0.1.3 (*)
+3mime v0.3.17
+3pin-project-lite v0.2.17
+3sync_wrapper v1.0.2 (*)
+3tower-layer v0.3.3
+3tower-service v0.3.3
+3tracing v0.1.44 (*)
+2base64 v0.22.1
+2bytes v1.11.1
+2form_urlencoded v1.2.2 (*)
+2futures-util v0.3.32 (*)
+2http v1.4.0 (*)
+2http-body v1.0.1 (*)
+2http-body-util v0.1.3 (*)
+2hyper v1.9.0 (*)
+2hyper-util v0.1.20 (*)
+2itoa v1.0.18
+2matchit v0.8.4
+2memchr v2.8.0
+2mime v0.3.17
+2percent-encoding v2.3.2
+2pin-project-lite v0.2.17
+2serde_core v1.0.228
+2serde_json v1.0.149 (*)
+2serde_path_to_error v0.1.20
+3itoa v1.0.18
+3serde_core v1.0.228
+2serde_urlencoded v0.7.1
+3form_urlencoded v1.2.2 (*)
+3itoa v1.0.18
+3ryu v1.0.23
+3serde v1.0.228 (*)
+2sha1 v0.10.6
+3cfg-if v1.0.4
+3cpufeatures v0.2.17
+3digest v0.10.7
+4block-buffer v0.10.4
+5generic-array v0.14.7
+6typenum v1.19.0
+6version_check v0.9.5
+4crypto-common v0.1.7
+5generic-array v0.14.7 (*)
+5typenum v1.19.0
+4subtle v2.6.1
+2sync_wrapper v1.0.2 (*)
+2tokio v1.52.1 (*)
+2tokio-tungstenite v0.29.0
+3futures-util v0.3.32 (*)
+3log v0.4.29
+3rustls v0.23.37 (*)
+3rustls-pki-types v1.14.0 (*)
+3tokio v1.52.1 (*)
+3tokio-rustls v0.26.4 (*)
+3tungstenite v0.29.0
+4bytes v1.11.1
+4data-encoding v2.11.0
+4http v1.4.0 (*)
+4httparse v1.10.1
+4log v0.4.29
+4rand v0.9.4
+5rand_chacha v0.9.0
+6ppv-lite86 v0.2.21
+7zerocopy v0.8.48
+8zerocopy-derive v0.8.48 (proc-macro)
+9proc-macro2 v1.0.106 (*)
+9quote v1.0.45 (*)
+9syn v2.0.117 (*)
+6rand_core v0.9.5
+7getrandom v0.3.4
+8cfg-if v1.0.4
+8libc v0.2.186
+5rand_core v0.9.5 (*)
+4rustls v0.23.37 (*)
+4rustls-pki-types v1.14.0 (*)
+4sha1 v0.10.6 (*)
+4thiserror v2.0.18 (*)
+3webpki-roots v0.26.11
+4webpki-roots v1.0.9
+5rustls-pki-types v1.14.0 (*)
+2tower v0.5.3 (*)
+2tower-layer v0.3.3
+2tower-service v0.3.3
+2tracing v0.1.44 (*)
+1bytes v1.11.1
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)
+2iri-string v0.7.12
+2schemars v1.2.1 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2thiserror v2.0.18 (*)
+1futures v0.3.32 (*)
+1reqwest v0.13.2 (*)
+1schemars v1.2.1 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1serde_urlencoded v0.7.1 (*)
+1url v2.5.8 (*)
+1oas3 v0.22.0
+2derive_more v2.1.1
+3derive_more-impl v2.1.1 (proc-macro)
+4convert_case v0.10.0
+5unicode-segmentation v1.13.2
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+4unicode-xid v0.2.6
+4rustc_version v0.4.1
+5semver v1.0.27
+2http v1.4.0 (*)
+2indexmap v2.14.0 (*)
+2log v0.4.29
+2once_cell v1.21.4
+2regex v1.12.3 (*)
+2semver v1.0.27
+3serde_core v1.0.228
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2url v2.5.8 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1tokio v1.52.1 (*)
+1tower v0.5.3 (*)
+1trybuild v1.0.116 (*)
+
+0api-macros-impl v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/api-macros-impl) (*)
+
+0builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)
+1sha2 v0.11.0
+2cfg-if v1.0.4
+2cpufeatures v0.3.0
+2digest v0.11.2
+3block-buffer v0.12.0
+4hybrid-array v0.4.10
+5typenum v1.19.0
+3const-oid v0.10.2
+3crypto-common v0.2.1
+4hybrid-array v0.4.10 (*)
+
+0builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source)
+1sha2 v0.11.0
+2cfg-if v1.0.4
+2cpufeatures v0.3.0
+2digest v0.11.2
+3block-buffer v0.12.0
+4hybrid-array v0.4.10
+5typenum v1.19.0
+3const-oid v0.10.2
+3crypto-common v0.2.1
+4hybrid-array v0.4.10 (*)
+
+0client v0.1.0 (/home/hare/Projects/yoi/crates/client)
+1async-trait v0.1.89 (proc-macro) (*)
+1chrono v0.4.44 (*)
+1futures v0.3.32 (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2schemars v1.2.1 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2sha2 v0.11.0 (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)
+3api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros) (*)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+2thiserror v2.0.18 (*)
+2tokio v1.52.1 (*)
+2uuid v1.23.1
+3getrandom v0.4.2 (*)
+3serde_core v1.0.228
+1reqwest v0.13.2 (*)
+1runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api)
+2api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros) (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)
+3agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+3arc-swap v1.9.1
+4rustversion v1.0.22 (proc-macro)
+3builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source) (*)
+3config-schema-derive v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/config-schema-derive)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+3crc32fast v1.5.0
+4cfg-if v1.0.4
+3decodal v0.4.1
+4decodal-derive v0.2.0 (proc-macro)
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+3feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)
+4schemars v1.2.1 (*)
+4serde v1.0.228 (*)
+4thiserror v2.0.18 (*)
+4ts-rs v12.0.1
+5thiserror v2.0.18 (*)
+5ts-rs-macros v12.0.1 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+6termcolor v1.4.1
+4serde_json v1.0.149 (*)
+4toml v1.1.2+spec-1.1.0 (*)
+3jsonschema v0.33.0
+4ahash v0.8.12
+5cfg-if v1.0.4
+5getrandom v0.3.4 (*)
+5once_cell v1.21.4
+5serde v1.0.228 (*)
+5zerocopy v0.8.48 (*)
+5version_check v0.9.5
+4base64 v0.22.1
+4bytecount v0.6.9
+4email_address v0.2.9
+5serde v1.0.228 (*)
+4fancy-regex v0.16.2
+5bit-set v0.8.0
+6bit-vec v0.8.0
+5regex-automata v0.4.14 (*)
+5regex-syntax v0.8.10
+4fraction v0.15.4
+5lazy_static v1.5.0
+5num v0.4.3
+6num-bigint v0.4.8
+7num-integer v0.1.46
+8num-traits v0.2.19 (*)
+7num-traits v0.2.19 (*)
+6num-complex v0.4.6
+7num-traits v0.2.19 (*)
+6num-integer v0.1.46 (*)
+6num-iter v0.1.46
+7num-integer v0.1.46 (*)
+7num-traits v0.2.19 (*)
+6num-rational v0.4.2
+7num-bigint v0.4.8 (*)
+7num-integer v0.1.46 (*)
+7num-traits v0.2.19 (*)
+6num-traits v0.2.19 (*)
+4idna v1.1.0 (*)
+4itoa v1.0.18
+4num-cmp v0.1.0
+4num-traits v0.2.19 (*)
+4once_cell v1.21.4
+4percent-encoding v2.3.2
+4referencing v0.33.0
+5ahash v0.8.12 (*)
+5fluent-uri v0.3.2
+6borrow-or-share v0.2.4
+6ref-cast v1.0.25 (*)
+6serde v1.0.228 (*)
+5once_cell v1.21.4
+5parking_lot v0.12.5
+6lock_api v0.4.14
+7scopeguard v1.2.0
+6parking_lot_core v0.9.12
+7cfg-if v1.0.4
+7libc v0.2.186
+7smallvec v1.15.1 (*)
+5percent-encoding v2.3.2
+5serde_json v1.0.149 (*)
+4regex v1.12.3 (*)
+4regex-syntax v0.8.10
+4serde v1.0.228 (*)
+4serde_json v1.0.149 (*)
+4uuid-simd v0.8.0
+5outref v0.5.2
+5uuid v1.23.1 (*)
+5vsimd v0.8.0
+3protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+3secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)
+4serde v1.0.228 (*)
+4serde_json v1.0.149 (*)
+4sha2 v0.11.0 (*)
+4thiserror v2.0.18 (*)
+4tempfile v3.27.0 (*)
+3serde v1.0.228 (*)
+3serde_ignored v0.1.14
+4serde_core v1.0.228
+3serde_json v1.0.149 (*)
+3sha2 v0.10.9
+4cfg-if v1.0.4
+4cpufeatures v0.2.17
+4digest v0.10.7 (*)
+3thiserror v2.0.18 (*)
+3toml v1.1.2+spec-1.1.0 (*)
+3tracing v0.1.44 (*)
+3wasmparser v0.244.0
+4bitflags v2.11.0
+4hashbrown v0.15.5
+5foldhash v0.1.5
+5serde v1.0.228 (*)
+4indexmap v2.14.0 (*)
+4semver v1.0.27 (*)
+4serde v1.0.228 (*)
+3wit-component v0.244.0
+4anyhow v1.0.102
+4bitflags v2.11.0
+4indexmap v2.14.0 (*)
+4log v0.4.29
+4serde v1.0.228 (*)
+4serde_derive v1.0.228 (proc-macro) (*)
+4serde_json v1.0.149 (*)
+4wasm-encoder v0.244.0
+5leb128fmt v0.1.0
+5wasmparser v0.244.0 (*)
+4wasm-metadata v0.244.0
+5anyhow v1.0.102
+5indexmap v2.14.0 (*)
+5wasm-encoder v0.244.0 (*)
+5wasmparser v0.244.0 (*)
+4wasmparser v0.244.0 (*)
+4wat v1.258.0
+5wast v258.0.0
+6bumpalo v3.20.2
+7allocator-api2 v0.2.21
+6leb128fmt v0.1.0
+6memchr v2.8.0
+6unicode-width v0.2.2
+6wasm-encoder v0.258.3
+7leb128fmt v0.1.0
+4wit-parser v0.244.0
+5anyhow v1.0.102
+5id-arena v2.3.0
+5indexmap v2.14.0 (*)
+5log v0.4.29
+5semver v1.0.27 (*)
+5serde v1.0.228 (*)
+5serde_derive v1.0.228 (proc-macro) (*)
+5serde_json v1.0.149 (*)
+5unicode-xid v0.2.6
+5wasmparser v0.244.0 (*)
+3wit-parser v0.244.0 (*)
+3serial_test v3.5.0
+4futures-executor v0.3.32 (*)
+4futures-util v0.3.32 (*)
+4log v0.4.29
+4once_cell v1.21.4
+4parking_lot v0.12.5 (*)
+4serial_test_derive v3.5.0 (proc-macro)
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+3tempfile v3.27.0 (*)
+3wit-component v0.244.0 (*)
+2plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan)
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3sha2 v0.11.0 (*)
+3thiserror v2.0.18 (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+2schemars v1.2.1 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store)
+3agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+3base64 v0.22.1
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+3fs4 v0.13.1
+4rustix v1.1.4 (*)
+3libc v0.2.186
+3protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3sha2 v0.11.0 (*)
+3thiserror v2.0.18 (*)
+3tracing v0.1.44 (*)
+3unicode-normalization v0.1.25
+4tinyvec v1.11.0
+5tinyvec_macros v0.1.1
+3unicode-properties v0.1.4
+3unicode-security v0.1.2
+4unicode-normalization v0.1.25 (*)
+4unicode-script v0.5.8
+3uuid v1.23.1 (*)
+3async-trait v0.1.89 (proc-macro) (*)
+3filetime v0.2.27
+4cfg-if v1.0.4
+4libc v0.2.186
+3futures v0.3.32 (*)
+3tempfile v3.27.0 (*)
+3tokio v1.52.1 (*)
+2sha2 v0.11.0 (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir)
+3async-trait v0.1.89 (proc-macro) (*)
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+3fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation)
+4globset v0.4.18
+5aho-corasick v1.1.4 (*)
+5bstr v1.12.1
+6memchr v2.8.0
+6regex-automata v0.4.14 (*)
+5log v0.4.29
+5regex-automata v0.4.14 (*)
+5regex-syntax v0.8.10
+4grep-matcher v0.1.8
+5memchr v2.8.0
+4grep-regex v0.1.14
+5bstr v1.12.1 (*)
+5grep-matcher v0.1.8 (*)
+5log v0.4.29
+5regex-automata v0.4.14 (*)
+5regex-syntax v0.8.10
+4grep-searcher v0.1.16
+5bstr v1.12.1 (*)
+5encoding_rs v0.8.35
+6cfg-if v1.0.4
+5encoding_rs_io v0.1.7
+6encoding_rs v0.8.35 (*)
+5grep-matcher v0.1.8 (*)
+5log v0.4.29
+5memchr v2.8.0
+5memmap2 v0.9.10
+6libc v0.2.186
+4ignore v0.4.25
+5crossbeam-deque v0.8.6
+6crossbeam-epoch v0.9.18
+7crossbeam-utils v0.8.21
+6crossbeam-utils v0.8.21
+5globset v0.4.18 (*)
+5log v0.4.29
+5memchr v2.8.0
+5regex-automata v0.4.14 (*)
+5same-file v1.0.6
+5walkdir v2.5.0
+6same-file v1.0.6
+4libc v0.2.186
+4schemars v1.2.1 (*)
+4serde v1.0.228 (*)
+4serde_json v1.0.149 (*)
+4sha2 v0.10.9 (*)
+4tempfile v3.27.0 (*)
+4thiserror v2.0.18 (*)
+3libc v0.2.186
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+3reqwest v0.13.2 (*)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3sha2 v0.11.0 (*)
+3tempfile v3.27.0 (*)
+3thiserror v2.0.18 (*)
+3tokio v1.52.1 (*)
+3tracing v0.1.44 (*)
+3uuid v1.23.1 (*)
+3axum v0.8.9 (*)
+3serde_json v1.0.149 (*)
+3tempfile v3.27.0 (*)
+3tokio v1.52.1 (*)
+2tokio v1.52.1 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api)
+2api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros) (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+2merge-request v0.1.0 (/home/hare/Projects/yoi/crates/merge-request)
+3chrono v0.4.44 (*)
+3rusqlite v0.37.0
+4bitflags v2.11.0
+4fallible-iterator v0.3.0
+4fallible-streaming-iterator v0.1.9
+4hashlink v0.10.0
+5hashbrown v0.15.5 (*)
+4libsqlite3-sys v0.35.0
+5cc v1.2.59 (*)
+5pkg-config v0.3.32
+5vcpkg v0.2.15
+4smallvec v1.15.1 (*)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3thiserror v2.0.18 (*)
+3ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket)
+4agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+4async-trait v0.1.89 (proc-macro) (*)
+4chrono v0.4.44 (*)
+4project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)
+4rusqlite v0.37.0 (*)
+4schemars v1.2.1 (*)
+4serde v1.0.228 (*)
+4serde_json v1.0.149 (*)
+4sha2 v0.11.0 (*)
+4thiserror v2.0.18 (*)
+4tempfile v3.27.0 (*)
+4tokio v1.52.1 (*)
+3uuid v1.23.1 (*)
+3tempfile v3.27.0 (*)
+2plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan) (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+2runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api) (*)
+2schemars v1.2.1 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2sha2 v0.11.0 (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+2ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+2url v2.5.8 (*)
+2webauthn-rs-proto v0.5.5
+3base64 v0.21.7
+3base64urlsafedata v0.5.5
+4base64 v0.21.7
+4pastey v0.1.1 (proc-macro)
+4serde v1.0.228 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3url v2.5.8 (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+2workspace-drive v0.1.0 (/home/hare/Projects/yoi/crates/workspace-drive)
+3bytes v1.11.1
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+3feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage)
+4rusqlite v0.37.0 (*)
+4thiserror v2.0.18 (*)
+4uuid v1.23.1 (*)
+4tempfile v3.27.0 (*)
+3futures v0.3.32 (*)
+3object_store v0.13.2
+4async-trait v0.1.89 (proc-macro) (*)
+4bytes v1.11.1
+4chrono v0.4.44 (*)
+4futures-core v0.3.32
+4futures-util v0.3.32 (*)
+4http v1.4.0 (*)
+4humantime v2.4.0
+4itertools v0.14.0
+5either v1.15.0
+4parking_lot v0.12.5 (*)
+4percent-encoding v2.3.2
+4thiserror v2.0.18 (*)
+4tokio v1.52.1 (*)
+4tracing v0.1.44 (*)
+4url v2.5.8 (*)
+4walkdir v2.5.0 (*)
+3rusqlite v0.37.0 (*)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3sha2 v0.11.0 (*)
+3thiserror v2.0.18 (*)
+3tokio v1.52.1 (*)
+3uuid v1.23.1 (*)
+3rusqlite v0.37.0 (*)
+3tempfile v3.27.0 (*)
+2tempfile v3.27.0 (*)
+2tokio v1.52.1 (*)
+1thiserror v2.0.18 (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+1tokio v1.52.1 (*)
+1tokio-tungstenite v0.29.0 (*)
+1uuid v1.23.1 (*)
+1tempfile v3.27.0 (*)
+
+0config-schema-derive v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/config-schema-derive) (*)
+
+0config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source)
+1builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source) (*)
+1decodal v0.4.1 (*)
+1decodal-language-service v0.4.1
+2decodal v0.4.1 (*)
+1decodal-language-tools v0.4.1
+2decodal v0.4.1 (*)
+2serde_json v1.0.149 (*)
+2wasm-bindgen v0.2.117
+3cfg-if v1.0.4
+3once_cell v1.21.4
+3wasm-bindgen-macro v0.2.117 (proc-macro)
+4quote v1.0.45 (*)
+4wasm-bindgen-macro-support v0.2.117
+5bumpalo v3.20.2
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+5wasm-bindgen-shared v0.2.117
+6unicode-ident v1.0.24
+3wasm-bindgen-shared v0.2.117
+4unicode-ident v1.0.24
+3rustversion v1.0.22 (proc-macro)
+1minijinja v2.19.0
+2memo-map v0.3.3
+2serde v1.0.228 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1serde_yaml v0.9.34+deprecated
+2indexmap v2.14.0 (*)
+2itoa v1.0.18
+2ryu v1.0.23
+2serde v1.0.228 (*)
+2unsafe-libyaml v0.2.11
+1sha2 v0.11.0 (*)
+1thiserror v2.0.18 (*)
+1ts-rs v12.0.1 (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1pretty_assertions v1.4.1
+2diff v0.1.13
+2yansi v1.0.1
+
+0config-source-wasm v0.1.0 (/home/hare/Projects/yoi/crates/config-source-wasm)
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source) (*)
+1serde v1.0.228 (*)
+1serde-wasm-bindgen v0.6.5
+2js-sys v0.3.94
+3once_cell v1.21.4
+3wasm-bindgen v0.2.117 (*)
+2serde v1.0.228 (*)
+2wasm-bindgen v0.2.117 (*)
+1wasm-bindgen v0.2.117 (*)
+
+0content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history)
+1sha2 v0.11.0 (*)
+1thiserror v2.0.18 (*)
+
+0content-history-adapters v0.1.0 (/home/hare/Projects/yoi/crates/content-history-adapters)
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source) (*)
+1content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history) (*)
+1thiserror v2.0.18 (*)
+
+0content-history-store v0.1.0 (/home/hare/Projects/yoi/crates/content-history-store)
+1content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history) (*)
+1rusqlite v0.37.0 (*)
+1thiserror v2.0.18 (*)
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source) (*)
+1content-history-adapters v0.1.0 (/home/hare/Projects/yoi/crates/content-history-adapters) (*)
+1tempfile v3.27.0 (*)
+
+0error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract)
+1iri-string v0.7.12
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1thiserror v2.0.18 (*)
+
+0error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+
+0feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions)
+1schemars v1.2.1 (*)
+1serde v1.0.228 (*)
+1thiserror v2.0.18 (*)
+1ts-rs v12.0.1
+2thiserror v2.0.18 (*)
+2ts-rs-macros v12.0.1 (proc-macro) (*)
+1serde_json v1.0.149 (*)
+1toml v1.1.2+spec-1.1.0 (*)
+
+0feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+
+0feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage) (*)
+
+0flow v0.1.0 (/home/hare/Projects/yoi/crates/flow)
+1decodal v0.4.1 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1sha2 v0.11.0 (*)
+1thiserror v2.0.18 (*)
+1pretty_assertions v1.4.1 (*)
+
+0fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation) (*)
+
+0job v0.1.0 (/home/hare/Projects/yoi/crates/job)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1sha2 v0.11.0 (*)
+1thiserror v2.0.18 (*)
+
+0lint-common v0.1.0 (/home/hare/Projects/yoi/crates/lint-common)
+1chrono v0.4.44 (*)
+1serde v1.0.228 (*)
+1thiserror v2.0.18 (*)
+1serde_json v1.0.149 (*)
+
+0manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest)
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+1arc-swap v1.9.1
+2rustversion v1.0.22 (proc-macro)
+1builtin-source v0.1.0 (/home/hare/Projects/yoi/crates/builtin-source) (*)
+1config-schema-derive v0.1.0 (proc-macro) (/home/hare/Projects/yoi/crates/config-schema-derive) (*)
+1crc32fast v1.5.0
+2cfg-if v1.0.4
+1decodal v0.4.1
+2decodal-derive v0.2.0 (proc-macro) (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+1jsonschema v0.33.0
+2ahash v0.8.12
+3cfg-if v1.0.4
+3getrandom v0.3.4
+4cfg-if v1.0.4
+4libc v0.2.186
+3once_cell v1.21.4
+3serde v1.0.228 (*)
+3zerocopy v0.8.48
+3version_check v0.9.5
+2base64 v0.22.1
+2bytecount v0.6.9
+2email_address v0.2.9
+3serde v1.0.228 (*)
+2fancy-regex v0.16.2
+3bit-set v0.8.0
+4bit-vec v0.8.0
+3regex-automata v0.4.14 (*)
+3regex-syntax v0.8.10
+2fraction v0.15.4
+3lazy_static v1.5.0
+3num v0.4.3
+4num-bigint v0.4.8
+5num-integer v0.1.46
+6num-traits v0.2.19
+7autocfg v1.5.0
+5num-traits v0.2.19 (*)
+4num-complex v0.4.6
+5num-traits v0.2.19 (*)
+4num-integer v0.1.46 (*)
+4num-iter v0.1.46
+5num-integer v0.1.46 (*)
+5num-traits v0.2.19 (*)
+4num-rational v0.4.2
+5num-bigint v0.4.8 (*)
+5num-integer v0.1.46 (*)
+5num-traits v0.2.19 (*)
+4num-traits v0.2.19 (*)
+2idna v1.1.0 (*)
+2itoa v1.0.18
+2num-cmp v0.1.0
+2num-traits v0.2.19 (*)
+2once_cell v1.21.4
+2percent-encoding v2.3.2
+2referencing v0.33.0
+3ahash v0.8.12 (*)
+3fluent-uri v0.3.2
+4borrow-or-share v0.2.4
+4ref-cast v1.0.25 (*)
+4serde v1.0.228 (*)
+3once_cell v1.21.4
+3parking_lot v0.12.5
+4lock_api v0.4.14
+5scopeguard v1.2.0
+4parking_lot_core v0.9.12
+5cfg-if v1.0.4
+5libc v0.2.186
+5smallvec v1.15.1
+3percent-encoding v2.3.2
+3serde_json v1.0.149 (*)
+2regex v1.12.3 (*)
+2regex-syntax v0.8.10
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2uuid-simd v0.8.0
+3outref v0.5.2
+3uuid v1.23.1
+4getrandom v0.4.2 (*)
+4serde_core v1.0.228
+3vsimd v0.8.0
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2sha2 v0.11.0 (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api)
+3schemars v1.2.1 (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+2thiserror v2.0.18 (*)
+2tokio v1.52.1 (*)
+2uuid v1.23.1 (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2sha2 v0.11.0 (*)
+2thiserror v2.0.18 (*)
+2tempfile v3.27.0 (*)
+1serde v1.0.228 (*)
+1serde_ignored v0.1.14
+2serde_core v1.0.228
+1serde_json v1.0.149 (*)
+1sha2 v0.10.9
+2cfg-if v1.0.4
+2cpufeatures v0.2.17
+2digest v0.10.7
+3block-buffer v0.10.4
+4generic-array v0.14.7
+5typenum v1.19.0
+5version_check v0.9.5
+3crypto-common v0.1.7
+4generic-array v0.14.7 (*)
+4typenum v1.19.0
+1thiserror v2.0.18 (*)
+1toml v1.1.2+spec-1.1.0 (*)
+1tracing v0.1.44 (*)
+1wasmparser v0.244.0
+2bitflags v2.11.0
+2hashbrown v0.15.5
+3foldhash v0.1.5
+3serde v1.0.228 (*)
+2indexmap v2.14.0 (*)
+2semver v1.0.27
+2serde v1.0.228 (*)
+1wit-component v0.244.0
+2anyhow v1.0.102
+2bitflags v2.11.0
+2indexmap v2.14.0 (*)
+2log v0.4.29
+2serde v1.0.228 (*)
+2serde_derive v1.0.228 (proc-macro) (*)
+2serde_json v1.0.149 (*)
+2wasm-encoder v0.244.0
+3leb128fmt v0.1.0
+3wasmparser v0.244.0 (*)
+2wasm-metadata v0.244.0
+3anyhow v1.0.102
+3indexmap v2.14.0 (*)
+3wasm-encoder v0.244.0 (*)
+3wasmparser v0.244.0 (*)
+2wasmparser v0.244.0 (*)
+2wat v1.258.0
+3wast v258.0.0
+4bumpalo v3.20.2
+4leb128fmt v0.1.0
+4memchr v2.8.0
+4unicode-width v0.2.2
+4wasm-encoder v0.258.3
+5leb128fmt v0.1.0
+2wit-parser v0.244.0
+3anyhow v1.0.102
+3id-arena v2.3.0
+3indexmap v2.14.0 (*)
+3log v0.4.29
+3semver v1.0.27
+3serde v1.0.228 (*)
+3serde_derive v1.0.228 (proc-macro) (*)
+3serde_json v1.0.149 (*)
+3unicode-xid v0.2.6
+3wasmparser v0.244.0 (*)
+1wit-parser v0.244.0 (*)
+1serial_test v3.5.0
+2futures-executor v0.3.32 (*)
+2futures-util v0.3.32 (*)
+2log v0.4.29
+2once_cell v1.21.4
+2parking_lot v0.12.5 (*)
+2serial_test_derive v3.5.0 (proc-macro) (*)
+1tempfile v3.27.0 (*)
+1wit-component v0.244.0 (*)
+
+0manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+
+0mcp v0.1.0 (/home/hare/Projects/yoi/crates/mcp)
+1libc v0.2.186
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1thiserror v2.0.18 (*)
+1tokio v1.52.1 (*)
+1tokio v1.52.1 (*)
+
+0memory v0.1.0 (/home/hare/Projects/yoi/crates/memory) (*)
+
+0merge-request v0.1.0 (/home/hare/Projects/yoi/crates/merge-request) (*)
+
+0plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan) (*)
+
+0project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)
+
+0protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+
+0protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+
+0runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api) (*)
+
+0secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+
+0secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+
+0server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+
+0session-analytics v0.1.0 (/home/hare/Projects/yoi/crates/session-analytics)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1thiserror v2.0.18 (*)
+1tempfile v3.27.0 (*)
+
+0session-metrics v0.1.0 (/home/hare/Projects/yoi/crates/session-metrics)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+1tempfile v3.27.0 (*)
+
+0session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+
+0standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone)
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+1async-trait v0.1.89 (proc-macro) (*)
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client) (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+1feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage) (*)
+1fs4 v0.13.1 (*)
+1job v0.1.0 (/home/hare/Projects/yoi/crates/job) (*)
+1libc v0.2.186
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1memory v0.1.0 (/home/hare/Projects/yoi/crates/memory) (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+1rusqlite v0.37.0 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+1subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv)
+2chrono v0.4.44 (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+2feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage) (*)
+2job v0.1.0 (/home/hare/Projects/yoi/crates/job) (*)
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory) (*)
+2rusqlite v0.37.0 (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+2sha2 v0.11.0 (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+2thiserror v2.0.18 (*)
+2uuid v1.23.1 (*)
+2tempfile v3.27.0 (*)
+1thiserror v2.0.18 (*)
+1tokio v1.52.1 (*)
+1uuid v1.23.1 (*)
+1worker v0.1.0 (/home/hare/Projects/yoi/crates/worker)
+2agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+2arc-swap v1.9.1 (*)
+2async-trait v0.1.89 (proc-macro) (*)
+2base64 v0.22.1
+2chrono v0.4.44 (*)
+2client v0.1.0 (/home/hare/Projects/yoi/crates/client) (*)
+2config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source) (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+2flow v0.1.0 (/home/hare/Projects/yoi/crates/flow) (*)
+2fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation) (*)
+2fs4 v0.13.1 (*)
+2futures-util v0.3.32 (*)
+2http v1.4.0 (*)
+2include_dir v0.7.4
+3include_dir_macros v0.7.4 (proc-macro)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+2job v0.1.0 (/home/hare/Projects/yoi/crates/job) (*)
+2jsonschema v0.33.0 (*)
+2libc v0.2.186
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+2mcp v0.1.0 (/home/hare/Projects/yoi/crates/mcp) (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory) (*)
+2minijinja v2.19.0 (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+2reqwest v0.13.2 (*)
+2runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api) (*)
+2schemars v1.2.1 (*)
+2secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2serde_yaml v0.9.34+deprecated (*)
+2server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+2session-metrics v0.1.0 (/home/hare/Projects/yoi/crates/session-metrics) (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+2sha2 v0.11.0 (*)
+2subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv) (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+2thiserror v2.0.18 (*)
+2ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+2tokio v1.52.1 (*)
+2tokio-tungstenite v0.28.0
+3futures-util v0.3.32 (*)
+3log v0.4.29
+3native-tls v0.2.18 (*)
+3tokio v1.52.1 (*)
+3tokio-native-tls v0.3.1 (*)
+3tungstenite v0.28.0
+4bytes v1.11.1
+4data-encoding v2.11.0
+4http v1.4.0 (*)
+4httparse v1.10.1
+4log v0.4.29
+4native-tls v0.2.18 (*)
+4rand v0.9.4 (*)
+4sha1 v0.10.6 (*)
+4thiserror v2.0.18 (*)
+4url v2.5.8 (*)
+4utf-8 v0.7.6
+2toml v1.1.2+spec-1.1.0 (*)
+2tools v0.1.0 (/home/hare/Projects/yoi/crates/tools)
+3agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+3async-trait v0.1.89 (proc-macro) (*)
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+3fs-operation v0.1.0 (/home/hare/Projects/yoi/crates/fs-operation) (*)
+3html5ever v0.26.0
+4log v0.4.29
+4mac v0.1.1
+4markup5ever v0.11.0
+5log v0.4.29
+5phf v0.10.1
+6phf_shared v0.10.0
+7siphasher v0.3.11
+5string_cache v0.8.9
+6new_debug_unreachable v1.0.6
+6parking_lot v0.12.5 (*)
+6phf_shared v0.11.3
+7siphasher v1.0.2
+6precomputed-hash v0.1.1
+6serde v1.0.228 (*)
+5tendril v0.4.3
+6futf v0.1.5
+7mac v0.1.1
+7new_debug_unreachable v1.0.6
+6mac v0.1.1
+6utf-8 v0.7.6
+5phf_codegen v0.10.0
+6phf_generator v0.10.0
+7phf_shared v0.10.0
+8siphasher v0.3.11
+7rand v0.8.5
+8libc v0.2.186
+8rand_chacha v0.3.1
+9ppv-lite86 v0.2.21
+10zerocopy v0.8.48
+9rand_core v0.6.4
+10getrandom v0.2.17
+11cfg-if v1.0.4
+11libc v0.2.186
+8rand_core v0.6.4 (*)
+6phf_shared v0.10.0 (*)
+5string_cache_codegen v0.5.4
+6phf_generator v0.11.3
+7phf_shared v0.11.3
+8siphasher v1.0.2
+7rand v0.8.5 (*)
+6phf_shared v0.11.3 (*)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v1.0.109
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5unicode-ident v1.0.24
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+3markup5ever_rcdom v0.2.0
+4html5ever v0.26.0 (*)
+4markup5ever v0.11.0 (*)
+4tendril v0.4.3 (*)
+4xml5ever v0.17.0
+5log v0.4.29
+5mac v0.1.1
+5markup5ever v0.11.0 (*)
+3pdf-extract v0.10.0
+4adobe-cmap-parser v0.4.1
+5pom v1.1.0
+4cff-parser v0.1.0
+4encoding_rs v0.8.35 (*)
+4euclid v0.20.14
+5num-traits v0.2.19 (*)
+4log v0.4.29
+4lopdf v0.38.0
+5aes v0.8.4
+6cfg-if v1.0.4
+6cipher v0.4.4
+7crypto-common v0.1.7 (*)
+7inout v0.1.4
+8block-padding v0.3.3
+9generic-array v0.14.7 (*)
+8generic-array v0.14.7 (*)
+6cpufeatures v0.2.17
+5bitflags v2.11.0
+5cbc v0.1.2
+6cipher v0.4.4 (*)
+5ecb v0.1.2
+6cipher v0.4.4 (*)
+5encoding_rs v0.8.35 (*)
+5flate2 v1.1.9
+6crc32fast v1.5.0 (*)
+6miniz_oxide v0.8.9
+7adler2 v2.0.1
+7simd-adler32 v0.3.9
+5getrandom v0.3.4 (*)
+5indexmap v2.14.0 (*)
+5itoa v1.0.18
+5log v0.4.29
+5md-5 v0.10.6
+6cfg-if v1.0.4
+6digest v0.10.7 (*)
+5nom v8.0.0
+6memchr v2.8.0
+5nom_locate v5.0.0
+6bytecount v0.6.9
+6memchr v2.8.0
+6nom v8.0.0 (*)
+5rand v0.9.4 (*)
+5rangemap v1.7.1
+5sha2 v0.10.9 (*)
+5stringprep v0.1.5
+6unicode-bidi v0.3.18
+6unicode-normalization v0.1.25 (*)
+6unicode-properties v0.1.4
+5thiserror v2.0.18 (*)
+5ttf-parser v0.25.1
+5weezl v0.1.12
+4postscript v0.14.1
+4type1-encoding-parser v0.1.1
+5pom v1.1.0
+4unicode-normalization v0.1.25 (*)
+3reqwest v0.13.2 (*)
+3schemars v1.2.1 (*)
+3secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3sha2 v0.11.0 (*)
+3tempfile v3.27.0 (*)
+3thiserror v2.0.18 (*)
+3tokio v1.52.1 (*)
+3tracing v0.1.44 (*)
+3uuid v1.23.1 (*)
+3workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+3axum v0.8.9 (*)
+3error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+3filetime v0.2.27 (*)
+3jsonschema v0.33.0 (*)
+3tokio v1.52.1 (*)
+3workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+2tracing v0.1.44 (*)
+2tungstenite v0.28.0 (*)
+2uuid v1.23.1 (*)
+2wip-client v0.2.0
+3wip-http v0.2.0
+4base64 v0.22.1
+4http v1.4.0 (*)
+4serde v1.0.228 (*)
+4serde_json v1.0.149 (*)
+4url v2.5.8 (*)
+4wip-protocol v0.2.0
+3wip-protocol v0.2.0
+2wip-http v0.2.0 (*)
+2wip-protocol v0.2.0
+2wip-text-view v0.2.0
+3wip-protocol v0.2.0
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+2yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime)
+3async-trait v0.1.89 (proc-macro) (*)
+3fs4 v0.13.1 (*)
+3jsonschema v0.33.0 (*)
+3manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+3serde v1.0.228 (*)
+3serde_json v1.0.149 (*)
+3server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+3sha2 v0.11.0 (*)
+3tempfile v3.27.0 (*)
+3thiserror v2.0.18 (*)
+3tokio v1.52.1 (*)
+3tokio-util v0.7.18 (*)
+3wasmparser v0.244.0 (*)
+3wasmtime v38.0.4
+4anyhow v1.0.102
+4async-trait v0.1.89 (proc-macro) (*)
+4bitflags v2.11.0
+4bumpalo v3.20.2 (*)
+4cfg-if v1.0.4
+4encoding_rs v0.8.35 (*)
+4hashbrown v0.15.5 (*)
+4indexmap v2.14.0 (*)
+4libc v0.2.186
+4log v0.4.29
+4memfd v0.6.6
+5rustix v1.1.4 (*)
+4object v0.37.3
+5crc32fast v1.5.0 (*)
+5hashbrown v0.15.5 (*)
+5indexmap v2.14.0 (*)
+5memchr v2.8.0
+4once_cell v1.21.4
+4postcard v1.1.3
+5cobs v0.3.0
+6thiserror v2.0.18 (*)
+5serde v1.0.228 (*)
+4pulley-interpreter v38.0.4
+5cranelift-bitset v0.125.4
+6serde v1.0.228 (*)
+6serde_derive v1.0.228 (proc-macro) (*)
+5log v0.4.29
+5pulley-macros v38.0.4 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+5wasmtime-internal-math v38.0.4
+6libm v0.2.16
+4rustix v1.1.4 (*)
+4semver v1.0.27 (*)
+4serde v1.0.228 (*)
+4serde_derive v1.0.228 (proc-macro) (*)
+4smallvec v1.15.1 (*)
+4target-lexicon v0.13.5
+4wasmparser v0.239.0
+5bitflags v2.11.0
+5semver v1.0.27 (*)
+5serde v1.0.228 (*)
+4wasmtime-environ v38.0.4
+5anyhow v1.0.102
+5cranelift-bitset v0.125.4 (*)
+5cranelift-entity v0.125.4
+6cranelift-bitset v0.125.4 (*)
+6serde v1.0.228 (*)
+6serde_derive v1.0.228 (proc-macro) (*)
+5gimli v0.32.3
+6indexmap v2.14.0 (*)
+5indexmap v2.14.0 (*)
+5log v0.4.29
+5object v0.37.3 (*)
+5postcard v1.1.3 (*)
+5semver v1.0.27 (*)
+5serde v1.0.228 (*)
+5serde_derive v1.0.228 (proc-macro) (*)
+5smallvec v1.15.1 (*)
+5target-lexicon v0.13.5
+5wasm-encoder v0.239.0
+6leb128fmt v0.1.0
+5wasmparser v0.239.0 (*)
+5wasmprinter v0.239.0
+6anyhow v1.0.102
+6termcolor v1.4.1
+6wasmparser v0.239.0 (*)
+5wasmtime-internal-component-util v38.0.4
+4wasmtime-internal-component-macro v38.0.4 (proc-macro)
+5anyhow v1.0.102
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+5wasmtime-internal-component-util v38.0.4
+5wasmtime-internal-wit-bindgen v38.0.4
+6anyhow v1.0.102
+6bitflags v2.11.0
+6heck v0.5.0
+6indexmap v2.14.0 (*)
+6wit-parser v0.239.0
+7anyhow v1.0.102
+7id-arena v2.3.0
+7indexmap v2.14.0 (*)
+7log v0.4.29
+7semver v1.0.27
+7serde v1.0.228 (*)
+7serde_derive v1.0.228 (proc-macro) (*)
+7serde_json v1.0.149 (*)
+7unicode-xid v0.2.6
+7wasmparser v0.239.0
+8bitflags v2.11.0
+8semver v1.0.27
+5wit-parser v0.239.0 (*)
+4wasmtime-internal-component-util v38.0.4
+4wasmtime-internal-cranelift v38.0.4
+5anyhow v1.0.102
+5cfg-if v1.0.4
+5cranelift-codegen v0.125.4
+6bumpalo v3.20.2 (*)
+6cranelift-assembler-x64 v0.125.4
+7cranelift-assembler-x64-meta v0.125.4
+8cranelift-srcgen v0.125.4
+6cranelift-bforest v0.125.4
+7cranelift-entity v0.125.4 (*)
+6cranelift-bitset v0.125.4 (*)
+6cranelift-codegen-shared v0.125.4
+6cranelift-control v0.125.4
+7arbitrary v1.5.0
+6cranelift-entity v0.125.4 (*)
+6gimli v0.32.3 (*)
+6hashbrown v0.15.5 (*)
+6log v0.4.29
+6pulley-interpreter v38.0.4 (*)
+6regalloc2 v0.13.5
+7allocator-api2 v0.2.21
+7bumpalo v3.20.2 (*)
+7hashbrown v0.15.5 (*)
+7log v0.4.29
+7rustc-hash v2.1.2
+7smallvec v1.15.1 (*)
+6rustc-hash v2.1.2
+6smallvec v1.15.1 (*)
+6target-lexicon v0.13.5
+6wasmtime-internal-math v38.0.4 (*)
+6cranelift-codegen-meta v0.125.4
+7cranelift-assembler-x64-meta v0.125.4 (*)
+7cranelift-codegen-shared v0.125.4
+7cranelift-srcgen v0.125.4
+7heck v0.5.0
+7pulley-interpreter v38.0.4
+8cranelift-bitset v0.125.4
+8log v0.4.29
+8pulley-macros v38.0.4 (proc-macro) (*)
+6cranelift-isle v0.125.4
+5cranelift-control v0.125.4 (*)
+5cranelift-entity v0.125.4 (*)
+5cranelift-frontend v0.125.4
+6cranelift-codegen v0.125.4 (*)
+6log v0.4.29
+6smallvec v1.15.1 (*)
+6target-lexicon v0.13.5
+5cranelift-native v0.125.4
+6cranelift-codegen v0.125.4 (*)
+6target-lexicon v0.13.5
+5gimli v0.32.3 (*)
+5itertools v0.14.0 (*)
+5log v0.4.29
+5object v0.37.3 (*)
+5pulley-interpreter v38.0.4 (*)
+5smallvec v1.15.1 (*)
+5target-lexicon v0.13.5
+5thiserror v2.0.18 (*)
+5wasmparser v0.239.0 (*)
+5wasmtime-environ v38.0.4 (*)
+5wasmtime-internal-math v38.0.4 (*)
+5wasmtime-internal-unwinder v38.0.4
+6anyhow v1.0.102
+6cfg-if v1.0.4
+6cranelift-codegen v0.125.4 (*)
+6log v0.4.29
+6object v0.37.3 (*)
+5wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+4wasmtime-internal-fiber v38.0.4
+5anyhow v1.0.102
+5cfg-if v1.0.4
+5libc v0.2.186
+5rustix v1.1.4 (*)
+5wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro) (*)
+5cc v1.2.59 (*)
+5wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro) (*)
+4wasmtime-internal-jit-icache-coherence v38.0.4
+5anyhow v1.0.102
+5cfg-if v1.0.4
+5libc v0.2.186
+4wasmtime-internal-math v38.0.4 (*)
+4wasmtime-internal-slab v38.0.4
+4wasmtime-internal-unwinder v38.0.4 (*)
+4wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro) (*)
+4cc v1.2.59 (*)
+4wasmtime-internal-versioned-export-macros v38.0.4 (proc-macro) (*)
+3tempfile v3.27.0 (*)
+3tokio v1.52.1 (*)
+3wasmprinter v0.244.0
+4anyhow v1.0.102
+4termcolor v1.4.1
+4wasmparser v0.244.0 (*)
+3wat v1.258.0 (*)
+3wit-component v0.244.0 (*)
+3wit-parser v0.244.0 (*)
+2axum v0.8.9 (*)
+2dotenv v0.15.0
+2futures v0.3.32 (*)
+2serial_test v3.5.0 (*)
+2syn v2.0.117
+3proc-macro2 v1.0.106
+4unicode-ident v1.0.24
+3quote v1.0.45
+4proc-macro2 v1.0.106 (*)
+3unicode-ident v1.0.24
+2tempfile v3.27.0 (*)
+2tokio v1.52.1 (*)
+2tracing-subscriber v0.3.23 (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+1async-trait v0.1.89 (proc-macro) (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+1futures v0.3.32 (*)
+1tempfile v3.27.0 (*)
+1tokio v1.52.1 (*)
+
+0subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv) (*)
+
+0subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+
+0subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+
+0ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+
+0tools v0.1.0 (/home/hare/Projects/yoi/crates/tools) (*)
+
+0tui v0.1.0 (/home/hare/Projects/yoi/crates/tui)
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+1async-trait v0.1.89 (proc-macro) (*)
+1base64 v0.22.1
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client) (*)
+1crossterm v0.28.1
+2bitflags v2.11.0
+2mio v1.2.0 (*)
+2parking_lot v0.12.5 (*)
+2rustix v0.38.44
+3bitflags v2.11.0
+3linux-raw-sys v0.4.15
+2signal-hook v0.3.18
+3libc v0.2.186
+3signal-hook-registry v1.4.8 (*)
+2signal-hook-mio v0.2.5
+3libc v0.2.186
+3mio v1.2.0 (*)
+3signal-hook v0.3.18 (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+1pulldown-cmark v0.13.3
+2bitflags v2.11.0
+2memchr v2.8.0
+2unicase v2.9.0
+1ratatui v0.30.0
+2instability v0.3.12 (proc-macro)
+3darling v0.23.0
+4darling_core v0.23.0
+5ident_case v1.0.1
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5strsim v0.11.1
+5syn v2.0.117 (*)
+4darling_macro v0.23.0 (proc-macro)
+5darling_core v0.23.0 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+3indoc v2.0.7 (proc-macro)
+4rustversion v1.0.22 (proc-macro)
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3syn v2.0.117 (*)
+2ratatui-core v0.1.0
+3bitflags v2.11.0
+3compact_str v0.9.0
+4castaway v0.2.4
+5rustversion v1.0.22 (proc-macro)
+4cfg-if v1.0.4
+4itoa v1.0.18
+4rustversion v1.0.22 (proc-macro)
+4ryu v1.0.23
+4static_assertions v1.1.0
+3hashbrown v0.16.1
+4allocator-api2 v0.2.21
+4equivalent v1.0.2
+4foldhash v0.2.0
+3indoc v2.0.7 (proc-macro) (*)
+3itertools v0.14.0 (*)
+3kasuari v0.4.12
+4hashbrown v0.16.1 (*)
+4thiserror v2.0.18 (*)
+3lru v0.16.3
+4hashbrown v0.16.1 (*)
+3strum v0.27.2
+4strum_macros v0.27.2 (proc-macro)
+5heck v0.5.0
+5proc-macro2 v1.0.106 (*)
+5quote v1.0.45 (*)
+5syn v2.0.117 (*)
+3thiserror v2.0.18 (*)
+3unicode-segmentation v1.13.2
+3unicode-truncate v2.0.1
+4itertools v0.14.0 (*)
+4unicode-segmentation v1.13.2
+4unicode-width v0.2.2
+3unicode-width v0.2.2
+2ratatui-crossterm v0.1.0
+3cfg-if v1.0.4
+3crossterm v0.29.0
+4bitflags v2.11.0
+4derive_more v2.1.1 (*)
+4document-features v0.2.12 (proc-macro)
+5litrs v1.0.0
+4mio v1.2.0 (*)
+4parking_lot v0.12.5 (*)
+4rustix v1.1.4 (*)
+4signal-hook v0.3.18 (*)
+4signal-hook-mio v0.2.5 (*)
+3instability v0.3.12 (proc-macro) (*)
+3ratatui-core v0.1.0 (*)
+2ratatui-macros v0.7.0
+3ratatui-core v0.1.0 (*)
+3ratatui-widgets v0.3.0
+4bitflags v2.11.0
+4hashbrown v0.16.1 (*)
+4indoc v2.0.7 (proc-macro) (*)
+4instability v0.3.12 (proc-macro) (*)
+4itertools v0.14.0 (*)
+4line-clipping v0.3.7
+5bitflags v2.11.0
+4ratatui-core v0.1.0 (*)
+4strum v0.27.2 (*)
+4time v0.3.47
+5deranged v0.5.8
+6powerfmt v0.2.0
+5itoa v1.0.18
+5libc v0.2.186
+5num-conv v0.2.1
+5num_threads v0.1.7
+5powerfmt v0.2.0
+5time-core v0.1.8
+5time-macros v0.2.27 (proc-macro)
+6num-conv v0.2.1
+6time-core v0.1.8
+4unicode-segmentation v1.13.2
+4unicode-width v0.2.2
+2ratatui-widgets v0.3.0 (*)
+1secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+1standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone) (*)
+1thiserror v2.0.18 (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+1tokio v1.52.1 (*)
+1toml v1.1.2+spec-1.1.0 (*)
+1unicode-width v0.2.2
+1uuid v1.23.1 (*)
+1async-trait v0.1.89 (proc-macro) (*)
+1tempfile v3.27.0 (*)
+1worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime)
+2agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+2api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros) (*)
+2async-trait v0.1.89 (proc-macro) (*)
+2axum v0.8.9 (*)
+2base64 v0.22.1
+2chrono v0.4.44 (*)
+2decodal v0.4.1 (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2flow v0.1.0 (/home/hare/Projects/yoi/crates/flow) (*)
+2fs4 v0.13.1 (*)
+2futures v0.3.32 (*)
+2libc v0.2.186
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+2plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan) (*)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+2reqwest v0.13.2 (*)
+2ring v0.17.14
+3cfg-if v1.0.4
+3getrandom v0.2.17
+4cfg-if v1.0.4
+4libc v0.2.186
+3untrusted v0.9.0
+3cc v1.2.59 (*)
+2runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api) (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+2sha2 v0.11.0 (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+2tar v0.4.46
+3filetime v0.2.27 (*)
+3libc v0.2.186
+3xattr v1.6.1
+4rustix v1.1.4 (*)
+2thiserror v2.0.18 (*)
+2tokio v1.52.1 (*)
+2tokio-util v0.7.18 (*)
+2toml v1.1.2+spec-1.1.0 (*)
+2tower v0.5.3 (*)
+2tracing v0.1.44 (*)
+2tracing-subscriber v0.3.23 (*)
+2url v2.5.8 (*)
+2uuid v1.23.1 (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+2worker v0.1.0 (/home/hare/Projects/yoi/crates/worker) (*)
+2yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime) (*)
+2zeroize v1.8.2
+2decodal v0.4.1 (*)
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2sha2 v0.11.0 (*)
+2tar v0.4.46
+3filetime v0.2.27
+4cfg-if v1.0.4
+4libc v0.2.186
+3libc v0.2.186
+3xattr v1.6.1
+4rustix v1.1.4 (*)
+2thiserror v2.0.18 (*)
+2agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+2futures v0.3.32 (*)
+2serial_test v3.5.0 (*)
+2tempfile v3.27.0 (*)
+2tokio v1.52.1 (*)
+2tokio-tungstenite v0.29.0 (*)
+2tools v0.1.0 (/home/hare/Projects/yoi/crates/tools) (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+2worker v0.1.0 (/home/hare/Projects/yoi/crates/worker) (*)
+
+0workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+
+0worker v0.1.0 (/home/hare/Projects/yoi/crates/worker) (*)
+
+0worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime) (*)
+
+0workspace-drive v0.1.0 (/home/hare/Projects/yoi/crates/workspace-drive) (*)
+
+0yoi v0.1.0 (/home/hare/Projects/yoi/crates/yoi)
+1chrono v0.4.44 (*)
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client) (*)
+1error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+1feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+1fs4 v0.13.1 (*)
+1futures v0.3.32 (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+1reqwest v0.13.2 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+1session-analytics v0.1.0 (/home/hare/Projects/yoi/crates/session-analytics) (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+1standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone) (*)
+1ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+1tokio v1.52.1 (*)
+1tokio-tungstenite v0.29.0 (*)
+1toml v1.1.2+spec-1.1.0 (*)
+1tui v0.1.0 (/home/hare/Projects/yoi/crates/tui) (*)
+1uuid v1.23.1 (*)
+1workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+1tempfile v3.27.0 (*)
+
+0yoi-e2e v0.0.0 (/home/hare/Projects/yoi/tests/e2e)
+1libc v0.2.186
+1protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+1reqwest v0.13.2 (*)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1sha2 v0.11.0 (*)
+1tempfile v3.27.0 (*)
+1tungstenite v0.29.0 (*)
+1agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+1async-trait v0.1.89 (proc-macro) (*)
+1chrono v0.4.44 (*)
+1client v0.1.0 (/home/hare/Projects/yoi/crates/client) (*)
+1config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source) (*)
+1futures v0.3.32 (*)
+1manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+1rusqlite v0.37.0 (*)
+1server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+1session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+1standalone v0.1.0 (/home/hare/Projects/yoi/crates/standalone) (*)
+1tokio v1.52.1 (*)
+1toml v1.1.2+spec-1.1.0 (*)
+1uuid v1.23.1 (*)
+1webauthn-authenticator-rs v0.5.5
+2async-stream v0.3.6
+3async-stream-impl v0.3.6 (proc-macro)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+3futures-core v0.3.32
+3pin-project-lite v0.2.17
+2async-trait v0.1.89 (proc-macro) (*)
+2base64 v0.21.7
+2base64urlsafedata v0.5.5 (*)
+2bitflags v1.3.2
+2futures v0.3.32 (*)
+2hex v0.4.3
+2nom v7.1.3 (*)
+2num-derive v0.4.2 (proc-macro)
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3syn v2.0.117 (*)
+2num-traits v0.2.19 (*)
+2openssl v0.10.76 (*)
+2openssl-sys v0.9.112 (*)
+2serde v1.0.228 (*)
+2serde_bytes v0.11.19
+3serde_core v1.0.228
+2serde_cbor_2 v0.13.0
+3half v2.7.1
+4cfg-if v1.0.4
+4zerocopy v0.8.48 (*)
+3serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2thiserror v1.0.69
+3thiserror-impl v1.0.69 (proc-macro)
+4proc-macro2 v1.0.106 (*)
+4quote v1.0.45 (*)
+4syn v2.0.117 (*)
+2tokio v1.52.1 (*)
+2tokio-stream v0.1.19
+3futures-core v0.3.32
+3pin-project-lite v0.2.17
+3tokio v1.52.1 (*)
+3tokio-util v0.7.18 (*)
+2tracing v0.1.44 (*)
+2unicode-normalization v0.1.25 (*)
+2url v2.5.8 (*)
+2uuid v1.23.1 (*)
+2webauthn-rs-core v0.5.5
+3base64 v0.21.7
+3base64urlsafedata v0.5.5 (*)
+3der-parser v9.0.0
+4asn1-rs v0.6.2
+5asn1-rs-derive v0.5.1 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+6synstructure v0.13.2 (*)
+5asn1-rs-impl v0.2.0 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+5displaydoc v0.2.5 (proc-macro) (*)
+5nom v7.1.3 (*)
+5num-traits v0.2.19 (*)
+5rusticata-macros v4.1.0
+6nom v7.1.3 (*)
+5thiserror v1.0.69 (*)
+5time v0.3.47 (*)
+4displaydoc v0.2.5 (proc-macro) (*)
+4nom v7.1.3 (*)
+4num-bigint v0.4.8 (*)
+4num-traits v0.2.19 (*)
+4rusticata-macros v4.1.0 (*)
+3hex v0.4.3
+3nom v7.1.3 (*)
+3openssl v0.10.76 (*)
+3openssl-sys v0.9.112 (*)
+3rand v0.9.4 (*)
+3rand_chacha v0.9.0 (*)
+3serde v1.0.228 (*)
+3serde_cbor_2 v0.13.0 (*)
+3serde_json v1.0.149 (*)
+3thiserror v1.0.69 (*)
+3tracing v0.1.44 (*)
+3url v2.5.8 (*)
+3uuid v1.23.1 (*)
+3webauthn-attestation-ca v0.5.5
+4base64urlsafedata v0.5.5 (*)
+4openssl v0.10.76 (*)
+4openssl-sys v0.9.112 (*)
+4serde v1.0.228 (*)
+4tracing v0.1.44 (*)
+4uuid v1.23.1 (*)
+3webauthn-rs-proto v0.5.5 (*)
+3x509-parser v0.16.0
+4asn1-rs v0.6.2 (*)
+4data-encoding v2.11.0
+4der-parser v9.0.0 (*)
+4lazy_static v1.5.0
+4nom v7.1.3 (*)
+4oid-registry v0.7.1
+5asn1-rs v0.6.2 (*)
+4rusticata-macros v4.1.0 (*)
+4thiserror v1.0.69 (*)
+4time v0.3.47 (*)
+2webauthn-rs-proto v0.5.5 (*)
+1webauthn-rs-proto v0.5.5 (*)
+1wiremock v0.6.5 (*)
+1workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+1worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime) (*)
+1yoi-workspace-server v0.1.0 (/home/hare/Projects/yoi/crates/workspace-server)
+2api-macros v0.1.0 (/home/hare/Projects/yoi/crates/api-macros) (*)
+2async-trait v0.1.89 (proc-macro) (*)
+2axum v0.8.9 (*)
+2base64 v0.22.1
+2chrono v0.4.44 (*)
+2config-source v0.1.0 (/home/hare/Projects/yoi/crates/config-source) (*)
+2content-history v0.1.0 (/home/hare/Projects/yoi/crates/content-history) (*)
+2content-history-adapters v0.1.0 (/home/hare/Projects/yoi/crates/content-history-adapters) (*)
+2content-history-store v0.1.0 (/home/hare/Projects/yoi/crates/content-history-store) (*)
+2error-contract v0.1.0 (/home/hare/Projects/yoi/crates/error-contract) (*)
+2feature-permissions v0.1.0 (/home/hare/Projects/yoi/crates/feature-permissions) (*)
+2feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage) (*)
+2flate2 v1.1.9 (*)
+2flow v0.1.0 (/home/hare/Projects/yoi/crates/flow) (*)
+2futures v0.3.32 (*)
+2job v0.1.0 (/home/hare/Projects/yoi/crates/job) (*)
+2manifest v0.1.0 (/home/hare/Projects/yoi/crates/manifest) (*)
+2memory v0.1.0 (/home/hare/Projects/yoi/crates/memory) (*)
+2merge-request v0.1.0 (/home/hare/Projects/yoi/crates/merge-request) (*)
+2plugin-plan v0.1.0 (/home/hare/Projects/yoi/crates/plugin-plan) (*)
+2project-record v0.1.0 (/home/hare/Projects/yoi/crates/project-record)
+2protocol v0.1.0 (/home/hare/Projects/yoi/crates/protocol) (*)
+2reqwest v0.13.2 (*)
+2ring v0.17.14 (*)
+2runtime-api v0.1.0 (/home/hare/Projects/yoi/crates/runtime-api) (*)
+2rusqlite v0.37.0 (*)
+2schemars v1.2.1 (*)
+2secrets v0.1.0 (/home/hare/Projects/yoi/crates/secrets) (*)
+2serde v1.0.228 (*)
+2serde_json v1.0.149 (*)
+2serde_yaml v0.9.34+deprecated (*)
+2server-api v0.1.0 (/home/hare/Projects/yoi/crates/server-api) (*)
+2session-store v0.1.0 (/home/hare/Projects/yoi/crates/session-store) (*)
+2sha2 v0.11.0 (*)
+2ssh-key v0.6.7
+3bcrypt-pbkdf v0.10.0
+4blowfish v0.9.1
+5byteorder v1.5.0
+5cipher v0.4.4 (*)
+4pbkdf2 v0.12.2
+5digest v0.10.7 (*)
+4sha2 v0.10.9 (*)
+3ed25519-dalek v2.2.0
+4curve25519-dalek v4.1.3
+5cfg-if v1.0.4
+5cpufeatures v0.2.17
+5curve25519-dalek-derive v0.1.1 (proc-macro)
+6proc-macro2 v1.0.106 (*)
+6quote v1.0.45 (*)
+6syn v2.0.117 (*)
+5digest v0.10.7 (*)
+5subtle v2.6.1
+5rustc_version v0.4.1 (*)
+4ed25519 v2.2.3
+5signature v2.2.0
+4sha2 v0.10.9 (*)
+4subtle v2.6.1
+3rand_core v0.6.4
+3sec1 v0.7.3
+4base16ct v0.2.0
+4generic-array v0.14.7 (*)
+3sha2 v0.10.9 (*)
+3signature v2.2.0
+3ssh-cipher v0.2.0
+4aes v0.8.4 (*)
+4aes-gcm v0.10.3
+5aead v0.5.2
+6crypto-common v0.1.7 (*)
+6generic-array v0.14.7 (*)
+5aes v0.8.4 (*)
+5cipher v0.4.4 (*)
+5ctr v0.9.2
+6cipher v0.4.4 (*)
+5ghash v0.5.1
+6opaque-debug v0.3.1
+6polyval v0.6.2
+7cfg-if v1.0.4
+7cpufeatures v0.2.17
+7opaque-debug v0.3.1
+7universal-hash v0.5.1
+8crypto-common v0.1.7 (*)
+8subtle v2.6.1
+5subtle v2.6.1
+4cbc v0.1.2 (*)
+4chacha20 v0.9.1
+5cfg-if v1.0.4
+5cipher v0.4.4 (*)
+5cpufeatures v0.2.17
+4cipher v0.4.4 (*)
+4ctr v0.9.2 (*)
+4poly1305 v0.8.0
+5cpufeatures v0.2.17
+5opaque-debug v0.3.1
+5universal-hash v0.5.1 (*)
+4ssh-encoding v0.2.0
+5base64ct v1.8.3
+5pem-rfc7468 v0.7.0
+6base64ct v1.8.3
+5sha2 v0.10.9 (*)
+4subtle v2.6.1
+3ssh-encoding v0.2.0 (*)
+3subtle v2.6.1
+3zeroize v1.8.2
+2subjektiv v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv) (*)
+2subjektiv-api v0.1.0 (/home/hare/Projects/yoi/crates/subjektiv-api) (*)
+2thiserror v2.0.18 (*)
+2ticket v0.1.0 (/home/hare/Projects/yoi/crates/ticket) (*)
+2tokio v1.52.1 (*)
+2tokio-tungstenite v0.29.0 (*)
+2tokio-util v0.7.18 (*)
+2toml v1.1.2+spec-1.1.0 (*)
+2tower v0.5.3 (*)
+2tracing v0.1.44 (*)
+2tracing-subscriber v0.3.23 (*)
+2ts-rs v12.0.1 (*)
+2url v2.5.8 (*)
+2uuid v1.23.1 (*)
+2webauthn-rs v0.5.5
+3base64urlsafedata v0.5.5 (*)
+3serde v1.0.228 (*)
+3tracing v0.1.44 (*)
+3url v2.5.8 (*)
+3uuid v1.23.1 (*)
+3webauthn-rs-core v0.5.5 (*)
+2webauthn-rs-proto v0.5.5 (*)
+2workdir v0.1.0 (/home/hare/Projects/yoi/crates/workdir) (*)
+2worker v0.1.0 (/home/hare/Projects/yoi/crates/worker) (*)
+2worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime) (*)
+2workspace-drive v0.1.0 (/home/hare/Projects/yoi/crates/workspace-drive) (*)
+2yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime) (*)
+2zeroize v1.8.2
+2agen v0.2.1 (/home/hare/Projects/yoi/crates/agen) (*)
+2client v0.1.0 (/home/hare/Projects/yoi/crates/client) (*)
+2feature-storage v0.1.0 (/home/hare/Projects/yoi/crates/feature-storage) (*)
+2native-tls v0.2.18 (*)
+2rusqlite v0.37.0 (*)
+2tempfile v3.27.0 (*)
+2tokio v1.52.1 (*)
+2tokio-native-tls v0.3.1 (*)
+2tools v0.1.0 (/home/hare/Projects/yoi/crates/tools) (*)
+2tower v0.5.3 (*)
+2webauthn-authenticator-rs v0.5.5 (*)
+2wip-protocol v0.2.0
+2worker-runtime v0.1.0 (/home/hare/Projects/yoi/crates/worker-runtime) (*)
+2yoi v0.1.0 (/home/hare/Projects/yoi/crates/yoi) (*)
+
+0yoi-plugin-pdk v0.1.0 (/home/hare/Projects/yoi/crates/plugin-pdk)
+1serde v1.0.228 (*)
+1serde_json v1.0.149 (*)
+1thiserror v2.0.18 (*)
+1wit-bindgen v0.51.0
+2bitflags v2.11.0
+2wit-bindgen-rust-macro v0.51.0 (proc-macro)
+3anyhow v1.0.102
+3prettyplease v0.2.37
+4proc-macro2 v1.0.106 (*)
+4syn v2.0.117 (*)
+3proc-macro2 v1.0.106 (*)
+3quote v1.0.45 (*)
+3syn v2.0.117 (*)
+3wit-bindgen-core v0.51.0
+4anyhow v1.0.102
+4heck v0.5.0
+4wit-parser v0.244.0 (*)
+3wit-bindgen-rust v0.51.0
+4anyhow v1.0.102
+4heck v0.5.0
+4indexmap v2.14.0 (*)
+4prettyplease v0.2.37 (*)
+4syn v2.0.117 (*)
+4wasm-metadata v0.244.0 (*)
+4wit-bindgen-core v0.51.0 (*)
+4wit-component v0.244.0 (*)
+1tempfile v3.27.0 (*)
+1toml v1.1.2+spec-1.1.0 (*)
+1wasmparser v0.244.0 (*)
+1wit-component v0.244.0 (*)
+1wit-parser v0.244.0 (*)
+
+0yoi-plugin-runtime v0.1.0 (/home/hare/Projects/yoi/crates/plugin-runtime) (*)
+
+0yoi-workspace-server v0.1.0 (/home/hare/Projects/yoi/crates/workspace-server) (*)

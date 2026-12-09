@@ -1,0 +1,6 @@
+timeout 120s nice -n 15 ionice -c 3 node inventory.cjs (read-only tracked files + saved metadata)
+
+real	0m2.590s
+user	0m2.305s
+sys	0m0.211s
+exit=0

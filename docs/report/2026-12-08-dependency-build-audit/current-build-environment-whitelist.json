@@ -1,0 +1,40 @@
+{
+  "observed": "2026-12-08T20:23:13.074Z",
+  "meaning": "current process only, not evidence for historical timing build",
+  "variables": {
+    "CARGO_BUILD_JOBS": {
+      "set": false
+    },
+    "CARGO_INCREMENTAL": {
+      "set": false
+    },
+    "RUSTC_WRAPPER": {
+      "set": true,
+      "value": "kache"
+    },
+    "RUSTC_WORKSPACE_WRAPPER": {
+      "set": false
+    },
+    "CARGO_BUILD_TARGET": {
+      "set": false
+    },
+    "CARGO_ENCODED_RUSTFLAGS": {
+      "set": false
+    },
+    "RUSTFLAGS": {
+      "set": false
+    },
+    "CARGO_PROFILE_DEV_DEBUG": {
+      "set": false
+    },
+    "CARGO_PROFILE_TEST_DEBUG": {
+      "set": false
+    },
+    "CARGO_PROFILE_TEST_OPT_LEVEL": {
+      "set": false
+    },
+    "CARGO_TARGET_DIR": {
+      "set": false
+    }
+  }
+}

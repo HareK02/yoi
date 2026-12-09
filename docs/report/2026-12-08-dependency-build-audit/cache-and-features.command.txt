@@ -1,0 +1,6 @@
+timeout 25s nice -n 15 ionice -c 3 node cache-and-features.cjs
+
+real	0m1.101s
+user	0m0.117s
+sys	0m0.075s
+exit=0

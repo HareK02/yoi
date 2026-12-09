@@ -1,0 +1,6 @@
+cargo tree --offline --locked --workspace --target x86_64-unknown-linux-gnu -e normal,build,dev --prefix depth
+
+real	0m0.237s
+user	0m0.161s
+sys	0m0.074s
+exit=0

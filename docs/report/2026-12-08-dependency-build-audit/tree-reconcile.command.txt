@@ -1,0 +1,6 @@
+timeout 60s nice -n 15 node tree-reconcile.cjs
+
+real	0m0.437s
+user	0m0.376s
+sys	0m0.122s
+exit=0

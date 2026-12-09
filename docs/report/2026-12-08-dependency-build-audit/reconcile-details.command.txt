@@ -1,0 +1,6 @@
+timeout 30s node reconcile-details.cjs
+
+real	0m0.139s
+user	0m0.086s
+sys	0m0.054s
+exit=0

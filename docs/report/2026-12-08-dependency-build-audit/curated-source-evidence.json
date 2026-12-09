@@ -1,0 +1,906 @@
+[
+  {
+    "ref": "Cargo.toml:2",
+    "text": "resolver = \"2\""
+  },
+  {
+    "ref": "Cargo.toml:52",
+    "text": "default-members = ["
+  },
+  {
+    "ref": "Cargo.toml:106",
+    "text": "[profile.dev]"
+  },
+  {
+    "ref": "Cargo.toml:107",
+    "text": "debug = \"line-tables-only\""
+  },
+  {
+    "ref": "Cargo.toml:109",
+    "text": "[profile.dev.package.\"*\"]"
+  },
+  {
+    "ref": "Cargo.toml:110",
+    "text": "debug = false"
+  },
+  {
+    "ref": "Cargo.toml:114",
+    "text": "[profile.test.package.libsqlite3-sys]"
+  },
+  {
+    "ref": "Cargo.toml:115",
+    "text": "opt-level = 2"
+  },
+  {
+    "ref": "Cargo.toml:119",
+    "text": "[profile.test.package.yoi-workspace-server]"
+  },
+  {
+    "ref": "Cargo.toml:120",
+    "text": "opt-level = 1"
+  },
+  {
+    "ref": "Cargo.toml:124",
+    "text": "[profile.test.package.\"sha2:0.11.0\"]"
+  },
+  {
+    "ref": "Cargo.toml:125",
+    "text": "opt-level = 2"
+  },
+  {
+    "ref": "Cargo.toml:127",
+    "text": "[profile.test.package.decodal]"
+  },
+  {
+    "ref": "Cargo.toml:128",
+    "text": "opt-level = 2"
+  },
+  {
+    "ref": "Cargo.toml:130",
+    "text": "[profile.test.package.serde_json]"
+  },
+  {
+    "ref": "Cargo.toml:131",
+    "text": "opt-level = 2"
+  },
+  {
+    "ref": "Cargo.toml:198",
+    "text": "rusqlite = { version = \"0.37\", features = [\"backup\", \"bundled\"] }"
+  },
+  {
+    "ref": "Cargo.toml:200",
+    "text": "sha2 = \"0.11\""
+  },
+  {
+    "ref": "Cargo.toml:201",
+    "text": "ssh-key = { version = \"0.6.7\", features = [\"ed25519\", \"encryption\"] }"
+  },
+  {
+    "ref": "Cargo.toml:218",
+    "text": "webauthn-rs = { version = \"0.5.2\", features = [\"danger-allow-state-serialisation\", \"danger-credential-internals\"] }"
+  },
+  {
+    "ref": ".cargo/config.toml:1",
+    "text": "[build]"
+  },
+  {
+    "ref": ".cargo/config.toml:2",
+    "text": "rustc-wrapper = \"kache\""
+  },
+  {
+    "ref": ".cargo/config.toml:4",
+    "text": "# Cargoの子プロセスだけに適用し、hostや別checkoutのcacheを変更しない。"
+  },
+  {
+    "ref": ".cargo/config.toml:5",
+    "text": "[env]"
+  },
+  {
+    "ref": ".cargo/config.toml:6",
+    "text": "KACHE_CONFIG = { value = \"tools/kache.toml\", relative = true, force = true }"
+  },
+  {
+    "ref": ".cargo/config.toml:7",
+    "text": "KACHE_HOST_CONFIG = { value = \"\", force = true }"
+  },
+  {
+    "ref": ".cargo/config.toml:8",
+    "text": "KACHE_CACHE_DIR = { value = \".kache.local/cache\", relative = true, force = true }"
+  },
+  {
+    "ref": ".cargo/config.toml:9",
+    "text": "KACHE_RUNTIME_DIR = { value = \".kache.local/runtime\", relative = true, force = true }"
+  },
+  {
+    "ref": "tools/kache.toml:1",
+    "text": "# repo専用cache以外のtarget回収・共有・remote接続を行わない。"
+  },
+  {
+    "ref": "tools/kache.toml:2",
+    "text": "[cache]"
+  },
+  {
+    "ref": "tools/kache.toml:3",
+    "text": "local_only = true"
+  },
+  {
+    "ref": "tools/kache.toml:4",
+    "text": "local_max_size = \"1GiB\""
+  },
+  {
+    "ref": "tools/kache.toml:5",
+    "text": "min_store_compile_ms = 0"
+  },
+  {
+    "ref": "tools/kache.toml:6",
+    "text": "auto_gc = false"
+  },
+  {
+    "ref": "tools/kache.toml:7",
+    "text": "auto_recover_min_free_bytes = 0"
+  },
+  {
+    "ref": "tools/kache.toml:8",
+    "text": "auto_recover_targets = false"
+  },
+  {
+    "ref": "tools/kache.toml:9",
+    "text": "auto_clean_orphaned_targets = false"
+  },
+  {
+    "ref": "tools/kache.toml:10",
+    "text": "auto_clean_idle_targets_days = 0"
+  },
+  {
+    "ref": "tools/kache.toml:11",
+    "text": "auto_clean_unused_units_days = 0"
+  },
+  {
+    "ref": "tools/kache.toml:12",
+    "text": "auto_clean_superseded_executables = 0"
+  },
+  {
+    "ref": "tools/kache.toml:13",
+    "text": "auto_share_target_files = false"
+  },
+  {
+    "ref": "tools/kache.toml:14",
+    "text": "seed_new_targets = false"
+  },
+  {
+    "ref": "tools/kache.toml:15",
+    "text": "seed_incremental = false"
+  },
+  {
+    "ref": "tools/kache.toml:16",
+    "text": "adaptive_incremental = false"
+  },
+  {
+    "ref": "tools/kache.toml:17",
+    "text": "out_dir_alias = false"
+  },
+  {
+    "ref": "tools/kache.toml:18",
+    "text": "daemon_publish = false"
+  },
+  {
+    "ref": "tools/kache.toml:19",
+    "text": "daemon_idle_timeout_secs = 10"
+  },
+  {
+    "ref": "tools/kache.toml:20",
+    "text": "trust_daemon_execution = false"
+  },
+  {
+    "ref": "tools/kache.toml:21",
+    "text": "scheduler = false"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:13",
+    "text": "[features]"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:18",
+    "text": "api-macros = { workspace = true, features = [\"axum\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:21",
+    "text": "axum = { workspace = true, features = [\"ws\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:22",
+    "text": "chrono = { version = \"0.4\", default-features = false, features = [\"clock\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:43",
+    "text": "yoi-plugin-runtime = { path = \"../plugin-runtime\" }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:44",
+    "text": "tokio-util = { version = \"0.7\", features = [\"rt\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:47",
+    "text": "reqwest = { version = \"0.13\", default-features = false, features = [\"blocking\", \"json\", \"native-tls\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:49",
+    "text": "rusqlite = { workspace = true, features = [\"functions\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:50",
+    "text": "serde = { workspace = true, features = [\"derive\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:54",
+    "text": "ssh-key.workspace = true"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:59",
+    "text": "tokio = { workspace = true, features = [\"fs\", \"macros\", \"net\", \"rt-multi-thread\", \"signal\", \"sync\", \"time\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:61",
+    "text": "tokio-tungstenite = { workspace = true, features = [\"rustls-tls-webpki-roots\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:63",
+    "text": "workdir = { workspace = true, features = [\"http-client\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:64",
+    "text": "worker-runtime.workspace = true"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:71",
+    "text": "uuid = { workspace = true, features = [\"v7\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:73",
+    "text": "webauthn-rs = { workspace = true, features = [\"conditional-ui\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:74",
+    "text": "webauthn-rs-proto = \"0.5.5\""
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:78",
+    "text": "worker-runtime = { workspace = true, features = [\"test-support\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:79",
+    "text": "rusqlite = { workspace = true, features = [\"hooks\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:80",
+    "text": "feature-storage = { workspace = true, features = [\"test-support\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:81",
+    "text": "native-tls = \"0.2\""
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:82",
+    "text": "tokio-native-tls = \"0.3\""
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:88",
+    "text": "tower = { workspace = true, features = [\"util\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:89",
+    "text": "tokio = { workspace = true, features = [\"macros\", \"rt-multi-thread\", \"test-util\"] }"
+  },
+  {
+    "ref": "crates/workspace-server/Cargo.toml:90",
+    "text": "webauthn-authenticator-rs = { version = \"0.5.5\", default-features = false, features = [\"softpasskey\"] }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:16",
+    "text": "async-trait = { workspace = true }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:21",
+    "text": "yoi-plugin-runtime = { path = \"../plugin-runtime\" }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:30",
+    "text": "reqwest = { version = \"0.13\", default-features = false, features = [\"blocking\", \"native-tls\"] }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:32",
+    "text": "tokio = { workspace = true, features = [\"fs\", \"io-util\", \"macros\", \"net\", \"process\", \"rt-multi-thread\", \"signal\", \"sync\", \"time\"] }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:40",
+    "text": "chrono = \"0.4\""
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:43",
+    "text": "fs4 = { workspace = true, features = [\"sync\"] }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:56",
+    "text": "tungstenite = { version = \"0.28.0\", default-features = false, features = [\"handshake\", \"native-tls\", \"url\"] }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:57",
+    "text": "tokio-tungstenite = { version = \"0.28.0\", default-features = false, features = [\"native-tls\", \"connect\"] }"
+  },
+  {
+    "ref": "crates/worker/Cargo.toml:75",
+    "text": "syn = { version = \"2\", features = [\"full\", \"visit\"] }"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:20",
+    "text": "default = [\"ws-server\", \"fs-store\"]"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:21",
+    "text": "fs-store = [\"dep:fs4\"]"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:23",
+    "text": "test-support = [\"fs-store\", \"ws-server\", \"worker/test-support\"]"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:26",
+    "text": "http-server = [\"dep:api-macros\", \"dep:axum\", \"dep:tower\", \"dep:reqwest\"]"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:27",
+    "text": "ws-server = [\"http-server\", \"axum/ws\", \"tokio/sync\"]"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:38",
+    "text": "decodal.workspace = true"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:41",
+    "text": "manifest.workspace = true"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:42",
+    "text": "yoi-plugin-runtime = { path = \"../plugin-runtime\" }"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:69",
+    "text": "[build-dependencies]"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:70",
+    "text": "decodal.workspace = true"
+  },
+  {
+    "ref": "crates/worker-runtime/Cargo.toml:71",
+    "text": "manifest.workspace = true"
+  },
+  {
+    "ref": "crates/plugin-runtime/Cargo.toml:20",
+    "text": "jsonschema = { version = \"0.33.0\", default-features = false }"
+  },
+  {
+    "ref": "crates/plugin-runtime/Cargo.toml:21",
+    "text": "wasmparser = \"0.244.0\""
+  },
+  {
+    "ref": "crates/plugin-runtime/Cargo.toml:22",
+    "text": "wasmtime = { version = \"=38.0.4\", default-features = false, features = [\"async\", \"component-model\", \"cranelift\", \"runtime\", \"std\", \"threads\"] }"
+  },
+  {
+    "ref": "crates/plugin-runtime/Cargo.toml:26",
+    "text": "wit-component = { version = \"0.244.0\", features = [\"dummy-module\"] }"
+  },
+  {
+    "ref": "crates/plugin-runtime/Cargo.toml:27",
+    "text": "wit-parser = \"0.244.0\""
+  },
+  {
+    "ref": "crates/plugin-runtime/Cargo.toml:28",
+    "text": "wasmprinter = \"0.244.0\""
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:13",
+    "text": "use wasmtime::component::{Component, Linker, Resource, ResourceTable};"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:14",
+    "text": "use wasmtime::{Config, Engine, Store};"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:116",
+    "text": "    pub fn new(limits: Limits) -> wasmtime::Result<Self> {"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:142",
+    "text": "        let mut config = Config::new();"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:144",
+    "text": "            .async_support(true)"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:146",
+    "text": "            .consume_fuel(true)"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:147",
+    "text": "            .epoch_interruption(true)"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:148",
+    "text": "            .wasm_threads(false)"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:162",
+    "text": "    pub fn compile("
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:181",
+    "text": "        let component = Component::new(&self.engine, component_bytes)"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/executor.rs:196",
+    "text": "    pub async fn invoke("
+  },
+  {
+    "ref": "crates/plugin-runtime/src/sandbox.rs:5",
+    "text": "use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/sandbox.rs:12",
+    "text": "pub(crate) fn check_component_resources(bytes: &[u8]) -> wasmtime::Result<()> {"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/sandbox.rs:41",
+    "text": "    inner: StoreLimits,"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/sandbox.rs:77",
+    "text": "            inner: StoreLimitsBuilder::new()"
+  },
+  {
+    "ref": "crates/plugin-runtime/src/sandbox.rs:90",
+    "text": "impl ResourceLimiter for SandboxLimits {"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:1",
+    "text": "// Validate embedded resources with the same sealed archive reader used at runtime."
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:2",
+    "text": "// Keeping this module shared prevents a permissive build-only import loader from"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:3",
+    "text": "// accepting a catalog that the Runtime would reject."
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:4",
+    "text": "#[allow(dead_code)]"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:5",
+    "text": "#[path = \"src/profile_archive.rs\"]"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:6",
+    "text": "mod profile_archive;"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:8",
+    "text": "fn main() {"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:9",
+    "text": "    println!(\"cargo:rerun-if-changed=../../resources/profiles\");"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:10",
+    "text": "    println!(\"cargo:rerun-if-changed=../builtin-source/src/lib.rs\");"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:11",
+    "text": "    println!(\"cargo:rerun-if-changed=src/profile_archive.rs\");"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:12",
+    "text": "    let catalog = manifest::builtin_profile_catalog_snapshot();"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:13",
+    "text": "    let archive ="
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:14",
+    "text": "        profile_archive::ProfileSourceArchive::build(profile_archive::ProfileSourceArchiveInput {"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:15",
+    "text": "            id: catalog.id.to_owned(),"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:16",
+    "text": "            entrypoints: catalog.entrypoints,"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:17",
+    "text": "            imports: catalog.imports,"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:18",
+    "text": "            sources: catalog.sources,"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:19",
+    "text": "        })"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:20",
+    "text": "        .and_then(|archive| archive.verify())"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:21",
+    "text": "        .expect(\"invalid embedded Profile source archive\");"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:22",
+    "text": "    for selector in archive.reference().source_graph.entrypoints.keys() {"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:23",
+    "text": "        archive"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:24",
+    "text": "            .resolve_profile("
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:25",
+    "text": "                selector,"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:26",
+    "text": "                std::path::Path::new(\"/\"),"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:27",
+    "text": "                \"builtin-build-validation\","
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:28",
+    "text": "            )"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:29",
+    "text": "            .unwrap_or_else(|error| panic!(\"invalid embedded Profile {selector}: {error}\"));"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:30",
+    "text": "    }"
+  },
+  {
+    "ref": "crates/worker-runtime/build.rs:31",
+    "text": "}"
+  },
+  {
+    "ref": "crates/worker/build.rs:1",
+    "text": "fn main() {"
+  },
+  {
+    "ref": "crates/worker/build.rs:2",
+    "text": "    println!(\"cargo:rerun-if-changed=../../resources/prompts\");"
+  },
+  {
+    "ref": "crates/worker/build.rs:3",
+    "text": "}"
+  },
+  {
+    "ref": "crates/tools/Cargo.toml:10",
+    "text": "html5ever = \"0.26\""
+  },
+  {
+    "ref": "crates/tools/Cargo.toml:16",
+    "text": "pdf-extract = \"0.10.0\""
+  },
+  {
+    "ref": "crates/tools/Cargo.toml:17",
+    "text": "reqwest = { version = \"0.13\", default-features = false, features = [\"json\", \"native-tls\"] }"
+  },
+  {
+    "ref": "crates/tools/Cargo.toml:34",
+    "text": "filetime = \"0.2.27\""
+  },
+  {
+    "ref": "crates/tools/src/web.rs:9",
+    "text": "use html5ever::tendril::TendrilSink;"
+  },
+  {
+    "ref": "crates/tools/src/web.rs:11",
+    "text": "use markup5ever_rcdom::{Handle, NodeData, RcDom};"
+  },
+  {
+    "ref": "crates/tools/src/web.rs:888",
+    "text": "        tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem_by_pages(&bytes))"
+  },
+  {
+    "ref": "crates/tools/src/web.rs:938",
+    "text": "    let dom = match html5ever::parse_document(RcDom::default(), Default::default())"
+  },
+  {
+    "ref": "crates/fs-operation/Cargo.toml:9",
+    "text": "grep-matcher = \"0.1.8\""
+  },
+  {
+    "ref": "crates/fs-operation/Cargo.toml:10",
+    "text": "grep-regex = \"0.1.14\""
+  },
+  {
+    "ref": "crates/fs-operation/Cargo.toml:11",
+    "text": "grep-searcher = \"0.1.16\""
+  },
+  {
+    "ref": "crates/fs-operation/Cargo.toml:17",
+    "text": "sha2 = \"0.10.9\""
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:596",
+    "text": "    fn grep_request(path: &str, pattern: &str) -> GrepRequest {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1029",
+    "text": "    fn glob_and_grep_execute_as_bounded_provider_side_operations() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1077",
+    "text": "    fn grep_accepts_a_direct_file_without_searching_siblings() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1085",
+    "text": "        let mut request = grep_request(\"selected.txt\", \"needle\");"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1127",
+    "text": "    fn grep_direct_file_applies_glob_and_type_filters_for_every_output_mode() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1142",
+    "text": "                let mut request = grep_request(\"nested/selected.rs\", \"needle\");"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1154",
+    "text": "            let mut request = grep_request(\"nested/selected.rs\", \"needle\");"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1184",
+    "text": "    fn grep_direct_file_preserves_explicit_hidden_and_gitignored_behavior() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1201",
+    "text": "                grep_request(path, \"needle\"),"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1211",
+    "text": "    fn grep_direct_file_preserves_case_multiline_and_bounds() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1218",
+    "text": "        let mut case_request = grep_request(\"selected.txt\", \"needle\");"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1228",
+    "text": "        let mut multiline_request = grep_request(\"selected.txt\", \"start\\\\nfinish\");"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1236",
+    "text": "    fn grep_returns_not_found_for_a_missing_direct_path() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1245",
+    "text": "            grep_request(\"missing.txt\", \"needle\"),"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1255",
+    "text": "    fn grep_traverses_a_direct_symlink_directory_and_rejects_a_broken_path() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1268",
+    "text": "        let request = |path: &str| grep_request(path, \"needle\");"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1325",
+    "text": "    fn grep_rejects_a_direct_special_file_as_invalid_argument() {"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1337",
+    "text": "            grep_request(\"grep.sock\", \"needle\"),"
+  },
+  {
+    "ref": "crates/fs-operation/src/lib.rs:1426",
+    "text": "    fn grep_content_groups_lines_by_file_and_marks_matches() {"
+  },
+  {
+    "ref": "crates/manifest/Cargo.toml:19",
+    "text": "sha2 = \"0.10\""
+  },
+  {
+    "ref": "crates/tui/Cargo.toml:7",
+    "text": "[features]"
+  },
+  {
+    "ref": "crates/tui/Cargo.toml:16",
+    "text": "ratatui = { version = \"0.30.0\", features = [\"scrolling-regions\"] }"
+  },
+  {
+    "ref": "crates/tui/Cargo.toml:18",
+    "text": "crossterm = \"0.28\""
+  },
+  {
+    "ref": "crates/tui/Cargo.toml:19",
+    "text": "tokio = { workspace = true, features = [\"rt-multi-thread\", \"macros\", \"sync\", \"time\"] }"
+  },
+  {
+    "ref": "crates/tui/Cargo.toml:28",
+    "text": "serde = { workspace = true, features = [\"derive\"] }"
+  },
+  {
+    "ref": "crates/tui/Cargo.toml:29",
+    "text": "pulldown-cmark = { version = \"0.13.3\", default-features = false }"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:6",
+    "text": "mod backend_job_host_effects;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:10",
+    "text": "mod config_publication;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:13",
+    "text": "#[cfg(test)]"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:14",
+    "text": "mod content_history_tests;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:43",
+    "text": "#[cfg(test)]"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:44",
+    "text": "#[path = \"../../../tests/support/restore_environment.rs\"]"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:45",
+    "text": "mod restore_test_environment;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:53",
+    "text": "mod subject_policy_source;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:57",
+    "text": "#[cfg(test)]"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:58",
+    "text": "mod ticket_browse_performance_tests;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:59",
+    "text": "mod ticket_item_checker;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:62",
+    "text": "mod workdir_inventory_failure;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:63",
+    "text": "mod workdir_removal;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:64",
+    "text": "mod worker_create_failure_store;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:65",
+    "text": "mod worker_projection;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:68",
+    "text": "mod workspace_deletion;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:69",
+    "text": "mod workspace_drive_host;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:70",
+    "text": "mod workspace_messaging;"
+  },
+  {
+    "ref": "crates/workspace-server/src/lib.rs:72",
+    "text": "mod workspace_subscription;"
+  },
+  {
+    "ref": "crates/agen/Cargo.toml:30",
+    "text": "tokio-util = \"0.7\""
+  },
+  {
+    "ref": "crates/agen/Cargo.toml:31",
+    "text": "reqwest = { version = \"0.13\", default-features = false, features = [\"stream\", \"json\", \"native-tls\", \"http2\"] }"
+  },
+  {
+    "ref": "crates/session-store/Cargo.toml:24",
+    "text": "tracing.workspace = true"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:8",
+    "text": "[features]"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:11",
+    "text": "axum = [\"dep:axum\", \"dep:serde\"]"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:12",
+    "text": "openapi = [\"dep:schemars\", \"dep:serde_json\", \"api-macros-impl/openapi\"]"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:13",
+    "text": "reqwest = ["
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:15",
+    "text": "    \"dep:reqwest\","
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:26",
+    "text": "axum = { workspace = true, optional = true }"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:28",
+    "text": "reqwest = { version = \"0.13\", default-features = false, optional = true, features = [\"stream\", \"rustls\"] }"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:36",
+    "text": "oas3 = { version = \"0.22\", default-features = false }"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:37",
+    "text": "serde = { workspace = true, features = [\"derive\"] }"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:39",
+    "text": "tokio = { workspace = true, features = [\"net\"] }"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:40",
+    "text": "tower = { workspace = true, features = [\"util\"] }"
+  },
+  {
+    "ref": "crates/api-macros/Cargo.toml:41",
+    "text": "trybuild = \"1\""
+  },
+  {
+    "ref": "crates/api-macros-impl/Cargo.toml:9",
+    "text": "proc-macro = true"
+  },
+  {
+    "ref": "crates/api-macros-impl/Cargo.toml:16",
+    "text": "proc-macro-crate = \"3\""
+  },
+  {
+    "ref": "crates/api-macros-impl/Cargo.toml:17",
+    "text": "proc-macro2 = \"1\""
+  },
+  {
+    "ref": "crates/api-macros-impl/Cargo.toml:18",
+    "text": "quote = \"1\""
+  },
+  {
+    "ref": "crates/api-macros-impl/Cargo.toml:19",
+    "text": "syn = { version = \"2\", features = [\"full\", \"extra-traits\"] }"
+  }
+]

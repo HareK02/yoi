@@ -1,0 +1,123 @@
+{
+  "all_pass": true,
+  "assertions": {
+    "data_consistency_checks_pass": true,
+    "root_inventory_723": true,
+    "timing_unit_count_969": true,
+    "packageIDs_unique": true,
+    "csv_counts_match": true,
+    "original_html_size_hash_unchanged": true,
+    "input_manifest_lock_config_hashes_unchanged": true,
+    "head_unchanged": true,
+    "tree_unchanged": true,
+    "branch_unchanged": true,
+    "tracked_worktree_clean": true,
+    "only_audit_untracked": true,
+    "markdown_tables_consistent": true
+  },
+  "records": {
+    "dependency-inventory.json": 723,
+    "timing-units.json": 969,
+    "timing-unit-package-map.json": 969,
+    "direct-declarations.json": 672,
+    "all-lockfiles-packages.json": 840,
+    "artifact-files.json": 7432,
+    "artifact-inodes.json": 7333,
+    "local-cache-files.json": 5666
+  },
+  "csv_records": {
+    "dependency-inventory.csv": 723,
+    "timing-units.csv": 969,
+    "timing-unit-package-map.csv": 969,
+    "direct-declarations.csv": 672,
+    "all-lockfiles-packages.csv": 840,
+    "artifact-files.csv": 7432
+  },
+  "primary_files": [
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit.md",
+      "bytes": 45255,
+      "sha256": "16dc4a271ad3a2cd6a3427945f1c88092da59408a93c8ac10453f793b7e0696c",
+      "physical_lines": 349,
+      "excerpt_may_be_truncated": false
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/dependency-inventory.json",
+      "bytes": 7789831,
+      "sha256": "b64df0bda6d0256e40e3ece32431d07f95a1e315edb8a29aaf74b9cdb6557e0f",
+      "physical_lines": 212295,
+      "excerpt_may_be_truncated": false
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/dependency-inventory.csv",
+      "bytes": 5497867,
+      "sha256": "caf58454e6707f6da278af614603e4571752a143872590abbb0350cec7d3dcac",
+      "physical_lines": 996,
+      "excerpt_may_be_truncated": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-units.json",
+      "bytes": 542964,
+      "sha256": "fefd6db17bd6161091f2190ceb5aef2816eb199f44b2538d7415820dd0ffd234",
+      "physical_lines": 30274,
+      "excerpt_may_be_truncated": false
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-units.csv",
+      "bytes": 157649,
+      "sha256": "9d365d40a5877926b07518057119d51465225d177e31ed4f2aae02457c6dfde1",
+      "physical_lines": 970,
+      "excerpt_may_be_truncated": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/timing-unit-package-map.csv",
+      "bytes": 388800,
+      "sha256": "ae0d7a2aedd4f58fe169bf351279762122bb118e68f9ac42528e486780dcdbd2",
+      "physical_lines": 970,
+      "excerpt_may_be_truncated": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/all-lockfiles-packages.csv",
+      "bytes": 244253,
+      "sha256": "a7419d47dea3f1f831bdd3081679fd18fed59880f5e8231a6c313421abd77a34",
+      "physical_lines": 841,
+      "excerpt_may_be_truncated": true
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/coverage.json",
+      "bytes": 2345,
+      "sha256": "274242be22622141fe1fa88233df429ec38ac55be555df4db5558df9485ce2e9",
+      "physical_lines": 56,
+      "excerpt_may_be_truncated": false
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/artifact-summary.json",
+      "bytes": 24809,
+      "sha256": "5246186f49126a66237464ec16f876775f4c80b9eb65611c111d965c2bdb0e86",
+      "physical_lines": 795,
+      "excerpt_may_be_truncated": false
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/local-cache-summary.json",
+      "bytes": 913,
+      "sha256": "c438b136b86c79d745e3fcc2bf254653a855a22d52a99c9b495e3786ae4619ec",
+      "physical_lines": 28,
+      "excerpt_may_be_truncated": false
+    },
+    {
+      "path": "docs/report/2026-12-08-dependency-build-audit/README.md",
+      "bytes": 6873,
+      "sha256": "5e12f39b2376bbd8a3948044aaad7b88fd7c176639933c554ea80152b579d69d",
+      "physical_lines": 59,
+      "excerpt_may_be_truncated": false
+    }
+  ],
+  "git": {
+    "branch": "dogfooding",
+    "head": "2d41d7687ff5d9573c10640b49061a3c440a87f2",
+    "tree": "0cf8985903bb770880557b2b9e485c5083e68aff",
+    "status": "?? docs/report/2026-12-08-dependency-build-audit.md\n?? docs/report/2026-12-08-dependency-build-audit/",
+    "tracked_diff_exit": 0,
+    "cached_diff_exit": 0
+  }
+}

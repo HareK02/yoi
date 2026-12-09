@@ -1,0 +1,6 @@
+timeout 30s node timing-extra.cjs (static JSON only)
+
+real	0m0.035s
+user	0m0.022s
+sys	0m0.014s
+exit=0

@@ -1,0 +1,9 @@
+2026-12-08T20:16:24Z
+size=784957 mtime=2026-12-09 03:16:35.741670261 +0900 ctime=2026-12-09 03:16:35.752986506 +0900 birth=2026-12-09 03:16:35.732288335 +0900 inode=3294287 links=2
+652bacca76efba4251e27646aecf9af05f7ddc74cc582738d929dee03d95cdaf  target/cargo-timings/cargo-timing.html
+dogfooding
+2d41d7687ff5d9573c10640b49061a3c440a87f2
+0cf8985903bb770880557b2b9e485c5083e68aff
+?? docs/report/2026-12-08-dependency-build-audit/
+Filesystem        1B-blocks         Used    Available Use% Mounted on
+/dev/nvme0n1p2 982817943552 793063337984 139754668032  86% /

@@ -1,0 +1,6860 @@
+[
+  {
+    "from": 536,
+    "to": 535,
+    "kind": "unblocked_units",
+    "release_offset": 1.54,
+    "release_time": 2.58,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 621,
+    "to": 619,
+    "kind": "unblocked_units",
+    "release_offset": 1.79,
+    "release_time": 2.83,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 519,
+    "to": 518,
+    "kind": "unblocked_units",
+    "release_offset": 1.67,
+    "release_time": 2.71,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 378,
+    "to": 377,
+    "kind": "unblocked_units",
+    "release_offset": 1.89,
+    "release_time": 2.9299999999999997,
+    "gap": 2.220446049250313e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 468,
+    "to": 787,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.13,
+    "release_time": 2.17,
+    "gap": 0.020000000000000018,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 613,
+    "to": 612,
+    "kind": "unblocked_units",
+    "release_offset": 1.75,
+    "release_time": 2.79,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 739,
+    "to": 738,
+    "kind": "unblocked_units",
+    "release_offset": 1.51,
+    "release_time": 2.55,
+    "gap": -2.220446049250313e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 105,
+    "to": 742,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.08,
+    "release_time": 2.12,
+    "gap": 6.61,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 105,
+    "to": 215,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.08,
+    "release_time": 2.12,
+    "gap": 1.7999999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 1007,
+    "to": 1006,
+    "kind": "unblocked_units",
+    "release_offset": 2.03,
+    "release_time": 3.07,
+    "gap": 0.010000000000000231,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 364,
+    "to": 314,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.09,
+    "release_time": 2.13,
+    "gap": 0.030000000000000027,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 85,
+    "to": 385,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.04,
+    "release_time": 2.08,
+    "gap": 26.090000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 416,
+    "to": 298,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.35,
+    "release_time": 2.39,
+    "gap": 1.6099999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 416,
+    "to": 440,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.35,
+    "release_time": 2.39,
+    "gap": 5.869999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 416,
+    "to": 33,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.35,
+    "release_time": 2.39,
+    "gap": 0.7599999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 67,
+    "to": 457,
+    "kind": "unblocked_units",
+    "release_offset": 1.03,
+    "release_time": 2.08,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 804,
+    "to": 803,
+    "kind": "unblocked_units",
+    "release_offset": 1.56,
+    "release_time": 2.6100000000000003,
+    "gap": -0.010000000000000009,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 631,
+    "to": 629,
+    "kind": "unblocked_units",
+    "release_offset": 1.75,
+    "release_time": 2.8,
+    "gap": -0.010000000000000009,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 271,
+    "to": 721,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.06,
+    "release_time": 2.14,
+    "gap": 0.7599999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 457,
+    "to": 456,
+    "kind": "unblocked_units",
+    "release_offset": 0.69,
+    "release_time": 2.77,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 276,
+    "to": 270,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.07,
+    "release_time": 2.19,
+    "gap": 0.01999999999999985,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 552,
+    "to": 551,
+    "kind": "unblocked_units",
+    "release_offset": 0.52,
+    "release_time": 2.65,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 489,
+    "to": 258,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.08,
+    "release_time": 2.23,
+    "gap": 21.910000000000004,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 489,
+    "to": 257,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.08,
+    "release_time": 2.23,
+    "gap": 0.12999999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 314,
+    "to": 315,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 2.33,
+    "gap": 0.019999999999999934,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 787,
+    "to": 788,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 2.31,
+    "gap": 6.3500000000000005,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 337,
+    "to": 336,
+    "kind": "unblocked_units",
+    "release_offset": 0.45,
+    "release_time": 2.6900000000000004,
+    "gap": -0.010000000000000064,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 341,
+    "to": 340,
+    "kind": "unblocked_units",
+    "release_offset": 0.58,
+    "release_time": 2.83,
+    "gap": -0.01000000000000012,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 622,
+    "to": 620,
+    "kind": "unblocked_units",
+    "release_offset": 0.72,
+    "release_time": 2.9799999999999995,
+    "gap": 0.010000000000000453,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 829,
+    "to": 282,
+    "kind": "unblocked_units",
+    "release_offset": 0.1,
+    "release_time": 2.41,
+    "gap": 0.06999999999999992,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 829,
+    "to": 32,
+    "kind": "unblocked_units",
+    "release_offset": 0.1,
+    "release_time": 2.41,
+    "gap": 1.2399999999999998,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 293,
+    "to": 292,
+    "kind": "unblocked_units",
+    "release_offset": 0.65,
+    "release_time": 2.96,
+    "gap": 0.019999999999999907,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 319,
+    "to": 318,
+    "kind": "unblocked_units",
+    "release_offset": 0.56,
+    "release_time": 2.89,
+    "gap": -0.010000000000000231,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 1001,
+    "to": 591,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 2.4299999999999997,
+    "gap": 0.010000000000000092,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 315,
+    "to": 316,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 2.46,
+    "gap": 0.47999999999999987,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 256,
+    "to": 255,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 2.47,
+    "gap": 0.00999999999999987,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 591,
+    "to": 896,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.46,
+    "release_time": 2.9,
+    "gap": 0.4599999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 282,
+    "to": 281,
+    "kind": "unblocked_units",
+    "release_offset": 0.45,
+    "release_time": 2.93,
+    "gap": 0.020000000000000184,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 791,
+    "to": 832,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.29,
+    "release_time": 2.81,
+    "gap": 0.009999999999999842,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 803,
+    "to": 802,
+    "kind": "unblocked_units",
+    "release_offset": 0.22,
+    "release_time": 2.8200000000000003,
+    "gap": -2.498001805406602e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 336,
+    "to": 335,
+    "kind": "unblocked_units",
+    "release_offset": 0.5,
+    "release_time": 3.18,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 518,
+    "to": 517,
+    "kind": "unblocked_units",
+    "release_offset": 0.51,
+    "release_time": 3.2199999999999998,
+    "gap": 0.010000000000000009,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 456,
+    "to": 455,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 2.95,
+    "gap": 0.020000000000000184,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 802,
+    "to": 280,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.25,
+    "release_time": 3.07,
+    "gap": 0.010000000000000231,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 802,
+    "to": 322,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.25,
+    "release_time": 3.07,
+    "gap": 0.010000000000000231,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 340,
+    "to": 339,
+    "kind": "unblocked_units",
+    "release_offset": 0.03,
+    "release_time": 2.8499999999999996,
+    "gap": 2.498001805406602e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 619,
+    "to": 617,
+    "kind": "unblocked_units",
+    "release_offset": 0.04,
+    "release_time": 2.87,
+    "gap": 0.009999999999999822,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 474,
+    "to": 590,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.07,
+    "release_time": 2.9099999999999997,
+    "gap": 0.11000000000000015,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 608,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 0.2,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 625,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 0.7,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 615,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 28.64,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 634,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 0.09999999999999992,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 768,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 0.09999999999999992,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 633,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 0.1700000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 617,
+    "to": 354,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.34,
+    "release_time": 3.2199999999999998,
+    "gap": 0.010000000000000064,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 318,
+    "to": 317,
+    "kind": "unblocked_units",
+    "release_offset": 0.05,
+    "release_time": 2.9299999999999997,
+    "gap": 0.03000000000000007,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 898,
+    "to": 771,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 3.12,
+    "gap": -2.7755575615628914e-17,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 377,
+    "to": 376,
+    "kind": "unblocked_units",
+    "release_offset": 0.06,
+    "release_time": 2.99,
+    "gap": 5.551115123125783e-17,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 455,
+    "to": 225,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 3.18,
+    "gap": 5.759999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 455,
+    "to": 448,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 3.18,
+    "gap": 0.5,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 455,
+    "to": 451,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 3.18,
+    "gap": 0.45999999999999996,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 620,
+    "to": 618,
+    "kind": "unblocked_units",
+    "release_offset": 0.08,
+    "release_time": 3.0700000000000003,
+    "gap": 0.009999999999999856,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 376,
+    "to": 244,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 15.46,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 291,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 0.029999999999999916,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 689,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 0.029999999999999916,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 418,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 0.6599999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 218,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 0.029999999999999916,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 458,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 18.34,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 283,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 24.779999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 433,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 14.93,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 284,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 2.9899999999999993,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 432,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 0.029999999999999916,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 376,
+    "to": 369,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.3600000000000003,
+    "gap": 0.029999999999999916,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 585,
+    "to": 583,
+    "kind": "unblocked_units",
+    "release_offset": 0.39,
+    "release_time": 3.44,
+    "gap": 0.010000000000000342,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 430,
+    "to": 438,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 3.15,
+    "gap": 0.04000000000000012,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 322,
+    "to": 180,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 3.24,
+    "gap": 0.019999999999999712,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 322,
+    "to": 87,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 3.24,
+    "gap": 0.009999999999999926,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 618,
+    "to": 353,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.4,
+    "release_time": 3.48,
+    "gap": 0.019999999999999907,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 618,
+    "to": 769,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.4,
+    "release_time": 3.48,
+    "gap": 0.06999999999999973,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 618,
+    "to": 635,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.4,
+    "release_time": 3.48,
+    "gap": 22.440000000000005,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 618,
+    "to": 626,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.4,
+    "release_time": 3.48,
+    "gap": 24.090000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 1006,
+    "to": 1005,
+    "kind": "unblocked_units",
+    "release_offset": 0.06,
+    "release_time": 3.14,
+    "gap": 0.009999999999999842,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 280,
+    "to": 179,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.22,
+    "gap": 0.02000000000000013,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 280,
+    "to": 88,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.22,
+    "gap": 3.1,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 280,
+    "to": 86,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.22,
+    "gap": 0.04999999999999993,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 561,
+    "to": 559,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 3.47,
+    "gap": 0.029999999999999916,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 996,
+    "to": 994,
+    "kind": "unblocked_units",
+    "release_offset": 0.44,
+    "release_time": 3.57,
+    "gap": 0.03999999999999998,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 1005,
+    "to": 627,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.26,
+    "gap": 0.019999999999999893,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 290,
+    "to": 288,
+    "kind": "unblocked_units",
+    "release_offset": 0.32,
+    "release_time": 3.5,
+    "gap": -1.6653345369377348e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 438,
+    "to": 227,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.31,
+    "release_time": 3.5,
+    "gap": 0.04999999999999988,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 438,
+    "to": 577,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.31,
+    "release_time": 3.5,
+    "gap": 25.08,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 517,
+    "to": 534,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 3.35,
+    "gap": 0.04000000000000015,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 354,
+    "to": 295,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 3.39,
+    "gap": 3.6299999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 179,
+    "to": 202,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.35,
+    "gap": 22.61,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 179,
+    "to": 816,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.35,
+    "gap": 26.299999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 179,
+    "to": 201,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.35,
+    "gap": 0.03999999999999991,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 179,
+    "to": 2,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.35,
+    "gap": 27.72,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 87,
+    "to": 203,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.39,
+    "gap": 1.1102230246251565e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 596,
+    "to": 595,
+    "kind": "unblocked_units",
+    "release_offset": 0.45,
+    "release_time": 3.77,
+    "gap": 1.6653345369377348e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 768,
+    "to": 766,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 3.4099999999999997,
+    "gap": 0.020000000000000323,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 374,
+    "to": 675,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.08,
+    "release_time": 3.41,
+    "gap": 5.1899999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 42,
+    "to": 41,
+    "kind": "unblocked_units",
+    "release_offset": 0.34,
+    "release_time": 3.6799999999999997,
+    "gap": 2.7755575615628914e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 896,
+    "to": 895,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.08,
+    "release_time": 3.44,
+    "gap": 0.030000000000000318,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 375,
+    "to": 847,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 3.4499999999999997,
+    "gap": 6.100000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 375,
+    "to": 846,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 3.4499999999999997,
+    "gap": 0.20000000000000004,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 201,
+    "to": 673,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.5300000000000002,
+    "gap": 0.11999999999999977,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 201,
+    "to": 414,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.5300000000000002,
+    "gap": 5.069999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 201,
+    "to": 671,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.5300000000000002,
+    "gap": 0.019999999999999685,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 201,
+    "to": 486,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 3.5300000000000002,
+    "gap": 28.06,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 203,
+    "to": 674,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.5,
+    "gap": -1.249000902703301e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 291,
+    "to": 824,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 3.52,
+    "gap": 0.029999999999999694,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 291,
+    "to": 825,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 3.52,
+    "gap": 20.330000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 534,
+    "to": 352,
+    "kind": "unblocked_units",
+    "release_offset": 0.12,
+    "release_time": 3.5100000000000002,
+    "gap": 5.62,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 534,
+    "to": 720,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 3.48,
+    "gap": 25.259999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 534,
+    "to": 719,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 3.48,
+    "gap": 0.01999999999999988,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 218,
+    "to": 681,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 3.52,
+    "gap": 0.029999999999999694,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 369,
+    "to": 103,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 3.5500000000000003,
+    "gap": 0.019999999999999712,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 484,
+    "to": 483,
+    "kind": "unblocked_units",
+    "release_offset": 0.32,
+    "release_time": 3.77,
+    "gap": -1.6653345369377348e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 583,
+    "to": 581,
+    "kind": "unblocked_units",
+    "release_offset": 0.28,
+    "release_time": 3.7300000000000004,
+    "gap": -2.220446049250313e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 185,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 26.77,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 450,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 27.59,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 122,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 31.25,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 707,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 21.72,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 741,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.07999999999999996,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 26,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.19000000000000028,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 54,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.7499999999999999,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 65,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.21999999999999964,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 553,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.12,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 533,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 2.2700000000000005,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 878,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 2.8499999999999996,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 1004,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.12999999999999978,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 27,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 31.57,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 61,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 24.409999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 121,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 1.0200000000000005,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 64,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 27.52,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 55,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 31.439999999999998,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 998,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.16999999999999982,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 757,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.12999999999999978,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 740,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 23.93,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 786,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.16000000000000003,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 623,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.009999999999999676,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 204,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.08999999999999975,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 275,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.15000000000000024,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 794,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.7800000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 473,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.16000000000000003,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 639,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 15.81,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 193,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.9800000000000003,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 111,
+    "kind": "unblocked_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 19.639999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 719,
+    "to": 624,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.15000000000000024,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 719,
+    "to": 722,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.67,
+    "release_time": 4.17,
+    "gap": 0.08999999999999975,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 288,
+    "to": 286,
+    "kind": "unblocked_units",
+    "release_offset": 0.07,
+    "release_time": 3.57,
+    "gap": 0.0500000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 674,
+    "to": 92,
+    "kind": "unblocked_units",
+    "release_offset": 0.23,
+    "release_time": 3.73,
+    "gap": 32.290000000000006,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 674,
+    "to": 93,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.2,
+    "release_time": 3.7,
+    "gap": 0.04999999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 559,
+    "to": 558,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.41,
+    "release_time": 3.91,
+    "gap": 0.020000000000000184,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 559,
+    "to": 91,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.41,
+    "release_time": 3.91,
+    "gap": 0.09000000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 559,
+    "to": 407,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.41,
+    "release_time": 3.91,
+    "gap": 4.68,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 769,
+    "to": 770,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 3.6799999999999997,
+    "gap": 3.3306690738754696e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 103,
+    "to": 477,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 3.75,
+    "gap": 1.6653345369377348e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 103,
+    "to": 384,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 3.75,
+    "gap": 0.26999999999999974,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 103,
+    "to": 1014,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 3.75,
+    "gap": 0.020000000000000184,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 103,
+    "to": 566,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 3.75,
+    "gap": 23.72,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 103,
+    "to": 117,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 3.73,
+    "gap": 0.020000000000000157,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 602,
+    "to": 393,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 3.71,
+    "gap": 0.0399999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 286,
+    "to": 543,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 3.7800000000000002,
+    "gap": 0.019999999999999712,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 35,
+    "to": 96,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.75,
+    "gap": 0.019999999999999893,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 451,
+    "to": 446,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.75,
+    "gap": 17.93,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 451,
+    "to": 452,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.75,
+    "gap": 0.06999999999999972,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 451,
+    "to": 445,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 3.75,
+    "gap": 0.06999999999999972,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 171,
+    "to": 170,
+    "kind": "unblocked_units",
+    "release_offset": 0.31,
+    "release_time": 3.96,
+    "gap": 0.04000000000000009,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 32,
+    "to": 31,
+    "kind": "unblocked_units",
+    "release_offset": 0.28,
+    "release_time": 3.9299999999999997,
+    "gap": 0.07000000000000006,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 846,
+    "to": 880,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.17,
+    "release_time": 4.82,
+    "gap": 0.3400000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 770,
+    "to": 516,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 3.8600000000000003,
+    "gap": 0.04999999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 41,
+    "to": 40,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 3.8600000000000003,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 581,
+    "to": 963,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.6,
+    "release_time": 4.33,
+    "gap": 23.7,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 581,
+    "to": 265,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.6,
+    "release_time": 4.33,
+    "gap": 1.58,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 581,
+    "to": 417,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.6,
+    "release_time": 4.33,
+    "gap": 4.17,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 581,
+    "to": 731,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.6,
+    "release_time": 4.33,
+    "gap": 0.17000000000000004,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 477,
+    "to": 476,
+    "kind": "unblocked_units",
+    "release_offset": 0.71,
+    "release_time": 4.46,
+    "gap": 0.020000000000000462,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 117,
+    "to": 73,
+    "kind": "unblocked_units",
+    "release_offset": 0.17,
+    "release_time": 3.92,
+    "gap": 0.03999999999999995,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 93,
+    "to": 95,
+    "kind": "unblocked_units",
+    "release_offset": 1.42,
+    "release_time": 5.17,
+    "gap": 30.25,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 1014,
+    "to": 1013,
+    "kind": "unblocked_units",
+    "release_offset": 0.63,
+    "release_time": 4.4,
+    "gap": 0.04000000000000037,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 595,
+    "to": 594,
+    "kind": "unblocked_units",
+    "release_offset": 0.09,
+    "release_time": 3.86,
+    "gap": 0.059999999999999915,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 445,
+    "to": 454,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 4.04,
+    "gap": 0.030000000000000443,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 40,
+    "to": 872,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 3.96,
+    "gap": 4.620000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 83,
+    "to": 82,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.07,
+    "release_time": 3.9299999999999997,
+    "gap": 0.030000000000000082,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 830,
+    "to": 826,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 4,
+    "gap": 0.03000000000000036,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 598,
+    "to": 831,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.06,
+    "release_time": 3.97,
+    "gap": 0.02999999999999986,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 594,
+    "to": 101,
+    "kind": "unblocked_units",
+    "release_offset": 0.57,
+    "release_time": 4.49,
+    "gap": 21.29,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 594,
+    "to": 835,
+    "kind": "unblocked_units",
+    "release_offset": 0.57,
+    "release_time": 4.49,
+    "gap": 1.7600000000000002,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 594,
+    "to": 58,
+    "kind": "unblocked_units",
+    "release_offset": 0.57,
+    "release_time": 4.49,
+    "gap": 0.7600000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 215,
+    "to": 216,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.45,
+    "release_time": 4.37,
+    "gap": 1.1200000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 73,
+    "to": 72,
+    "kind": "unblocked_units",
+    "release_offset": 1.13,
+    "release_time": 5.09,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 82,
+    "to": 231,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 4.05,
+    "gap": 0.020000000000000323,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 176,
+    "to": 175,
+    "kind": "unblocked_units",
+    "release_offset": 0.29,
+    "release_time": 4.25,
+    "gap": 1.1799999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 91,
+    "to": 299,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.27,
+    "release_time": 4.27,
+    "gap": 1.3900000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 91,
+    "to": 297,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.27,
+    "release_time": 4.27,
+    "gap": 1.2200000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 170,
+    "to": 169,
+    "kind": "unblocked_units",
+    "release_offset": 0.05,
+    "release_time": 4.05,
+    "gap": -1.8041124150158794e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 754,
+    "to": 753,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 4.109999999999999,
+    "gap": 7.494005416219807e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 384,
+    "to": 383,
+    "kind": "unblocked_units",
+    "release_offset": 1.36,
+    "release_time": 5.38,
+    "gap": 0.3800000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 454,
+    "to": 443,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 4.25,
+    "gap": 1.1299999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 415,
+    "to": 34,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.2,
+    "release_time": 4.3,
+    "gap": 17.080000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 415,
+    "to": 439,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.2,
+    "release_time": 4.3,
+    "gap": 20.24,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 753,
+    "to": 808,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 4.21,
+    "gap": 1.4999999999999996,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 212,
+    "to": 363,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 4.25,
+    "gap": 1.8199999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 623,
+    "to": 610,
+    "kind": "unblocked_units",
+    "release_offset": 5.12,
+    "release_time": 9.3,
+    "gap": 0.020000000000000462,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 623,
+    "to": 611,
+    "kind": "unblocked_units",
+    "release_offset": 5.12,
+    "release_time": 9.3,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 741,
+    "to": 737,
+    "kind": "unblocked_units",
+    "release_offset": 2.03,
+    "release_time": 6.279999999999999,
+    "gap": 4.440892098500626e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 722,
+    "to": 1000,
+    "kind": "unblocked_units",
+    "release_offset": 0.11,
+    "release_time": 4.37,
+    "gap": 0.019999999999999893,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 722,
+    "to": 60,
+    "kind": "unblocked_units",
+    "release_offset": 0.11,
+    "release_time": 4.37,
+    "gap": 23.92,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 722,
+    "to": 991,
+    "kind": "unblocked_units",
+    "release_offset": 0.11,
+    "release_time": 4.37,
+    "gap": 0.05000000000000014,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 553,
+    "to": 550,
+    "kind": "unblocked_units",
+    "release_offset": 0.93,
+    "release_time": 5.22,
+    "gap": -3.3306690738754696e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 757,
+    "to": 755,
+    "kind": "unblocked_units",
+    "release_offset": 1,
+    "release_time": 5.3,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 624,
+    "to": 601,
+    "kind": "unblocked_units",
+    "release_offset": 0.16,
+    "release_time": 4.48,
+    "gap": 0.009999999999999926,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 275,
+    "to": 279,
+    "kind": "unblocked_units",
+    "release_offset": 1.25,
+    "release_time": 5.57,
+    "gap": 13.52,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 275,
+    "to": 278,
+    "kind": "unblocked_units",
+    "release_offset": 1.25,
+    "release_time": 5.57,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 786,
+    "to": 784,
+    "kind": "unblocked_units",
+    "release_offset": 1.94,
+    "release_time": 6.27,
+    "gap": 0.010000000000000231,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 786,
+    "to": 785,
+    "kind": "unblocked_units",
+    "release_offset": 1.94,
+    "release_time": 6.27,
+    "gap": 13.36,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 998,
+    "to": 992,
+    "kind": "unblocked_units",
+    "release_offset": 2.53,
+    "release_time": 6.869999999999999,
+    "gap": 0.010000000000000231,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 1000,
+    "to": 999,
+    "kind": "unblocked_units",
+    "release_offset": 2.1,
+    "release_time": 6.49,
+    "gap": 0.050000000000000266,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 1013,
+    "to": 1012,
+    "kind": "unblocked_units",
+    "release_offset": 18.37,
+    "release_time": 22.810000000000002,
+    "gap": 0.01999999999999602,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 1013,
+    "to": 1010,
+    "kind": "unblocked_units",
+    "release_offset": 18.37,
+    "release_time": 22.810000000000002,
+    "gap": 0.04999999999999716,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 476,
+    "to": 435,
+    "kind": "unblocked_units",
+    "release_offset": 0.14,
+    "release_time": 4.62,
+    "gap": 0.2299999999999992,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 476,
+    "to": 475,
+    "kind": "unblocked_units",
+    "release_offset": 0.14,
+    "release_time": 4.62,
+    "gap": -3.3306690738754696e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 476,
+    "to": 471,
+    "kind": "unblocked_units",
+    "release_offset": 0.14,
+    "release_time": 4.62,
+    "gap": 0.10999999999999999,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 475,
+    "to": 470,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.42,
+    "release_time": 7.04,
+    "gap": 0.040000000000000036,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 794,
+    "to": 793,
+    "kind": "unblocked_units",
+    "release_offset": 2.62,
+    "release_time": 7.57,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 72,
+    "to": 71,
+    "kind": "unblocked_units",
+    "release_offset": 37.44,
+    "release_time": 42.53,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 72,
+    "to": 69,
+    "kind": "unblocked_units",
+    "release_offset": 37.44,
+    "release_time": 42.53,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 193,
+    "to": 192,
+    "kind": "unblocked_units",
+    "release_offset": 0.77,
+    "release_time": 5.92,
+    "gap": 0.009999999999999343,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 880,
+    "to": 883,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 7.48,
+    "release_time": 12.64,
+    "gap": 0.05999999999999872,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 755,
+    "to": 778,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.28,
+    "release_time": 11.59,
+    "gap": 0.8399999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 755,
+    "to": 764,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.28,
+    "release_time": 11.59,
+    "gap": 0.5700000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 755,
+    "to": 759,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.28,
+    "release_time": 11.59,
+    "gap": 0.7900000000000009,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 443,
+    "to": 259,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.08,
+    "release_time": 5.46,
+    "gap": 0.009999999999999856,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 175,
+    "to": 174,
+    "kind": "unblocked_units",
+    "release_offset": 0.08,
+    "release_time": 5.51,
+    "gap": 0.02000000000000053,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 216,
+    "to": 300,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 5.59,
+    "gap": 0.0200000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 174,
+    "to": 173,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 5.74,
+    "gap": 0.009999999999999759,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 278,
+    "to": 272,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.96,
+    "release_time": 6.53,
+    "gap": 0.04999999999999982,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 808,
+    "to": 811,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.25,
+    "release_time": 5.96,
+    "gap": 0,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 173,
+    "to": 172,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 5.87,
+    "gap": 0.03000000000000036,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 383,
+    "to": 382,
+    "kind": "unblocked_units",
+    "release_offset": 55.78,
+    "release_time": 61.54,
+    "gap": -0.00999999999999801,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 172,
+    "to": 349,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 6,
+    "gap": -3.608224830031759e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 192,
+    "to": 194,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 6.069999999999999,
+    "gap": 0.7300000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 632,
+    "to": 630,
+    "kind": "unblocked_units",
+    "release_offset": 0.36,
+    "release_time": 6.48,
+    "gap": 0.01000000000000012,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 609,
+    "to": 576,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 6.25,
+    "gap": 23.54,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 997,
+    "to": 995,
+    "kind": "unblocked_units",
+    "release_offset": 0.63,
+    "release_time": 6.81,
+    "gap": 0.030000000000000138,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 840,
+    "to": 839,
+    "kind": "unblocked_units",
+    "release_offset": 0.4,
+    "release_time": 6.630000000000001,
+    "gap": -5.551115123125783e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 737,
+    "to": 132,
+    "kind": "unblocked_units",
+    "release_offset": 0.3,
+    "release_time": 6.58,
+    "gap": 28.829999999999995,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 737,
+    "to": 118,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.3,
+    "release_time": 6.58,
+    "gap": 1.3499999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 737,
+    "to": 133,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.3,
+    "release_time": 6.58,
+    "gap": 17.939999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 784,
+    "to": 75,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.31,
+    "release_time": 6.59,
+    "gap": -3.885780586188048e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 88,
+    "to": 356,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 6.42,
+    "gap": -3.608224830031759e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 168,
+    "to": 152,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 6.54,
+    "gap": 0.04000000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 284,
+    "to": 542,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 6.47,
+    "gap": 0.06000000000000061,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 356,
+    "to": 108,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 6.55,
+    "gap": 0.039999999999999925,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 533,
+    "to": 531,
+    "kind": "unblocked_units",
+    "release_offset": 0.75,
+    "release_time": 7.19,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 630,
+    "to": 628,
+    "kind": "unblocked_units",
+    "release_offset": 0.05,
+    "release_time": 6.54,
+    "gap": 0.039999999999999855,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 999,
+    "to": 990,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 6.65,
+    "gap": 3.191891195797325e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 272,
+    "to": 268,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 6.67,
+    "gap": 0.009999999999999648,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 152,
+    "to": 151,
+    "kind": "unblocked_units",
+    "release_offset": 0.28,
+    "release_time": 6.86,
+    "gap": 0.050000000000000044,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 108,
+    "to": 3,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.74,
+    "gap": 1.0400000000000005,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 108,
+    "to": 102,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.74,
+    "gap": 1.4000000000000008,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 108,
+    "to": 106,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.74,
+    "gap": 24.82,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 108,
+    "to": 209,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.74,
+    "gap": 1.6800000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 108,
+    "to": 181,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.74,
+    "gap": 24.110000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 381,
+    "to": 380,
+    "kind": "unblocked_units",
+    "release_offset": 0.55,
+    "release_time": 7.16,
+    "gap": -2.220446049250313e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 839,
+    "to": 838,
+    "kind": "unblocked_units",
+    "release_offset": 0.09,
+    "release_time": 6.72,
+    "gap": 0.020000000000000323,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 839,
+    "to": 834,
+    "kind": "unblocked_units",
+    "release_offset": 0.09,
+    "release_time": 6.72,
+    "gap": 0.020000000000000323,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 990,
+    "to": 1002,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.800000000000001,
+    "gap": 0.03999999999999951,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 990,
+    "to": 1003,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 6.800000000000001,
+    "gap": -5.273559366969494e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 166,
+    "to": 165,
+    "kind": "unblocked_units",
+    "release_offset": 0.49,
+    "release_time": 7.180000000000001,
+    "gap": 0.010000000000000009,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 838,
+    "to": 837,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 6.87,
+    "gap": 0.009999999999999676,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 684,
+    "to": 495,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 6.92,
+    "gap": 0.8600000000000004,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 684,
+    "to": 494,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 6.92,
+    "gap": 0.0200000000000006,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 1003,
+    "to": 752,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.29,
+    "release_time": 7.09,
+    "gap": 0.009999999999999842,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 1003,
+    "to": 507,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.29,
+    "release_time": 7.09,
+    "gap": 0.030000000000000304,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 995,
+    "to": 993,
+    "kind": "unblocked_units",
+    "release_offset": 0.13,
+    "release_time": 6.97,
+    "gap": 0.010000000000000564,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 727,
+    "to": 726,
+    "kind": "unblocked_units",
+    "release_offset": 0.82,
+    "release_time": 7.67,
+    "gap": 3.3306690738754696e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 685,
+    "to": 496,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 7,
+    "gap": 0.01999999999999924,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 992,
+    "to": 510,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.97,
+    "release_time": 12.85,
+    "gap": 0.08000000000000007,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 992,
+    "to": 303,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.97,
+    "release_time": 12.85,
+    "gap": 17.26,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 992,
+    "to": 29,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.97,
+    "release_time": 12.85,
+    "gap": 0.14000000000000057,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 837,
+    "to": 836,
+    "kind": "unblocked_units",
+    "release_offset": 4.32,
+    "release_time": 11.2,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 151,
+    "to": 150,
+    "kind": "unblocked_units",
+    "release_offset": 0.58,
+    "release_time": 7.49,
+    "gap": 0.009999999999999898,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 993,
+    "to": 509,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.94,
+    "release_time": 12.920000000000002,
+    "gap": 0.16999999999999904,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 878,
+    "to": 871,
+    "kind": "unblocked_units",
+    "release_offset": 0.75,
+    "release_time": 7.77,
+    "gap": 0.33000000000000007,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 878,
+    "to": 862,
+    "kind": "unblocked_units",
+    "release_offset": 0.75,
+    "release_time": 7.77,
+    "gap": 0.4800000000000004,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 57,
+    "to": 161,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.28,
+    "release_time": 7.3100000000000005,
+    "gap": 0.010000000000000009,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 470,
+    "to": 434,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 4.04,
+    "release_time": 11.120000000000001,
+    "gap": 0.020000000000000462,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 752,
+    "to": 332,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 7.25,
+    "gap": 0.019999999999999934,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 507,
+    "to": 331,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 7.28,
+    "gap": 0.040000000000000174,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 380,
+    "to": 379,
+    "kind": "unblocked_units",
+    "release_offset": 0.04,
+    "release_time": 7.2,
+    "gap": 3.469446951953614e-17,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 165,
+    "to": 164,
+    "kind": "unblocked_units",
+    "release_offset": 0.09,
+    "release_time": 7.28,
+    "gap": 0.019999999999999435,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 379,
+    "to": 873,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.24,
+    "release_time": 7.44,
+    "gap": 0.019999999999999796,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 531,
+    "to": 159,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.93,
+    "release_time": 10.13,
+    "gap": 0.8300000000000005,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 332,
+    "to": 342,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.4,
+    "release_time": 7.67,
+    "gap": 0.04000000000000037,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 855,
+    "to": 853,
+    "kind": "unblocked_units",
+    "release_offset": 0.44,
+    "release_time": 7.720000000000001,
+    "gap": 0.019999999999999962,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 463,
+    "to": 462,
+    "kind": "unblocked_units",
+    "release_offset": 0.46,
+    "release_time": 7.91,
+    "gap": -0.009999999999999842,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 150,
+    "to": 149,
+    "kind": "unblocked_units",
+    "release_offset": 0.28,
+    "release_time": 7.78,
+    "gap": 0.019999999999999796,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 854,
+    "to": 852,
+    "kind": "unblocked_units",
+    "release_offset": 0.45,
+    "release_time": 7.95,
+    "gap": 1.6653345369377348e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 718,
+    "to": 717,
+    "kind": "unblocked_units",
+    "release_offset": 0.53,
+    "release_time": 8.12,
+    "gap": 0.010000000000000897,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 843,
+    "to": 842,
+    "kind": "unblocked_units",
+    "release_offset": 0.58,
+    "release_time": 8.23,
+    "gap": 0.009999999999999898,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 726,
+    "to": 725,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 7.85,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 397,
+    "to": 267,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 7.84,
+    "gap": 0.030000000000000138,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 342,
+    "to": 338,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 7.86,
+    "gap": 0.02999999999999972,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 853,
+    "to": 851,
+    "kind": "unblocked_units",
+    "release_offset": 0.08,
+    "release_time": 7.82,
+    "gap": 6.938893903907228e-17,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 495,
+    "to": 490,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 7.930000000000001,
+    "gap": 0.12000000000000047,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 851,
+    "to": 916,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 9.24,
+    "release_time": 17.060000000000002,
+    "gap": 0.7099999999999991,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 267,
+    "to": 732,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 7.99,
+    "gap": 0.06000000000000061,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 877,
+    "to": 876,
+    "kind": "unblocked_units",
+    "release_offset": 0.47,
+    "release_time": 8.46,
+    "gap": 0.010000000000000453,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 871,
+    "to": 870,
+    "kind": "unblocked_units",
+    "release_offset": 0.56,
+    "release_time": 8.66,
+    "gap": 4.440892098500626e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 717,
+    "to": 716,
+    "kind": "unblocked_units",
+    "release_offset": 0.13,
+    "release_time": 8.260000000000002,
+    "gap": 0.019999999999998574,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 0,
+    "to": 431,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 8.32,
+    "gap": 0.01999999999999949,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 866,
+    "to": 865,
+    "kind": "unblocked_units",
+    "release_offset": 0.37,
+    "release_time": 8.549999999999999,
+    "gap": 0.010000000000000786,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 842,
+    "to": 841,
+    "kind": "unblocked_units",
+    "release_offset": 0.12,
+    "release_time": 8.36,
+    "gap": -0.010000000000000564,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 862,
+    "to": 861,
+    "kind": "unblocked_units",
+    "release_offset": 0.85,
+    "release_time": 9.1,
+    "gap": -3.3306690738754696e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 440,
+    "to": 441,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 3.67,
+    "release_time": 11.93,
+    "gap": 1.3599999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 716,
+    "to": 313,
+    "kind": "unblocked_units",
+    "release_offset": 7.78,
+    "release_time": 16.06,
+    "gap": 0.019999999999998685,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 806,
+    "to": 704,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 8.48,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 504,
+    "to": 1,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 8.41,
+    "gap": 0.5099999999999992,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 504,
+    "to": 801,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 8.41,
+    "gap": 0.49999999999999944,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 431,
+    "to": 246,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.23,
+    "release_time": 8.57,
+    "gap": 4.163336342344337e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 870,
+    "to": 869,
+    "kind": "unblocked_units",
+    "release_offset": 0.05,
+    "release_time": 8.71,
+    "gap": -0.010000000000000855,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 901,
+    "to": 902,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.23,
+    "release_time": 9.31,
+    "gap": 0.010000000000000203,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 352,
+    "to": 351,
+    "kind": "unblocked_units",
+    "release_offset": 0.69,
+    "release_time": 9.82,
+    "gap": 8.02,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 946,
+    "to": 947,
+    "kind": "unblocked_units",
+    "release_offset": 0.34,
+    "release_time": 9.61,
+    "gap": -1.6653345369377348e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 812,
+    "to": 146,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.31,
+    "release_time": 9.620000000000001,
+    "gap": 8.879999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 812,
+    "to": 813,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.31,
+    "release_time": 9.620000000000001,
+    "gap": 17.81,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 604,
+    "kind": "unblocked_units",
+    "release_offset": 0.4,
+    "release_time": 9.71,
+    "gap": 25.61,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 611,
+    "to": 659,
+    "kind": "unblocked_units",
+    "release_offset": 0.4,
+    "release_time": 9.71,
+    "gap": 25.619999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 611,
+    "to": 505,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 3.4999999999999987,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 251,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.5799999999999988,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 213,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.6399999999999993,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 62,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 14.03,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 688,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.010000000000000342,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 248,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 5.81,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 850,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 3.1299999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 636,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.5699999999999991,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 304,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.11999999999999977,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 606,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.61,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 429,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.7999999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 107,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.1000000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 637,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.7999999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 80,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.7600000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 789,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 3.7999999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 660,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 21.07,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 611,
+    "to": 155,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 9.700000000000001,
+    "gap": 0.7999999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 610,
+    "to": 250,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.36,
+    "release_time": 9.68,
+    "gap": 14.8,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 610,
+    "to": 305,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.36,
+    "release_time": 9.68,
+    "gap": 0.01999999999999902,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 610,
+    "to": 219,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.36,
+    "release_time": 9.68,
+    "gap": 16.03,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 610,
+    "to": 600,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.36,
+    "release_time": 9.68,
+    "gap": 11.170000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 610,
+    "to": 214,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.36,
+    "release_time": 9.68,
+    "gap": 15.920000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 610,
+    "to": 605,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.36,
+    "release_time": 9.68,
+    "gap": 17.64,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 730,
+    "to": 729,
+    "kind": "unblocked_units",
+    "release_offset": 0.82,
+    "release_time": 10.280000000000001,
+    "gap": 7.879999999999999,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 847,
+    "to": 881,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.16,
+    "release_time": 10.71,
+    "gap": 7.489999999999998,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 305,
+    "to": 856,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.78,
+    "release_time": 10.479999999999999,
+    "gap": 7.6499999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 688,
+    "to": 334,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.79,
+    "release_time": 10.5,
+    "gap": 0.04999999999999982,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 688,
+    "to": 482,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.79,
+    "release_time": 10.5,
+    "gap": 0.07999999999999918,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 107,
+    "to": 386,
+    "kind": "unblocked_units",
+    "release_offset": 2.93,
+    "release_time": 12.73,
+    "gap": 22.44,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 107,
+    "to": 387,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.24,
+    "release_time": 12.040000000000001,
+    "gap": 20.240000000000002,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 107,
+    "to": 464,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.24,
+    "release_time": 12.040000000000001,
+    "gap": 0.46999999999999886,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 107,
+    "to": 599,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.24,
+    "release_time": 12.040000000000001,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 304,
+    "to": 857,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.7,
+    "release_time": 10.52,
+    "gap": 0.05999999999999983,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 304,
+    "to": 461,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.7,
+    "release_time": 10.52,
+    "gap": 0.7599999999999991,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 304,
+    "to": 308,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.7,
+    "release_time": 10.52,
+    "gap": 0.17999999999999905,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 304,
+    "to": 556,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.7,
+    "release_time": 10.52,
+    "gap": 0.5300000000000005,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 155,
+    "to": 532,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 10.67,
+    "gap": 0.3000000000000006,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 155,
+    "to": 162,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 10.67,
+    "gap": 0.009999999999999704,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 334,
+    "to": 348,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.37,
+    "release_time": 10.92,
+    "gap": 0.00999999999999901,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 482,
+    "to": 479,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 10.72,
+    "gap": 5.551115123125783e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 857,
+    "to": 918,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 10.33,
+    "release_time": 20.91,
+    "gap": 0.10000000000000142,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 857,
+    "to": 859,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 10.33,
+    "release_time": 20.91,
+    "gap": 11.120000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 857,
+    "to": 845,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 10.33,
+    "release_time": 20.91,
+    "gap": 0.010000000000001563,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 162,
+    "to": 153,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.3,
+    "release_time": 10.98,
+    "gap": 0.010000000000000508,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 479,
+    "to": 702,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.27,
+    "release_time": 10.99,
+    "gap": 2.1199999999999988,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 348,
+    "to": 346,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 11.04,
+    "gap": 0.030000000000000568,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 159,
+    "to": 158,
+    "kind": "unblocked_units",
+    "release_offset": 5.53,
+    "release_time": 16.490000000000002,
+    "gap": 0.020000000000000462,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 532,
+    "to": 156,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 12.36,
+    "release_time": 23.33,
+    "gap": 0.1800000000000015,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 346,
+    "to": 819,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 11.22,
+    "gap": 0.010000000000000148,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 836,
+    "to": 833,
+    "kind": "unblocked_units",
+    "release_offset": 1.18,
+    "release_time": 12.379999999999999,
+    "gap": 0.360000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 819,
+    "to": 900,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 11.4,
+    "gap": 4.02,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 819,
+    "to": 894,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 11.4,
+    "gap": 0.009999999999999704,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 599,
+    "to": 261,
+    "kind": "unblocked_units",
+    "release_offset": 2.77,
+    "release_time": 14.86,
+    "gap": 20.020000000000003,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 599,
+    "to": 420,
+    "kind": "unblocked_units",
+    "release_offset": 2.77,
+    "release_time": 14.86,
+    "gap": 20.270000000000003,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 599,
+    "to": 220,
+    "kind": "unblocked_units",
+    "release_offset": 2.77,
+    "release_time": 14.86,
+    "gap": 19.39,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 599,
+    "to": 233,
+    "kind": "unblocked_units",
+    "release_offset": 2.77,
+    "release_time": 14.86,
+    "gap": 20.230000000000004,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 599,
+    "to": 262,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.8,
+    "release_time": 13.89,
+    "gap": 0.12999999999999967,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 599,
+    "to": 421,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.8,
+    "release_time": 13.89,
+    "gap": 0.9300000000000004,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 599,
+    "to": 221,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.8,
+    "release_time": 13.89,
+    "gap": 0.08000000000000074,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 599,
+    "to": 235,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.8,
+    "release_time": 13.89,
+    "gap": 0.1100000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 764,
+    "to": 761,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.19,
+    "release_time": 13.35,
+    "gap": 18.4,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 764,
+    "to": 302,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.19,
+    "release_time": 13.35,
+    "gap": 0.050000000000000266,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 778,
+    "to": 781,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.29,
+    "release_time": 12.719999999999999,
+    "gap": 9.43689570931383e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 833,
+    "to": 195,
+    "kind": "unblocked_units",
+    "release_offset": 2.44,
+    "release_time": 15.18,
+    "gap": -4.440892098500626e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 833,
+    "to": 370,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.2,
+    "release_time": 14.940000000000001,
+    "gap": 17.31,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 850,
+    "to": 858,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 10.16,
+    "release_time": 22.990000000000002,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 510,
+    "to": 540,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 13.14,
+    "gap": 0.010000000000000647,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 29,
+    "to": 554,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.21,
+    "release_time": 13.200000000000001,
+    "gap": 0.010000000000000647,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 509,
+    "to": 539,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 13.25,
+    "gap": 1.3877787807814457e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 540,
+    "to": 538,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 13.33,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 554,
+    "to": 372,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.84,
+    "release_time": 14.05,
+    "gap": 0.5699999999999984,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 539,
+    "to": 537,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.23,
+    "release_time": 13.48,
+    "gap": 0.010000000000000203,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 538,
+    "to": 395,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 13.55,
+    "gap": 6.38378239159465e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 538,
+    "to": 799,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 13.55,
+    "gap": 1.5699999999999992,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 302,
+    "to": 324,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.66,
+    "release_time": 20.060000000000002,
+    "gap": 0.34999999999999964,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 537,
+    "to": 492,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.27,
+    "release_time": 13.76,
+    "gap": 1.0999999999999992,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 537,
+    "to": 493,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.27,
+    "release_time": 13.76,
+    "gap": 0.06999999999999984,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 789,
+    "to": 790,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 13.62,
+    "gap": 0.020000000000000573,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 395,
+    "to": 487,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 4.35,
+    "release_time": 17.9,
+    "gap": 0.08999999999999808,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 493,
+    "to": 703,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 13.98,
+    "gap": 1.0900000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 221,
+    "to": 223,
+    "kind": "unblocked_units",
+    "release_offset": 1.53,
+    "release_time": 15.5,
+    "gap": 18.369999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 221,
+    "to": 224,
+    "kind": "unblocked_units",
+    "release_offset": 1.53,
+    "release_time": 15.5,
+    "gap": 18.619999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 235,
+    "to": 240,
+    "kind": "unblocked_units",
+    "release_offset": 3.83,
+    "release_time": 17.83,
+    "gap": 15.56,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 235,
+    "to": 239,
+    "kind": "unblocked_units",
+    "release_offset": 3.83,
+    "release_time": 17.83,
+    "gap": 15.6,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 235,
+    "to": 238,
+    "kind": "unblocked_units",
+    "release_offset": 3.83,
+    "release_time": 17.83,
+    "gap": 15.78,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 235,
+    "to": 237,
+    "kind": "unblocked_units",
+    "release_offset": 3.83,
+    "release_time": 17.83,
+    "gap": 15.789999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 262,
+    "to": 264,
+    "kind": "unblocked_units",
+    "release_offset": 4.79,
+    "release_time": 18.81,
+    "gap": 14.580000000000002,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 492,
+    "to": 491,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 14.969999999999999,
+    "gap": 0.030000000000000568,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 703,
+    "to": 405,
+    "kind": "unblocked_units",
+    "release_offset": 0.14,
+    "release_time": 15.21,
+    "gap": 0.010000000000000342,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 799,
+    "to": 762,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.28,
+    "release_time": 15.399999999999999,
+    "gap": 2.4000000000000012,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 195,
+    "to": 125,
+    "kind": "unblocked_units",
+    "release_offset": 0.22,
+    "release_time": 15.4,
+    "gap": 0.010000000000000425,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 405,
+    "to": 404,
+    "kind": "unblocked_units",
+    "release_offset": 1.02,
+    "release_time": 16.240000000000002,
+    "gap": -2.220446049250313e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 900,
+    "to": 899,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.04,
+    "release_time": 16.46,
+    "gap": 0.21999999999999975,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 313,
+    "to": 312,
+    "kind": "unblocked_units",
+    "release_offset": 2.86,
+    "release_time": 18.939999999999998,
+    "gap": 0.010000000000001119,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 404,
+    "to": 403,
+    "kind": "unblocked_units",
+    "release_offset": 0.4,
+    "release_time": 16.639999999999997,
+    "gap": 0.01000000000000012,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 158,
+    "to": 157,
+    "kind": "unblocked_units",
+    "release_offset": 1.32,
+    "release_time": 17.830000000000002,
+    "gap": -3.3306690738754696e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 403,
+    "to": 964,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.27,
+    "release_time": 17.919999999999998,
+    "gap": 0.020000000000002682,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 916,
+    "to": 864,
+    "kind": "unblocked_units",
+    "release_offset": 8.05,
+    "release_time": 25.82,
+    "gap": 0,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 916,
+    "to": 879,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 4.15,
+    "release_time": 21.92,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 856,
+    "to": 917,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 9.35,
+    "release_time": 27.479999999999997,
+    "gap": 1.7763568394002505e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 856,
+    "to": 844,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 9.35,
+    "release_time": 27.479999999999997,
+    "gap": 0.09000000000000163,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 729,
+    "to": 728,
+    "kind": "unblocked_units",
+    "release_offset": 0.04,
+    "release_time": 18.2,
+    "gap": 0.01000000000000071,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 687,
+    "to": 481,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 18.29,
+    "gap": 5.400000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 687,
+    "to": 333,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.11,
+    "release_time": 18.29,
+    "gap": 1.3300000000000012,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 881,
+    "to": 882,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.65,
+    "release_time": 23.85,
+    "gap": 0.20000000000000107,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 728,
+    "to": 792,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 18.380000000000003,
+    "gap": 0.04999999999999885,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 433,
+    "to": 756,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.2,
+    "release_time": 18.49,
+    "gap": 0.04999999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 146,
+    "to": 199,
+    "kind": "unblocked_units",
+    "release_offset": 0.14,
+    "release_time": 18.64,
+    "gap": -0.010000000000001008,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 756,
+    "to": 765,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.72,
+    "release_time": 25.259999999999998,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 756,
+    "to": 758,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.72,
+    "release_time": 25.259999999999998,
+    "gap": 0.020000000000002238,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 756,
+    "to": 779,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.72,
+    "release_time": 25.259999999999998,
+    "gap": 0.13000000000000167,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 199,
+    "to": 198,
+    "kind": "unblocked_units",
+    "release_offset": 4.87,
+    "release_time": 23.5,
+    "gap": 0.030000000000002025,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 312,
+    "to": 311,
+    "kind": "unblocked_units",
+    "release_offset": 0.21,
+    "release_time": 19.16,
+    "gap": 8.604228440844963e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 508,
+    "to": 197,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 19.099999999999998,
+    "gap": 2.55351295663786e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 750,
+    "to": 751,
+    "kind": "unblocked_units",
+    "release_offset": 0.18,
+    "release_time": 19.18,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 279,
+    "to": 273,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 3.94,
+    "release_time": 23.03,
+    "gap": 1.3699999999999988,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 311,
+    "to": 406,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.23,
+    "release_time": 19.39,
+    "gap": 0.009999999999998427,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 751,
+    "to": 749,
+    "kind": "unblocked_units",
+    "release_offset": 1.92,
+    "release_time": 21.1,
+    "gap": 1.7763568394002505e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 333,
+    "to": 347,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 19.84,
+    "gap": 0.03,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 823,
+    "to": 38,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 19.96,
+    "gap": 0.009999999999999287,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 347,
+    "to": 345,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.1,
+    "release_time": 19.970000000000002,
+    "gap": 0.8299999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 639,
+    "to": 638,
+    "kind": "unblocked_units",
+    "release_offset": 1.26,
+    "release_time": 21.240000000000002,
+    "gap": 0.020000000000001128,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 289,
+    "to": 287,
+    "kind": "unblocked_units",
+    "release_offset": 0.52,
+    "release_time": 20.56,
+    "gap": 0.19000000000000083,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 324,
+    "to": 328,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.34,
+    "release_time": 22.75,
+    "gap": 0.05000000000000071,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 39,
+    "to": 36,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 20.94,
+    "gap": 0.41999999999999943,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 287,
+    "to": 285,
+    "kind": "unblocked_units",
+    "release_offset": 0.03,
+    "release_time": 20.78,
+    "gap": 2.56,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 600,
+    "to": 234,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.13,
+    "release_time": 21.98,
+    "gap": 5.329999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 600,
+    "to": 711,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.13,
+    "release_time": 21.98,
+    "gap": 3.2299999999999995,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 845,
+    "to": 849,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.66,
+    "release_time": 23.580000000000002,
+    "gap": 0.06999999999999673,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 918,
+    "to": 915,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 3.73,
+    "release_time": 24.740000000000002,
+    "gap": 0.020000000000000018,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 34,
+    "to": 560,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.64,
+    "release_time": 23.02,
+    "gap": 0.08000000000000251,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 446,
+    "to": 453,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.88,
+    "release_time": 23.56,
+    "gap": 0.019999999999998685,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 112,
+    "to": 110,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 22.66,
+    "gap": 0.669999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 191,
+    "to": 190,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 22.799999999999997,
+    "gap": 0.17000000000000057,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 328,
+    "to": 903,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.87,
+    "release_time": 24.67,
+    "gap": 0.049999999999998046,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 328,
+    "to": 326,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.87,
+    "release_time": 24.67,
+    "gap": 0.009999999999998899,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 1012,
+    "to": 1009,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 22.99,
+    "gap": 0.020000000000003265,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 858,
+    "to": 863,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.34,
+    "release_time": 25.34,
+    "gap": 0.010000000000001563,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 1009,
+    "to": 1008,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 23.14,
+    "gap": 0.019999999999998574,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 560,
+    "to": 557,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 4.02,
+    "release_time": 27.12,
+    "gap": 0.019999999999999574,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 560,
+    "to": 230,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 4.02,
+    "release_time": 27.12,
+    "gap": 0.07000000000000028,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 285,
+    "to": 30,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 23.53,
+    "gap": 0.8600000000000008,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 156,
+    "to": 875,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 19.61,
+    "release_time": 43.120000000000005,
+    "gap": -3.552713678800501e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 156,
+    "to": 163,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 19.61,
+    "release_time": 43.120000000000005,
+    "gap": -3.552713678800501e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 156,
+    "to": 167,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 19.61,
+    "release_time": 43.120000000000005,
+    "gap": -3.552713678800501e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 198,
+    "to": 460,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.25,
+    "release_time": 23.78,
+    "gap": 6.959999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 453,
+    "to": 444,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 23.729999999999997,
+    "gap": 0.6300000000000011,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 481,
+    "to": 480,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 23.84,
+    "gap": 0.489999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 111,
+    "to": 109,
+    "kind": "unblocked_units",
+    "release_offset": 3.18,
+    "release_time": 26.99,
+    "gap": 0.020000000000002682,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 825,
+    "to": 827,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 24.040000000000003,
+    "gap": 1.1099999999999972,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 258,
+    "to": 820,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 24.27,
+    "gap": -9.992007221626409e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 586,
+    "to": 584,
+    "kind": "unblocked_units",
+    "release_offset": 0.54,
+    "release_time": 24.7,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 344,
+    "to": 187,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 24.3,
+    "gap": -1.3877787807814457e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 254,
+    "to": 306,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 24.42,
+    "gap": 0.009999999999999704,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 187,
+    "to": 188,
+    "kind": "unblocked_units",
+    "release_offset": 4.43,
+    "release_time": 28.73,
+    "gap": -0.010000000000001563,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 444,
+    "to": 260,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.2,
+    "release_time": 24.56,
+    "gap": -7.216449660063518e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 273,
+    "to": 269,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 24.529999999999998,
+    "gap": 0.480000000000003,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 306,
+    "to": 396,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.05,
+    "release_time": 25.48,
+    "gap": 1.570000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 306,
+    "to": 373,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.05,
+    "release_time": 25.48,
+    "gap": 1.570000000000001,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 250,
+    "to": 555,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 24.7,
+    "gap": 0.28,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 133,
+    "to": 137,
+    "kind": "unblocked_units",
+    "release_offset": 0.16,
+    "release_time": 24.68,
+    "gap": 8.39,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 133,
+    "to": 136,
+    "kind": "unblocked_units",
+    "release_offset": 0.16,
+    "release_time": 24.68,
+    "gap": 7.859999999999999,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 133,
+    "to": 135,
+    "kind": "unblocked_units",
+    "release_offset": 0.16,
+    "release_time": 24.68,
+    "gap": 8.39,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 133,
+    "to": 138,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 24.68,
+    "gap": 4.629999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 439,
+    "to": 226,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.38,
+    "release_time": 26.919999999999998,
+    "gap": 0.10000000000000053,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 679,
+    "to": 678,
+    "kind": "unblocked_units",
+    "release_offset": 0.36,
+    "release_time": 24.91,
+    "gap": 0.010000000000001008,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 584,
+    "to": 582,
+    "kind": "unblocked_units",
+    "release_offset": 0.34,
+    "release_time": 25.04,
+    "gap": 0.019999999999999407,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 678,
+    "to": 677,
+    "kind": "unblocked_units",
+    "release_offset": 0.06,
+    "release_time": 24.98,
+    "gap": 2.319999999999999,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 582,
+    "to": 962,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.54,
+    "release_time": 27.599999999999998,
+    "gap": 0.04999999999999982,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 711,
+    "to": 523,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.85,
+    "release_time": 27.060000000000002,
+    "gap": 0.04000000000000048,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 765,
+    "to": 301,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.3,
+    "release_time": 25.57,
+    "gap": 7.216449660063518e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 779,
+    "to": 780,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 25.61,
+    "gap": 0.010000000000000425,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 301,
+    "to": 323,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 3.48,
+    "release_time": 29.05,
+    "gap": 0.020000000000000018,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 707,
+    "to": 706,
+    "kind": "unblocked_units",
+    "release_offset": 3.31,
+    "release_time": 29.2,
+    "gap": -1.3322676295501878e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 635,
+    "to": 767,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 26.05,
+    "gap": 0.6799999999999987,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 202,
+    "to": 672,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 26.080000000000002,
+    "gap": 0.6499999999999996,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 701,
+    "to": 120,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 26.21,
+    "gap": 0.489999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 359,
+    "to": 358,
+    "kind": "unblocked_units",
+    "release_offset": 0.37,
+    "release_time": 26.59,
+    "gap": 9.992007221626409e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 230,
+    "to": 371,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.26,
+    "release_time": 27.450000000000003,
+    "gap": -1.9984014443252818e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 677,
+    "to": 680,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 27.46,
+    "gap": 0.2699999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 566,
+    "to": 565,
+    "kind": "unblocked_units",
+    "release_offset": 0.79,
+    "release_time": 28.259999999999998,
+    "gap": 2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 917,
+    "to": 914,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.92,
+    "release_time": 30.4,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 917,
+    "to": 907,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.92,
+    "release_time": 30.4,
+    "gap": 0.20999999999999908,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 844,
+    "to": 848,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.95,
+    "release_time": 29.52,
+    "gap": -6.661338147750939e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 962,
+    "to": 724,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 27.84,
+    "gap": 0.06,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 736,
+    "to": 735,
+    "kind": "unblocked_units",
+    "release_offset": 0.49,
+    "release_time": 28.299999999999997,
+    "gap": 1.9984014443252818e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 392,
+    "to": 205,
+    "kind": "unblocked_units",
+    "release_offset": 0.17,
+    "release_time": 28.110000000000003,
+    "gap": 0.009999999999999704,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 963,
+    "to": 723,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.14,
+    "release_time": 28.17,
+    "gap": 0.10999999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 740,
+    "to": 734,
+    "kind": "unblocked_units",
+    "release_offset": 1.89,
+    "release_time": 29.990000000000002,
+    "gap": -2.886579864025407e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 205,
+    "to": 178,
+    "kind": "unblocked_units",
+    "release_offset": 0.96,
+    "release_time": 29.080000000000002,
+    "gap": 0.029999999999998472,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 565,
+    "to": 564,
+    "kind": "unblocked_units",
+    "release_offset": 5.96,
+    "release_time": 34.22,
+    "gap": -2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 580,
+    "to": 579,
+    "kind": "unblocked_units",
+    "release_offset": 0.64,
+    "release_time": 28.92,
+    "gap": 5.551115123125783e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 188,
+    "to": 186,
+    "kind": "unblocked_units",
+    "release_offset": 1.04,
+    "release_time": 29.759999999999998,
+    "gap": 2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 515,
+    "to": 514,
+    "kind": "unblocked_units",
+    "release_offset": 0.38,
+    "release_time": 29.13,
+    "gap": 0.12,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 323,
+    "to": 329,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.7,
+    "release_time": 30.77,
+    "gap": -0.009999999999998677,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 530,
+    "to": 529,
+    "kind": "unblocked_units",
+    "release_offset": 0.35,
+    "release_time": 29.490000000000002,
+    "gap": -2.1094237467877974e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 389,
+    "to": 578,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.64,
+    "release_time": 29.810000000000002,
+    "gap": 0.08999999999999686,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 706,
+    "to": 546,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.23,
+    "release_time": 29.43,
+    "gap": 4.163336342344337e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 514,
+    "to": 513,
+    "kind": "unblocked_units",
+    "release_offset": 0.04,
+    "release_time": 29.29,
+    "gap": 1.4000000000000012,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 138,
+    "to": 141,
+    "kind": "unblocked_units",
+    "release_offset": 0.43,
+    "release_time": 29.74,
+    "gap": 2.6200000000000006,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 138,
+    "to": 140,
+    "kind": "unblocked_units",
+    "release_offset": 0.43,
+    "release_time": 29.74,
+    "gap": 2.7800000000000042,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 546,
+    "to": 549,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.53,
+    "release_time": 30.96,
+    "gap": 0.05999999999999983,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 546,
+    "to": 547,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.53,
+    "release_time": 30.96,
+    "gap": 0.0799999999999994,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 467,
+    "to": 466,
+    "kind": "unblocked_units",
+    "release_offset": 0.55,
+    "release_time": 30.21,
+    "gap": 0.009999999999998677,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 469,
+    "to": 502,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 29.790000000000003,
+    "gap": 1.759999999999999,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 469,
+    "to": 503,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 29.790000000000003,
+    "gap": 0.269999999999997,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 805,
+    "to": 528,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 29.88,
+    "gap": 0.030000000000000138,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 186,
+    "to": 357,
+    "kind": "unblocked_units",
+    "release_offset": 0.2,
+    "release_time": 29.96,
+    "gap": 0.019999999999998852,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 576,
+    "to": 184,
+    "kind": "unblocked_units",
+    "release_offset": 0.16,
+    "release_time": 29.95,
+    "gap": 1.3877787807814457e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 886,
+    "to": 885,
+    "kind": "unblocked_units",
+    "release_offset": 0.35,
+    "release_time": 30.150000000000002,
+    "gap": 0.009999999999999454,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 578,
+    "to": 177,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.97,
+    "release_time": 30.869999999999997,
+    "gap": 0.030000000000000027,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 184,
+    "to": 183,
+    "kind": "unblocked_units",
+    "release_offset": 0.5,
+    "release_time": 30.45,
+    "gap": 0.010000000000001563,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 734,
+    "to": 59,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.29,
+    "release_time": 30.279999999999998,
+    "gap": 0.17000000000000087,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 503,
+    "to": 294,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 30.25,
+    "gap": 0.02000000000000085,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 303,
+    "to": 616,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.32,
+    "release_time": 30.43,
+    "gap": 0.07000000000000056,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 885,
+    "to": 884,
+    "kind": "unblocked_units",
+    "release_offset": 0.07,
+    "release_time": 30.23,
+    "gap": 0.41999999999999843,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 910,
+    "to": 909,
+    "kind": "unblocked_units",
+    "release_offset": 0.39,
+    "release_time": 30.61,
+    "gap": 0.010000000000002118,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 893,
+    "to": 892,
+    "kind": "unblocked_units",
+    "release_offset": 0.4,
+    "release_time": 30.639999999999997,
+    "gap": 2.1094237467877974e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 79,
+    "to": 488,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.22,
+    "release_time": 30.48,
+    "gap": 0.019999999999998436,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 914,
+    "to": 911,
+    "kind": "unblocked_units",
+    "release_offset": 5.63,
+    "release_time": 36.08,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 914,
+    "to": 908,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.66,
+    "release_time": 33.11,
+    "gap": 0.20000000000000284,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 59,
+    "to": 196,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.59,
+    "release_time": 32.04,
+    "gap": 0.030000000000000915,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 59,
+    "to": 465,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.59,
+    "release_time": 32.04,
+    "gap": 0.009999999999997788,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 488,
+    "to": 691,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.15,
+    "release_time": 30.65,
+    "gap": 0.7900000000000013,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 329,
+    "to": 327,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.72,
+    "release_time": 32.480000000000004,
+    "gap": 0.019999999999998463,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 185,
+    "to": 182,
+    "kind": "unblocked_units",
+    "release_offset": 0.97,
+    "release_time": 31.91,
+    "gap": -1.1102230246251565e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 549,
+    "to": 548,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.74,
+    "release_time": 32.76,
+    "gap": 0.09999999999999987,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 2,
+    "to": 4,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.09,
+    "release_time": 31.16,
+    "gap": 0.26999999999999946,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 913,
+    "to": 912,
+    "kind": "unblocked_units",
+    "release_offset": 0.4,
+    "release_time": 31.57,
+    "gap": -1.4432899320127035e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 99,
+    "to": 89,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.26,
+    "release_time": 31.470000000000002,
+    "gap": 0.009999999999999565,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 682,
+    "to": 210,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 31.57,
+    "gap": 0.020000000000001267,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 502,
+    "to": 690,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.2,
+    "release_time": 31.75,
+    "gap": 0.010000000000000842,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 486,
+    "to": 81,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.08,
+    "release_time": 31.669999999999998,
+    "gap": 0.009999999999999856,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 76,
+    "to": 603,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.16,
+    "release_time": 31.77,
+    "gap": 0.010000000000001702,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 906,
+    "to": 905,
+    "kind": "unblocked_units",
+    "release_offset": 0.43,
+    "release_time": 32.050000000000004,
+    "gap": 0.1099999999999956,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 64,
+    "to": 63,
+    "kind": "unblocked_units",
+    "release_offset": 0.92,
+    "release_time": 32.61,
+    "gap": 0.009999999999996123,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 889,
+    "to": 888,
+    "kind": "unblocked_units",
+    "release_offset": 0.35,
+    "release_time": 32.06,
+    "gap": 0.16999999999999604,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 182,
+    "to": 211,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.78,
+    "release_time": 32.69,
+    "gap": 0.06999999999999784,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 965,
+    "to": 512,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.53,
+    "release_time": 32.44,
+    "gap": 0.08000000000000296,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 196,
+    "to": 961,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 32.25,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 961,
+    "to": 891,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.32,
+    "release_time": 33.57,
+    "gap": 0.03999999999999937,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 370,
+    "to": 614,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 8.41,
+    "release_time": 40.66,
+    "gap": -3.552713678800501e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 327,
+    "to": 563,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 32.63,
+    "gap": 2.55351295663786e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 512,
+    "to": 247,
+    "kind": "unblocked_units",
+    "release_offset": 0.34,
+    "release_time": 32.86000000000001,
+    "gap": 0.08999999999999969,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 563,
+    "to": 5,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.68,
+    "release_time": 34.31,
+    "gap": 0.0199999999999958,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 211,
+    "to": 692,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 32.879999999999995,
+    "gap": 0.029999999999998583,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 548,
+    "to": 545,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.17,
+    "release_time": 33.03,
+    "gap": 1.6930901125533637e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 891,
+    "to": 887,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.78,
+    "release_time": 36.39,
+    "gap": 0.10000000000000275,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 891,
+    "to": 890,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.78,
+    "release_time": 36.39,
+    "gap": 0.04000000000000048,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 5,
+    "to": 399,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.59,
+    "release_time": 39.92,
+    "gap": 3.552713678800501e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 911,
+    "to": 904,
+    "kind": "unblocked_units",
+    "release_offset": 2.75,
+    "release_time": 38.83,
+    "gap": 0.010000000000005116,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 904,
+    "to": 970,
+    "kind": "unblocked_units",
+    "release_offset": 0.49,
+    "release_time": 39.330000000000005,
+    "gap": 0.01999999999999802,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 904,
+    "to": 971,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.43,
+    "release_time": 39.27,
+    "gap": 0.05999999999999489,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 971,
+    "to": 976,
+    "kind": "unblocked_units",
+    "release_offset": 0.3,
+    "release_time": 39.629999999999995,
+    "gap": 0.010000000000002285,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 971,
+    "to": 973,
+    "kind": "unblocked_units",
+    "release_offset": 0.3,
+    "release_time": 39.629999999999995,
+    "gap": 0.010000000000002285,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 971,
+    "to": 975,
+    "kind": "unblocked_units",
+    "release_offset": 0.3,
+    "release_time": 39.629999999999995,
+    "gap": 0.010000000000002285,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 971,
+    "to": 974,
+    "kind": "unblocked_units",
+    "release_offset": 0.3,
+    "release_time": 39.629999999999995,
+    "gap": 0.010000000000002285,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 399,
+    "to": 953,
+    "kind": "unblocked_units",
+    "release_offset": 6.5,
+    "release_time": 46.42,
+    "gap": -0.010000000000005116,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 614,
+    "to": 128,
+    "kind": "unblocked_units",
+    "release_offset": 0.32,
+    "release_time": 40.98,
+    "gap": 2.7755575615628914e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 614,
+    "to": 129,
+    "kind": "unblocked_units",
+    "release_offset": 0.32,
+    "release_time": 40.98,
+    "gap": 2.7755575615628914e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 71,
+    "to": 68,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.57,
+    "release_time": 43.1,
+    "gap": 0.009999999999998344,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 69,
+    "to": 588,
+    "kind": "unblocked_units",
+    "release_offset": 0.06,
+    "release_time": 42.59,
+    "gap": 0.010000000000000286,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 68,
+    "to": 593,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.09,
+    "release_time": 44.2,
+    "gap": 3.3306690738754696e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 163,
+    "to": 868,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.39,
+    "release_time": 43.51,
+    "gap": 5.551115123125783e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 868,
+    "to": 860,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.28,
+    "release_time": 45.79,
+    "gap": 1.3322676295501878e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 593,
+    "to": 587,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.12,
+    "release_time": 44.32,
+    "gap": -2.55351295663786e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 587,
+    "to": 800,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.79,
+    "release_time": 47.11,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 587,
+    "to": 760,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.79,
+    "release_time": 47.11,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 587,
+    "to": 592,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.79,
+    "release_time": 47.11,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 953,
+    "to": 954,
+    "kind": "unblocked_units",
+    "release_offset": 4.02,
+    "release_time": 50.42999999999999,
+    "gap": 3.552713678800501e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 800,
+    "to": 763,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.19,
+    "release_time": 47.3,
+    "gap": -2.275957200481571e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 760,
+    "to": 325,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 47.29,
+    "gap": -2.7755575615628914e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 325,
+    "to": 562,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.25,
+    "release_time": 47.54,
+    "gap": 0,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 763,
+    "to": 74,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.13,
+    "release_time": 47.43,
+    "gap": 2.55351295663786e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 74,
+    "to": 44,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.85,
+    "release_time": 50.28,
+    "gap": 1.3322676295501878e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 562,
+    "to": 10,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 15,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 20,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 25,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 9,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 4.08,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 14,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.040000000000000924,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 19,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 4.519999999999998,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 46,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 24,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 47,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 48,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 49,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 4.739999999999997,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 13,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 43,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.040000000000000924,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 50,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 1.030000000000003,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 18,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 3.610000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 51,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 23,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.030000000000002913,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 52,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 712,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 53,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.049999999999998934,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 12,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 6,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.030000000000002913,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 17,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.9500000000000046,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 22,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 11,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 16,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.030000000000002913,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 21,
+    "kind": "unblocked_units",
+    "release_offset": 14.35,
+    "release_time": 61.89,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 562,
+    "to": 7,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.32,
+    "release_time": 48.86,
+    "gap": -0.009999999999997788,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 44,
+    "to": 713,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 8.47,
+    "release_time": 58.75,
+    "gap": -1.7763568394002505e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 713,
+    "to": 524,
+    "kind": "unblocked_units",
+    "release_offset": 4.28,
+    "release_time": 63.03,
+    "gap": 8.881784197001252e-16,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 713,
+    "to": 525,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 3.77,
+    "release_time": 62.52,
+    "gap": 0.12999999999999856,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 382,
+    "to": 574,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 0.18,
+    "release_time": 61.71,
+    "gap": 0.009999999999997733,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 574,
+    "to": 142,
+    "kind": "unblocked_units",
+    "release_offset": 2.2,
+    "release_time": 63.92,
+    "gap": 1.0499999999999998,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 574,
+    "to": 743,
+    "kind": "unblocked_units",
+    "release_offset": 2.2,
+    "release_time": 63.92,
+    "gap": 0.7800000000000038,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 574,
+    "to": 241,
+    "kind": "unblocked_units",
+    "release_offset": 2.2,
+    "release_time": 63.92,
+    "gap": 0.6400000000000032,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 574,
+    "to": 242,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.43,
+    "release_time": 63.15,
+    "gap": 0.800000000000004,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 574,
+    "to": 143,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.43,
+    "release_time": 63.15,
+    "gap": 1.3600000000000063,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 574,
+    "to": 744,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.43,
+    "release_time": 63.15,
+    "gap": 0.7700000000000029,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 525,
+    "to": 665,
+    "kind": "unblocked_units",
+    "release_offset": 12.69,
+    "release_time": 75.34,
+    "gap": 5.329070518200751e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 525,
+    "to": 527,
+    "kind": "unblocked_units",
+    "release_offset": 12.69,
+    "release_time": 75.34,
+    "gap": 5.329070518200751e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 525,
+    "to": 398,
+    "kind": "unblocked_units",
+    "release_offset": 12.69,
+    "release_time": 75.34,
+    "gap": 0.009999999999996234,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 525,
+    "to": 666,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 9.21,
+    "release_time": 71.86,
+    "gap": 0.010000000000005116,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 525,
+    "to": 400,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 9.21,
+    "release_time": 71.86,
+    "gap": 0.010000000000005116,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 744,
+    "to": 748,
+    "kind": "unblocked_units",
+    "release_offset": 8.77,
+    "release_time": 72.69,
+    "gap": -3.552713678800501e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 744,
+    "to": 747,
+    "kind": "unblocked_units",
+    "release_offset": 8.77,
+    "release_time": 72.69,
+    "gap": 0.010000000000001563,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 744,
+    "to": 746,
+    "kind": "unblocked_units",
+    "release_offset": 8.77,
+    "release_time": 72.69,
+    "gap": 0.019999999999992468,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 744,
+    "to": 423,
+    "kind": "unblocked_units",
+    "release_offset": 8.77,
+    "release_time": 72.69,
+    "gap": -3.552713678800501e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 744,
+    "to": 424,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 7.36,
+    "release_time": 71.28,
+    "gap": -8.881784197001252e-16,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 242,
+    "to": 955,
+    "kind": "unblocked_units",
+    "release_offset": 2.18,
+    "release_time": 66.13000000000001,
+    "gap": 0.009999999999997566,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 242,
+    "to": 956,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 1.07,
+    "release_time": 65.02,
+    "gap": 0.2299999999999971,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 143,
+    "to": 145,
+    "kind": "unblocked_units",
+    "release_offset": 0.12,
+    "release_time": 64.63000000000001,
+    "gap": 0.009999999999995457,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 956,
+    "to": 959,
+    "kind": "unblocked_units",
+    "release_offset": 2.38,
+    "release_time": 67.63,
+    "gap": 0.029999999999996696,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 956,
+    "to": 958,
+    "kind": "unblocked_units",
+    "release_offset": 2.38,
+    "release_time": 67.63,
+    "gap": 0.02000000000000579,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 424,
+    "to": 427,
+    "kind": "unblocked_units",
+    "release_offset": 2.23,
+    "release_time": 73.51,
+    "gap": 0.009999999999994902,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 424,
+    "to": 426,
+    "kind": "unblocked_units",
+    "release_offset": 2.23,
+    "release_time": 73.51,
+    "gap": 0.009999999999994902,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 666,
+    "to": 662,
+    "kind": "unblocked_units",
+    "release_offset": 8.75,
+    "release_time": 80.62,
+    "gap": -0.010000000000005116,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 666,
+    "to": 668,
+    "kind": "unblocked_units",
+    "release_offset": 8.75,
+    "release_time": 80.62,
+    "gap": 0.030000000000001137,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 666,
+    "to": 669,
+    "kind": "unblocked_units",
+    "release_offset": 8.75,
+    "release_time": 80.62,
+    "gap": 0.030000000000001137,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 666,
+    "to": 670,
+    "kind": "unblocked_units",
+    "release_offset": 8.75,
+    "release_time": 80.62,
+    "gap": 0.030000000000001137,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 666,
+    "to": 663,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.79,
+    "release_time": 78.66000000000001,
+    "gap": -0.009999999999998899,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 400,
+    "to": 127,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 409,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 402,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 412,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 124,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 499,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 919,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 413,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 368,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": -4.440892098500626e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 365,
+    "kind": "unblocked_units",
+    "release_offset": 7.88,
+    "release_time": 79.75,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 400,
+    "to": 920,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.42,
+    "release_time": 77.29,
+    "gap": 1.7763568394002505e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 400,
+    "to": 366,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.42,
+    "release_time": 77.29,
+    "gap": 0.019999999999997797,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 400,
+    "to": 500,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.42,
+    "release_time": 77.29,
+    "gap": 0.009999999999992681,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 400,
+    "to": 410,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 5.42,
+    "release_time": 77.29,
+    "gap": 1.7763568394002505e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 920,
+    "to": 927,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 922,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.03999999999998671,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 928,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.029999999999995808,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 923,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.019999999999990692,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 929,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.04999999999999183,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 924,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.03999999999998671,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 930,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.029999999999995808,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 925,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 926,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.03999999999998671,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 567,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.03999999999998671,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 773,
+    "kind": "unblocked_units",
+    "release_offset": 8.88,
+    "release_time": 86.17,
+    "gap": 0.009999999999999787,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 920,
+    "to": 774,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 7.35,
+    "release_time": 84.64,
+    "gap": -5.329070518200751e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 920,
+    "to": 568,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 7.35,
+    "release_time": 84.64,
+    "gap": -5.329070518200751e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 568,
+    "to": 573,
+    "kind": "unblocked_units",
+    "release_offset": 7.69,
+    "release_time": 92.33,
+    "gap": -2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 568,
+    "to": 572,
+    "kind": "unblocked_units",
+    "release_offset": 7.69,
+    "release_time": 92.33,
+    "gap": -2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 568,
+    "to": 571,
+    "kind": "unblocked_units",
+    "release_offset": 7.69,
+    "release_time": 92.33,
+    "gap": -2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 568,
+    "to": 640,
+    "kind": "unblocked_units",
+    "release_offset": 7.69,
+    "release_time": 92.33,
+    "gap": -2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 568,
+    "to": 570,
+    "kind": "unblocked_units",
+    "release_offset": 7.69,
+    "release_time": 92.33,
+    "gap": -2.6645352591003757e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 568,
+    "to": 641,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 7.11,
+    "release_time": 91.75,
+    "gap": 0.010000000000004228,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 774,
+    "to": 777,
+    "kind": "unblocked_units",
+    "release_offset": 4.73,
+    "release_time": 89.37,
+    "gap": 0.019999999999999574,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 774,
+    "to": 776,
+    "kind": "unblocked_units",
+    "release_offset": 4.73,
+    "release_time": 89.37,
+    "gap": 0.009999999999994458,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 656,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.020000000000003126,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 646,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.05999999999999517,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 649,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.02999999999999403,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 652,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.020000000000003126,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 655,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.020000000000003126,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 645,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.05999999999999517,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 977,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.4099999999999895,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 658,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 6.089999999999996,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 648,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.02999999999999403,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 113,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 3.039999999999985,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 651,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.02999999999999403,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 708,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 2.960000000000001,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 654,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.020000000000003126,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 644,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.05999999999999517,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 657,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 6.099999999999987,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 647,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.05999999999999517,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 650,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.02999999999999403,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 653,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.020000000000003126,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 643,
+    "kind": "unblocked_units",
+    "release_offset": 33.9,
+    "release_time": 125.66,
+    "gap": 0.05999999999999517,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 641,
+    "to": 978,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 31.11,
+    "release_time": 122.87,
+    "gap": 0,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 641,
+    "to": 709,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 31.11,
+    "release_time": 122.87,
+    "gap": 0,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 641,
+    "to": 114,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 31.11,
+    "release_time": 122.87,
+    "gap": 0,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 709,
+    "to": 931,
+    "kind": "unblocked_units",
+    "release_offset": 10.57,
+    "release_time": 133.44,
+    "gap": 0.0099999999999838,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 709,
+    "to": 932,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 6.57,
+    "release_time": 129.44,
+    "gap": 0.9200000000000088,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 978,
+    "to": 982,
+    "kind": "unblocked_units",
+    "release_offset": 3.63,
+    "release_time": 126.5,
+    "gap": 1.37,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 978,
+    "to": 981,
+    "kind": "unblocked_units",
+    "release_offset": 3.63,
+    "release_time": 126.5,
+    "gap": 0.7299999999999995,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 978,
+    "to": 980,
+    "kind": "unblocked_units",
+    "release_offset": 3.63,
+    "release_time": 126.5,
+    "gap": 0.010000000000000675,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 114,
+    "to": 116,
+    "kind": "unblocked_units",
+    "release_offset": 5.51,
+    "release_time": 128.38,
+    "gap": -8.881784197001252e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 945,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 699,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.03999999999999204,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 940,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 697,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.06999999999999318,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 935,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.04999999999998295,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 942,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 937,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 944,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 939,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.06999999999999318,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 700,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.10999999999998522,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 948,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 698,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 934,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 941,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 936,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.06999999999999318,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 694,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.05999999999997385,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 943,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.06999999999999318,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 938,
+    "kind": "unblocked_units",
+    "release_offset": 41.81,
+    "release_time": 172.17000000000002,
+    "gap": 0.04999999999998295,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 932,
+    "to": 695,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 33.47,
+    "release_time": 163.83,
+    "gap": 0.009999999999990905,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 932,
+    "to": 949,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 33.47,
+    "release_time": 163.83,
+    "gap": 0.009999999999990905,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 949,
+    "to": 952,
+    "kind": "unblocked_units",
+    "release_offset": 42.02,
+    "release_time": 205.86,
+    "gap": 7.105427357601002e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 949,
+    "to": 951,
+    "kind": "unblocked_units",
+    "release_offset": 42.02,
+    "release_time": 205.86,
+    "gap": 7.105427357601002e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 949,
+    "to": 796,
+    "kind": "unblocked_units",
+    "release_offset": 42.02,
+    "release_time": 205.86,
+    "gap": 7.105427357601002e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 949,
+    "to": 983,
+    "kind": "unblocked_units",
+    "release_offset": 42.02,
+    "release_time": 205.86,
+    "gap": 7.105427357601002e-15,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 949,
+    "to": 984,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 33.31,
+    "release_time": 197.15,
+    "gap": 0.009999999999990905,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 695,
+    "to": 797,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 4.99,
+    "release_time": 168.83,
+    "gap": 8.881784197001252e-15,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 797,
+    "to": 966,
+    "kind": "unblocked_units",
+    "release_offset": 4.33,
+    "release_time": 173.16000000000003,
+    "gap": -1.5987211554602254e-14,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 797,
+    "to": 967,
+    "kind": "unblocked_rmeta_units",
+    "release_offset": 2.81,
+    "release_time": 171.64000000000001,
+    "gap": -2.6201263381153694e-14,
+    "rmeta_release_measured": true
+  },
+  {
+    "from": 967,
+    "to": 969,
+    "kind": "unblocked_units",
+    "release_offset": 2.98,
+    "release_time": 174.61999999999998,
+    "gap": -0.009999999999972697,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 984,
+    "to": 989,
+    "kind": "unblocked_units",
+    "release_offset": 154.39,
+    "release_time": 351.54999999999995,
+    "gap": 2.842170943040401e-14,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 984,
+    "to": 987,
+    "kind": "unblocked_units",
+    "release_offset": 154.39,
+    "release_time": 351.54999999999995,
+    "gap": 2.842170943040401e-14,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 984,
+    "to": 986,
+    "kind": "unblocked_units",
+    "release_offset": 154.39,
+    "release_time": 351.54999999999995,
+    "gap": 2.842170943040401e-14,
+    "rmeta_release_measured": null
+  },
+  {
+    "from": 984,
+    "to": 988,
+    "kind": "unblocked_units",
+    "release_offset": 154.39,
+    "release_time": 351.54999999999995,
+    "gap": 2.842170943040401e-14,
+    "rmeta_release_measured": null
+  }
+]
