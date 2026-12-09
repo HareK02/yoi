@@ -512,15 +512,15 @@
         {#key JSON.stringify([data.workspaceId, ticket.id])}
           <TicketTimeline {ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} onreply={beginReply} />
         {/key}
-        <details class="ticket-conversation-members" ontoggle={(event) => { if (event.currentTarget.open) void loadMembers(); }}>
-          <summary>Conversation members</summary>
-          <p class="workspace-empty-copy">Participation is not an obligation to work or reply, and grants no access.</p>
-          {#if membersLoading}<p role="status">Loading members…</p>{/if}
-          {#if membersError}<p class="workspace-callout is-error" role="alert">{membersError}</p>{/if}
-          {#if members.length}<ul>{#each members as member (conversationIdentityKey(member))}<li>{member.display_name} · {member.kind === "user" ? "User" : "Subject"}</li>{/each}</ul>{:else if !membersLoading && !membersError}<p class="workspace-empty-copy">No conversation members recorded yet.</p>{/if}
-        </details>
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />
+          <details class="ticket-conversation-members" ontoggle={(event) => { if (event.currentTarget.open) void loadMembers(); }}>
+            <summary>Conversation members</summary>
+            <p class="workspace-empty-copy">Participation is not an obligation to work or reply, and grants no access.</p>
+            {#if membersLoading}<p role="status">Loading members…</p>{/if}
+            {#if membersError}<p class="workspace-callout is-error" role="alert">{membersError}</p>{/if}
+            {#if members.length}<ul>{#each members as member (conversationIdentityKey(member))}<li>{member.display_name} · {member.kind === "user" ? "User" : "Subject"}</li>{/each}</ul>{:else if !membersLoading && !membersError}<p class="workspace-empty-copy">No conversation members recorded yet.</p>{/if}
+          </details>
           {#if replyTo}
             <div class="ticket-reply-context">
               <p>Replying to <a href={`?post=${encodeURIComponent(replyTo.event_ref)}`}>{replyTo.author ?? "comment"} · {prettyDate(replyTo.at)}</a></p>
