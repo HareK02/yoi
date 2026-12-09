@@ -19,10 +19,14 @@ impl Fixture {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("real.txt"), "first\n雪 needle\nlast\n").unwrap();
-        let session: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::new(
-            manifest::Scope::writable(dir.path()).unwrap(),
-            dir.path().into(),
-        ));
+        let session: WorkdirSessionHandle = Arc::new(
+            LocalWorkdirSession::new(
+                manifest::Scope::writable(dir.path()).unwrap(),
+                dir.path().into(),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let router = Arc::new(WorkdirSessionRouter::new());
         router
             .attach(WorkdirAttachmentAlias::new("main").unwrap(), session)

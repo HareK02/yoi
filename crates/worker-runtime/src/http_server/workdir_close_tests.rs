@@ -231,7 +231,9 @@ impl Fixture {
                 temp.path().to_owned(),
                 manifest::SharedScope::new(manifest::Scope::writable(temp.path()).unwrap()),
                 workdir::WorkdirSessionCapabilities::ALL,
-            ),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
             calls: AtomicUsize::new(0),
             cancelled: AtomicUsize::new(0),
             pause_first,

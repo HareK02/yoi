@@ -50,6 +50,8 @@ impl WorkdirOperationResources for Resources {
 
 fn session(root: &Path, resources: &Arc<Resources>) -> LocalWorkdirSession {
     LocalWorkdirSession::new(Scope::writable(root).unwrap(), root.to_path_buf())
+        .with_command_host(crate::CommandHost::unconfined())
+        .unwrap()
         .with_operation_resources(resources.clone())
         .unwrap()
 }

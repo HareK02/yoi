@@ -109,7 +109,9 @@ impl LaunchExecutionBackend {
                 capabilities,
                 binding.command_environment(),
                 binding.session_resources()?,
-            ),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
         );
         Ok(match self.provider_close_gate.lock().unwrap().as_ref() {
             Some(gate) => gate.wrap(session),

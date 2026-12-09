@@ -205,7 +205,9 @@ impl CountedLocal {
                     manifest::Scope::writable(root.join("allowed")).unwrap(),
                 ),
                 capabilities,
-            ),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
             file_operations: AtomicUsize::new(0),
             command_starts: AtomicUsize::new(0),
         })

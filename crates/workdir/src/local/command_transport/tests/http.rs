@@ -41,10 +41,11 @@ async fn pipe_and_wait_faults_cross_real_http_with_prefix_and_terminal_replay() 
             (CommandStream::Stdout, false, true),
         ] {
             let root = TempDir::new().unwrap();
-            let session = Arc::new(LocalWorkdirSession::new(
-                Scope::writable(root.path()).unwrap(),
-                root.path().into(),
-            ));
+            let session = Arc::new(
+                LocalWorkdirSession::new(Scope::writable(root.path()).unwrap(), root.path().into())
+                    .with_command_host(crate::CommandHost::unconfined())
+                    .unwrap(),
+            );
             let ready = Gate::default();
             let exited = Gate::default();
             if wait_fault {

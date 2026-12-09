@@ -49,7 +49,9 @@ impl Harness {
         let session = LocalWorkdirSession::new(
             Scope::writable(root.path()).unwrap(),
             root.path().to_path_buf(),
-        );
+        )
+        .with_command_host(crate::CommandHost::unconfined())
+        .unwrap();
         Self {
             session,
             _root: root,
@@ -781,7 +783,7 @@ async fn spawn_fault_retains_safe_reason_without_claiming_output_collection() {
         "spawn-fault",
         &CommandTelemetry::new(),
         BTreeMap::new(),
-        Arc::new(crate::CommandHost::default()),
+        crate::CommandHost::unconfined(),
         cancel_rx,
         &sender,
     )

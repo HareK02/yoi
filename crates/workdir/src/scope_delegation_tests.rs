@@ -50,13 +50,15 @@ async fn stacked_brokers_delegate_all_filesystem_provider_kinds() {
                     BoundedReadLimits::new(4096, 1024).unwrap(),
                     capabilities,
                 )
+                .unwrap()
+                .with_command_host(crate::CommandHost::unconfined())
                 .unwrap(),
             )
         } else {
             let source: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::new(
                 Scope::writable(root.path()).unwrap(),
                 root.path().to_path_buf(),
-            ));
+            ).with_command_host(crate::CommandHost::unconfined()).unwrap());
             if kind == "read-only-wrapper" {
                 Arc::new(ReadOnlyWorkdirSession::new(source))
             } else {

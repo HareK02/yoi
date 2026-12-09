@@ -45279,6 +45279,8 @@ mod tests {
             workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
             workdir::WorkdirSessionCapabilities::ALL,
         )
+        .unwrap()
+        .with_command_host(workdir::CommandHost::unconfined())
         .unwrap();
         let (third, _) = connect_async(provider_request()).await.unwrap();
         let registration = register(3);
@@ -46996,10 +46998,14 @@ mod tests {
             runtime_id: "runtime-command-session".to_string(),
             worker_id: "worker-command-session".to_string(),
         };
-        let source: WorkdirSessionHandle = Arc::new(workdir::LocalWorkdirSession::new(
-            manifest::Scope::writable(directory.path()).unwrap(),
-            directory.path().to_path_buf(),
-        ));
+        let source: WorkdirSessionHandle = Arc::new(
+            workdir::LocalWorkdirSession::new(
+                manifest::Scope::writable(directory.path()).unwrap(),
+                directory.path().to_path_buf(),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let provider_handle = source
             .start_command(workdir::CommandRequest {
                 start_id: uuid::Uuid::now_v7().to_string(),
@@ -47115,10 +47121,14 @@ mod tests {
         let right_directory = tempfile::tempdir().unwrap();
         let worker = RuntimeWorkerRef::new("runtime-command-alias", "worker-command-alias");
         let make_session = |path: &std::path::Path| -> WorkdirSessionHandle {
-            Arc::new(workdir::LocalWorkdirSession::new(
-                manifest::Scope::writable(path).unwrap(),
-                path.to_path_buf(),
-            ))
+            Arc::new(
+                workdir::LocalWorkdirSession::new(
+                    manifest::Scope::writable(path).unwrap(),
+                    path.to_path_buf(),
+                )
+                .with_command_host(workdir::CommandHost::unconfined())
+                .unwrap(),
+            )
         };
         let left = make_session(left_directory.path());
         let right = make_session(right_directory.path());
@@ -67741,10 +67751,14 @@ mod tests {
             )
             .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let session: WorkdirSessionHandle = Arc::new(workdir::LocalWorkdirSession::new(
-            manifest::Scope::writable(root.path()).unwrap(),
-            root.path().to_path_buf(),
-        ));
+        let session: WorkdirSessionHandle = Arc::new(
+            workdir::LocalWorkdirSession::new(
+                manifest::Scope::writable(root.path()).unwrap(),
+                root.path().to_path_buf(),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let provider_handle = session
             .start_command(workdir::CommandRequest {
                 start_id: uuid::Uuid::now_v7().to_string(),

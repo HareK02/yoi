@@ -1,23 +1,34 @@
-//! Host-owned command budgets, shared by all sessions opened by one provider.
+//! Host-owned execution policy, shared across one provider's sessions.
 //!
-//! Configuration is resolved at the host startup boundary, never from a command
-//! request or its environment overlay. Each admitted command reserves its entire
-//! limit, so the provider's simultaneous upper bound is `memory_max * parallel`.
-//! Operators must budget the sum across Runtime and sharing CLI processes, other
-//! workloads, and control-process headroom; this is not a host-global OOM guarantee.
+//! Runtime and External share load the same host-local `command-host.toml` from
+//! the existing application config directory. Workspace/Profile/request settings
+//! cannot choose host resource policy. The old command environment variables are
+//! not inputs. No file means required systemd isolation, never unconfined fallback.
 //!
-//! Linux isolation uses sibling user scopes under `app.slice`, not descendants of
-//! the Runtime's tmux scope. The common `user@UID.service` must use OOMPolicy=continue;
-//! changing that policy belongs to the operator, never this provider.
+//! An explicit budget reserves `memory_max * parallel` per provider. Otherwise a
+//! single command uses at most a quarter of the smallest finite common cgroup
+//! ancestor budget. This reserves headroom without guessing RAM or a universal
+//! build size. Unknown/unbounded capacity fails closed. This is not host-global
+//! admission: operators still own the sum across providers and other workloads.
+//!
+//! Ordinary child failure does not normally stop its parent. Sibling scopes and
+//! OOM policies prevent unit-wide stop propagation; finite memory limits reduce
+//! resource pressure. Neither makes the controller immune to a host-global OOM.
 
+use serde::Deserialize;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// One provider's shared execution budget, not a Workdir or model capability.
-/// Install the same `Arc` on all of the host's sessions, including reconnects.
-/// The portable default is unconfined; requiring systemd never permits fallback.
+pub(crate) const MIN_MEMORY_MAX: u64 = 16 * 1024 * 1024;
+const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+
+/// Host policy, not an operation grant. Install the same Arc before sharing sessions.
+/// The default requires verified protection; unsupported hosts fail closed.
 #[derive(Debug)]
 pub struct CommandHost {
+    pub(crate) isolated: bool,
     pub(crate) memory_max: Option<u64>,
     permits: Arc<Semaphore>,
 }
@@ -25,15 +36,32 @@ pub struct CommandHost {
 impl Default for CommandHost {
     fn default() -> Self {
         Self {
+            isolated: true,
             memory_max: None,
-            permits: Arc::new(Semaphore::new(64)),
+            permits: Arc::new(Semaphore::new(1)),
         }
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct HostConfig {
+    isolation: Isolation,
+    memory_max: Option<u64>,
+    parallel: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Isolation {
+    #[default]
+    Systemd,
+    Unconfined,
+}
+
 impl CommandHost {
     pub fn systemd(memory_max: u64, parallel: usize) -> Result<Arc<Self>, String> {
-        if memory_max < 16 * 1024 * 1024
+        if memory_max < MIN_MEMORY_MAX
             || parallel == 0
             || parallel > 64
             || memory_max.checked_mul(parallel as u64).is_none()
@@ -41,48 +69,78 @@ impl CommandHost {
             return Err("command budget requires memory_max >= 16 MiB, parallel 1..=64, and a representable total".into());
         }
         if !cfg!(target_os = "linux") {
-            return Err("systemd command isolation requires Linux".into());
+            return Err("systemd command isolation requires Linux; no unconfined fallback".into());
         }
         Ok(Arc::new(Self {
+            isolated: true,
             memory_max: Some(memory_max),
             permits: Arc::new(Semaphore::new(parallel)),
         }))
     }
 
-    /// Resolve once in the Runtime or sharing CLI, before accepting commands.
-    /// Disabled is the portable default; it explicitly offers no memory isolation.
-    /// Required systemd mode has no fallback. Limits have no implicit RAM-size guess.
-    pub fn from_environment() -> Result<Arc<Self>, String> {
-        fn read(name: &str) -> Result<Option<String>, String> {
-            std::env::var_os(name)
-                .map(|value| {
-                    value
-                        .into_string()
-                        .map_err(|_| format!("{name} must contain UTF-8"))
-                })
-                .transpose()
-        }
-        let mode = read("YOI_WORKDIR_COMMAND_ISOLATION")?;
-        let memory = read("YOI_WORKDIR_COMMAND_MEMORY_MAX")?;
-        let parallel = read("YOI_WORKDIR_COMMAND_PARALLEL")?;
-        Self::from_values(mode.as_deref(), memory.as_deref(), parallel.as_deref())
+    /// Deliberate host opt-out for unsupported hosts or portable process fixtures.
+    /// Provides no memory or systemd stop boundary; never selected implicitly.
+    pub fn unconfined() -> Arc<Self> {
+        Arc::new(Self {
+            isolated: false,
+            memory_max: None,
+            permits: Arc::new(Semaphore::new(64)),
+        })
     }
 
-    fn from_values(
-        mode: Option<&str>,
-        memory: Option<&str>,
-        parallel: Option<&str>,
-    ) -> Result<Arc<Self>, String> {
-        match mode.unwrap_or("disabled") {
-            "disabled" if memory.is_none() && parallel.is_none() => {
-                tracing::warn!("Workdir commands are unconfined: memory isolation is disabled on this host");
-                Ok(Arc::new(Self::default()))
+    /// Resolve optional host policy once at provider startup. A missing file retains
+    /// required isolation; errors are not absence. Never discover policy from cwd.
+    ///
+    /// `command-host.toml` accepts optional `memory_max` (bytes) and `parallel`.
+    /// For example, `memory_max = 33554432` is a small fixture budget, not a build
+    /// recommendation. Parallelism defaults to one and requires an explicit budget
+    /// above one. Omitting the budget uses finite common cgroup limits, not RAM
+    /// probes. If none exists, execution fails with SetupUnconfirmed/Unsupported;
+    /// it is not a working isolated deployment until the host supplies a budget.
+    /// `isolation = "unconfined"` is an explicit opt-out, with no budget fields.
+    /// Old YOI_WORKDIR_COMMAND_ISOLATION, YOI_WORKDIR_COMMAND_MEMORY_MAX and
+    /// YOI_WORKDIR_COMMAND_PARALLEL values have no effect and have no aliases.
+    pub fn from_config_dir(config_dir: Option<&Path>) -> Result<Arc<Self>, String> {
+        let Some(dir) = config_dir else {
+            return Ok(Arc::new(Self::default()));
+        };
+        let file = match std::fs::File::open(dir.join("command-host.toml")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Arc::new(Self::default()));
             }
-            "systemd" => Self::systemd(
-                memory.and_then(|s| s.parse().ok()).ok_or("systemd command isolation requires YOI_WORKDIR_COMMAND_MEMORY_MAX in bytes")?,
-                parallel.and_then(|s| s.parse().ok()).ok_or("systemd command isolation requires YOI_WORKDIR_COMMAND_PARALLEL")?,
-            ),
-            _ => Err("invalid Workdir command isolation configuration; use disabled without limits, or systemd with memory/parallel limits".into()),
+            Err(_) => return Err("cannot read host command-host.toml".into()),
+        };
+        let mut text = String::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| "cannot read UTF-8 host command-host.toml")?;
+        if text.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("host command-host.toml exceeds 16 KiB".into());
+        }
+        Self::from_toml(&text)
+    }
+
+    fn from_toml(text: &str) -> Result<Arc<Self>, String> {
+        // Never echo configuration contents, including unknown keys/values.
+        let config: HostConfig = toml::from_str(text).map_err(
+            |_| "invalid host command-host.toml; expected isolation, memory_max and parallel",
+        )?;
+        match config.isolation {
+            Isolation::Unconfined if config.memory_max.is_none() && config.parallel.is_none() => {
+                tracing::warn!("Workdir commands are explicitly unconfined on this host");
+                Ok(Self::unconfined())
+            }
+            Isolation::Unconfined => {
+                Err("unconfined command policy cannot contain budget fields".into())
+            }
+            Isolation::Systemd => match (config.memory_max, config.parallel) {
+                (Some(memory), parallel) => Self::systemd(memory, parallel.unwrap_or(1)),
+                (None, None | Some(1)) => Ok(Arc::new(Self::default())),
+                (None, Some(_)) => {
+                    Err("parallel command execution requires an explicit finite memory_max".into())
+                }
+            },
         }
     }
 
@@ -93,30 +151,104 @@ impl CommandHost {
     }
 }
 
+/// Resolve from configured limits, never physical RAM or usage probes. The common
+/// ancestor contains both the controller and sibling units. Unknown capacity does
+/// not justify a finite allowance. Automatic policy admits only one command.
+pub(crate) fn automatic_memory_max(limits: &[Option<u64>]) -> Result<u64, String> {
+    let memory = limits.iter().filter_map(|limit| *limit).min()
+        .ok_or("required Workdir isolation has no finite common cgroup memory budget; set a host memory_max in command-host.toml")? / 4;
+    if memory < MIN_MEMORY_MAX {
+        return Err(
+            "common cgroup memory budget leaves less than 16 MiB per command after headroom".into(),
+        );
+    }
+    Ok(memory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn host_configuration_rejects_incomplete_or_unbounded_budgets() {
-        for (mode, memory, parallel) in [
-            ("other", None, None),
-            ("disabled", Some("1"), None),
-            ("systemd", None, Some("1")),
-            ("systemd", Some("16777216"), None),
-            ("systemd", Some("0"), Some("1")),
-            ("systemd", Some("16777216"), Some("0")),
-            ("systemd", Some("16777216"), Some("65")),
-            ("systemd", Some("18446744073709551615"), Some("2")),
+    fn absent_policy_requires_isolation_without_an_environment_opt_in() {
+        let root = tempfile::tempdir().unwrap();
+        for host in [
+            CommandHost::from_config_dir(None).unwrap(),
+            CommandHost::from_config_dir(Some(root.path())).unwrap(),
+            CommandHost::from_toml("").unwrap(),
         ] {
-            assert!(CommandHost::from_values(Some(mode), memory, parallel).is_err());
+            assert!(host.isolated);
+            assert_eq!(host.memory_max, None);
+            let permit = host.admit().unwrap();
+            assert!(host.admit().is_err());
+            drop(permit);
+            assert!(host.admit().is_ok());
         }
+    }
+
+    #[test]
+    fn policy_rejects_invalid_or_ambiguous_inputs_without_echoing_values() {
+        for text in [
+            "isolation='other'",
+            "memory_max=0",
+            "memory_max=16777215",
+            "memory_max='infinity'",
+            "parallel=0",
+            "parallel=2",
+            "memory_max=16777216\nparallel=0",
+            "memory_max=16777216\nparallel=65",
+            "isolation='unconfined'\nmemory_max=16777216",
+            "isolation='unconfined'\nparallel=1",
+            "secret='private-value'",
+        ] {
+            let error = CommandHost::from_toml(text).unwrap_err();
+            assert!(!error.contains("private-value"));
+        }
+        assert!(CommandHost::systemd(u64::MAX, 2).is_err());
+    }
+
+    #[test]
+    fn host_file_is_strict_bounded_and_reloaded_for_a_new_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("command-host.toml");
+        std::fs::write(&path, "isolation='unconfined'").unwrap();
+        let first = CommandHost::from_config_dir(Some(root.path())).unwrap();
+        assert!(!first.isolated);
+        std::fs::write(&path, "").unwrap();
+        assert!(
+            CommandHost::from_config_dir(Some(root.path()))
+                .unwrap()
+                .isolated
+        );
+        assert!(!first.isolated);
+        std::fs::write(&path, vec![b' '; MAX_CONFIG_BYTES as usize + 1]).unwrap();
+        assert!(CommandHost::from_config_dir(Some(root.path())).is_err());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(CommandHost::from_config_dir(Some(root.path())).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(CommandHost::from_config_dir(Some(root.path())).is_err());
+    }
+
+    #[test]
+    fn automatic_budget_uses_the_smallest_finite_common_limit_and_reserves_headroom() {
+        assert_eq!(
+            automatic_memory_max(&[None, Some(1024 << 20), Some(256 << 20)]).unwrap(),
+            64 << 20
+        );
+        assert_eq!(automatic_memory_max(&[Some(64 << 20)]).unwrap(), 16 << 20);
+        assert!(automatic_memory_max(&[None, None]).is_err());
+        assert!(automatic_memory_max(&[]).is_err());
+        assert!(automatic_memory_max(&[Some((64 << 20) - 1)]).is_err());
+        assert!(automatic_memory_max(&[Some(0)]).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn configured_parallel_budget_reserves_a_whole_command_limit_per_slot() {
-        let host = CommandHost::from_values(Some("systemd"), Some("33554432"), Some("2")).unwrap();
+    fn configured_parallel_budget_is_shared_and_reserves_a_whole_limit_per_slot() {
+        let host = CommandHost::from_toml("memory_max=33554432\nparallel=2").unwrap();
+        assert!(host.isolated);
+        assert_eq!(host.memory_max, Some(33554432));
         let first = host.admit().unwrap();
         let second = host.admit().unwrap();
         assert!(host.admit().is_err());
@@ -125,12 +257,15 @@ mod tests {
         drop(second);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn reservations_are_shared_and_released_without_queuing() {
-        let host = CommandHost::default();
-        let permits: Vec<_> = (0..64).map(|_| host.admit().unwrap()).collect();
-        assert!(host.admit().is_err());
-        drop(permits);
-        assert!(host.admit().is_ok());
+    fn unsupported_platform_never_selects_unconfined_implicitly() {
+        assert!(CommandHost::default().isolated);
+        assert!(CommandHost::systemd(32 << 20, 1).is_err());
+        assert!(
+            !CommandHost::from_toml("isolation='unconfined'")
+                .unwrap()
+                .isolated
+        );
     }
 }

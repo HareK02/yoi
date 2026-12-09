@@ -109,7 +109,9 @@ fn setup(
         local: LocalWorkdirSession::new(
             manifest::Scope::writable(root.path()).unwrap(),
             root.path().into(),
-        ),
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
         reads: AtomicUsize::new(0),
         starts: AtomicUsize::new(0),
     });

@@ -38,7 +38,8 @@ impl Fixture {
         std::fs::write(source.join("README.md"), "clean\n").unwrap();
         git(&source, &["add", "README.md"]);
         git(&source, &["commit", "-m", "init"]);
-        let materializer = RuntimeGitMaterializer::new(root.path().join("workdirs"));
+        let materializer = RuntimeGitMaterializer::new(root.path().join("workdirs"))
+            .with_command_host(workdir::CommandHost::unconfined());
         let binding = materializer
             .create(&WorkingDirectoryRequest {
                 repository: WorkingDirectoryRepository {
