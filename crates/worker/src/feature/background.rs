@@ -72,7 +72,10 @@ pub struct BackgroundTaskSpec {
     pub declaration: BackgroundTaskDeclaration,
     pub trigger: BackgroundTaskTrigger,
     pub max_concurrency: u16,
-    pub timeout_ms: u64,
+    /// Total execution budget across retries. `None` disables only this deadline;
+    /// cancellation, settlement and cleanup retain their existing contracts.
+    /// HostReady tasks must retain a finite execution budget.
+    pub timeout_ms: Option<u64>,
     pub retry: BackgroundTaskRetryPolicy,
     pub rewrite: BackgroundTaskRewritePolicy,
     pub shutdown: BackgroundTaskShutdownPolicy,
@@ -80,11 +83,17 @@ pub struct BackgroundTaskSpec {
 
 impl BackgroundTaskSpec {
     pub fn single_flight(declaration: BackgroundTaskDeclaration, timeout: Duration) -> Self {
+        let mut spec = Self::single_flight_without_timeout(declaration);
+        spec.timeout_ms = Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
+        spec
+    }
+
+    pub fn single_flight_without_timeout(declaration: BackgroundTaskDeclaration) -> Self {
         Self {
             declaration,
             trigger: BackgroundTaskTrigger::Manual,
             max_concurrency: 1,
-            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            timeout_ms: None,
             retry: BackgroundTaskRetryPolicy::Never,
             rewrite: BackgroundTaskRewritePolicy::CancelAndWait,
             shutdown: BackgroundTaskShutdownPolicy::CancelAndWait,
@@ -98,7 +107,9 @@ impl BackgroundTaskSpec {
                 self.declaration.name
             )));
         }
-        if self.timeout_ms == 0 || self.timeout_ms > MAX_TASK_TIMEOUT_MS {
+        if let Some(timeout_ms) = self.timeout_ms
+            && (timeout_ms == 0 || timeout_ms > MAX_TASK_TIMEOUT_MS)
+        {
             return Err(FeatureInstallError::InvalidDescriptor(format!(
                 "background task `{}` timeout_ms must be within 1..={MAX_TASK_TIMEOUT_MS}",
                 self.declaration.name
@@ -116,7 +127,9 @@ impl BackgroundTaskSpec {
             && (interval_ms == 0
                 || interval_ms > MAX_HOST_READY_INTERVAL_MS
                 || self.max_concurrency != 1
-                || self.timeout_ms > MAX_HOST_READY_RUN_MS
+                || self
+                    .timeout_ms
+                    .is_none_or(|timeout_ms| timeout_ms > MAX_HOST_READY_RUN_MS)
                 || self.retry != BackgroundTaskRetryPolicy::Never
                 || self.rewrite != BackgroundTaskRewritePolicy::CancelAndWait
                 || self.shutdown != BackgroundTaskShutdownPolicy::CancelAndWait)
@@ -996,12 +1009,14 @@ async fn execute_task(
             delay_ms,
         } => (max_attempts, delay_ms),
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(spec.timeout_ms);
+    let deadline = spec
+        .timeout_ms
+        .map(|timeout_ms| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
     for attempt in 1..=max_attempts {
         if cancellation.is_cancelled() {
             return (attempt, BackgroundTaskOutcome::Cancelled);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return (attempt, BackgroundTaskOutcome::TimedOut);
         }
         let context = BackgroundTaskContext {
@@ -1014,7 +1029,13 @@ async fn execute_task(
         };
         let result = tokio::select! {
             biased;
-            result = tokio::time::timeout_at(deadline, task.run(context, cancellation.clone())) => result,
+            result = async {
+                let run = task.run(context, cancellation.clone());
+                match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, run).await,
+                    None => Ok(run.await),
+                }
+            } => result,
             () = cancellation.cancelled(), if matches!(spec.trigger, BackgroundTaskTrigger::HostReady { .. }) => return (attempt, BackgroundTaskOutcome::Cancelled),
             () = force_stop.cancelled() => return (attempt, BackgroundTaskOutcome::Cancelled),
         };
@@ -1034,13 +1055,11 @@ async fn execute_task(
             Err(_) => return (attempt, BackgroundTaskOutcome::TimedOut),
         }
         if delay_ms > 0 {
-            let retry_at = std::cmp::min(
-                deadline,
-                tokio::time::Instant::now() + Duration::from_millis(delay_ms),
-            );
+            let retry_at = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+            let retry_at = deadline.map_or(retry_at, |deadline| std::cmp::min(deadline, retry_at));
             tokio::select! {
                 () = tokio::time::sleep_until(retry_at) => {
-                    if tokio::time::Instant::now() >= deadline {
+                    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                         return (attempt, BackgroundTaskOutcome::TimedOut);
                     }
                 }
@@ -1129,6 +1148,44 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_timeout_task_survives_three_hundred_seconds_and_shutdown_joins_cancellation() {
+        let feature = FeatureId::builtin("no-timeout-cancel");
+        let mut builder = FeatureBackgroundTaskRegistryBuilder::default();
+        builder
+            .register(
+                feature.clone(),
+                BackgroundTaskSpec::single_flight_without_timeout(
+                    BackgroundTaskDeclaration::worker_managed("extract", "extract"),
+                ),
+                WaitForCancellation,
+            )
+            .unwrap();
+        let registry = builder.build();
+        registry.start(&feature, "extract", invocation()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::task::yield_now().await;
+
+        assert!(registry.diagnostics().is_empty());
+        assert_eq!(
+            registry.start(&feature, "extract", invocation()).unwrap(),
+            BackgroundTaskStart::AtCapacity
+        );
+        tokio::time::timeout(Duration::from_secs(2), registry.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        let diagnostics = registry.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].outcome, BackgroundTaskOutcome::Cancelled);
+        assert_eq!(
+            diagnostics[0].cleanup_outcome,
+            BackgroundTaskCleanupOutcome::Completed
+        );
+        assert!(registry.inner.running.lock().unwrap().is_empty());
     }
 
     struct FailTwice {
@@ -1586,6 +1643,92 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn no_timeout_run_completes_after_three_hundred_seconds_and_shutdown_joins_cleanup() {
+        let feature = FeatureId::builtin("no-timeout-completion");
+        let (mut task, mut runs, mut stops) = controlled_task();
+        let release_run = task.release_run.clone();
+        let release_stop = Arc::new(tokio::sync::Semaphore::new(0));
+        task.release_stop = Some(release_stop.clone());
+        let mut spec = BackgroundTaskSpec::single_flight_without_timeout(
+            BackgroundTaskDeclaration::worker_managed("extract", "extract"),
+        );
+        spec.trigger = BackgroundTaskTrigger::RunCommitted;
+        let mut builder = FeatureBackgroundTaskRegistryBuilder::default();
+        builder.register(feature.clone(), spec, task).unwrap();
+        let registry = builder.build();
+        registry.start_run_committed(invocation()).unwrap();
+        let run = next_context(&mut runs).await;
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::task::yield_now().await;
+        assert!(stops.try_recv().is_err());
+        assert!(registry.diagnostics().is_empty());
+        assert_eq!(
+            registry.start(&feature, "extract", invocation()).unwrap(),
+            BackgroundTaskStart::AtCapacity
+        );
+
+        release_run.add_permits(1);
+        let stop = next_context(&mut stops).await;
+        assert_eq!(run.execution_id, stop.execution_id);
+        let shutdown_registry = registry.clone();
+        let shutdown = tokio::spawn(async move { shutdown_registry.shutdown().await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished(), "shutdown must join cleanup");
+        release_stop.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let diagnostics = registry.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].outcome, BackgroundTaskOutcome::Completed);
+        assert_eq!(
+            diagnostics[0].cleanup_outcome,
+            BackgroundTaskCleanupOutcome::Completed
+        );
+        assert!(registry.inner.running.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_timeout_uncooperative_run_is_force_stopped_and_cleanup_joined_at_settlement() {
+        let feature = FeatureId::builtin("no-timeout-force-stop");
+        let (task, mut runs, mut stops) = controlled_task();
+        let live = task.live.clone();
+        let cleanup_dropped = task.cleanup_dropped.clone();
+        let mut builder = FeatureBackgroundTaskRegistryBuilder::default();
+        builder
+            .register(
+                feature.clone(),
+                BackgroundTaskSpec::single_flight_without_timeout(
+                    BackgroundTaskDeclaration::worker_managed("extract", "extract"),
+                ),
+                task,
+            )
+            .unwrap();
+        let registry = builder.build();
+        registry.start(&feature, "extract", invocation()).unwrap();
+        let run = next_context(&mut runs).await;
+        let error = tokio::time::timeout(Duration::from_secs(40), registry.shutdown())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.category, HookErrorCategory::Internal);
+        let stop = next_context(&mut stops).await;
+        assert_eq!(run.execution_id, stop.execution_id);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert!(cleanup_dropped.load(Ordering::SeqCst));
+        let diagnostics = registry.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].outcome, BackgroundTaskOutcome::Cancelled);
+        assert_eq!(
+            diagnostics[0].cleanup_outcome,
+            BackgroundTaskCleanupOutcome::Completed
+        );
+        assert!(registry.inner.running.lock().unwrap().is_empty());
+    }
+
     fn host_ready_spec(name: &str) -> BackgroundTaskSpec {
         let mut spec = BackgroundTaskSpec::single_flight(
             BackgroundTaskDeclaration::worker_managed(name, name),
@@ -1765,7 +1908,7 @@ mod tests {
         let (mut task, mut runs, mut stops) = controlled_task();
         task.cleanup_fails = true;
         let mut spec = host_ready_spec("service");
-        spec.timeout_ms = 10;
+        spec.timeout_ms = Some(10);
         let mut builder = FeatureBackgroundTaskRegistryBuilder::default();
         builder.register(feature, spec, task).unwrap();
         let registry = builder.build();
@@ -2025,9 +2168,11 @@ mod tests {
             delay_ms: 1,
         };
         assert!(spec.validate().is_err());
-        let mut spec = host_ready_spec("service");
-        spec.timeout_ms = MAX_HOST_READY_RUN_MS + 1;
-        assert!(spec.validate().is_err());
+        for timeout_ms in [None, Some(0), Some(MAX_HOST_READY_RUN_MS + 1)] {
+            let mut spec = host_ready_spec("service");
+            spec.timeout_ms = timeout_ms;
+            assert!(spec.validate().is_err());
+        }
     }
     #[tokio::test]
     async fn host_ready_run_timeout_pauses_only_that_task_and_joins_cleanup() {
@@ -2037,7 +2182,7 @@ mod tests {
         let healthy_release = healthy.release_run.clone();
         let mut builder = FeatureBackgroundTaskRegistryBuilder::default();
         let mut short = host_ready_spec("timed");
-        short.timeout_ms = 10;
+        short.timeout_ms = Some(10);
         builder.register(feature.clone(), short, timed).unwrap();
         builder
             .register(feature, host_ready_spec("healthy"), healthy)

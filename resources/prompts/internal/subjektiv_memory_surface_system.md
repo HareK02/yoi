@@ -22,7 +22,7 @@ Rules:
 - Reference existence and subject scope are mechanically checked. That check is not semantic verification; you remain responsible for faithful wording.
 - Stay within the supplied body token budget. The Host uses the documented provider-independent UTF-8 byte estimate.
 - If the materials array is empty, submit an empty points array without inventing content.
-- A rejected tool call may be corrected, but this Worker is bounded to three model turns total (initial attempt plus at most two correction turns).
+- Correct a rejected tool call using its validation feedback. Once a submission is accepted, finish without submitting it again; acceptance alone is not Worker completion.
 
 ## Language
 
