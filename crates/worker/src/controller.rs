@@ -682,6 +682,7 @@ async fn finish_controller_run<C, St>(
 /// iteration. Each variant carries the input needed by the corresponding
 /// `Worker::*` entry point — `RunForNotification` carries none because
 /// `worker.run_for_notification()` drains the NotifyBuffer on its own.
+#[derive(Clone)]
 enum PendingRun {
     Submit(crate::worker::PendingSubmission),
     /// Self-initiated turn kicked from the notify buffer. The carried
@@ -692,6 +693,13 @@ enum PendingRun {
         invoke_kind: protocol::InvokeKind,
     },
     Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRunDisposition {
+    Drain,
+    Hold,
+    WaitForPromptProjection,
 }
 
 fn resolved_input_source<St: Store + Clone>(
@@ -2439,6 +2447,11 @@ async fn controller_loop<C, St>(
     };
 
     let mut deferred_methods = VecDeque::new();
+    // Keep the failed entry point: notification preflight has not started an
+    // Engine run, whereas a failed Resume still owns its interrupted run. Keep
+    // the gate after Cancel too, so pending input cannot reactivate the attempt.
+    // A fresh Submit/ContinuePending is an explicit new activation boundary.
+    let mut prompt_projection_retry: Option<PendingRun> = None;
 
     'controller: loop {
         if worker.has_failed_segment_activation() || worker.has_pending_compaction_cleanup() {
@@ -2450,6 +2463,11 @@ async fn controller_loop<C, St>(
         // here so the status flip → drive_turn → finish sequence lives
         // in one place, regardless of which Method caused it.
         if let Some(run) = pending.take() {
+            prompt_projection_retry = None;
+            let retry_run = match &run {
+                PendingRun::Submit(_) => None,
+                _ => Some(run.clone()),
+            };
             // A submit/resume/run always provides an immediate model boundary,
             // so any coalescing window ends and the whole FIFO notification
             // batch is injected into that run.
@@ -2472,7 +2490,7 @@ async fn controller_loop<C, St>(
                 set_controller_status(&shared_state, &working_event_tx, WorkerStatus::Running)
                     .await;
             }
-            let (mut new_status, shutdown, may_drain_pending) = match run {
+            let (mut new_status, shutdown, pending_disposition) = match run {
                 PendingRun::Submit(submission) => {
                     let (input_commit_tx, input_commit_rx) = oneshot::channel();
                     let committed_submission = submission.clone();
@@ -2528,7 +2546,15 @@ async fn controller_loop<C, St>(
                     .await
                 }
             };
-            if !shutdown && may_drain_pending && new_status == WorkerStatus::Idle {
+            if pending_disposition == PendingRunDisposition::WaitForPromptProjection {
+                prompt_projection_retry = retry_run.or(Some(PendingRun::RunForNotification {
+                    invoke_kind: protocol::InvokeKind::Notify,
+                }));
+            }
+            if !shutdown
+                && pending_disposition == PendingRunDisposition::Drain
+                && new_status == WorkerStatus::Idle
+            {
                 match prepare_pending_run(&pending_submissions, &notify_buffer, None, false) {
                     Ok(Some(next)) => {
                         pending = Some(next);
@@ -2584,7 +2610,7 @@ async fn controller_loop<C, St>(
                     &pending_submissions,
                     &notify_buffer,
                     notification_coalesce_delay,
-                    worker.can_schedule_notification_run(),
+                    prompt_projection_retry.is_none() && worker.can_schedule_notification_run(),
                 )
             })
             .flatten();
@@ -2808,6 +2834,7 @@ async fn controller_loop<C, St>(
                     &pending_submissions,
                     &working_event_tx,
                 ) && shared_state.catalog_status() == WorkerStatus::Paused
+                    && prompt_projection_retry.is_none()
                 {
                     pending = Some(PendingRun::Resume);
                 }
@@ -2830,6 +2857,7 @@ async fn controller_loop<C, St>(
                     &pending_submissions,
                     &working_event_tx,
                 ) && shared_state.catalog_status() == WorkerStatus::Paused
+                    && prompt_projection_retry.is_none()
                 {
                     pending = Some(PendingRun::Resume);
                 }
@@ -2925,7 +2953,7 @@ async fn controller_loop<C, St>(
                     WorkerCommandKind::Resume,
                     WorkerCommandDisposition::Accepted,
                 );
-                pending = Some(PendingRun::Resume);
+                pending = Some(prompt_projection_retry.take().unwrap_or(PendingRun::Resume));
             }
 
             Method::Cancel { command } => {
@@ -3186,7 +3214,9 @@ async fn controller_loop<C, St>(
                     // Auto-kick a turn if the Worker is idle so the
                     // notification is not stranded. Matches the
                     // `Method::Notify` idle path.
-                    if shared_state.catalog_status() == WorkerStatus::Idle {
+                    if shared_state.catalog_status() == WorkerStatus::Idle
+                        && prompt_projection_retry.is_none()
+                    {
                         pending = Some(PendingRun::RunForNotification {
                             invoke_kind: protocol::InvokeKind::WorkerEvent,
                         });
@@ -3251,7 +3281,7 @@ fn handle_inbound_worker_event(event: protocol::WorkerEvent, notify_buffer: &Not
 
 /// Drives a Worker future (one in-flight turn) while concurrently
 /// processing incoming methods through an inner select! arm. Returns
-/// `(final_status, shutdown_requested, may_drain_pending)`.
+/// `(final_status, shutdown_requested, pending_disposition)`.
 #[allow(clippy::too_many_arguments)]
 async fn drive_turn<F, St>(
     worker_future: F,
@@ -3263,7 +3293,7 @@ async fn drive_turn<F, St>(
     mut input_commit: Option<(oneshot::Receiver<()>, crate::worker::PendingSubmission)>,
     notify_buffer: &NotifyBuffer,
     pending_submissions: &crate::worker::PendingSubmissionHandle<St>,
-) -> (WorkerStatus, bool, bool)
+) -> (WorkerStatus, bool, PendingRunDisposition)
 where
     F: std::future::Future<Output = Result<WorkerRunResult, WorkerError>>,
     St: Store + Clone,
@@ -3271,6 +3301,7 @@ where
     tokio::pin!(worker_future);
     let mut shutdown_requested = false;
     let mut pause_requested = false;
+    let mut cancel_requested = false;
     let mut uncommitted_submission = input_commit
         .as_ref()
         .map(|(_, submission)| submission.clone());
@@ -3337,7 +3368,7 @@ where
                             code: ErrorCode::Internal,
                             message: "Submission did not commit input and its outcome could not be saved; execution requires attention. Do not resubmit with a new request id.".into(),
                         });
-                        return (WorkerStatus::Running, shutdown_requested, false);
+                        return (WorkerStatus::Running, shutdown_requested, PendingRunDisposition::Hold);
                     }
                     let _ = working_event_tx.send(Event::PendingSubmissionsChanged {
                         pending: pending_submissions.snapshot(),
@@ -3350,14 +3381,25 @@ where
                         protocol::SubmissionFailureReason::InputPreparation => "Submission preparation failed before input commit.".into(),
                     };
                     let _ = working_event_tx.send(Event::Error { code: ErrorCode::Internal, message });
-                    return (WorkerStatus::Idle, shutdown_requested, false);
+                    let disposition = if matches!(result, Err(WorkerError::WorkspacePromptProjection { .. })) {
+                        // This Submit has a terminal failure receipt, so never replay
+                        // it. Still hold notifications until a new explicit activation.
+                        PendingRunDisposition::WaitForPromptProjection
+                    } else {
+                        PendingRunDisposition::Hold
+                    };
+                    return (WorkerStatus::Idle, shutdown_requested, disposition);
                 }
                 return match result {
                     Ok(r) => {
-                        let may_drain_pending = matches!(
+                        let pending_disposition = if matches!(
                             &r,
                             WorkerRunResult::Finished | WorkerRunResult::LimitReached
-                        );
+                        ) {
+                            PendingRunDisposition::Drain
+                        } else {
+                            PendingRunDisposition::Hold
+                        };
                         let (status, run_result) = match r {
                             WorkerRunResult::Finished if pause_requested => {
                                 (WorkerStatus::Paused, RunResult::Paused)
@@ -3374,23 +3416,33 @@ where
                             }
                             WorkerRunResult::Interrupted { .. } if pause_requested => {
                                 let _ = working_event_tx.send(Event::RunEnd { result: RunResult::Paused });
-                                return (WorkerStatus::Paused, shutdown_requested, false);
+                                return (WorkerStatus::Paused, shutdown_requested, PendingRunDisposition::Hold);
                             }
                             WorkerRunResult::Interrupted { code, message } => {
                                 let _ = working_event_tx.send(Event::Error {
                                     code,
                                     message: message.clone(),
                                 });
-                                return (WorkerStatus::Idle, shutdown_requested, false);
+                                return (WorkerStatus::Idle, shutdown_requested, PendingRunDisposition::Hold);
                             }
                         };
                         let _ = working_event_tx.send(Event::RunEnd { result: run_result });
-                        (status, shutdown_requested, may_drain_pending)
+                        (status, shutdown_requested, pending_disposition)
                     }
                     Err(WorkerError::Engine(EngineError::Cancelled)) if pause_requested => {
                         // User-initiated Pause is a normal Paused run-end.
                         let _ = working_event_tx.send(Event::RunEnd { result: RunResult::Paused });
-                        (WorkerStatus::Paused, shutdown_requested, false)
+                        (WorkerStatus::Paused, shutdown_requested, PendingRunDisposition::Hold)
+                    }
+                    Err(e @ WorkerError::WorkspacePromptProjection { .. }) => {
+                        let _ = working_event_tx.send(Event::Error {
+                            code: worker_error_code(&e),
+                            message: format!(
+                                "{e}; automatic execution is suspended. Restore Workspace connectivity/configuration, then Resume or start a new turn after Cancel."
+                            ),
+                        });
+                        let status = if cancel_requested { WorkerStatus::Idle } else { WorkerStatus::Paused };
+                        (status, shutdown_requested, PendingRunDisposition::WaitForPromptProjection)
                     }
                     Err(e) => {
                         let status = if worker_error_requires_attention(&e) {
@@ -3410,7 +3462,7 @@ where
                                 message,
                             });
                         }
-                        (status, shutdown_requested, false)
+                        (status, shutdown_requested, PendingRunDisposition::Hold)
                     }
                 };
             }
@@ -3442,6 +3494,7 @@ where
                             WorkerCommandKind::Cancel,
                             WorkerCommandDisposition::Accepted,
                         );
+                        cancel_requested = true;
                         let _ = cancel_tx.try_send(());
                     }
                     Some(Method::Pause { command }) => {
@@ -3684,7 +3737,7 @@ where
                     None => {
                         let _ = cancel_tx.try_send(());
                         set_controller_state(shared_state, working_event_tx, WorkerState::Idle).await;
-                        return (WorkerStatus::Idle, false, false);
+                        return (WorkerStatus::Idle, false, PendingRunDisposition::Hold);
                     }
                 }
             }
@@ -5069,7 +5122,7 @@ mod tests {
             })
         };
 
-        let (status, shutdown, may_drain_pending) = drive_turn(
+        let (status, shutdown, pending_disposition) = drive_turn(
             worker_future,
             &mut env.method_rx,
             &env.working_event_tx,
@@ -5084,7 +5137,7 @@ mod tests {
 
         assert_eq!(status, WorkerStatus::Running);
         assert!(!shutdown);
-        assert!(!may_drain_pending);
+        assert_eq!(pending_disposition, PendingRunDisposition::Hold);
     }
 
     #[tokio::test]
@@ -5113,7 +5166,7 @@ mod tests {
             })
         };
 
-        let (status, shutdown, may_drain_pending) = drive_turn(
+        let (status, shutdown, pending_disposition) = drive_turn(
             worker_future,
             &mut env.method_rx,
             &env.working_event_tx,
@@ -5128,7 +5181,7 @@ mod tests {
 
         assert_eq!(status, WorkerStatus::Running);
         assert!(shutdown);
-        assert!(!may_drain_pending);
+        assert_eq!(pending_disposition, PendingRunDisposition::Hold);
     }
 
     #[tokio::test]
@@ -5183,7 +5236,7 @@ mod tests {
             })
         };
 
-        let (status, _, may_drain_pending) = drive_turn(
+        let (status, _, pending_disposition) = drive_turn(
             worker_future,
             &mut env.method_rx,
             &env.working_event_tx,
@@ -5197,7 +5250,11 @@ mod tests {
         .await;
 
         assert_eq!(status, WorkerStatus::Idle);
-        assert!(!may_drain_pending, "failed runs must not become successful");
+        assert_eq!(
+            pending_disposition,
+            PendingRunDisposition::Hold,
+            "failed runs must not become successful"
+        );
         assert!(events.try_recv().is_err(), "must not emit a generic Error");
     }
 
@@ -5214,7 +5271,7 @@ mod tests {
             })
         };
 
-        let (status, _, may_drain_pending) = drive_turn(
+        let (status, _, pending_disposition) = drive_turn(
             worker_future,
             &mut env.method_rx,
             &env.working_event_tx,
@@ -5228,7 +5285,7 @@ mod tests {
         .await;
 
         assert_eq!(status, WorkerStatus::Idle);
-        assert!(!may_drain_pending);
+        assert_eq!(pending_disposition, PendingRunDisposition::Hold);
         let Event::Error { message, .. } = events.try_recv().expect("one error event") else {
             panic!("expected Error event");
         };

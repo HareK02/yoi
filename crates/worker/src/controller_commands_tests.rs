@@ -1,5 +1,6 @@
 //! Component coverage of the real Controller inbox, command ledger, Worker and
-//! Session store. Only the model provider is held at an explicit async boundary.
+//! Session store. The model provider and Prompt dependency are controlled at their
+//! boundaries; notification durability is reread from the real filesystem store.
 //! Unpublished endpoints allow deterministic delivery/admission fault injection;
 //! published endpoints exercise public APIs through state validation and effects.
 use super::*;
@@ -77,6 +78,25 @@ async fn initialized_with_options(
     mpsc::UnboundedReceiver<()>,
     Arc<tokio::sync::Notify>,
 ) {
+    initialized_with_workspace(
+        temp,
+        rewrite,
+        flow_enabled,
+        crate::WorkerWorkspaceContext::no_workspace(),
+    )
+    .await
+}
+
+async fn initialized_with_workspace(
+    temp: &TempDir,
+    rewrite: Option<HeldRewrite>,
+    flow_enabled: bool,
+    workspace: crate::WorkerWorkspaceContext,
+) -> (
+    Initialized,
+    mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Notify>,
+) {
     let (starts, started) = mpsc::unbounded_channel();
     let finish = Arc::new(tokio::sync::Notify::new());
     let client = HeldProvider {
@@ -103,7 +123,7 @@ async fn initialized_with_options(
         manifest,
         engine,
         store,
-        crate::WorkerWorkspaceContext::no_workspace(),
+        workspace,
         crate::WorkerFilesystemAuthority::None,
         manifest::Scope::empty(),
     )
@@ -152,6 +172,372 @@ async fn shutdown(
     assert_eq!(ack.disposition, WorkerCommandDisposition::Accepted);
     bounded(report).await.unwrap();
     bounded(task).await.unwrap();
+}
+
+#[derive(Debug, Default)]
+struct PromptDependency {
+    unavailable: std::sync::atomic::AtomicBool,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::WorkspaceClient for PromptDependency {
+    fn workspace_id(&self) -> Option<&str> {
+        None
+    }
+    fn kind(&self) -> &str {
+        "controlled-prompt-dependency"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn execute(
+        &self,
+        _: crate::WorkspaceRequest,
+    ) -> Result<crate::WorkspaceResponse, crate::WorkspaceClientError> {
+        panic!("unexpected Workspace request");
+    }
+    fn current_prompt_projection(
+        &self,
+    ) -> Result<Option<crate::worker::WorkspacePromptCatalogResolution>, crate::WorkspaceClientError>
+    {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            Err(crate::WorkspaceClientError::Unavailable(
+                "Server is offline".into(),
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+async fn dependency_paused(
+    temp: &TempDir,
+) -> (
+    WorkerHandle,
+    ShutdownReceiver,
+    tokio::task::JoinHandle<()>,
+    mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Notify>,
+    Arc<PromptDependency>,
+    broadcast::Receiver<Event>,
+) {
+    let dependency = Arc::new(PromptDependency::default());
+    let workspace = crate::WorkerWorkspaceContext::with_client(None, dependency.clone());
+    let (mut endpoint, starts, finish) =
+        initialized_with_workspace(temp, None, false, workspace).await;
+    endpoint.worker = endpoint
+        .worker
+        .with_notification_coalesce_delay(Duration::ZERO);
+    let (handle, report, task) = endpoint.publish().await.unwrap();
+    let mut events = handle.subscribe();
+    dependency.attempts.store(0, Ordering::SeqCst);
+    dependency.unavailable.store(true, Ordering::SeqCst);
+    handle
+        .send(Method::Notify {
+            notification_request_id: protocol::new_submission_request_id(),
+            message: "original notification".into(),
+        })
+        .await
+        .unwrap();
+    wait_dependency_pause(&mut events).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 1);
+    (handle, report, task, starts, finish, dependency, events)
+}
+
+async fn wait_dependency_pause(events: &mut broadcast::Receiver<Event>) {
+    bounded(async {
+        loop {
+            if matches!(events.recv().await.unwrap(), Event::WorkerState { snapshot } if snapshot.catalog_status() == WorkerStatus::Paused) {
+                break;
+            }
+        }
+    }).await;
+}
+
+async fn inbox_barrier(handle: &WorkerHandle, events: &mut broadcast::Receiver<Event>) {
+    handle.send(Method::ListPendingSubmissions).await.unwrap();
+    bounded(async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                Event::PendingSubmissionsChanged { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+fn saved_entries(handle: &WorkerHandle) -> Vec<LogEntry> {
+    handle
+        .artifact_store
+        .list_segments(handle.session_id)
+        .unwrap()
+        .into_iter()
+        .flat_map(|segment| {
+            handle
+                .artifact_store
+                .read_all(handle.session_id, segment)
+                .unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn prompt_projection_failure_holds_notifications_until_explicit_resume() {
+    let temp = TempDir::new().unwrap();
+    let _sandbox =
+        crate::runtime::worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+    let (handle, report, task, mut starts, finish, dependency, mut events) =
+        dependency_paused(&temp).await;
+    assert!(starts.try_recv().is_err());
+    assert!(
+        !saved_entries(&handle)
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::Invoke { .. }))
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    handle
+        .send(Method::Notify {
+            notification_request_id: protocol::new_submission_request_id(),
+            message: "additional notification".into(),
+        })
+        .await
+        .unwrap();
+    handle
+        .send(Method::NotifyTracked {
+            receipt_scope: protocol::NotificationReceiptScope::Source,
+            notification_request_id: protocol::new_submission_request_id(),
+            message: "tracked notification".into(),
+            source: protocol::AuthenticatedInputSource::UntrustedWire,
+        })
+        .await
+        .unwrap();
+    handle
+        .send(Method::WorkerEvent(protocol::WorkerEvent::TurnEnded {
+            worker_name: "child".into(),
+        }))
+        .await
+        .unwrap();
+    inbox_barrier(&handle, &mut events).await;
+    assert_eq!(
+        handle.shared_state.snapshot().catalog_status(),
+        WorkerStatus::Paused
+    );
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 1);
+    let entries = saved_entries(&handle);
+    let checkpoint = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            LogEntry::Extension {
+                domain, payload, ..
+            } if domain == "worker.pending_activations.v1" => Some(payload),
+            _ => None,
+        })
+        .unwrap();
+    let pending: Vec<_> = ["pending_notifications", "activating_notification"]
+        .into_iter()
+        .flat_map(|key| checkpoint[key].as_array().into_iter().flatten())
+        .map(|notification| notification["message"].as_str().unwrap())
+        .collect();
+    for message in [
+        "original notification",
+        "additional notification",
+        "tracked notification",
+    ] {
+        assert!(pending.contains(&message), "notification lost: {message}");
+    }
+
+    let retry = bounded(handle.send_host_command(WorkerCommandKind::Resume))
+        .await
+        .unwrap();
+    assert_eq!(retry.disposition, WorkerCommandDisposition::Accepted);
+    wait_dependency_pause(&mut events).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        bounded(handle.send_command(Method::Resume {
+            command: WorkerCommandEnvelope::new(retry.command_id)
+        }))
+        .await
+        .unwrap(),
+        retry
+    );
+    inbox_barrier(&handle, &mut events).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 2);
+
+    dependency.unavailable.store(false, Ordering::SeqCst);
+    bounded(handle.send_host_command(WorkerCommandKind::Resume))
+        .await
+        .unwrap();
+    bounded(starts.recv()).await.unwrap();
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 3);
+    let entries = saved_entries(&handle);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(
+                entry,
+                LogEntry::Invoke {
+                    trigger: protocol::InvokeKind::Notify,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::RunResumed { .. }))
+    );
+    for message in [
+        "original notification",
+        "additional notification",
+        "tracked notification",
+    ] {
+        assert_eq!(entries.iter().filter(|entry| matches!(entry,
+            LogEntry::AnnotatedSystemItem { entry, .. } if matches!(&entry.item, session_store::SystemItem::Notification { message: saved, .. } if saved == message)
+        )).count(), 1, "notification must be committed exactly once: {message}");
+    }
+    finish.notify_one();
+    wait_idle(&mut events, retry.state.state_sequence).await;
+    shutdown(handle, report, task).await;
+}
+
+#[tokio::test]
+async fn prompt_projection_failure_cancel_keeps_notification_gate_until_fresh_input() {
+    let temp = TempDir::new().unwrap();
+    let _sandbox =
+        crate::runtime::worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+    let (handle, report, task, mut starts, finish, dependency, mut events) =
+        dependency_paused(&temp).await;
+    let cancel = bounded(handle.send_host_command(WorkerCommandKind::Cancel))
+        .await
+        .unwrap();
+    assert_eq!(cancel.disposition, WorkerCommandDisposition::Accepted);
+    wait_idle(&mut events, cancel.state.state_sequence).await;
+    handle
+        .send(Method::Notify {
+            notification_request_id: protocol::new_submission_request_id(),
+            message: "notification after cancel".into(),
+        })
+        .await
+        .unwrap();
+    handle
+        .send(Method::WorkerEvent(protocol::WorkerEvent::TurnEnded {
+            worker_name: "child".into(),
+        }))
+        .await
+        .unwrap();
+    inbox_barrier(&handle, &mut events).await;
+    assert_eq!(
+        handle.shared_state.snapshot().catalog_status(),
+        WorkerStatus::Idle
+    );
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 1);
+    assert!(starts.try_recv().is_err());
+    let before_failed_input = handle.shared_state.snapshot().state_sequence;
+    handle
+        .send(Method::submit_text(
+            "still-offline",
+            "try while Server is offline",
+        ))
+        .await
+        .unwrap();
+    wait_idle(&mut events, before_failed_input).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 2);
+    handle
+        .send(Method::Notify {
+            notification_request_id: protocol::new_submission_request_id(),
+            message: "notification after failed input".into(),
+        })
+        .await
+        .unwrap();
+    inbox_barrier(&handle, &mut events).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 2);
+    assert!(starts.try_recv().is_err());
+    dependency.unavailable.store(false, Ordering::SeqCst);
+    handle
+        .send(Method::submit_text("fresh-input", "retry after recovery"))
+        .await
+        .unwrap();
+    bounded(starts.recv()).await.unwrap();
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 3);
+    let entries = saved_entries(&handle);
+    for message in ["original notification", "notification after cancel"] {
+        assert_eq!(entries.iter().filter(|entry| matches!(entry,
+            LogEntry::AnnotatedSystemItem { entry, .. } if matches!(&entry.item, session_store::SystemItem::Notification { message: saved, .. } if saved == message)
+        )).count(), 1);
+    }
+    finish.notify_one();
+    wait_idle(&mut events, cancel.state.state_sequence).await;
+    shutdown(handle, report, task).await;
+}
+
+#[tokio::test]
+async fn prompt_projection_failure_during_resume_preserves_existing_run() {
+    let temp = TempDir::new().unwrap();
+    let _sandbox =
+        crate::runtime::worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+    let (handle, report, task, mut starts, finish, dependency, mut events) =
+        dependency_paused(&temp).await;
+    dependency.unavailable.store(false, Ordering::SeqCst);
+    bounded(handle.send_host_command(WorkerCommandKind::Resume))
+        .await
+        .unwrap();
+    bounded(starts.recv()).await.unwrap();
+    let pause = bounded(handle.send_host_command(WorkerCommandKind::Pause))
+        .await
+        .unwrap();
+    assert_eq!(pause.disposition, WorkerCommandDisposition::Accepted);
+    finish.notify_one();
+    wait_dependency_pause(&mut events).await;
+
+    dependency.unavailable.store(true, Ordering::SeqCst);
+    bounded(handle.send_host_command(WorkerCommandKind::Resume))
+        .await
+        .unwrap();
+    wait_dependency_pause(&mut events).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 3);
+    handle
+        .send(Method::Notify {
+            notification_request_id: protocol::new_submission_request_id(),
+            message: "notification during blocked resume".into(),
+        })
+        .await
+        .unwrap();
+    inbox_barrier(&handle, &mut events).await;
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 3);
+    dependency.unavailable.store(false, Ordering::SeqCst);
+    bounded(handle.send_host_command(WorkerCommandKind::Resume))
+        .await
+        .unwrap();
+    bounded(starts.recv()).await.unwrap();
+    assert_eq!(dependency.attempts.load(Ordering::SeqCst), 4);
+    let entries = saved_entries(&handle);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::RunResumed { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Invoke { .. }))
+            .count(),
+        1
+    );
+    finish.notify_one();
+    wait_idle(&mut events, pause.state.state_sequence).await;
+    shutdown(handle, report, task).await;
 }
 
 #[tokio::test]
