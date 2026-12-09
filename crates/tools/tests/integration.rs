@@ -25,7 +25,7 @@ use tools::{
     Tracker, core_builtin_tools, routed_builtin_tools, routed_view_image_tool, view_image_tool,
 };
 use workdir::{
-    LocalWorkdirSession, WorkdirAttachmentAlias, WorkdirPath, WorkdirSessionHandle,
+    CommandHost, LocalWorkdirSession, WorkdirAttachmentAlias, WorkdirPath, WorkdirSessionHandle,
     WorkdirSessionRouter, WorkdirToolBroker, WorkdirToolScope, WorkdirToolScopePermission,
     WorkdirToolScopeRule,
 };
@@ -56,8 +56,11 @@ impl Registry {
 fn setup() -> (TempDir, Registry) {
     let dir = TempDir::new().unwrap();
     let scope = Scope::writable(dir.path()).unwrap();
-    let fs: WorkdirSessionHandle =
-        Arc::new(LocalWorkdirSession::new(scope, dir.path().to_path_buf()));
+    let fs: WorkdirSessionHandle = Arc::new(
+        LocalWorkdirSession::new(scope, dir.path().to_path_buf())
+            .with_command_host(CommandHost::unconfined())
+            .unwrap(),
+    );
     let tracker = Tracker::new();
     let reg = Registry::new(core_builtin_tools(
         fs,
@@ -73,8 +76,11 @@ fn setup_routed() -> (TempDir, TempDir, Arc<WorkdirSessionRouter>, Registry) {
     let router = Arc::new(WorkdirSessionRouter::new());
     for (alias, dir) in [("left", &left), ("right", &right)] {
         let scope = Scope::writable(dir.path()).unwrap();
-        let session: WorkdirSessionHandle =
-            Arc::new(LocalWorkdirSession::new(scope, dir.path().to_path_buf()));
+        let session: WorkdirSessionHandle = Arc::new(
+            LocalWorkdirSession::new(scope, dir.path().to_path_buf())
+                .with_command_host(CommandHost::unconfined())
+                .unwrap(),
+        );
         router
             .attach(WorkdirAttachmentAlias::new(alias).unwrap(), session)
             .unwrap();
@@ -126,10 +132,14 @@ impl ScopedRegistry {
                 std::fs::write(root.path().join("same.txt"), "root decoy\n").unwrap();
                 std::fs::write(root.path().join("image.png"), "not an image").unwrap();
             }
-            let source: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::new(
-                Scope::writable(root.path()).unwrap(),
-                root.path().to_path_buf(),
-            ));
+            let source: WorkdirSessionHandle = Arc::new(
+                LocalWorkdirSession::new(
+                    Scope::writable(root.path()).unwrap(),
+                    root.path().to_path_buf(),
+                )
+                .with_command_host(CommandHost::unconfined())
+                .unwrap(),
+            );
             let broker = WorkdirToolBroker::new(source);
             let lease = broker
                 .scope(WorkdirToolScope {
@@ -1647,10 +1657,11 @@ fn output_fixture() -> (
     Arc<dyn Tool>,
 ) {
     let root = TempDir::new().unwrap();
-    let session: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::new(
-        Scope::writable(root.path()).unwrap(),
-        root.path().into(),
-    ));
+    let session: WorkdirSessionHandle = Arc::new(
+        LocalWorkdirSession::new(Scope::writable(root.path()).unwrap(), root.path().into())
+            .with_command_host(CommandHost::unconfined())
+            .unwrap(),
+    );
     let view = tools::bash_output::BashOutputView::new();
     let (_, bash) = tools::bash_tool(session.clone(), view.clone())();
     (root, session, view, bash)
@@ -1940,7 +1951,9 @@ async fn lost_start_page_and_terminal_responses_replay_without_restarting_or_dou
             inner: LocalWorkdirSession::new(
                 Scope::writable(dir.path()).unwrap(),
                 dir.path().into(),
-            ),
+            )
+            .with_command_host(CommandHost::unconfined())
+            .unwrap(),
             truncate_first_binary_response: false,
             mutate_after_first_binary_response: None,
             command_start_losses: std::sync::atomic::AtomicUsize::new(1),
@@ -2008,7 +2021,9 @@ async fn exit_zero_with_incomplete_output_keeps_partial_bytes_and_safe_failure_i
             inner: LocalWorkdirSession::new(
                 Scope::writable(root.path()).unwrap(),
                 root.path().into(),
-            ),
+            )
+            .with_command_host(CommandHost::unconfined())
+            .unwrap(),
             truncate_first_binary_response: false,
             mutate_after_first_binary_response: None,
             command_start_losses: std::sync::atomic::AtomicUsize::new(0),

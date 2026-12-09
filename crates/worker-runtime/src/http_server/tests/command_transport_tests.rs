@@ -148,8 +148,8 @@ impl Harness {
         command_environment: BTreeMap<String, String>,
         probe: Option<Arc<LongPollProbe>>,
     ) -> Self {
-        let session: WorkdirSessionHandle =
-            Arc::new(LocalWorkdirSession::materialized_bound_with_environment(
+        let session: WorkdirSessionHandle = Arc::new(
+            LocalWorkdirSession::materialized_bound_with_environment(
                 Workdir::new("wd-transport"),
                 root.path().to_path_buf(),
                 root.path().to_path_buf(),
@@ -157,7 +157,10 @@ impl Harness {
                 WorkdirSessionCapabilities::ALL,
                 command_environment,
                 Vec::new(),
-            ));
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let identity = RuntimeIdentityMaterial::generate("transport-key").unwrap();
         let trust = workspace_trust(&identity);
         let state = RuntimeHttpState {

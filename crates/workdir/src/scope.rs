@@ -2110,13 +2110,17 @@ mod tests {
             })
             .unwrap(),
         );
-        WorkdirToolBroker::new(Arc::new(LocalWorkdirSession::materialized_bound(
-            Workdir::new("delegation-test"),
-            root.to_path_buf(),
-            root.to_path_buf(),
-            scope,
-            WorkdirSessionCapabilities::ALL,
-        )))
+        WorkdirToolBroker::new(Arc::new(
+            LocalWorkdirSession::materialized_bound(
+                Workdir::new("delegation-test"),
+                root.to_path_buf(),
+                root.to_path_buf(),
+                scope,
+                WorkdirSessionCapabilities::ALL,
+            )
+            .with_command_host(crate::CommandHost::unconfined())
+            .unwrap(),
+        ))
     }
 
     #[derive(Debug)]
@@ -2251,13 +2255,17 @@ mod tests {
         Arc<tokio::sync::Notify>,
     ) {
         let scope = SharedScope::new(Scope::writable(root).unwrap());
-        let inner = Arc::new(LocalWorkdirSession::materialized_bound(
-            Workdir::new("blocking-delegation-test"),
-            root.to_path_buf(),
-            root.to_path_buf(),
-            scope,
-            WorkdirSessionCapabilities::ALL,
-        ));
+        let inner = Arc::new(
+            LocalWorkdirSession::materialized_bound(
+                Workdir::new("blocking-delegation-test"),
+                root.to_path_buf(),
+                root.to_path_buf(),
+                scope,
+                WorkdirSessionCapabilities::ALL,
+            )
+            .with_command_host(crate::CommandHost::unconfined())
+            .unwrap(),
+        );
         let (entered, receiver) = tokio::sync::watch::channel(false);
         let release = Arc::new(tokio::sync::Notify::new());
         let source = Arc::new(BlockingWriteSession {
@@ -3116,10 +3124,14 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let root = TempDir::new().unwrap();
             fs::write(root.path().join("not-a-directory"), "file").unwrap();
-            let local = Arc::new(LocalWorkdirSession::new(
-                Scope::writable(root.path()).unwrap(),
-                root.path().to_path_buf(),
-            ));
+            let local = Arc::new(
+                LocalWorkdirSession::new(
+                    Scope::writable(root.path()).unwrap(),
+                    root.path().to_path_buf(),
+                )
+                .with_command_host(crate::CommandHost::unconfined())
+                .unwrap(),
+            );
             let parent = WorkdirToolBroker::new(local.clone());
             let scope = || request(".", WorkdirToolScopePermission::Write);
             let child = parent.scope(scope()).await.unwrap();
@@ -3167,10 +3179,14 @@ mod tests {
     async fn unknown_start_recovery_error_still_cancels_all_known_commands_and_retains_lease() {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let root = TempDir::new().unwrap();
-            let local = Arc::new(LocalWorkdirSession::new(
-                Scope::writable(root.path()).unwrap(),
-                root.path().to_path_buf(),
-            ));
+            let local = Arc::new(
+                LocalWorkdirSession::new(
+                    Scope::writable(root.path()).unwrap(),
+                    root.path().to_path_buf(),
+                )
+                .with_command_host(crate::CommandHost::unconfined())
+                .unwrap(),
+            );
             let (entered, _) = tokio::sync::watch::channel(false);
             let source = Arc::new(BlockingWriteSession {
                 inner: local.clone(),

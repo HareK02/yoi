@@ -169,13 +169,17 @@ fn endpoint(root: &std::path::Path) -> Arc<LocalEndpoint> {
     std::fs::create_dir(root.join("nested")).unwrap();
     std::fs::write(root.join("nested/file.txt"), "provider cwd marker\n").unwrap();
     std::fs::write(root.join("file.txt"), "root decoy\n").unwrap();
-    let provider = Arc::new(workdir::LocalWorkdirSession::materialized_bound(
-        Workdir::new("workdir"),
-        root.into(),
-        root.into(),
-        manifest::SharedScope::new(manifest::Scope::writable(root).unwrap()),
-        WorkdirSessionCapabilities::ALL,
-    ));
+    let provider = Arc::new(
+        workdir::LocalWorkdirSession::materialized_bound(
+            Workdir::new("workdir"),
+            root.into(),
+            root.into(),
+            manifest::SharedScope::new(manifest::Scope::writable(root).unwrap()),
+            WorkdirSessionCapabilities::ALL,
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
+    );
     let source = workdir::WorkdirToolBroker::at_cwd(provider, WorkdirPath::new("nested").unwrap())
         .unwrap()
         .tool_session();

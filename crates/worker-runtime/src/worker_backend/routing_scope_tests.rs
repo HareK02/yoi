@@ -425,7 +425,8 @@ mod routing_scope_tests {
     async fn deferred_restore_rebases_tools_and_keeps_delegation_root_relative() {
         let runtime_base = tempfile::tempdir().unwrap();
         let repo = create_clean_repo();
-        let materializer = RuntimeGitMaterializer::new(runtime_base.path());
+        let materializer = RuntimeGitMaterializer::new(runtime_base.path())
+            .with_command_host(workdir::CommandHost::unconfined());
         let binding = materializer
             .create(&working_directory_request(repo.path()))
             .unwrap();

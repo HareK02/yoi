@@ -54,11 +54,115 @@ fn invalid() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::Unsupported)
 }
 
+fn parse_memory_max(text: &str) -> std::io::Result<Option<u64>> {
+    match text.trim() {
+        "max" => Ok(None),
+        value => value.parse().map(Some).map_err(|_| invalid()),
+    }
+}
+
+async fn resolve_memory(root: &Path, common: &str, memory: Option<u64>) -> std::io::Result<u64> {
+    let mut path = root.join(common.trim_start_matches('/'));
+    let mut limits = Vec::new();
+    while path != root {
+        if !path.starts_with(root)
+            || tokio::fs::read_to_string(path.join("memory.oom.group"))
+                .await?
+                .trim()
+                != "0"
+        {
+            return Err(invalid());
+        }
+        if memory.is_none() {
+            limits.push(parse_memory_max(
+                &tokio::fs::read_to_string(path.join("memory.max")).await?,
+            )?);
+        }
+        if !path.pop() {
+            return Err(invalid());
+        }
+    }
+    match memory {
+        Some(memory) => Ok(memory),
+        None => {
+            let memory = crate::command_host::automatic_memory_max(&limits).map_err(|reason| {
+                tracing::warn!("{reason}");
+                std::io::Error::new(std::io::ErrorKind::Unsupported, reason)
+            })?;
+            // Kernel memory.max is page-granular. Round automatic allocation down,
+            // never above the reserved share; this is not a RAM-capacity query.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page <= 0 {
+                return Err(invalid());
+            }
+            let memory = memory / page as u64 * page as u64;
+            if memory < crate::command_host::MIN_MEMORY_MAX {
+                return Err(invalid());
+            }
+            Ok(memory)
+        }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn default_budget_uses_common_ancestor_configuration_and_keeps_all_oom_guards() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path().join("user.slice/user@fixture.service");
+        std::fs::create_dir_all(&common).unwrap();
+        for path in [&common, &root.path().join("user.slice")] {
+            std::fs::write(path.join("memory.oom.group"), "0\n").unwrap();
+            std::fs::write(path.join("memory.max"), "max\n").unwrap();
+        }
+        let name = "/user.slice/user@fixture.service";
+        assert!(resolve_memory(root.path(), name, None).await.is_err());
+        std::fs::write(common.join("memory.max"), "268435456\n").unwrap();
+        assert_eq!(
+            resolve_memory(root.path(), name, None).await.unwrap(),
+            64 << 20
+        );
+        std::fs::write(root.path().join("user.slice/memory.max"), "134217728\n").unwrap();
+        assert_eq!(
+            resolve_memory(root.path(), name, None).await.unwrap(),
+            32 << 20
+        );
+        assert_eq!(
+            resolve_memory(root.path(), name, Some(16 << 20))
+                .await
+                .unwrap(),
+            16 << 20
+        );
+        std::fs::write(root.path().join("user.slice/memory.oom.group"), "1\n").unwrap();
+        assert!(resolve_memory(root.path(), name, None).await.is_err());
+        assert!(
+            resolve_memory(root.path(), name, Some(16 << 20))
+                .await
+                .is_err()
+        );
+        std::fs::write(root.path().join("user.slice/memory.oom.group"), "0\n").unwrap();
+        std::fs::remove_file(common.join("memory.max")).unwrap();
+        assert!(resolve_memory(root.path(), name, None).await.is_err());
+    }
+
+    #[test]
+    fn kernel_memory_limit_is_finite_or_explicitly_unbounded_never_guessed() {
+        assert_eq!(parse_memory_max("max\n").unwrap(), None);
+        assert_eq!(parse_memory_max("67108864\n").unwrap(), Some(67108864));
+        for value in ["", "infinity", "-1", "18446744073709551616"] {
+            assert!(parse_memory_max(value).is_err());
+        }
+    }
+}
+
 pub(super) async fn prepare(
-    memory: u64,
+    memory: impl Into<Option<u64>>,
     script: &str,
     timeout_secs: u64,
 ) -> std::io::Result<(Command, Scope)> {
+    let memory = memory.into();
     // A sibling scope cannot protect the common user manager if its owning system
     // service propagates descendant OOM. Fail closed rather than editing policy.
     let uid = unsafe { libc::geteuid() };
@@ -82,19 +186,7 @@ pub(super) async fn prepare(
     {
         return Err(invalid());
     }
-    let mut path = PathBuf::from("/sys/fs/cgroup").join(common.trim_start_matches('/'));
-    while path != Path::new("/sys/fs/cgroup") {
-        if tokio::fs::read_to_string(path.join("memory.oom.group"))
-            .await?
-            .trim()
-            != "0"
-        {
-            return Err(invalid());
-        }
-        if !path.pop() {
-            return Err(invalid());
-        }
-    }
+    let memory = resolve_memory(Path::new("/sys/fs/cgroup"), common, memory).await?;
     let unit = format!("yoi-command-{}.scope", uuid::Uuid::now_v7().simple());
     let (parent, child) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;

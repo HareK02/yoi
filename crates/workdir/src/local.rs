@@ -2903,6 +2903,8 @@ mod tests {
             Scope::writable(dir.path()).unwrap(),
             dir.path().to_path_buf(),
         )
+        .with_command_host(crate::CommandHost::unconfined())
+        .unwrap()
     }
 
     fn make_logical_fs(dir: &TempDir) -> LocalWorkdirSession {

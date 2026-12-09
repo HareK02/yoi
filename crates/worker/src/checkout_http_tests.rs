@@ -266,12 +266,16 @@ impl HttpFixture {
             "first\nneedle needle\nlast\n",
         )
         .unwrap();
-        let session = Arc::new(LocalWorkdirSession::materialized(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            manifest::SharedScope::new(manifest::Scope::writable(dir.path()).unwrap()),
-            capabilities,
-        ));
+        let session = Arc::new(
+            LocalWorkdirSession::materialized(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                manifest::SharedScope::new(manifest::Scope::writable(dir.path()).unwrap()),
+                capabilities,
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let session: WorkdirSessionHandle = if cwd.is_empty() {
             session
         } else {
