@@ -29,6 +29,99 @@
         ],
         "type": "string"
       },
+      "HostAuthorizationClassification": {
+        "enum": [
+          "denied",
+          "unavailable",
+          "transport",
+          "invalid_response",
+          "outcome_unknown",
+          "rejected",
+          "request_failed"
+        ],
+        "type": "string"
+      },
+      "HostAuthorizationFailure": {
+        "additionalProperties": false,
+        "properties": {
+          "classification": {
+            "$ref": "#/components/schemas/HostAuthorizationClassification"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/HostAuthorizationReason"
+          },
+          "request_ref": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkdirOperationRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verification": {
+            "$ref": "#/components/schemas/HostAuthorizationVerification"
+          }
+        },
+        "required": [
+          "classification",
+          "reason",
+          "verification"
+        ],
+        "type": "object"
+      },
+      "HostAuthorizationReason": {
+        "enum": [
+          "invalid",
+          "invalid_format",
+          "invalid_encoding",
+          "malformed_claims",
+          "invalid_runtime_public_key",
+          "invalid_signature",
+          "issuer_mismatch",
+          "audience_mismatch",
+          "workspace_mismatch",
+          "worker_mismatch",
+          "permission_mismatch",
+          "method_mismatch",
+          "path_mismatch",
+          "body_digest_mismatch",
+          "issued_in_future",
+          "expired",
+          "backend_audience_unavailable",
+          "runtime_trust_authority_unavailable",
+          "runtime_trust_missing_or_revoked",
+          "replay_authority_unavailable",
+          "replay",
+          "verification_time_out_of_range",
+          "worker_catalog_authority_unavailable",
+          "worker_reservation_authority_unavailable",
+          "worker_catalog_membership",
+          "worker_singleton_authority_unavailable",
+          "worker_singleton_authority_denied",
+          "db_capacity_exceeded",
+          "db_executor_unavailable",
+          "db_operation_outcome_unknown",
+          "database_authority_unavailable",
+          "host_authorization_denied",
+          "host_authorization_unavailable",
+          "host_authorization_transport",
+          "host_authorization_response_invalid",
+          "host_authorization_outcome_unknown",
+          "host_authorization_rejected",
+          "host_authorization_request_failed"
+        ],
+        "type": "string"
+      },
+      "HostAuthorizationVerification": {
+        "enum": [
+          "unverified",
+          "signature_verified",
+          "request_verified"
+        ],
+        "type": "string"
+      },
       "NamespaceCatalog": {
         "additionalProperties": false,
         "properties": {
@@ -410,6 +503,17 @@
         "additionalProperties": false,
         "description": "Error body shared by the existing repository routes and their generated adapters.",
         "properties": {
+          "authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostAuthorizationFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Closed Host proof diagnostics; no proof, raw claims or store causes."
+          },
           "diagnostics": {
             "default": [],
             "items": {
@@ -477,6 +581,12 @@
         ],
         "type": "object"
       },
+      "WorkdirOperationRef": {
+        "maxLength": 36,
+        "minLength": 36,
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
       "string": {
         "type": "string"
       }
@@ -496,7 +606,7 @@
   "info": {
     "title": "Feature permission declaration contract",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:9a4f2ec1ab277c73bf8c69b2adef050dbae26cff5430ff2bd1201371feef5a38"
+    "x-yoi-source-digest": "sha256:bcd90561c91bb844867564e5320d83910f7048e3af38f8eadc3ee26c1b4f2e8f"
   },
   "openapi": "3.1.0",
   "paths": {

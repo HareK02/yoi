@@ -422,7 +422,10 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
             let before = snapshot(&conn);
             let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
             assert_eq!(plan.current_schema_version, version);
-            assert_eq!(plan.migrations.last().unwrap().version, 151);
+            assert_eq!(
+                plan.migrations.last().unwrap().version,
+                LATEST_SCHEMA_VERSION
+            );
             assert_eq!(
                 snapshot(&conn),
                 before,
@@ -487,10 +490,12 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
         storage_formats::verify_history(&conn, 150).unwrap();
         conn.execute_batch("DROP TRIGGER fail_workspace151")
             .unwrap();
+        migrate(&conn).unwrap();
+        storage_formats::verify_history(&conn, 151).unwrap();
         drop(conn);
         drop(SqliteWorkspaceStore::open_for_test(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
-        storage_formats::verify_history(&conn, 151).unwrap();
+        storage_formats::verify_history(&conn, LATEST_SCHEMA_VERSION).unwrap();
     }
 
     #[test]
@@ -512,19 +517,24 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
         assert!(storage_formats::verify_history(&conn, 150).is_err());
         assert_eq!(snapshot(&conn), before);
 
+        let retained_path = dir.path().join("retained151.db");
+        super::super::tests::prepare_retained_schema(&retained_path, 151);
+        let retained = Connection::open(&retained_path).unwrap();
+        configure_sqlite(&retained).unwrap();
         let latest = storage_formats::current_reference().unwrap();
         latest
             .execute(
-                "INSERT INTO __yoi_schema_migrations(version,name) VALUES(151,?1)",
-                [SCHEMA_BASELINE_NAME],
+                "INSERT INTO __yoi_schema_migrations(version,name) VALUES(?1,?2)",
+                params![LATEST_SCHEMA_VERSION, SCHEMA_BASELINE_NAME],
             )
             .unwrap();
-        storage_formats::verify_history(&latest, 151).unwrap();
-        latest
-            .execute_batch(legacy_worker_veto_schema().unwrap())
-            .unwrap();
-        let before = snapshot(&latest);
-        assert!(storage_formats::verify_history(&latest, 151).is_err());
-        assert_eq!(snapshot(&latest), before);
+        for (conn, version) in [(&retained, 151), (&latest, LATEST_SCHEMA_VERSION)] {
+            storage_formats::verify_history(conn, version).unwrap();
+            conn.execute_batch(legacy_worker_veto_schema().unwrap())
+                .unwrap();
+            let before = snapshot(conn);
+            assert!(storage_formats::verify_history(conn, version).is_err());
+            assert_eq!(snapshot(conn), before);
+        }
     }
 }
