@@ -1,5 +1,36 @@
 {
   "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "bmFollowup": {
+    "source": "044475ae5e71f5a1de779631ba1be293219e9bc1",
+    "tree": "f4909391dfb4e50c1b1446ce876286766aab5eb4",
+    "basis": "The original BI snapshot below is preserved. Apply only these six P-to-R overrides; all IDs and the other statuses remain unchanged. Meaning review is not test success or MR approval.",
+    "total": { "N": 143, "R": 11, "P": 4, "U": 128 },
+    "counts": {
+      "Rust": { "N": 138, "R": 10, "P": 4, "U": 124 },
+      "DOC": { "N": 1, "R": 0, "P": 0, "U": 1 },
+      "Web": { "N": 2, "R": 0, "P": 0, "U": 2 },
+      "UX": { "N": 1, "R": 0, "P": 0, "U": 1 },
+      "TOOL": { "N": 1, "R": 1, "P": 0, "U": 0 }
+    },
+    "wholeDisposition": { "noChangeNeeded": 7, "improvementCandidatesRemaining": 4, "adoptedFix": 0 },
+    "evidence": "../develop-integration-bi.md#bm追補部分10suiteの見直しと組合せ検証",
+    "workdirEvidence": "target/t921-bm-20261208/meaning-{small,large}/{RESULT.md,evidence.json}; parent-audit.json; c2-decision.json. Local evidence is not guaranteed readable from another clone.",
+    "rowOverrides": [
+      { "id": "ticket/posts[test]", "status": "R", "disposition": "improvement_candidate", "registeredNames": 9, "reason": "All cases and helper read: atomic edit/CAS/fact rollback, closed SQL/DDL/history rejection. C1 may remove unrelated Ticket creation only from verifier-specific DB fixtures; assertions and independent corruptions retained." },
+      { "id": "ticket/migration[test]", "status": "R", "disposition": "no_change_after_experiment", "registeredNames": 6, "reason": "All retained16/17/18, values/receipt prefix/constraints, retry/host rollback/FK examined. C2 immutable fresh-schema sharing was implemented and measured, but noisy overlapping results did not establish reliable effect; exact original source restored, no optimization adopted." },
+      { "id": "config-source/config_source[lib]", "status": "R", "disposition": "improvement_candidate", "registeredNames": 60, "reason": "56 handwritten and four generated cases mapped to pure snapshot/identity and real parser/loader/evaluation/LS. Boundary corpus retained; C3 test-local invariant schema construction remains unmeasured. Existing generated-output responsibility issue is not newly fixed." },
+      { "id": "yoi-plugin-runtime/service_component[test]", "status": "R", "disposition": "no_change", "staticNames": 9, "reason": "All nine lifecycle/ABI/indeterminate/cancel/authority/context/cache-tamper groups read. Existing immutable compiled pair shared; each Store/Host/Owner and actual admission remain fresh. Five-second watchdog is not a fixed sleep; no further mandatory simplification found." },
+      { "id": "tools/unit", "status": "R", "disposition": "no_change", "registeredNames": 35, "reason": "All 30 runner plus five naming cases read: pure selection/sharding, real Cargo boundaries, isolation/symlink, live capture/group timeout/TERM-KILL and SIGINT/SIGTERM queue drain. Minimal real process connections retained rather than replacing with fake success." },
+      { "id": "merge-request/store[test]", "status": "R", "disposition": "no_change", "registeredNames": 63, "reason": "Entry and eight child modules, all 3650 lines/helpers and 63 cases mapped: real transaction/reopen/authority/CAS-ABA/migration/publication rollback. Twenty open races, greater-than100 history and bounded long bodies have distinct failure boundaries; no mandatory reduction found. Does not prove real Git push." }
+    ],
+    "remainingPartial": [
+      { "id": "yoi-workspace-server/yoi_workspace_server[lib]", "reason": "Only selected native authority, notification/Controller/Plugin and ordered-observation boundaries. Other inline/store/auth/host/config suites remain unread; newer develop changes do not become a whole-target review." },
+      { "id": "worker-runtime/worker_runtime[lib]", "reason": "Selected ACK/termination/retention/restore and command/capacity boundaries only; remaining lifecycle/fs/HTTP/attached-workdir groups unread." },
+      { "id": "standalone/standalone[lib]", "reason": "Selected Job/Consolidation/native Journal only; Job store/recovery/retirement and remaining Journal/host groups unread." },
+      { "id": "workdir/workdir[lib]", "reason": "Selected wire/pump/lifetime/resources only; scope/router/external/checkout and other transport cases remain unread. Whole-target pass is not whole-target meaning review." }
+    ],
+    "reuse": "Prior five R file hashes and six newly completed target/helper/production-path identities checked by parent. Latest develop changes Server partial rows and Web, not these R scopes; ordinary unit closure compared again (825 pairs, no differences). New standard whole-root run explicitly not selected in BM."
+  },
   "at": "2026-12-08T20:53:45.333Z",
   "source": "5e4b4510b88a1ee1e9c9eed7f16f112b12571c1c",
   "tree": "f554ff5e6b1c4f74f61301529080e81398f8e38c",
