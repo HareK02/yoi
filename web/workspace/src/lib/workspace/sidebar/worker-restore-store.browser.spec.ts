@@ -178,7 +178,7 @@ describe("shared catalog observation refresh", () => {
       expect(canStopSidebarWorker(latest.workers[0])).toBe(false);
     }
   });
-  it("projects canonical recovery lifecycle from subscription and catalog without stopped fallback", async () => {
+  it("takes recovery lifecycle only from the ordered subscription, never a late catalog reply", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) =>
       url.endsWith("/workers")
         ? Response.json({
@@ -197,6 +197,10 @@ describe("shared catalog observation refresh", () => {
     expect(latest.workers[0].lifecycleState).toBe("stopping");
     expect(latest.workers[0].state).toBe("stopping");
     await settle();
+    expect(latest.workers[0].lifecycleState).toBe("stopping");
+    expect(latest.workers[0].state).toBe("stopping");
+    frame.message.payload.snapshot.data.workers[0].lifecycle = "recovery_required";
+    mock.handlers.onFrame(frame);
     expect(latest.workers[0].lifecycleState).toBe("recovery_required");
     expect(latest.workers[0].state).toBe("recovery_required");
     expect(latest.catalogWorkers?.[0].state).toBe("stopped");

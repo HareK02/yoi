@@ -39897,42 +39897,8 @@ fn record_worker_summary(
                 .map(|commit| ((), commit))
         })
         .map_err(ApiError::from)?;
-    if let Ok(worker_id) =
-        protocol::subscription::SubscriptionWorkerId::new(worker.worker.worker_id.clone())
-    {
-        let state = match worker.state.as_str() {
-            "running" => protocol::subscription::SubscriptionWorkerState::Running,
-            "paused" => protocol::subscription::SubscriptionWorkerState::Paused,
-            "stopped" => protocol::subscription::SubscriptionWorkerState::Stopped,
-            _ => protocol::subscription::SubscriptionWorkerState::Idle,
-        };
-        let observation = protocol::subscription::SubscriptionWorker {
-            lifecycle: worker.lifecycle,
-            restore_observation_token: worker.restore_observation_token.clone(),
-            worker_id,
-            runtime_id: Some(worker.worker.runtime_id.clone()),
-            resource_key: None,
-            availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
-            worker_state: worker.worker_state.clone(),
-            state,
-            has_running_internal_workers: false,
-            workspace_id: worker.workspace.workspace_id.clone(),
-            display_name: Some(worker.display_name.clone()),
-            profile: worker.profile.clone(),
-            job: None,
-            workdir_attachments: Vec::new(),
-        };
-        api.worker_projection
-            .seed_observation(
-                worker.worker.runtime_id.as_str(),
-                &observation,
-                worker
-                    .last_seen_at
-                    .as_deref()
-                    .unwrap_or(record.updated_at.as_str()),
-            )
-            .map_err(ApiError::from)?;
-    }
+    // Creation/control replies establish durable identity, not a second current-state
+    // writer. Only the ordered Runtime subscription owns the list observation.
     Ok(api
         .store
         .get_worker_registry(&api.config.workspace_id, &worker_ref)?
@@ -45506,22 +45472,35 @@ mod tests {
             .into_iter()
             .filter(|link| link.unlinked_at.is_none())
             .collect::<Vec<_>>();
-        // The CLI pump is real, but this test's execution backend has no live
-        // route observer. Provider acknowledgement cannot certify Worker detach.
-        assert_eq!(revoked.cleanup_state, "pending");
-        assert!(!revoked.cleanup_failures.is_empty());
-        assert_eq!(active_links, links);
+        assert_eq!(active_links.len(), 1);
+        assert_eq!(active_links[0].workdir_id, repository_link.workdir_id);
+        assert_eq!(active_links[0].alias, repository_link.alias);
+        assert_eq!(active_links[0].capabilities, repository_link.capabilities);
         assert!(
             api.store
-                .external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id)
+                .external_workdir_cleanup_intent(TEST_WORKSPACE_ID, &grant.grant_id)
+                .unwrap()
+                .is_none()
+        );
+        let (_, receipt) = api
+            .store
+            .completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id)
+            .unwrap()
+            .expect("settled cleanup must retain its historical receipt");
+        assert_eq!(receipt.cleanup_state, "completed");
+        assert_eq!(receipt.generation, revoked.generation);
+        assert_eq!(receipt.working_directory_id, grant.working_directory_id);
+        assert!(
+            api.store
+                .get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id)
                 .unwrap()
                 .is_none()
         );
         assert!(
             api.store
-                .external_workdir_cleanup_intent(TEST_WORKSPACE_ID, &grant.grant_id)
+                .get_workdir_registry(TEST_WORKSPACE_ID, &grant.working_directory_id)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
         let provider_end = tokio::time::timeout(std::time::Duration::from_secs(2), provider)
             .await
@@ -62160,7 +62139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_target_edits_do_not_expand_bound_grants_and_mismatch_fails_closed() {
+    async fn active_target_edits_preserve_independent_connections_without_expanding_grants() {
         let fixture = manual_worker_assignment_fixture().await;
         let _ = scoped_set_ticket_assignment(
             State(fixture.api.clone()),
@@ -62239,14 +62218,24 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(
+        assert_eq!(
             effective_worker_workdir_capabilities(
                 &fixture.api,
                 &fixture.worker,
                 &docs,
                 docs_link.capabilities
             )
-            .is_err()
+            .unwrap(),
+            workdir::WorkdirSessionCapabilities::READ_ONLY
+        );
+        assert_eq!(
+            fixture
+                .api
+                .store
+                .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
+                .unwrap(),
+            links,
+            "Ticket targets do not revoke or expand independent connection grants"
         );
     }
 
@@ -74784,11 +74773,28 @@ mod tests {
             authorization: None,
             resolved_core_execution_grant: None,
         };
+        let mut observation_events = api
+            .worker_projection
+            .subscribe_ordered_async(10)
+            .await
+            .unwrap();
         let spawned =
             spawn_workspace_worker_as_owner(&api, EMBEDDED_WORKER_RUNTIME_ID, spawn_request)
                 .unwrap();
         assert_eq!(spawned.state, InternalWorkerOperationState::Accepted);
         let worker_id = spawned.worker.unwrap().worker.worker_id;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = observation_events.recv().await.unwrap();
+                if event.changes.iter().any(|change| matches!(change,
+                    crate::store::WorkerCatalogChange::Upsert(record)
+                        if record.registry.worker.runtime_id == EMBEDDED_WORKER_RUNTIME_ID
+                            && record.registry.worker.worker_id == worker_id
+                            && record.observation.as_ref().is_some_and(|observation|
+                                observation.availability == protocol::subscription::SubscriptionWorkerAvailability::Observed)
+                )) { break; }
+            }
+        }).await.expect("ordered Runtime observation must commit before projection assertions");
         let projections = api
             .store
             .worker_registry_projection_snapshot(TEST_WORKSPACE_ID, 10)

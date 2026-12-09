@@ -4961,6 +4961,31 @@ impl ConnectedWorkerHarness {
             seed_test_workspace_owner_token(api.store.as_ref(), "connected-authorization-owner")
                 .await;
 
+        // Observations use the same signed Runtime as control operations. Creation
+        // replies do not seed the durable projection used by lifecycle recovery.
+        let observation_binding = api
+            .store
+            .get_workspace_runtime_binding(TEST_WORKSPACE_ID, RUNTIME)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut observation_config =
+            remote_runtime_config_from_binding(&observation_binding).unwrap();
+        observation_config.strict_public_egress = false;
+        observation_config.workspace_authorization =
+            Some(crate::hosts::WorkspaceRuntimeAuthorization::new(
+                api.store.clone(),
+                api.signing_identities.clone(),
+                backend_url.clone(),
+                observation_binding,
+            ));
+        api.runtime_subscription_broker
+            .register_remote_runtime(observation_config);
+        api.worker_projection
+            .attach_runtime(&api.runtime_subscription_broker, RUNTIME)
+            .await
+            .unwrap();
+
         Self {
             api,
             runtime_root,

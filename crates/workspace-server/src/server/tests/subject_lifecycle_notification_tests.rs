@@ -296,6 +296,38 @@ pub(super) async fn lifecycle_child_turn(
         protocol::InvokeKind::UserSend,
     )
     .await;
+    // Runtime completion is not the scanner's durable observation. Synchronize
+    // the actual ordered projection, without seeding a reply or polling SQLite.
+    let expected = f
+        .connected
+        .runtime
+        .worker_detail(&worker_runtime::identity::WorkerRef::try_from(child).unwrap())
+        .unwrap()
+        .worker_state;
+    let mut projection = f
+        .connected
+        .api
+        .worker_projection
+        .subscribe_ordered_async(100)
+        .await
+        .unwrap();
+    let matches = |record: &crate::store::WorkerRegistryProjectionRecord| {
+        record.registry.worker == *child
+            && record.observation.as_ref().is_some_and(|observation| {
+                observation.availability
+                    == protocol::subscription::SubscriptionWorkerAvailability::Observed
+                    && observation.worker.worker_state == expected
+            })
+    };
+    if projection.take_snapshot().iter().any(&matches) {
+        return;
+    }
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            if projection.recv().await.unwrap().changes.iter().any(|change|
+                matches!(change, crate::store::WorkerCatalogChange::Upsert(record) if matches(record))) { break; }
+        }
+    }).await.expect("child completion must commit before lifecycle recovery");
 }
 
 pub(super) async fn lifecycle_body_turn(

@@ -1,6 +1,8 @@
 // T-719 launch regressions. Parent wiring: mod ticket_worker_launch_tests;
 // under server::tests. Runtime execution is in-process; no Worker binary is spawned.
 use super::*;
+#[path = "worker_creation_observation_tests.rs"]
+mod observation_ordering;
 #[path = "policy_response_loss_tests.rs"]
 mod policy_response_loss;
 use crate::hosts::{InternalRuntimeSummary, WorkspaceWorkerRuntime};
@@ -18,6 +20,7 @@ struct LaunchExecutionBackend {
     snapshot_script_worker: Mutex<Option<String>>,
     lose_initial_ack: std::sync::atomic::AtomicBool,
     lose_create_response: std::sync::atomic::AtomicBool,
+    create_reply_gate: Mutex<Option<Arc<observation_ordering::CreateReplyGate>>>,
     fail_stop: std::sync::atomic::AtomicBool,
     execution: DeterministicExecutionBackend,
     provider_close_gate: Mutex<Option<Arc<super::workdir_session_close_tests::ProviderCloseGate>>>,
@@ -605,6 +608,17 @@ impl LaunchFixture {
                                 .status(StatusCode::OK)
                                 .body(Body::from("lost create response"))
                                 .unwrap();
+                        }
+                        if create && response.status().is_success() {
+                            let gate = faults.create_reply_gate.lock().unwrap().take();
+                            if let Some(gate) = gate {
+                                let (parts, body) = response.into_parts();
+                                let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+                                let captured: worker_runtime::http_server::RuntimeHttpWorkerResponse = serde_json::from_slice(&bytes).unwrap();
+                                assert_eq!(captured.worker.status, worker_runtime::catalog::WorkerStatus::Idle, "the gate must hold an actually stale Idle creation reply");
+                                gate.hold().await;
+                                return axum::http::Response::from_parts(parts, Body::from(bytes));
+                            }
                         }
                         response
                     }

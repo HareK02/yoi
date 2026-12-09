@@ -200,22 +200,8 @@ export function workspaceWorkersStore(
         }
         catalogWorkers = result.data.items;
         catalogRefreshing = false;
-        // GET is a new observation, never a cached POST response. Existing
-        // subscription-only fields (Job/Internal activity) retain their owners.
-        for (const summary of catalogWorkers) {
-          const key = JSON.stringify([summary.runtime_id, summary.worker_id]);
-          const current = projection.workers.get(key);
-          if (current) {
-            projection.workers.set(key, {
-              ...current,
-              availability: summary.availability,
-              state: summary.state as SubscriptionWorker["state"],
-              worker_state: summary.worker_state,
-              lifecycle: summary.lifecycle,
-              restore_observation_token: summary.restore_observation_token,
-            });
-          }
-        }
+        // Catalog応答は新しい購読通知より遅れて届き得る。metadataだけを更新し、
+        // 順序付き観測のprojectionには書き戻さない。
         clearWorkerFailure(workspaceId, "catalog");
         publish();
       };
