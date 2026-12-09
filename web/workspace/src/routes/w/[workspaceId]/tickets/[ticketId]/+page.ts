@@ -62,6 +62,7 @@ export const load = deferPage(
       ticketId: ticket.data?.id ?? reference,
       ticket,
       repositories,
+      postRef: url.searchParams.get("post"),
     };
   },
 );

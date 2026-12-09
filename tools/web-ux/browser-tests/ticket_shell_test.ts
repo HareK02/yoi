@@ -1034,7 +1034,7 @@ Deno.test("canonical thread renders long initial post and chronological multilin
       `Initial post paragraph ${index + 1}: ` + "The requested investigation preserves context before any discussion. ".repeat(5)
     );
     const events = ["Initial findings", "Follow-up decision", "Final investigation result"].map((heading, index) => ({
-      is_initial: false, edited_at: null, edited_by: null, body_digest: "d".repeat(64), body_truncated: false, editable: index !== 1,
+      is_initial: false, edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_digest: "d".repeat(64), body_truncated: false, editable: index !== 1,
       sequence: index + 1,
       kind: index === 1 ? "decision" : "comment",
       heading,

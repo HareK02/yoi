@@ -19688,6 +19688,11 @@ async fn scoped_get_ticket_post(
             detail.body = Some(post.body.as_str().to_string());
             detail.body_truncated = false;
             ticket_conversation::project_post(&api, &mut detail);
+            crate::authority::project_ticket_post_worker_keys(
+                api.store.as_ref(),
+                &workspace_id,
+                std::iter::once(&mut detail),
+            )?;
             Ok(detail)
         })
         .await
@@ -42996,6 +43001,7 @@ mod tests {
     mod subjektiv_journal_tests;
     mod subjektiv_memory_journal_tests;
     mod ticket_evidence_tests;
+    mod ticket_post_identity_tests;
     mod ticket_worker_claim_tests;
     mod ticket_worker_launch_tests;
     mod value_profiles_tests;

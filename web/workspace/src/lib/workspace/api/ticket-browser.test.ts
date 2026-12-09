@@ -154,8 +154,28 @@ Deno.test("Ticket post parser preserves author and edit metadata independently o
   assertEquals(parsed.events, []);
 });
 
+Deno.test("Ticket post parser keeps retained Worker keys separate from audit identities in all read shapes", () => {
+  const post = fixturePost("Worker post", {
+    author: "worker:runtime-a/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", author_worker_key: "W-1000",
+    edited_by: "worker:runtime-b/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", edited_by_worker_key: "W-1001",
+    edited_at: "2026-10-13T10:00:00Z",
+  });
+  const parsed = parseTicketEvent(JSON.parse(JSON.stringify(post)));
+  assertEquals(parsed.author, post.author);
+  assertEquals(parsed.author_worker_key, "W-1000");
+  assertEquals(parsed.edited_by, post.edited_by);
+  assertEquals(parsed.edited_by_worker_key, "W-1001");
+  const detail = parseTicketDetail({ ...ticketDetailFixture(), initial_post: post, events: [{ ...post, is_initial: false, author_worker_key: null }] });
+  assertEquals(detail.initial_post, parsed);
+  assertEquals(detail.events[0].author_worker_key, null);
+  assertEquals(detail.events[0].author, post.author);
+  for (const field of ["author_worker_key", "edited_by_worker_key"]) {
+    assertThrows(() => parseTicketEvent({ ...post, [field]: 1000 }), field);
+  }
+});
+
 Deno.test("Ticket post parser rejects absent safety fields and unknown wire fields", () => {
-  for (const field of ["is_initial", "body_digest", "body_truncated", "editable"]) {
+  for (const field of ["is_initial", "body_digest", "body_truncated", "editable", "author_worker_key", "edited_by_worker_key"]) {
     const wire: Record<string, unknown> = { ...fixturePost("Post") };
     delete wire[field];
     assertThrows(() => parseTicketEvent(wire), field);

@@ -1092,7 +1092,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
               }, { status: 409 });
             }
             stored.events.push({
-              is_initial: false, edited_at: null, edited_by: null, body_truncated: false,
+              is_initial: false, edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_truncated: false,
               body_digest: createHash("sha256").update(body.body).digest("hex"), editable: false,
               event_ref: `ticket-event:${stored.events.length}`,
               kind: "assignment_answer",
@@ -1173,7 +1173,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
             };
           }
           stored.events.push({
-            is_initial: false, edited_at: null, edited_by: null, body_truncated: false,
+            is_initial: false, edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_truncated: false,
             body_digest: createHash("sha256").update(body.explanation).digest("hex"), editable: false,
             sequence: stored.events.length,
             kind: action.action === "close" ? "close" : "state_changed",
@@ -1240,7 +1240,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         }
         if (tm[2] === "/events") {
           stored.events.push({
-            is_initial: false, edited_at: null, edited_by: null, body_truncated: false,
+            is_initial: false, edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_truncated: false,
             body_digest: createHash("sha256").update(body.body).digest("hex"), editable: body.role === "comment",
             author: "Mika", at: "2026-01-03T00:00:00Z",
             sequence: stored.events.length,

@@ -153,6 +153,12 @@ function ticketPath(workspaceId: string, ticketId: string): string {
 }
 export function createTicketConversationClient() {
   return {
+    members(workspaceId: string, ticketId: string) {
+      return workspaceApiJson(
+        `${ticketPath(workspaceId, ticketId)}/conversation-members`,
+        parseConversationCandidates, MAX_RESPONSE_BYTES,
+      );
+    },
     candidates(workspaceId: string, ticketId: string, cursor: string | null) {
       const query = cursor === null
         ? ""

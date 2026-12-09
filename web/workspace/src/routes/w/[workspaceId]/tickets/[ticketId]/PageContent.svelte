@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import TicketPost from "#lib/workspace/tickets/TicketPost.svelte";
+  import TicketTimeline from "#lib/workspace/tickets/TicketTimeline.svelte";
   import TicketTags from "#lib/workspace/tickets/TicketTags.svelte";
   import TicketRelatedWorkers from "#lib/workspace/tickets/TicketRelatedWorkers.svelte";
   import TicketHandling from "#lib/workspace/tickets/TicketHandling.svelte";
@@ -23,7 +23,6 @@
   import {
     conversationCommentOperation,
     conversationIdentityKey,
-    conversationPostContext,
     createTicketConversationClient,
     type ConversationCandidate,
   } from "#lib/workspace/api/ticket-conversation.ts";
@@ -47,7 +46,7 @@
   import type { PageData as RouteData } from "./$types";
   import type { ResolvedPageData } from "#lib/workspace/navigation/deferred.ts";
 
-  type PageData = ResolvedPageData<RouteData>;
+  type PageData = Pick<ResolvedPageData<RouteData>, "workspaceId" | "ticketId" | "ticket" | "repositories" | "postRef">;
 
   type EditableTicketTarget = {
     repository_key: string;
@@ -100,19 +99,21 @@
   let candidates = $state<ConversationCandidate[]>([]);
   let candidatesLoaded = $state(false);
   let candidatesLoading = $state(false);
+  let members = $state<ConversationCandidate[]>([]);
+  let membersError = $state<string | null>(null);
+  let membersLoading = $state(false);
   let candidateCursor = $state<string | null>(null);
   let candidateError = $state<string | null>(null);
   let recipientKeys = $state<string[]>([]);
   const recipients = $derived(candidates.filter((candidate) => recipientKeys.includes(conversationIdentityKey(candidate))));
   let replyTo = $state<TicketEventDetail | null>(null);
-  let replySource = $state<TicketEventDetail | null>(null);
-  let replySourceFor = $state<string | null>(null);
   let commentInput: HTMLTextAreaElement | undefined = $state();
   let commentOperation = $state<ObservedOperation | null>(null);
   let commentSaved = $state(false);
   let routeTicketSnapshot = JSON.stringify([initialData.workspaceId, initialData.ticketId, loadedTicket]);
   let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   let routeGeneration = 0;
+  let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   function repositoryFor(repositoryKey: string): RepositorySummary | null {
     return (loadedRepositories?.items ?? []).find((repository: RepositorySummary) =>
       repository.repository_key === repositoryKey
@@ -147,13 +148,16 @@
   );
 
   function applyTicket(updatedTicket: TicketDetail): void {
+    const targetsUnchanged = JSON.stringify(normalizedTargets(targetDrafts)) === JSON.stringify(ticket.targets);
     ticket = updatedTicket;
-    editTitle = updatedTicket.title;
-    targetDrafts = editableTargets(updatedTicket.targets);
+    if (!editing) editTitle = updatedTicket.title;
+    if (targetsUnchanged) targetDrafts = editableTargets(updatedTicket.targets);
   }
 
   function resetTicketView(updatedTicket: TicketDetail): void {
     applyTicket(updatedTicket);
+    editTitle = updatedTicket.title;
+    targetDrafts = editableTargets(updatedTicket.targets);
     editing = false;
     caseComment = null;
     commentError = null;
@@ -162,14 +166,15 @@
     threadRole = "comment";
     threadBody = "";
     candidates = [];
+    members = [];
+    membersError = null;
+    membersLoading = false;
     candidatesLoaded = false;
     candidatesLoading = false;
     candidateCursor = null;
     candidateError = null;
     recipientKeys = [];
     replyTo = null;
-    replySource = null;
-    replySourceFor = null;
     commentOperation = null;
     commentSaved = false;
     busy = null;
@@ -195,7 +200,14 @@
       }
       routeIdentity = incomingIdentity;
       routeGeneration += 1;
-      resetTicketView(incomingTicket);
+      const identity = JSON.stringify([data.workspaceId, incomingTicketId]);
+      if (identity !== routeIdentity) {
+        routeIdentity = identity;
+        resetTicketView(incomingTicket);
+      } else {
+        applyTicket(incomingTicket);
+        busy = null;
+      }
     });
   });
 
@@ -353,6 +365,21 @@
     return typeof reason === "string" ? relationLabel(reason) : reason.other;
   }
 
+  async function loadMembers(): Promise<void> {
+    if (membersLoading) return;
+    const generation = routeGeneration;
+    membersLoading = true;
+    membersError = null;
+    try {
+      const page = await conversation.members(data.workspaceId, data.ticketId);
+      if (generation === routeGeneration) members = page.candidates;
+    } catch (error) {
+      if (generation === routeGeneration) membersError = ticketMutationError(error);
+    } finally {
+      if (generation === routeGeneration) membersLoading = false;
+    }
+  }
+
   async function loadCandidates(more = false): Promise<void> {
     if (candidatesLoading || (more && candidateCursor === null)) return;
     const generation = routeGeneration;
@@ -381,25 +408,6 @@
     replyTo = post;
     commentInput?.focus();
     commentInput?.scrollIntoView({ block: "center" });
-  }
-
-  async function readReplySource(reference: string, contextRef: string): Promise<void> {
-    if (busy) return;
-    const generation = routeGeneration;
-    const path = ticketPath;
-    busy = "reply-source";
-    commentError = null;
-    try {
-      const source = await workspaceApiJson(`${path}/posts/${encodeURIComponent(reference)}`, parseTicketEvent, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
-      if (generation !== routeGeneration) return;
-      if (source.event_ref !== reference || source.body_truncated) throw new Error("The reply source could not be read in full.");
-      replySource = source;
-      replySourceFor = contextRef;
-    } catch (error) {
-      if (generation === routeGeneration) commentError = ticketMutationError(error);
-    } finally {
-      if (generation === routeGeneration) busy = null;
-    }
   }
 
   async function runComment(operation: ObservedOperation): Promise<void> {
@@ -454,7 +462,11 @@
   }
 
   async function loadPost(post: TicketEventDetail): Promise<TicketEventDetail> {
-    return await workspaceApiJson(`${ticketPath}/posts/${encodeURIComponent(post.event_ref)}`, parseTicketEvent, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+    const generation = routeGeneration;
+    const path = ticketPath;
+    const current = await workspaceApiJson(`${path}/posts/${encodeURIComponent(post.event_ref)}`, parseTicketEvent, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+    if (generation !== routeGeneration || path !== ticketPath) throw new Error("Ticket changed; the old post response was discarded.");
+    return current;
   }
 
   async function savePost(post: TicketEventDetail, body: string): Promise<void> {
@@ -505,41 +517,21 @@
   <div class="ticket-detail-grid">
     <main class="ticket-detail-main" aria-label="Ticket thread">
       <section class="ticket-thread">
-        <div class="ticket-timeline">
-          {#key JSON.stringify([data.workspaceId, ticket.id])}
-          {#each [ticket.initial_post, ...ticket.events] as post, index (post.event_ref)}
-            {#if index > 0}<BevelLine decorative />{/if}
-            <div class="conversation-post" id={`conversation-post-${encodeURIComponent(post.event_ref)}`}>
-              <TicketPost {post} busy={busy !== null} load={loadPost} save={savePost} />
-              {#if post.kind === "comment"}
-                {@const context = conversationPostContext(post.attributes)}
-                {#if context.mentions.length}
-                  <p class="workspace-empty-copy">Mentions: {context.mentions.map((mention) => `${mention.display_name ?? (mention.kind === "user" ? "User" : "Subject")} (${mention.kind === "user" ? "User" : "Subject"})`).join(", ")}</p>
-                {/if}
-                <div class="ticket-comment-actions">
-                  {#if context.replyTo}
-                    <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => void readReplySource(context.replyTo!, post.event_ref)}>Read reply source</button>
-                  {/if}
-                  <button class="workspace-secondary-button" type="button" disabled={busy !== null || caseOperation !== null || commentOperation !== null} onclick={() => beginReply(post)}>Reply</button>
-                </div>
-                {#if replySource && replySourceFor === post.event_ref}
-                  <section aria-label="Reply source" class="ticket-reply-source">
-                    <p><strong>Reply source</strong> · {replySource.author ?? "Unknown author"} · {prettyDate(replySource.at)}</p>
-                    <RichMarkdown text={replySource.body ?? ""} />
-                    <button class="workspace-secondary-button" type="button" onclick={() => { replySource = null; replySourceFor = null; }}>Hide reply source</button>
-                  </section>
-                {/if}
-                {#if context.invalid}<p class="workspace-callout">Conversation references could not be read.</p>{/if}
-              {/if}
-            </div>
-          {/each}
-          {/key}
-        </div>
+        {#key JSON.stringify([data.workspaceId, ticket.id])}
+          <TicketTimeline {ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} onreply={beginReply} />
+        {/key}
+        <details class="ticket-conversation-members" ontoggle={(event) => { if (event.currentTarget.open) void loadMembers(); }}>
+          <summary>Conversation members</summary>
+          <p class="workspace-empty-copy">Participation is not an obligation to work or reply, and grants no access.</p>
+          {#if membersLoading}<p role="status">Loading members…</p>{/if}
+          {#if membersError}<p class="workspace-callout is-error" role="alert">{membersError}</p>{/if}
+          {#if members.length}<ul>{#each members as member (conversationIdentityKey(member))}<li>{member.display_name} · {member.kind === "user" ? "User" : "Subject"}</li>{/each}</ul>{:else if !membersLoading && !membersError}<p class="workspace-empty-copy">No conversation members recorded yet.</p>{/if}
+        </details>
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />
           {#if replyTo}
             <div class="ticket-reply-context">
-              <p>Replying to <a href={`#conversation-post-${encodeURIComponent(replyTo.event_ref)}`}>{replyTo.author ?? "comment"} · {prettyDate(replyTo.at)}</a></p>
+              <p>Replying to <a href={`?post=${encodeURIComponent(replyTo.event_ref)}`}>{replyTo.author ?? "comment"} · {prettyDate(replyTo.at)}</a></p>
               <p class="workspace-empty-copy">{(replyTo.body ?? "").slice(0, 200)}{(replyTo.body?.length ?? 0) > 200 ? "…" : ""}</p>
               <button class="workspace-secondary-button" type="button" disabled={busy !== null || commentOperation !== null} onclick={() => { replyTo = null; }}>Cancel reply</button>
             </div>
@@ -858,12 +850,6 @@
 </div>
 
 <style>
-  .conversation-post {
-    min-width: 0;
-    padding-block: var(--space-5);
-    overflow-wrap: anywhere;
-  }
-  .conversation-post:first-child { padding-top: 0; }
   .ticket-mention-picker fieldset {
     border: 0;
     padding: 0;

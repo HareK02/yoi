@@ -1352,6 +1352,11 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         worker: &RuntimeWorkerRef,
     ) -> Result<Option<String>>;
+    fn worker_resource_keys(
+        &self,
+        workspace_id: &str,
+        workers: &std::collections::BTreeSet<RuntimeWorkerRef>,
+    ) -> Result<std::collections::BTreeMap<RuntimeWorkerRef, String>>;
     fn resolve_worker_resource_reference(
         &self,
         workspace_id: &str,
@@ -5515,6 +5520,38 @@ fn insert_workspace_runtime_binding_audit(
 
 #[async_trait]
 impl ControlPlaneStore for SqliteWorkspaceStore {
+    /// Batch display lookup against retained keys only; registry and Runtime access are unrelated.
+    fn worker_resource_keys(
+        &self,
+        workspace_id: &str,
+        workers: &std::collections::BTreeSet<RuntimeWorkerRef>,
+    ) -> Result<std::collections::BTreeMap<RuntimeWorkerRef, String>> {
+        if workers.is_empty() {
+            return Ok(Default::default());
+        }
+        let ids =
+            serde_json::to_string(&workers.iter().map(worker_resource_id).collect::<Vec<_>>())
+                .map_err(|error| Error::Store(error.to_string()))?;
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT resource_id, resource_key FROM workspace_resource_keys
+                 WHERE workspace_id = ?1 AND resource_kind = 'worker'
+                 AND resource_id IN (SELECT value FROM json_each(?2))",
+            )?;
+            let rows = statement.query_map(params![workspace_id, ids], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.map(|row| {
+                let (id, key) = row?;
+                let worker = parse_worker_resource_id(&id).ok_or_else(|| {
+                    Error::Store("Invalid retained Worker resource identity".into())
+                })?;
+                Ok((worker, key))
+            })
+            .collect()
+        })
+    }
+
     fn workspace_account_has_access(&self, workspace: &str, account: &str) -> Result<bool> {
         self.with_conn(|conn| workspace_members::access(conn, workspace, account))
     }
