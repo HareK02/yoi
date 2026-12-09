@@ -104,13 +104,17 @@ impl PersistenceFixture {
         self.sessions
             .attach(
                 workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
-                Arc::new(workdir::LocalWorkdirSession::materialized_bound(
-                    workdir::Workdir::new(id),
-                    checkout.clone(),
-                    checkout.clone(),
-                    SharedScope::new(Scope::writable(&checkout).unwrap()),
-                    capabilities,
-                )),
+                Arc::new(
+                    workdir::LocalWorkdirSession::materialized_bound(
+                        workdir::Workdir::new(id),
+                        checkout.clone(),
+                        checkout.clone(),
+                        SharedScope::new(Scope::writable(&checkout).unwrap()),
+                        capabilities,
+                    )
+                    .with_command_host(workdir::CommandHost::unconfined())
+                    .unwrap(),
+                ),
             )
             .unwrap();
     }

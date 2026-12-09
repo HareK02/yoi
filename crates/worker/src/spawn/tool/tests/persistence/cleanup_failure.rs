@@ -95,13 +95,17 @@ async fn live_command_cleanup_failure_is_classified_and_explicit_retry_does_not_
             .attach(
                 alias,
                 Arc::new(CleanupFaultSession {
-                    inner: Arc::new(LocalWorkdirSession::materialized_bound(
-                        Workdir::new("original-checkout"),
-                        checkout.clone(),
-                        checkout.clone(),
-                        SharedScope::new(Scope::writable(&checkout).unwrap()),
-                        WorkdirSessionCapabilities::ALL,
-                    )),
+                    inner: Arc::new(
+                        LocalWorkdirSession::materialized_bound(
+                            Workdir::new("original-checkout"),
+                            checkout.clone(),
+                            checkout.clone(),
+                            SharedScope::new(Scope::writable(&checkout).unwrap()),
+                            WorkdirSessionCapabilities::ALL,
+                        )
+                        .with_command_host(workdir::CommandHost::unconfined())
+                        .unwrap(),
+                    ),
                     fail: fail.clone(),
                     failed: failed.clone(),
                 }),

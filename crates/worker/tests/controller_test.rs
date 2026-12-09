@@ -488,13 +488,17 @@ async fn controller_does_not_grant_or_create_a_model_visible_bash_output_directo
 #[tokio::test]
 async fn shutdown_closes_bound_workdir_session() {
     let (mut worker, pwd) = make_worker_with_pwd(MockClient::new(simple_text_events())).await;
-    let session: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::materialized_bound(
-        Workdir::new("controller-test-workdir"),
-        pwd.clone(),
-        pwd,
-        worker.scope().clone(),
-        WorkdirSessionCapabilities::ALL,
-    ));
+    let session: WorkdirSessionHandle = Arc::new(
+        LocalWorkdirSession::materialized_bound(
+            Workdir::new("controller-test-workdir"),
+            pwd.clone(),
+            pwd,
+            worker.scope().clone(),
+            WorkdirSessionCapabilities::ALL,
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
+    );
     let command = session
         .start_command(CommandRequest {
             start_id: uuid::Uuid::now_v7().to_string(),
@@ -533,13 +537,17 @@ async fn shutdown_closes_bound_workdir_session() {
 #[tokio::test]
 async fn controller_filters_workdir_command_not_owned_by_worker() {
     let (mut worker, pwd) = make_worker_with_pwd(MockClient::new(simple_text_events())).await;
-    let session: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::materialized_bound(
-        Workdir::new("controller-foreign-command-workdir"),
-        pwd.clone(),
-        pwd,
-        worker.scope().clone(),
-        WorkdirSessionCapabilities::ALL,
-    ));
+    let session: WorkdirSessionHandle = Arc::new(
+        LocalWorkdirSession::materialized_bound(
+            Workdir::new("controller-foreign-command-workdir"),
+            pwd.clone(),
+            pwd,
+            worker.scope().clone(),
+            WorkdirSessionCapabilities::ALL,
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
+    );
     worker.bind_single_workdir_session(Some(Arc::clone(&session)));
     let handle = spawn_controller(worker).await;
     let mut events = handle.subscribe();
@@ -599,13 +607,17 @@ async fn controller_projects_workdir_command_events_and_snapshot_state() {
         MockResponse::Complete(simple_text_events()),
     ]);
     let (mut worker, pwd) = make_worker_with_pwd(client).await;
-    let session: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::materialized_bound(
-        Workdir::new("controller-command-observation-workdir"),
-        pwd.clone(),
-        pwd,
-        worker.scope().clone(),
-        WorkdirSessionCapabilities::ALL,
-    ));
+    let session: WorkdirSessionHandle = Arc::new(
+        LocalWorkdirSession::materialized_bound(
+            Workdir::new("controller-command-observation-workdir"),
+            pwd.clone(),
+            pwd,
+            worker.scope().clone(),
+            WorkdirSessionCapabilities::ALL,
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
+    );
     worker.bind_single_workdir_session(Some(Arc::clone(&session)));
     let handle = spawn_controller(worker).await;
     let mut events = handle.subscribe();
@@ -695,13 +707,17 @@ async fn controller_refreshes_command_snapshot_after_high_output_provider_lag() 
         MockResponse::Complete(simple_text_events()),
     ]);
     let (mut worker, pwd) = make_worker_with_pwd(client).await;
-    let session: WorkdirSessionHandle = Arc::new(LocalWorkdirSession::materialized_bound(
-        Workdir::new("controller-command-lag-recovery-workdir"),
-        pwd.clone(),
-        pwd,
-        worker.scope().clone(),
-        WorkdirSessionCapabilities::ALL,
-    ));
+    let session: WorkdirSessionHandle = Arc::new(
+        LocalWorkdirSession::materialized_bound(
+            Workdir::new("controller-command-lag-recovery-workdir"),
+            pwd.clone(),
+            pwd,
+            worker.scope().clone(),
+            WorkdirSessionCapabilities::ALL,
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap(),
+    );
     worker.bind_single_workdir_session(Some(Arc::clone(&session)));
     let handle = spawn_controller(worker).await;
     let mut events = handle.subscribe();

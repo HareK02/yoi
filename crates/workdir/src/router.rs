@@ -1468,13 +1468,17 @@ mod tests {
     }
 
     fn session(id: &str, dir: &TempDir) -> WorkdirSessionHandle {
-        Arc::new(LocalWorkdirSession::materialized_bound(
-            Workdir::new(id),
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            manifest::SharedScope::new(Scope::writable(dir.path()).unwrap()),
-            WorkdirSessionCapabilities::ALL,
-        ))
+        Arc::new(
+            LocalWorkdirSession::materialized_bound(
+                Workdir::new(id),
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                manifest::SharedScope::new(Scope::writable(dir.path()).unwrap()),
+                WorkdirSessionCapabilities::ALL,
+            )
+            .with_command_host(crate::CommandHost::unconfined())
+            .unwrap(),
+        )
     }
 
     #[tokio::test]

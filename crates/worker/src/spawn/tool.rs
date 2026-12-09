@@ -2179,13 +2179,17 @@ thread = true
         let (parent_method_tx, mut parent_method_rx) = mpsc::channel(8);
         let workdir_tool_broker = workdir::WorkdirToolBrokerRouter::from_single(
             workdir::WorkdirAttachmentAlias::new("workdir").unwrap(),
-            Arc::new(workdir::LocalWorkdirSession::materialized_bound(
-                workdir::Workdir::new("test-workdir"),
-                workspace_root.clone(),
-                workspace_root.clone(),
-                spawner_scope.clone(),
-                workdir::WorkdirSessionCapabilities::ALL,
-            )),
+            Arc::new(
+                workdir::LocalWorkdirSession::materialized_bound(
+                    workdir::Workdir::new("test-workdir"),
+                    workspace_root.clone(),
+                    workspace_root.clone(),
+                    spawner_scope.clone(),
+                    workdir::WorkdirSessionCapabilities::ALL,
+                )
+                .with_command_host(workdir::CommandHost::unconfined())
+                .unwrap(),
+            ),
         )
         .unwrap();
         let tool = SubWorkerSpawnTool::new(
