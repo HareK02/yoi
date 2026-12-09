@@ -71,7 +71,8 @@ impl WorkspaceClient for TicketRouterClient {
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let body = String::from_utf8(bytes.to_vec()).unwrap();
             let mutation = request.path.ends_with("/assignment-answer")
-                || request.path.ends_with("/implementation-results");
+                || request.path.ends_with("/implementation-results")
+                || request.path.ends_with("/conversation-comments");
             self.requests
                 .lock()
                 .unwrap()
