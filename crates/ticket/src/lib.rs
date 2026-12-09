@@ -35,6 +35,12 @@ pub use worker_assignment_history::{
 };
 pub mod config;
 mod content_changes;
+mod conversation;
+pub use conversation::{
+    TicketConversationComment, TicketConversationCommentReceipt, TicketConversationPrincipal,
+    ticket_comment_author, ticket_comment_mentions, ticket_comment_reply_to,
+    ticket_conversation_members,
+};
 mod parent_links;
 mod related_workers;
 mod retire_orchestration_plans;
@@ -1792,6 +1798,14 @@ pub trait TicketBackend {
     }
     fn dependency_check(&self, id: TicketIdOrSlug) -> Result<TicketDependencyCheck>;
     fn add_event(&self, id: TicketIdOrSlug, event: NewTicketEvent) -> Result<()>;
+    /// Appends an ordinary comment with stable participants and an exact-replay receipt.
+    /// The Host authenticates the author and authorizes every recipient before calling,
+    /// including replay. Membership is conversation context, never work or resource authority.
+    fn conversation_comment(
+        &self,
+        id: TicketIdOrSlug,
+        comment: TicketConversationComment,
+    ) -> Result<TicketConversationCommentReceipt>;
     fn add_state_changed(&self, id: TicketIdOrSlug, change: TicketStateChange) -> Result<()>;
     fn add_intake_summary(&self, id: TicketIdOrSlug, summary: TicketIntakeSummary) -> Result<()>;
     /// Records a reasoned close, reopen, or closure correction independently of Repository integration.
@@ -1874,6 +1888,10 @@ pub enum TicketBackendOperation {
     DependencyCheck {
         id: TicketIdOrSlug,
     },
+    ConversationComment {
+        id: TicketIdOrSlug,
+        comment: TicketConversationComment,
+    },
     AddEvent {
         id: TicketIdOrSlug,
         event: NewTicketEvent,
@@ -1927,6 +1945,7 @@ pub enum TicketBackendOperationResult {
     WorkspaceTags(Vec<WorkspaceTag>),
     WorkspaceTag(WorkspaceTag),
     Text(String),
+    ConversationComment(TicketConversationCommentReceipt),
     Unit,
     Tickets(Vec<TicketSummary>),
     Ticket(Ticket),
@@ -1989,6 +2008,11 @@ where
         }
         TicketBackendOperation::DependencyCheck { id } => {
             TicketBackendOperationResult::DependencyCheck(backend.dependency_check(id)?)
+        }
+        TicketBackendOperation::ConversationComment { id, comment } => {
+            TicketBackendOperationResult::ConversationComment(
+                backend.conversation_comment(id, comment)?,
+            )
         }
         TicketBackendOperation::AddEvent { id, event } => {
             backend.add_event(id, event)?;
@@ -3392,6 +3416,14 @@ impl TicketBackend for SqliteTicketBackend {
                     .unwrap_or(TicketWorkspaceNextAction::WaitForOrchestrator),
             })
         })
+    }
+
+    fn conversation_comment(
+        &self,
+        id: TicketIdOrSlug,
+        comment: TicketConversationComment,
+    ) -> Result<TicketConversationCommentReceipt> {
+        self.append_conversation_comment(id, comment)
     }
 
     fn add_event(&self, id: TicketIdOrSlug, event: NewTicketEvent) -> Result<()> {

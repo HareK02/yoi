@@ -20,6 +20,13 @@
     parseTicketEvent,
   } from "#lib/workspace/api/ticket-browser.ts";
   import { ticketCaseRequest } from "#lib/workspace/api/ticket-case.ts";
+  import {
+    conversationCommentOperation,
+    conversationIdentityKey,
+    conversationPostContext,
+    createTicketConversationClient,
+    type ConversationCandidate,
+  } from "#lib/workspace/api/ticket-conversation.ts";
   import { mergeRequestPagePath } from "#lib/workspace/api/merge-requests.ts";
   import { currentRequirementApprovalStatus, summarySourceReviewStatus } from "#lib/workspace/merge-request-status.ts";
   import {
@@ -89,7 +96,22 @@
   let caseSaved = $state(false);
   let caseComment = $state<string | null>(null);
   let commentError = $state<string | null>(null);
+  const conversation = createTicketConversationClient();
+  let candidates = $state<ConversationCandidate[]>([]);
+  let candidatesLoaded = $state(false);
+  let candidatesLoading = $state(false);
+  let candidateCursor = $state<string | null>(null);
+  let candidateError = $state<string | null>(null);
+  let recipientKeys = $state<string[]>([]);
+  const recipients = $derived(candidates.filter((candidate) => recipientKeys.includes(conversationIdentityKey(candidate))));
+  let replyTo = $state<TicketEventDetail | null>(null);
+  let replySource = $state<TicketEventDetail | null>(null);
+  let replySourceFor = $state<string | null>(null);
+  let commentInput: HTMLTextAreaElement | undefined = $state();
+  let commentOperation = $state<ObservedOperation | null>(null);
+  let commentSaved = $state(false);
   let routeTicketSnapshot = JSON.stringify([initialData.workspaceId, initialData.ticketId, loadedTicket]);
+  let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   let routeGeneration = 0;
   function repositoryFor(repositoryKey: string): RepositorySummary | null {
     return (loadedRepositories?.items ?? []).find((repository: RepositorySummary) =>
@@ -139,6 +161,17 @@
     otherClosureReason = "";
     threadRole = "comment";
     threadBody = "";
+    candidates = [];
+    candidatesLoaded = false;
+    candidatesLoading = false;
+    candidateCursor = null;
+    candidateError = null;
+    recipientKeys = [];
+    replyTo = null;
+    replySource = null;
+    replySourceFor = null;
+    commentOperation = null;
+    commentSaved = false;
     busy = null;
     errorMessage = null;
     caseOperation = null;
@@ -150,10 +183,17 @@
     const incomingTicket = data.ticket.data;
     if (!incomingTicket) return;
     const incomingSnapshot = JSON.stringify([data.workspaceId, incomingTicketId, incomingTicket]);
+    const incomingIdentity = JSON.stringify([data.workspaceId, incomingTicketId]);
 
     untrack(() => {
       if (incomingSnapshot === routeTicketSnapshot) return;
       routeTicketSnapshot = incomingSnapshot;
+      if (incomingIdentity === routeIdentity) {
+        // 同一Ticketの再取得で下書きや結果不明の厳密再送入力を捨てない。
+        applyTicket(incomingTicket);
+        return;
+      }
+      routeIdentity = incomingIdentity;
       routeGeneration += 1;
       resetTicketView(incomingTicket);
     });
@@ -255,7 +295,7 @@
   }
 
   async function caseDecision(action: TicketCaseAction): Promise<void> {
-    if (busy || caseOperation || threadRole !== "comment" || !threadBody.trim()) return;
+    if (busy || caseOperation || commentOperation || replyTo || recipients.length || threadRole !== "comment" || !threadBody.trim()) return;
     if (action.action !== "reopen" && closureReason === "other" && !otherClosureReason.trim()) return;
     // Closeの本文と案件状態は既存APIが同時に保存する。別のコメントPOSTで二重記録しない。
     const request = ticketCaseRequest(ticket, action, threadBody, crypto.randomUUID());
@@ -272,6 +312,7 @@
     caseOperation = operation;
     commentError = null;
     caseSaved = false;
+    commentSaved = false;
     try {
       const saved = await workspaceApiJsonWithBody(operation.path, { method: operation.method, body: operation.body }, parseTicketSummary, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
       if (generation !== routeGeneration) return;
@@ -312,13 +353,97 @@
     return typeof reason === "string" ? relationLabel(reason) : reason.other;
   }
 
+  async function loadCandidates(more = false): Promise<void> {
+    if (candidatesLoading || (more && candidateCursor === null)) return;
+    const generation = routeGeneration;
+    const cursor = more ? candidateCursor : null;
+    candidatesLoading = true;
+    candidateError = null;
+    try {
+      const page = await conversation.candidates(data.workspaceId, data.ticketId, cursor);
+      if (generation !== routeGeneration) return;
+      if (cursor !== null && page.next_cursor === cursor) throw new Error("Candidate pagination did not advance.");
+      const byIdentity = new Map((more ? candidates : []).map((candidate) => [conversationIdentityKey(candidate), candidate]));
+      for (const candidate of page.candidates) byIdentity.set(conversationIdentityKey(candidate), candidate);
+      candidates = [...byIdentity.values()];
+      candidateCursor = page.next_cursor;
+      candidatesLoaded = true;
+    } catch (error) {
+      if (generation === routeGeneration) candidateError = ticketMutationError(error);
+    } finally {
+      if (generation === routeGeneration) candidatesLoading = false;
+    }
+  }
+
+  function beginReply(post: TicketEventDetail): void {
+    if (busy || caseOperation || commentOperation || post.kind !== "comment") return;
+    threadRole = "comment";
+    replyTo = post;
+    commentInput?.focus();
+    commentInput?.scrollIntoView({ block: "center" });
+  }
+
+  async function readReplySource(reference: string, contextRef: string): Promise<void> {
+    if (busy) return;
+    const generation = routeGeneration;
+    const path = ticketPath;
+    busy = "reply-source";
+    commentError = null;
+    try {
+      const source = await workspaceApiJson(`${path}/posts/${encodeURIComponent(reference)}`, parseTicketEvent, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+      if (generation !== routeGeneration) return;
+      if (source.event_ref !== reference || source.body_truncated) throw new Error("The reply source could not be read in full.");
+      replySource = source;
+      replySourceFor = contextRef;
+    } catch (error) {
+      if (generation === routeGeneration) commentError = ticketMutationError(error);
+    } finally {
+      if (generation === routeGeneration) busy = null;
+    }
+  }
+
+  async function runComment(operation: ObservedOperation): Promise<void> {
+    if (busy) return;
+    const generation = routeGeneration;
+    const path = ticketPath;
+    busy = "thread";
+    commentOperation = operation;
+    commentError = null;
+    commentSaved = false;
+    caseSaved = false;
+    try {
+      await conversation.comment(operation);
+      if (generation !== routeGeneration) return;
+      commentOperation = null;
+      commentSaved = true;
+      threadBody = "";
+      recipientKeys = [];
+      replyTo = null;
+      const updated = await workspaceApiJson(path, parseTicketDetail, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+      if (generation !== routeGeneration) return;
+      applyTicket(updated);
+    } catch (error) {
+      if (generation === routeGeneration) commentError = commentSaved
+        ? "Comment saved, but the timeline could not be refreshed. Refresh the thread; do not send it again."
+        : ticketMutationError(error);
+    } finally {
+      if (generation === routeGeneration) busy = null;
+    }
+  }
+
   async function appendThread(event: SubmitEvent) {
     event.preventDefault();
-    if (busy || caseOperation || !threadBody.trim()) return;
+    if (busy || caseOperation || commentOperation || !threadBody.trim()) return;
+    if (threadRole === "comment") {
+      await runComment(conversationCommentOperation(data.workspaceId, data.ticketId, crypto.randomUUID(), threadBody, recipients, replyTo?.event_ref ?? null));
+      return;
+    }
+    if (replyTo || recipients.length) return;
     const generation = routeGeneration;
     const comment = threadBody;
     commentError = null;
     caseSaved = false;
+    commentSaved = false;
     const saved = await mutate("thread", "/events", {
       role: threadRole,
       body: comment.trim(),
@@ -384,13 +509,70 @@
           {#key JSON.stringify([data.workspaceId, ticket.id])}
           {#each [ticket.initial_post, ...ticket.events] as post, index (post.event_ref)}
             {#if index > 0}<BevelLine decorative />{/if}
-            <TicketPost {post} busy={busy !== null} load={loadPost} save={savePost} />
+            <div class="conversation-post" id={`conversation-post-${encodeURIComponent(post.event_ref)}`}>
+              <TicketPost {post} busy={busy !== null} load={loadPost} save={savePost} />
+              {#if post.kind === "comment"}
+                {@const context = conversationPostContext(post.attributes)}
+                {#if context.mentions.length}
+                  <p class="workspace-empty-copy">Mentions: {context.mentions.map((mention) => `${mention.display_name ?? (mention.kind === "user" ? "User" : "Subject")} (${mention.kind === "user" ? "User" : "Subject"})`).join(", ")}</p>
+                {/if}
+                <div class="ticket-comment-actions">
+                  {#if context.replyTo}
+                    <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => void readReplySource(context.replyTo!, post.event_ref)}>Read reply source</button>
+                  {/if}
+                  <button class="workspace-secondary-button" type="button" disabled={busy !== null || caseOperation !== null || commentOperation !== null} onclick={() => beginReply(post)}>Reply</button>
+                </div>
+                {#if replySource && replySourceFor === post.event_ref}
+                  <section aria-label="Reply source" class="ticket-reply-source">
+                    <p><strong>Reply source</strong> · {replySource.author ?? "Unknown author"} · {prettyDate(replySource.at)}</p>
+                    <RichMarkdown text={replySource.body ?? ""} />
+                    <button class="workspace-secondary-button" type="button" onclick={() => { replySource = null; replySourceFor = null; }}>Hide reply source</button>
+                  </section>
+                {/if}
+                {#if context.invalid}<p class="workspace-callout">Conversation references could not be read.</p>{/if}
+              {/if}
+            </div>
           {/each}
           {/key}
         </div>
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />
-          <label>Comment<textarea bind:value={threadBody} rows="5" required disabled={busy !== null}></textarea></label>
+          {#if replyTo}
+            <div class="ticket-reply-context">
+              <p>Replying to <a href={`#conversation-post-${encodeURIComponent(replyTo.event_ref)}`}>{replyTo.author ?? "comment"} · {prettyDate(replyTo.at)}</a></p>
+              <p class="workspace-empty-copy">{(replyTo.body ?? "").slice(0, 200)}{(replyTo.body?.length ?? 0) > 200 ? "…" : ""}</p>
+              <button class="workspace-secondary-button" type="button" disabled={busy !== null || commentOperation !== null} onclick={() => { replyTo = null; }}>Cancel reply</button>
+            </div>
+          {/if}
+          <label>Comment<textarea bind:this={commentInput} bind:value={threadBody} rows="5" required disabled={busy !== null || commentOperation !== null}></textarea></label>
+          {#if threadRole === "comment"}
+            <details class="ticket-mention-picker" ontoggle={(event) => { if (event.currentTarget.open && !candidatesLoaded) void loadCandidates(); }}>
+              <summary>Mention people{recipients.length ? ` (${recipients.length})` : ""}</summary>
+              <p class="workspace-empty-copy">Mentioned people join the conversation. This does not assign work or grant access.</p>
+              {#if candidatesLoading}<p role="status">Loading people…</p>{/if}
+              {#if candidateError}
+                <p class="workspace-callout is-error" role="alert">{candidateError}</p>
+                <button class="workspace-secondary-button" type="button" disabled={candidatesLoading} onclick={() => void loadCandidates(candidatesLoaded)}>Retry loading people</button>
+              {/if}
+              {#if candidates.length}
+                <fieldset disabled={busy !== null || caseOperation !== null || commentOperation !== null}>
+                  <legend>Mention recipients</legend>
+                  {#each candidates as candidate (conversationIdentityKey(candidate))}
+                    <label class="ticket-mention-choice"><input type="checkbox" bind:group={recipientKeys} value={conversationIdentityKey(candidate)} />{candidate.display_name} · {candidate.kind === "user" ? "User" : "Subject"}</label>
+                  {/each}
+                </fieldset>
+              {:else if candidatesLoaded && !candidatesLoading}
+                <p class="workspace-empty-copy">No people available to mention.</p>
+              {/if}
+              {#if candidateCursor}<button class="workspace-secondary-button" type="button" disabled={candidatesLoading} onclick={() => void loadCandidates(true)}>Load more people</button>{/if}
+            </details>
+            {#if recipients.length}<p class="workspace-empty-copy">Mentioning: {recipients.map((candidate) => candidate.display_name).join(", ")}</p>{/if}
+          {/if}
+          {#if commentOperation}
+            <p role="status">Comment outcome unconfirmed. Retry the exact same comment; a refresh alone does not confirm that it was saved.</p>
+            <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => commentOperation && void runComment(commentOperation)}>Retry exact comment</button>
+          {/if}
+          {#if commentSaved}<p role="status">Comment saved. Notification delivery and replies are separate.</p>{/if}
           {#if commentError}
             <div class="workspace-callout is-error" role="alert">
               <p>{commentError}</p>
@@ -406,9 +588,9 @@
             </div>
           {/if}
           <div class="ticket-comment-actions">
-            <button class="workspace-primary-button" type="submit" disabled={busy !== null || caseOperation !== null || !threadBody.trim()}>{busy === "thread" ? "Saving…" : threadRole === "comment" ? "Add comment" : "Append event"}</button>
+            <button class="workspace-primary-button" type="submit" disabled={busy !== null || caseOperation !== null || commentOperation !== null || !threadBody.trim()}>{busy === "thread" ? "Saving…" : threadRole === "comment" ? "Add comment" : "Append event"}</button>
             {#if threadRole === "comment"}
-              <button class="workspace-secondary-button" type="button" disabled={busy !== null || caseOperation !== null || !threadBody.trim() || (ticket.state === "open" && closureReason === "other" && !otherClosureReason.trim())} onclick={() => void caseDecision(ticket.state === "open" ? { action: "close", reason: selectedClosureReason() } : { action: "reopen" })}>
+              <button class="workspace-secondary-button" type="button" disabled={busy !== null || caseOperation !== null || commentOperation !== null || replyTo !== null || recipients.length > 0 || !threadBody.trim() || (ticket.state === "open" && closureReason === "other" && !otherClosureReason.trim())} onclick={() => void caseDecision(ticket.state === "open" ? { action: "close", reason: selectedClosureReason() } : { action: "reopen" })}>
                 {busy === "case" ? "Saving…" : ticket.state === "open" ? "Comment and close" : "Reopen ticket"}
               </button>
             {/if}
@@ -425,12 +607,12 @@
               </select></label>
               {#if closureReason === "other"}<label>Other reason<input bind:value={otherClosureReason} disabled={busy !== null || caseOperation !== null} /></label>{/if}
               {#if ticket.state === "closed" && ticket.current_closure}
-                <button class="workspace-secondary-button" type="button" disabled={busy !== null || caseOperation !== null || !threadBody.trim() || (closureReason === "other" && !otherClosureReason.trim())} onclick={() => void caseDecision({ action: "correct_closure", reason: selectedClosureReason() })}>Correct closure</button>
+                <button class="workspace-secondary-button" type="button" disabled={busy !== null || caseOperation !== null || commentOperation !== null || replyTo !== null || recipients.length > 0 || !threadBody.trim() || (closureReason === "other" && !otherClosureReason.trim())} onclick={() => void caseDecision({ action: "correct_closure", reason: selectedClosureReason() })}>Correct closure</button>
               {/if}
             </details>
           {/if}
           <details class="ticket-record-type"><summary>Record type</summary>
-            <label>Role<select bind:value={threadRole} disabled={busy !== null || caseOperation !== null}>
+            <label>Role<select bind:value={threadRole} disabled={busy !== null || caseOperation !== null || commentOperation !== null || replyTo !== null || recipients.length > 0}>
               <option value="comment">Comment</option>
               <option value="plan">Plan</option>
               <option value="decision">Decision</option>
@@ -674,3 +856,34 @@
     </aside>
   </div>
 </div>
+
+<style>
+  .conversation-post {
+    min-width: 0;
+    padding-block: var(--space-5);
+    overflow-wrap: anywhere;
+  }
+  .conversation-post:first-child { padding-top: 0; }
+  .ticket-mention-picker fieldset {
+    border: 0;
+    padding: 0;
+    margin: var(--space-2) 0;
+    max-height: 16rem;
+    overflow-y: auto;
+  }
+  .ticket-control-form .ticket-mention-choice {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-2);
+    padding-block: var(--space-1);
+    overflow-wrap: anywhere;
+  }
+  .ticket-control-form .ticket-mention-choice input {
+    width: auto;
+    flex: none;
+  }
+  .ticket-reply-source, .ticket-reply-context {
+    overflow-wrap: anywhere;
+    margin-block: var(--space-3);
+  }
+</style>

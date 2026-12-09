@@ -716,6 +716,10 @@ impl_openapi_schema!(
     TicketShowRequest,
     TicketSummarySearchQuery,
     TicketThreadEventRequest,
+    TicketConversationCommentRequest,
+    TicketConversationCommentResponse,
+    TicketConversationDirectoryQuery,
+    TicketConversationDirectory,
     WorkspaceTicketTagListRequest,
     WorkspaceTicketTagMutationRequest,
     TicketTagsSetRequest,
@@ -4113,6 +4117,29 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] id: String,
     ) -> Result<TicketDependencyCheckResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/tickets/{id}/conversation-comments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_comment(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketConversationCommentRequest,
+    ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/conversation-candidates", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_candidates(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[query] query: TicketConversationDirectoryQuery,
+    ) -> Result<TicketConversationDirectory, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/conversation-members", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_members(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+    ) -> Result<TicketConversationDirectory, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/tickets/{id}/thread-events", status = 204, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_thread_event_add(
         &self,
@@ -9342,6 +9369,47 @@ transparent_ticket_dto!(CreateTicketRecordRequest, ticket::NewTicket);
 transparent_ticket_dto!(EditTicketRecordItemRequest, ticket::TicketItemEdit);
 transparent_ticket_dto!(EditTicketPostRequest, ticket::TicketPostEdit);
 transparent_ticket_dto!(TicketPostSnapshots, (ticket::Ticket, ticket::Ticket));
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationCommentRequest {
+    pub operation_key: String,
+    pub body: String,
+    #[serde(default)]
+    pub mentions: Vec<ticket::TicketConversationPrincipal>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationDirectoryQuery {
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TicketConversationCandidate {
+    User { account_id: String, display_name: String },
+    Subject { subject_id: String, display_name: String },
+}
+
+impl TicketConversationCandidate {
+    pub fn new(principal: ticket::TicketConversationPrincipal, display_name: String) -> Self {
+        match principal {
+            ticket::TicketConversationPrincipal::User { account_id } => Self::User { account_id, display_name },
+            ticket::TicketConversationPrincipal::Subject { subject_id } => Self::Subject { subject_id, display_name },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationDirectory {
+    pub candidates: Vec<TicketConversationCandidate>,
+    pub next_cursor: Option<String>,
+}
+
+transparent_ticket_dto!(TicketConversationCommentResponse, ticket::TicketConversationCommentReceipt);
 transparent_ticket_dto!(TicketThreadEventRequest, ticket::NewTicketEvent);
 transparent_ticket_dto!(TicketIntakeSummaryRequest, ticket::TicketIntakeSummary);
 transparent_ticket_dto!(CreateTicketRelationRequest, ticket::NewTicketRelation);
