@@ -222,10 +222,23 @@ impl TicketSurface {
                     page.insert(native_field.into(), value);
                 }
             }
+            let mut arguments = serde_json::Map::new();
+            for field in ["view", "event_ref"] {
+                if let Some(value) = input.as_object_mut().unwrap().remove(field) {
+                    arguments.insert(field.into(), value);
+                }
+            }
+            if !page.is_empty() {
+                arguments.insert("page".into(), page.into());
+            }
             assert!(input.as_object().unwrap().is_empty());
-            input = serde_json::json!({"page": page});
+            input = arguments.into();
             let output = execute_tool(self.tools["Invoke"].clone(), serde_json::json!({"path":path,"interface":inspected["interfaces"][0]["reference"],"operation":"read","arguments":input}), context).await?;
-            let canonical_path = format!("/tickets/{}", output["data"]["ticket"].as_str().unwrap());
+            let canonical_path = output["data"]["ticket"]
+                .as_str()
+                .map(|ticket| format!("/tickets/{ticket}"))
+                .unwrap_or_else(|| output["entry"].as_str().unwrap().to_owned());
+            assert!(canonical_path.starts_with("/tickets/"));
             return Ok(Self::native_data(output, &canonical_path));
         }
         execute_tool(self.tools["Invoke"].clone(), serde_json::json!({"path":path,"interface":inspected["interfaces"][0]["reference"],"operation":"read","arguments":{}}), ToolExecutionContext::direct()).await?;
@@ -396,6 +409,54 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
             events[0].author.as_deref(),
             Some(format!("worker:{}/{}", source.runtime_id, source.worker_id).as_str())
         );
+        let pending_before = api
+            .store
+            .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
+            .unwrap();
+        browser_ticket_backend(&api)
+            .unwrap()
+            .edit_post(
+                ticket.clone().into(),
+                ticket::TicketPostEdit {
+                    event_ref: events[0].event_ref.clone(),
+                    expected_body: events[0].body.clone(),
+                    body: ticket::MarkdownText::new("Edited conversation, not another input"),
+                    author: "fixture-editor".into(),
+                },
+            )
+            .unwrap();
+        for view in ["detail", "history", "post"] {
+            let mut read = serde_json::json!({"id": ticket, "view": view});
+            if view == "post" {
+                read["event_ref"] = events[0].event_ref.clone().into();
+            }
+            let result = surface
+                .call("ShowTicket", read, context("read-edited"))
+                .await
+                .unwrap();
+            let post = if view == "post" {
+                &result
+            } else {
+                result["thread"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|post| post["event_ref"] == events[0].event_ref)
+                    .unwrap()
+            };
+            assert_eq!(post["body"], "Edited conversation, not another input");
+            assert_eq!(post["sent_input"]["body"], input["body"]);
+            assert_eq!(post["sent_input"]["assignment_id"], current.assignment_id);
+            assert_eq!(post["sent_input"]["body_truncated"], false);
+        }
+        assert_eq!(
+            api.store
+                .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
+                .unwrap(),
+            pending_before,
+            "editing and model reads must not create another delivery"
+        );
+        assert_eq!(runtime.input_requests.lock().unwrap().len(), input_count);
         assert_eq!(
             api.store
                 .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id)
