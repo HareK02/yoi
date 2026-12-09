@@ -426,7 +426,6 @@
         "enum": [
           "comment",
           "plan",
-          "decision",
           "implementation_report"
         ],
         "type": "string"
@@ -19865,6 +19864,16 @@
             },
             "type": "array"
           },
+          "sent_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketSentInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "state_field": {
             "type": [
               "string",
@@ -19973,6 +19982,16 @@
             },
             "type": "array"
           },
+          "sent_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketSentInputDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sequence": {
             "format": "uint",
             "maximum": 9007199254740991,
@@ -20018,7 +20037,6 @@
               "create",
               "comment",
               "plan",
-              "decision",
               "implementation_report",
               "state_changed",
               "tags_changed",
@@ -21823,6 +21841,43 @@
           "workspace_id",
           "ticket_id",
           "assignments"
+        ],
+        "type": "object"
+      },
+      "TicketSentInput": {
+        "additionalProperties": false,
+        "description": "Frozen continuing-input payload, independent of the editable comment body.\nAssignment is retained delivery context, never required for ordinary conversation.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "body"
+        ],
+        "type": "object"
+      },
+      "TicketSentInputDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "body_truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "body",
+          "body_truncated"
         ],
         "type": "object"
       },
@@ -26820,7 +26875,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:e71533e5b3d13e1e81f37b41a8bf2622b8db32926cd7ea67e5b98e08ccaa1d81"
+    "x-yoi-source-digest": "sha256:dc281e25977f41a6a049c13809bfb750602ad93a30f9b7bc2f1fbb2086053ac5"
   },
   "openapi": "3.1.0",
   "paths": {

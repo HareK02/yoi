@@ -182,7 +182,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 152;
+const LATEST_SCHEMA_VERSION: i64 = 153;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -201,6 +201,8 @@ mod objective_retirement;
 mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
+#[path = "store/ticket_comment_inputs.rs"]
+mod ticket_comment_inputs;
 #[path = "store/ticket_worker_separation.rs"]
 mod ticket_worker_separation;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
@@ -438,6 +440,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 152,
         name: external_workdir_retirement::MIGRATION_NAME,
         apply: external_workdir_retirement::migrate,
+    },
+    Migration {
+        version: 153,
+        name: ticket_comment_inputs::MIGRATION_NAME,
+        apply: ticket_comment_inputs::migrate,
     },
 ];
 
@@ -18342,6 +18349,7 @@ mod tests {
                 (150, runtime_enrollment_store::MIGRATION_NAME),
                 (151, ticket_worker_separation::MIGRATION_NAME),
                 (152, external_workdir_retirement::MIGRATION_NAME),
+                (153, ticket_comment_inputs::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18756,6 +18764,9 @@ mod tests {
         }
         if version >= 151 {
             ticket_worker_separation::migrate(&conn).unwrap();
+        }
+        if version >= 152 {
+            external_workdir_retirement::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

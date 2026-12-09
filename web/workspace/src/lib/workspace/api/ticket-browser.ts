@@ -581,6 +581,19 @@ export function parseTicketListResponse(value: unknown): TicketListResponse {
   };
 }
 
+function parseTicketSentInput(
+  value: unknown,
+  label: string,
+): NonNullable<TicketEventDetail["sent_input"]> {
+  const item = object(value, label);
+  exact(item, ["assignment_id", "body", "body_truncated"], label);
+  return {
+    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
+    body: string(item.body, `${label}.body`),
+    body_truncated: boolean(item.body_truncated, `${label}.body_truncated`),
+  };
+}
+
 export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketEventDetail {
   const item = object(value, label);
   exact(item, [
@@ -601,6 +614,7 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     "reason",
     "references",
     "sequence",
+    "sent_input",
     "state_field",
     "status",
     "to",
@@ -623,6 +637,9 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     reason: optionalNullableString(item.reason, `${label}.reason`),
     references: strings(item.references, `${label}.references`),
     sequence: integer(item.sequence, `${label}.sequence`),
+    ...(item.sent_input === undefined ? {} : {
+      sent_input: parseTicketSentInput(item.sent_input, `${label}.sent_input`),
+    }),
     state_field: optionalNullableString(
       item.state_field,
       `${label}.state_field`,

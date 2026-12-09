@@ -388,7 +388,7 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
         let events: Vec<_> = saved
             .events
             .iter()
-            .filter(|e| e.kind.as_str() == "assignment_answer")
+            .filter(|e| e.kind == ticket::TicketEventKind::Comment && e.sent_input.is_some())
             .collect();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].body.as_str(), input["body"].as_str().unwrap());

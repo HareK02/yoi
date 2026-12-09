@@ -332,6 +332,7 @@ impl FailureTail {
         let mut steps = self.migrations();
         steps.retain(|(v, _)| *v <= 141);
         steps.extend(super::branch_convergence::tail(conn, current)?);
+        steps.push((153, super::ticket_comment_inputs::MIGRATION_NAME));
         Ok(steps)
     }
 
@@ -395,21 +396,24 @@ pub(super) fn current_reference() -> Result<Connection> {
 fn reference_for(current: i64) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     super::configure_sqlite(&conn)?;
-    if current >= 151 {
+    if current >= 153 {
         ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
     } else {
         let tx = conn.unchecked_transaction()?;
-        ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
-            &tx,
-            ticket::HistoricalTicketSchemaTarget::PlanRetired17,
-        )
-        .map_err(invalid)?;
+        let target = if current >= 151 {
+            ticket::HistoricalTicketSchemaTarget::RelatedWorkers18
+        } else {
+            ticket::HistoricalTicketSchemaTarget::PlanRetired17
+        };
+        ticket::migrate_historical_sqlite_ticket_schema_in_transaction(&tx, target)
+            .map_err(invalid)?;
         tx.commit()?;
     }
     merge_request::migrate(&conn).map_err(invalid)?;
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
     let tx = conn.unchecked_transaction()?;
     super::create_workspace_schema_for_ticket(&tx, current >= 151)?;
+    super::ticket_worker_separation::verify_workspace_ticket_boundary(&tx, current)?;
     tx.commit()?;
     Ok(conn)
 }
@@ -507,7 +511,7 @@ fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
             return Err(invalid(format!("schema drift: {name}")));
         }
     }
-    super::ticket_worker_separation::verify_ticket_boundary(conn, current >= 151)?;
+    super::ticket_worker_separation::verify_workspace_ticket_boundary(conn, current)?;
     super::objective_retirement::verify_shape(conn, current)?;
     super::backend_job_current::verify(conn)?;
     Ok(())

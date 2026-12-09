@@ -1526,14 +1526,14 @@ async fn public_assignment_answer_authenticates_source_replays_saved_result_and_
         authored
             .events
             .iter()
-            .filter(|e| e.kind.as_str() == "assignment_answer")
+            .filter(|e| e.kind == ticket::TicketEventKind::Comment && e.sent_input.is_some())
             .count(),
         1
     );
     let event = authored
         .events
         .iter()
-        .find(|e| e.kind.as_str() == "assignment_answer")
+        .find(|e| e.kind == ticket::TicketEventKind::Comment && e.sent_input.is_some())
         .unwrap();
     assert!(
         event
@@ -1581,7 +1581,7 @@ async fn public_assignment_answer_authenticates_source_replays_saved_result_and_
             .unwrap()
             .events
             .iter()
-            .filter(|e| e.kind.as_str() == "assignment_answer")
+            .filter(|e| e.kind == ticket::TicketEventKind::Comment && e.sent_input.is_some())
             .count(),
         1
     );
@@ -1866,7 +1866,7 @@ async fn catalog_assignment_routes_apply_cookie_workspace_auth_and_origin_to_bro
         .events;
     let answers = events
         .iter()
-        .filter(|event| event.kind.as_str() == "assignment_answer")
+        .filter(|event| event.kind == ticket::TicketEventKind::Comment && event.sent_input.is_some())
         .collect::<Vec<_>>();
     assert_eq!(answers.len(), 1);
     assert!(
@@ -1964,7 +1964,7 @@ async fn canonical_answer_uses_actual_runtime_binding_and_rejects_tampered_sourc
             .unwrap()
             .events
             .iter()
-            .filter(|event| event.kind.as_str() == "assignment_answer")
+            .filter(|event| event.kind == ticket::TicketEventKind::Comment && event.sent_input.is_some())
             .count(),
         1
     );

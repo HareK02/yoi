@@ -26,6 +26,33 @@ const detail = (events: TicketEventDetail[]): TicketDetail => ({
   events,
   event_count: 205,
 });
+test("comments with retained input context are editable conversation, while plan and implementation reports remain separate kinds", async () => {
+  const comment = { ...post(0, "Input sent to Subject"), attributes: { assignment_id: "assignment-1", input_event_id: "input-1" } };
+  const plan = { ...post(1, "Plan body"), kind: "plan" };
+  const report = { ...post(2, "Report body"), kind: "implementation_report" };
+  const activity = { ...post(3, "State activity"), kind: "state_changed" };
+  const load = vi.fn(async (value: TicketEventDetail) => value);
+  const save = vi.fn(async () => {});
+  const view = render(TicketTimeline, {
+    ticket: detail([comment, plan, report, activity]),
+    path: "/api/ticket",
+    busy: false,
+    load,
+    save,
+  });
+  expect(view.container.querySelectorAll(".ticket-conversation-post")).toHaveLength(3);
+  expect(view.container.querySelectorAll(".ticket-activity")).toHaveLength(1);
+  const discussion = view.getByRole("article", { name: "Discussion post" });
+  expect(discussion.textContent).toContain(comment.body);
+  expect(view.getByRole("article", { name: "plan" }).textContent).toContain(plan.body);
+  expect(view.getByRole("article", { name: "implementation report" }).textContent).toContain(report.body);
+  expect(view.queryByText("Assignment answer")).toBeNull();
+  await fireEvent.click(discussion.querySelector("button")!);
+  await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", comment.body));
+  expect(load).toHaveBeenCalledWith(comment);
+  expect(save).not.toHaveBeenCalled();
+});
+
 const initial = () => detail([post(203), post(204)]);
 const full = async (value: TicketEventDetail) => ({
   ...value,

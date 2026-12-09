@@ -443,7 +443,6 @@
             <label>Role<select bind:value={threadRole} disabled={busy !== null || caseOperation !== null}>
               <option value="comment">Comment</option>
               <option value="plan">Plan</option>
-              <option value="decision">Decision</option>
               <option value="implementation_report">Implementation report</option>
             </select></label>
           </details>

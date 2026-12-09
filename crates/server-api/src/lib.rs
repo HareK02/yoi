@@ -8611,7 +8611,19 @@ pub struct TicketListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
+pub struct TicketSentInputDetail {
+    pub assignment_id: String,
+    pub body: String,
+    pub body_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
 pub struct TicketEventDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
+    pub sent_input: Option<TicketSentInputDetail>,
     pub is_initial: bool,
     pub edited_at: Option<String>,
     pub edited_by: Option<String>,
@@ -9498,7 +9510,6 @@ pub struct BrowserEditTicketRequest {
 pub enum BrowserTicketThreadRole {
     Comment,
     Plan,
-    Decision,
     ImplementationReport,
 }
 
