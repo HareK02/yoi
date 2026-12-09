@@ -14,6 +14,8 @@ mod ownership;
 mod publication;
 #[path = "store/query.rs"]
 mod query;
+#[path = "store/review_attempt.rs"]
+mod review_attempt;
 
 use chrono::{TimeZone, Utc};
 use merge_request::*;
@@ -811,7 +813,12 @@ fn completion_cancels_outstanding_grants_and_late_submit_fails() {
         findings: vec![],
         now: at(7),
     });
-    assert!(matches!(late, Err(MergeRequestError::Unauthorized(_))));
+    assert!(
+        matches!(late, Err(MergeRequestError::ReviewAttemptRejected(ref status))
+        if status.grant == ReviewGrantState::Revoked
+            && status.verdict == ReviewVerdictState::NotSaved
+            && status.next_action == ReviewNextAction::RequestFreshReview)
+    );
     let mr = store.get("W", "T").unwrap();
     assert!(mr.thread.iter().any(|event| matches!(event,
         MergeRequestThreadEvent::ReviewCancelled(value)

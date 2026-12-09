@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-typescript = ["subjektiv-api/typescript", "dep:ts-rs", "protocol/typescript", "error-contract/typescript"]
+typescript = ["merge-request/typescript", "subjektiv-api/typescript", "dep:ts-rs", "protocol/typescript", "error-contract/typescript"]
 
 [dependencies]
 subjektiv-api = { workspace = true, features = ["openapi"] }

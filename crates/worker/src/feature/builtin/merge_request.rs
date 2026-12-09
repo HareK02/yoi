@@ -162,7 +162,7 @@ enum ReviewDecisionInput {
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReviewFindingInput {
-    severity: String,
+    severity: server_api::FindingSeverity,
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
@@ -894,7 +894,7 @@ pub fn description(n: &str) -> Option<&'static str> {
             "Open one repository-scoped Merge Request linked to the Ticket; reuse an existing Merge Request for that repository and advance only its selector_from with a normal non-force push.",
         ),
         "ReviewMergeRequest" => Some(
-            "Submit the injected trusted Reviewer capability result for its captured exact source ref; source movement cancels it, while target-only movement does not. Approval triggers Backend publication when operation permissions and target conditions allow it, without another Subject stamp or model turn. The capability authenticates the attempt, not the verdict: independent natural-language judgment and validation remain the Reviewer's responsibility.",
+            "Submit the injected trusted Reviewer capability result for its captured exact source ref; source movement cancels it, while target-only movement does not. Approval triggers Backend publication when operation permissions and target conditions allow it, without another Subject stamp or model turn. A saved approve or request_changes consumes this single-use grant. A later verdict, including evidence-only reconsideration with unchanged source/requirements, needs a fresh formal request through the Coder's MR-bound builtin:reviewer SubWorkerSpawn; no empty commit is needed. Ordinary input, restore and Flow start do not renew grants. For input rejection, correct the same attempt only after records confirm not_saved, issued and the complete snapshot is current. On lost/unknown response read ShowMergeRequest and reconcile this request event: saved means do not resubmit, unknown means stop and diagnose. Publication and verdict persistence are separate; a tool error does not prove not_saved. This submit has no exact-replay guarantee. The capability authenticates the attempt, not the verdict: independent natural-language judgment and validation remain the Reviewer's responsibility.",
         ),
         _ => None,
     }
@@ -976,6 +976,95 @@ mod tests {
             status: 200,
             body: body.to_string(),
         }
+    }
+
+    fn review_response_fixture() -> Value {
+        json!({
+            "event_id":"review-1", "sequence":2, "created_at":"2026-12-09T00:00:00Z",
+            "request_event_id":"request-1", "subject_ref":"source-1", "ticket_content_digest":"digest",
+            "ticket_merge_request_subjects":[], "decision":"approve", "body":"review", "findings":[],
+            "reviewer":{"runtime_id":"runtime","worker_id":"reviewer"},
+            "review_attempt":{"request_event_id":"request-1", "subject_ref":"source-1",
+                "verdict":{"state":"saved","event_id":"review-1","decision":"approve"},
+                "grant":"consumed","snapshot":"unknown","next_action":"do_not_resubmit"},
+            "publication":{"state":"unconfirmed"}
+        })
+    }
+
+    #[tokio::test]
+    async fn missing_or_malformed_review_response_is_unknown_without_automatic_resubmit() {
+        for response in [
+            None,
+            Some(WorkspaceResponse {
+                status: 200,
+                content_type: None,
+                body: "private-response-canary".into(),
+            }),
+            Some(super::tests::response(
+                json!({"event_id":"saved-but-incomplete"}),
+            )),
+            Some(WorkspaceResponse {
+                status: 503,
+                content_type: None,
+                body: "private-response-canary".into(),
+            }),
+        ] {
+            let client = Arc::new(RecordingWorkspaceClient::new(
+                response.into_iter().collect(),
+            ));
+            let reviewer = Arc::new(crate::worker::ReviewerChildWorkspaceClient::new(
+                client.clone(),
+                crate::worker::ReviewerContext {
+                    ticket_id: "T-1".into(),
+                    merge_request_id: "MR-1".into(),
+                },
+                "fixture-capability".into(),
+            ));
+            let error = MergeRequestTool {
+                kind: Kind::Review,
+                client: reviewer,
+            }
+            .execute(r#"{"decision":"approve"}"#, ToolExecutionContext::direct())
+            .await
+            .unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("outcome is unknown"));
+            assert!(text.contains("do not resubmit"));
+            assert!(!text.contains("private-response-canary"));
+            assert!(!text.contains("fixture-capability"));
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn finding_schema_matches_accepted_input_and_invalid_severity_never_dispatches() {
+        let validator = jsonschema::validator_for(&Kind::Review.schema()).unwrap();
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![]));
+        let tool = MergeRequestTool {
+            kind: Kind::Review,
+            client: client.clone(),
+        };
+        for severity in [
+            "blocker", "major", "minor", "note", "P1", "critical", "", "Major",
+        ] {
+            let input = json!({"decision":"request_changes", "findings":[{"severity":severity,"body":"finding"}]});
+            let accepted = ["blocker", "major", "minor", "note"].contains(&severity);
+            assert_eq!(validator.is_valid(&input), accepted, "{severity}");
+            assert_eq!(serde_json::from_value::<server_api::SubmitMergeRequestReviewRequest>(json!({
+                "capability_token":"fixture-only", "decision":"request_changes", "findings":input["findings"]
+            })).is_ok(), accepted, "Backend DTO {severity}");
+            if !accepted {
+                assert!(matches!(
+                    tool.execute(&input.to_string(), ToolExecutionContext::default())
+                        .await,
+                    Err(ToolError::InvalidArgument(_))
+                ));
+            }
+        }
+        assert!(
+            client.requests.lock().unwrap().is_empty(),
+            "invalid input is rejected before any HTTP request"
+        );
     }
 
     #[test]
@@ -1312,11 +1401,9 @@ mod tests {
     async fn native_review_route_must_match_injected_capability_without_exposing_token() {
         use crate::worker::{ReviewerChildWorkspaceClient, ReviewerContext};
 
-        let inner = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "event_id": "review-1",
-            "subject_ref": "source-1",
-            "decision": "approve"
-        }))]));
+        let inner = Arc::new(RecordingWorkspaceClient::new(vec![response(
+            review_response_fixture(),
+        )]));
         let reviewer: Arc<dyn WorkspaceClient> = Arc::new(ReviewerChildWorkspaceClient::new(
             inner.clone(),
             ReviewerContext {
