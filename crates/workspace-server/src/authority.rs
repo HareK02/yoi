@@ -1074,7 +1074,11 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
     // Delivery uses that input, never the mutable current post body.
     attributes.remove("conversation_comment_input");
     if ticket::ticket_comment_author(event).is_some() {
-        attributes.insert("mentions".into(), serde_json::to_string(&ticket::ticket_comment_mentions(event)).unwrap_or_else(|_| "[]".into()));
+        attributes.insert(
+            "mentions".into(),
+            serde_json::to_string(&ticket::ticket_comment_mentions(event))
+                .unwrap_or_else(|_| "[]".into()),
+        );
         if let Some(reply_to) = ticket::ticket_comment_reply_to(event) {
             attributes.insert("reply_to".into(), reply_to.to_owned());
         }

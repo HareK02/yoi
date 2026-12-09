@@ -119,7 +119,7 @@
     {#if displayed.from || displayed.to}<p>{displayed.from ?? "—"} → {displayed.to ?? "—"}</p>{/if}
     {#if displayed.reason && displayed.reason !== displayed.body}<RichMarkdown text={displayed.reason} />{/if}
     {#if displayed.body}<RichMarkdown text={displayed.body} />{:else if displayed.kind === "comment"}<p class="workspace-empty-copy">Empty post.</p>{/if}
-    {#each displayed.references.filter(reference => !/^(mention_user|mention_subject|reply_to):/.test(reference)) as reference}<p>{reference}</p>{/each}
+    {#each displayed.references.filter((reference: string) => !/^(mention_user|mention_subject|reply_to):/.test(reference)) as reference}<p>{reference}</p>{/each}
     {#if displayed.body_truncated}
       <p class="workspace-empty-copy">This post is shortened.</p>
       <button class="workspace-secondary-button" type="button" disabled={busy || loading} onclick={() => void readFull(false)}>{loading ? "Loading post…" : "Read full post"}</button>

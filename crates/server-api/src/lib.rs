@@ -9393,15 +9393,27 @@ pub struct TicketConversationDirectoryQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TicketConversationCandidate {
-    User { account_id: String, display_name: String },
-    Subject { subject_id: String, display_name: String },
+    User {
+        account_id: String,
+        display_name: String,
+    },
+    Subject {
+        subject_id: String,
+        display_name: String,
+    },
 }
 
 impl TicketConversationCandidate {
     pub fn new(principal: ticket::TicketConversationPrincipal, display_name: String) -> Self {
         match principal {
-            ticket::TicketConversationPrincipal::User { account_id } => Self::User { account_id, display_name },
-            ticket::TicketConversationPrincipal::Subject { subject_id } => Self::Subject { subject_id, display_name },
+            ticket::TicketConversationPrincipal::User { account_id } => Self::User {
+                account_id,
+                display_name,
+            },
+            ticket::TicketConversationPrincipal::Subject { subject_id } => Self::Subject {
+                subject_id,
+                display_name,
+            },
         }
     }
 }
@@ -9413,7 +9425,10 @@ pub struct TicketConversationDirectory {
     pub next_cursor: Option<String>,
 }
 
-transparent_ticket_dto!(TicketConversationCommentResponse, ticket::TicketConversationCommentReceipt);
+transparent_ticket_dto!(
+    TicketConversationCommentResponse,
+    ticket::TicketConversationCommentReceipt
+);
 transparent_ticket_dto!(TicketThreadEventRequest, ticket::NewTicketEvent);
 transparent_ticket_dto!(TicketIntakeSummaryRequest, ticket::TicketIntakeSummary);
 transparent_ticket_dto!(CreateTicketRelationRequest, ticket::NewTicketRelation);

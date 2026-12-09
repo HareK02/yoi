@@ -113,7 +113,6 @@
   let routeTicketSnapshot = JSON.stringify([initialData.workspaceId, initialData.ticketId, loadedTicket]);
   let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   let routeGeneration = 0;
-  let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   function repositoryFor(repositoryKey: string): RepositorySummary | null {
     return (loadedRepositories?.items ?? []).find((repository: RepositorySummary) =>
       repository.repository_key === repositoryKey
@@ -868,7 +867,7 @@
     width: auto;
     flex: none;
   }
-  .ticket-reply-source, .ticket-reply-context {
+  .ticket-reply-context {
     overflow-wrap: anywhere;
     margin-block: var(--space-3);
   }

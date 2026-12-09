@@ -90,7 +90,7 @@ async fn conversation_rejects_spoofing_foreign_recipients_and_revoked_source_wit
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}/conversation-comments",ticket.id);
     let base = json!({"operation_key":"fixed-conversation","body":"original input","mentions":[{"kind":"subject","subject_id":subject}],"reply_to":null});
     let mut spoof = base.clone(); spoof["author"] = json!({"kind":"subject","subject_id":subject});
-    response(&api,human(&token,"POST",&path,spoof),StatusCode::BAD_REQUEST).await;
+    response(&api,human(&token,"POST",&path,spoof),StatusCode::UNPROCESSABLE_ENTITY).await;
     let mut foreign = base.clone(); foreign["mentions"] = json!([{"kind":"user","account_id":"account-conversation-outsider"}]);
     response(&api,human(&token,"POST",&path,foreign),StatusCode::FORBIDDEN).await;
     response(&api,human(&outsider,"POST",&path,base.clone()),StatusCode::FORBIDDEN).await;

@@ -1389,9 +1389,14 @@ impl WorkspaceHttpTicketBackend {
             }
             TicketBackendOperation::ConversationComment { id, comment } => {
                 authorize_ticket_item(client.as_ref(), "ticket.event.add", &id)?;
-                let receipt = Self::request(client, WorkspaceRequestMethod::Post,
+                let receipt = Self::request(
+                    client,
+                    WorkspaceRequestMethod::Post,
                     format!("{base}/{}/conversation-comments", Self::ticket_path(&id)),
-                    Some(serde_json::json!({"operation_key":comment.operation_key,"body":comment.body,"mentions":comment.mentions,"reply_to":comment.reply_to})))?;
+                    Some(
+                        serde_json::json!({"operation_key":comment.operation_key,"body":comment.body,"mentions":comment.mentions,"reply_to":comment.reply_to}),
+                    ),
+                )?;
                 Ok(TicketBackendOperationResult::ConversationComment(receipt))
             }
             TicketBackendOperation::AddEvent { id, event } => {
@@ -1703,8 +1708,15 @@ impl TicketBackend for WorkspaceHttpTicketBackend {
         }
     }
 
-    fn conversation_comment(&self, id: TicketIdOrSlug, comment: ticket::TicketConversationComment) -> TicketResult<ticket::TicketConversationCommentReceipt> {
-        expect_ticket_result!(self.invoke(TicketBackendOperation::ConversationComment { id, comment }), TicketBackendOperationResult::ConversationComment)
+    fn conversation_comment(
+        &self,
+        id: TicketIdOrSlug,
+        comment: ticket::TicketConversationComment,
+    ) -> TicketResult<ticket::TicketConversationCommentReceipt> {
+        expect_ticket_result!(
+            self.invoke(TicketBackendOperation::ConversationComment { id, comment }),
+            TicketBackendOperationResult::ConversationComment
+        )
     }
 
     fn add_state_changed(&self, id: TicketIdOrSlug, change: TicketStateChange) -> TicketResult<()> {
