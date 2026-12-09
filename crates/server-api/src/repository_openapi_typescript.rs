@@ -728,6 +728,14 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/ticket-mentions",
+            method: "get",
+            operation_id: "ticket_mentions",
+            request: None,
+            successes: &[("200", "TicketMentionsResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/tickets/{id}/conversation-comments",
             method: "post",
             operation_id: "ticket_conversation_comment",

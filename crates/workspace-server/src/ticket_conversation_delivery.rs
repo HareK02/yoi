@@ -205,12 +205,39 @@ fn capture_inner(conn: &Connection, event: &SqliteTicketMutationEvent) -> Result
     };
     // The ordinary post already retains the full original input for exact replay.
     // Bind it by digest here rather than copying a potentially large body once
-    // per mentioned Subject into notification source facts.
+    // per recipient into notification source facts. User notifications are read
+    // through the authenticated personal mention feed; they have no Runtime ACK.
     let original_digest = digest(&post.original)?;
-    for subject in subject_ids(&post) {
-        let input = notification(&event.workspace_id, &post, &subject)?;
+    for principal in &post.original.mentions {
+        let (kind, id, role, input_event_id, delivery_id) = match principal {
+            TicketConversationPrincipal::Subject { subject_id } => {
+                let input = notification(&event.workspace_id, &post, subject_id)?;
+                (
+                    "subject",
+                    subject_id,
+                    ROLE,
+                    input.input_event_id,
+                    input.delivery_id,
+                )
+            }
+            TicketConversationPrincipal::User { account_id } => {
+                let identity = digest(&(
+                    &event.workspace_id,
+                    &post.ticket_id,
+                    &post.post_ref,
+                    principal,
+                ))?;
+                (
+                    "user",
+                    account_id,
+                    "conversation_user",
+                    format!("conversation-user-post:{identity}"),
+                    format!("conversation-user-notification:{identity}"),
+                )
+            }
+        };
         let facts = json(&serde_json::json!({
-            "principal_kind":"subject", "principal_id":subject,
+            "principal_kind":kind, "principal_id":id,
             "runtime_id":null,"worker_id":null,"status":null,
             "case_state":case_state,"released":false,
             "conversation":{"post_ref":post.post_ref,"original_digest":original_digest}
@@ -218,12 +245,12 @@ fn capture_inner(conn: &Connection, event: &SqliteTicketMutationEvent) -> Result
         conn.execute(
             "INSERT OR IGNORE INTO notification_sources(workspace_id,ticket_id,input_event_id,role,assignment_id,kind,actor,event_index,facts_json)
              VALUES(?1,?2,?3,?4,'','comment',?5,?6,?7)",
-            params![event.workspace_id,event.ticket_id,input.input_event_id,ROLE,actor,event.event_index,facts],
+            params![event.workspace_id,event.ticket_id,input_event_id,role,actor,event.event_index,facts],
         )?;
         let (sequence, saved_facts, saved_actor, saved_index): (i64,String,String,i64) = conn.query_row(
             "SELECT sequence,facts_json,actor,event_index FROM notification_sources
              WHERE workspace_id=?1 AND ticket_id=?2 AND input_event_id=?3 AND role=?4 AND assignment_id='' AND kind='comment'",
-            params![event.workspace_id,event.ticket_id,input.input_event_id,ROLE],
+            params![event.workspace_id,event.ticket_id,input_event_id,role],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?;
         // Idempotence preserves the first immutable snapshot, never replacing it.
@@ -235,9 +262,15 @@ fn capture_inner(conn: &Connection, event: &SqliteTicketMutationEvent) -> Result
         conn.execute(
             "INSERT OR IGNORE INTO notification_decisions(source_sequence,workspace_id,delivery_id,disposition,reason,purpose)
              VALUES(?1,?2,?3,'deliver','attention','attention')",
-            params![sequence,event.workspace_id,input.delivery_id],
+            params![sequence,event.workspace_id,delivery_id],
         )?;
-        verify_source(conn, &event.workspace_id, &input)?;
+        if let TicketConversationPrincipal::Subject { subject_id } = principal {
+            verify_source(
+                conn,
+                &event.workspace_id,
+                &notification(&event.workspace_id, &post, subject_id)?,
+            )?;
+        }
     }
     Ok(())
 }
@@ -726,6 +759,14 @@ mod tests {
             Ok(stmt.query_map(params![WS,ROLE], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
         }).unwrap();
         assert_eq!(sources, vec![(String::new(), "comment".into()); 2]);
+        let user_sources: i64 = store.with_conn(|conn| Ok(conn.query_row(
+            "SELECT COUNT(*) FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE s.workspace_id=?1 AND s.role='conversation_user' AND json_extract(s.facts_json,'$.principal_id')='reader' AND json_extract(s.facts_json,'$.conversation.post_ref')=?2 AND d.disposition='deliver'",
+            params![WS, receipt.event_ref], |row| row.get(0),
+        )?)).unwrap();
+        assert_eq!(
+            user_sources, 1,
+            "mixed User/Subject mentions capture both notification paths atomically"
+        );
         assert_eq!(count(&store, "notification_requests"), 0);
         let alpha = load(&store, &receipt, "alpha");
         let beta = load(&store, &receipt, "beta");
@@ -783,6 +824,43 @@ mod tests {
         assert_eq!(count(&store, "typed_ticket_events"), before);
         let gamma: i64 = store.with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM notification_sources WHERE workspace_id=?1 AND role=?2 AND json_extract(facts_json,'$.principal_id')='gamma'", params![WS,ROLE], |row| row.get(0))?)).unwrap();
         assert_eq!(gamma, 0, "post and notification capture roll back together");
+    }
+
+    #[tokio::test]
+    async fn user_only_mentions_capture_a_personal_notice_once_without_a_runtime_receipt() {
+        let (_dir, store, backend, ticket, calls) = sqlite_fixture().await;
+        let input = comment("user-only", &[], None);
+        let receipt = backend
+            .conversation_comment(ticket.id.clone().into(), input.clone())
+            .unwrap();
+        let notices = || {
+            store.with_conn(|conn| Ok(conn.query_row(
+            "SELECT COUNT(*) FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE s.workspace_id=?1 AND s.role='conversation_user' AND json_extract(s.facts_json,'$.principal_id')='reader' AND d.disposition='deliver'", [WS], |row| row.get::<_, i64>(0),
+        )?)).unwrap()
+        };
+        assert_eq!(notices(), 1);
+        assert_eq!(count(&store, "notification_requests"), 0);
+        assert_eq!(count(&store, "notification_acknowledgements"), 0);
+        backend
+            .edit_post(
+                ticket.id.clone().into(),
+                ticket::TicketPostEdit {
+                    event_ref: receipt.event_ref.clone(),
+                    expected_body: input.body.clone(),
+                    body: "Current editable text".into(),
+                    author: "writer".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            backend
+                .conversation_comment(ticket.id.into(), input)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(notices(), 1);
+        assert_eq!(count(&store, "ticket_worker_assignments"), 0);
     }
 
     #[tokio::test]

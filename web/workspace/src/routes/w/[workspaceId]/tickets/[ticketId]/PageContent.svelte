@@ -199,14 +199,7 @@
       }
       routeIdentity = incomingIdentity;
       routeGeneration += 1;
-      const identity = JSON.stringify([data.workspaceId, incomingTicketId]);
-      if (identity !== routeIdentity) {
-        routeIdentity = identity;
-        resetTicketView(incomingTicket);
-      } else {
-        applyTicket(incomingTicket);
-        busy = null;
-      }
+      resetTicketView(incomingTicket);
     });
   });
 

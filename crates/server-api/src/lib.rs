@@ -687,6 +687,9 @@ impl_openapi_schema!(
     TicketIntakeSummaryRequest,
     TicketListHttpQuery,
     TicketListResponse,
+    TicketMentionsQuery,
+    TicketMentionEntry,
+    TicketMentionsResponse,
     TicketMarkReadyRequest,
     TicketAssignmentsQuery,
     TicketAssignmentsPage,
@@ -3960,6 +3963,14 @@ pub trait ServerApi {
         #[path] working_directory_id: String,
         #[body] request: WorkingDirectoryRemovalRequest,
     ) -> Result<WorkingDirectoryRemovalResponse, WorkdirManagementApiError>;
+    #[get("/api/w/{workspace_id}/ticket-mentions", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_mentions(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[query] query: TicketMentionsQuery,
+    ) -> Result<TicketMentionsResponse, RepositoryApiError>;
+
     #[get("/api/tickets", status = 200, error_status = 400, additional_error_statuses = [500], bearer_auth = true, browser_auth = true)]
     async fn ticket_list_alias(
         &self,
@@ -8610,6 +8621,33 @@ pub struct TicketListItemSummary {
         ts(type = "TicketLegacyWorkflowSnapshot | null")
     )]
     pub legacy_handoff: Option<ticket::TicketLegacyWorkflowSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionsQuery {
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionEntry {
+    pub ticket_ref: String,
+    pub event_ref: String,
+    pub at: Option<String>,
+}
+
+/// Retained mention sources, not unread state, human-read receipts or work obligations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionsResponse {
+    pub workspace_id: String,
+    pub items: Vec<TicketMentionEntry>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

@@ -55,6 +55,7 @@ mod ticket_conversation;
 #[path = "ticket_conversation_delivery.rs"]
 mod ticket_conversation_delivery;
 mod ticket_related_workers;
+mod ticket_user_mentions;
 mod worker_lifecycle_notifications;
 mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
@@ -8806,6 +8807,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_list_alias(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::ticket_mentions(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_list(service.clone()))
         .merge(server_api::server_api_axum::ticket_create_record(
             service.clone(),
@@ -10393,6 +10397,18 @@ impl server_api::ServerApi for ServerApiContractService {
                 Vec::new(),
             )
         })
+    }
+
+    async fn ticket_mentions(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        query: server_api::TicketMentionsQuery,
+    ) -> std::result::Result<server_api::TicketMentionsResponse, server_api::RepositoryApiError>
+    {
+        ticket_user_mentions::read(self.workspace_api()?, context, workspace_id, query)
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn workspace_members_list(
