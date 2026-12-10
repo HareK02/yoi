@@ -1,4 +1,5 @@
-import { assertEquals } from "jsr:@std/assert@1.0.19";
+import { deepStrictEqual as assertEquals } from "node:assert/strict";
+declare const Deno: { test(name: string, fn: () => void): void };
 import { editMentions, mentionQuery, mentionRecipients, type DraftMention } from "./mention-draft.ts";
 const user = { kind: "user" as const, account_id: "account-a", display_name: "Mika" };
 const subject = { kind: "subject" as const, subject_id: "subject-a", display_name: "Mika" };

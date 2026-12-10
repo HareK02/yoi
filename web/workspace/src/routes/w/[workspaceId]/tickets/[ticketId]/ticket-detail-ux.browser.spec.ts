@@ -2,12 +2,16 @@
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { fixtureDetail } from "#lib/workspace/home/dashboard.test-fixtures.ts";
+import type { ComponentProps } from "svelte";
+import type { TicketDetail } from "#lib/generated/ticket-api.ts";
 import PageContent from "./PageContent.svelte";
-const ticket = () => fixtureDetail("T-1");
-function data() { return { workspaceId: "team", ticketId: "T-1", ticket: { data: ticket(), error: null }, repositories: { data: { items: [{ repository_key: "main", default_selector: "develop" }] }, error: null }, postRef: null }; }
+const ticket = (): TicketDetail => fixtureDetail("T-1");
+function data() { return { workspaceId: "team", ticketId: "internal-T-1", ticket: { data: ticket(), error: null }, repositories: { data: { workspace_id: "team", source: "fixture", diagnostics: [], items: [{ repository_key: "main", default_selector: "develop", kind: "git", provider: "git", source: { kind: "local_path", uri: "/fixture/main" }, source_fingerprint: "fixture", observed_status: "ready", record_authority: "fixture" }] }, error: null }, postRef: null } satisfies ComponentProps<typeof PageContent>["data"]; }
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 function install(handler: (path: string, init?: RequestInit) => Response | Promise<Response>) {
   vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/parent")) return Response.json(ticket().parent_link);
+    if (path.includes("/children?")) return Response.json({ parent_ticket_id: ticket().id, items: [], next_cursor: null, has_more: false });
     if (path.endsWith("/conversation-members")) return Response.json({ candidates: [{ kind: "subject", subject_id: "member-a", display_name: "Participant" }], next_cursor: null });
     if (path.endsWith("/assignment-tracking/assignments?limit=20")) return Response.json({ items: [], next_assignment_id: null });
     return handler(path, init);

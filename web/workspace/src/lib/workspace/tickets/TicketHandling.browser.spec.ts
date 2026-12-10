@@ -192,6 +192,8 @@ test("released done is retained as past result without a current Subject comment
   expect(view.getByText("No current Subject assignment.")).toBeTruthy();
   expect(view.queryByRole("textbox", { name: "Comment to Subject" })).toBeNull();
   expect(view.queryByRole("button", { name: "Read replacement assignment" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Assign Subject" })).toBeNull();
+  await chooseSubject(view);
   expect(view.getByRole("button", { name: "Assign Subject" })).toBeTruthy();
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
   expectNoDiagnostics(fetcher, view);
@@ -202,6 +204,8 @@ test("case close and reopen keep done result non-actionable and require an expli
   const ticket = assigned("done");
   const view = mount(ticket);
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  expect(view.queryByRole("button", { name: "Request again (new assignment)" })).toBeNull();
+  await chooseSubject(view);
   for (const state of ["closed", "open"] as const) {
     await view.rerender({ workspaceId: "team", ticket: { ...ticket, state }, refresh: view.refresh });
     expect(view.getByText(`This handling was returned. Ticket ${state} is unchanged.`)).toBeTruthy();
@@ -237,6 +241,7 @@ test("releasing responsibility while reading an old result uses current assignme
   await waitFor(() => expect(view.getByRole("button", { name: /Past · done/ })).toBeTruthy());
   await fireEvent.click(view.getByRole("button", { name: /Past · done/ }));
   await waitFor(() => expect(view.getByText("Previous result: Comparison delivered")).toBeTruthy());
+  await chooseSubject(view);
   await fireEvent.click(view.getByRole("button", { name: "Release assignment" }));
   await waitFor(() => expect(view.getByText("Assignment operation saved: released.")).toBeTruthy());
   expect(view.refresh).toHaveBeenCalledTimes(1);
@@ -247,9 +252,9 @@ test("releasing responsibility while reading an old result uses current assignme
 
 const subjectPage = { limit: 100, items: [{ id: "subject-a", role: "Research", state: "active", behavior_md: "", memory_fingerprint: "f", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", current_worker: null }], has_more: false, next_cursor: null };
 async function chooseSubject(view: ReturnType<typeof mount>) {
-  await fireEvent.click(view.getByText("Choose responsible Subject"));
+  await fireEvent.click(view.getByRole("button", { name: "Change responsible Subject" }));
   await waitFor(() => expect(view.queryByText("Loading Subjects…")).toBeNull());
-  // Current Subject is the observed reissue candidate; different-Subject native selection is covered in Playwright.
+  // Opening the unified interaction retains the observed current Subject as the reissue candidate.
 }
 
 test("legacy principal is audit-only with no Subject comment action or mandatory singleton observation", async () => {
@@ -264,4 +269,169 @@ test("legacy principal is audit-only with no Subject comment action or mandatory
   expect(view.queryByRole("textbox", { name: "Comment to Subject" })).toBeNull();
   expect(fetcher.mock.calls.some(([path]) => String(path).endsWith("/orchestrator"))).toBe(false);
   expect(view.queryByLabelText("Principal kind")).toBeNull();
+});
+
+// Component-to-HTTP boundary tests: API responses are fixtures; server authorization
+// and persistence are not claimed by these interaction checks.
+function assignmentReceipt(id = "assignment-new", subject = "subject-a") {
+  return Response.json({ workspace_id: "team", ticket_id: "internal-T-1", assignment: {
+    assignment_id: id, workspace_id: "team", ticket_id: "internal-T-1", role: "orchestrator",
+    principal: { kind: "subject", subject_id: subject }, assigned_by: "Mika", assigned_at: "2026-10-13T10:00:00Z",
+  } });
+}
+
+test("plus contains selection and cancel without changing the displayed responsibility or assigning a default", async () => {
+  const requests: unknown[] = [];
+  const fetcher = installFetch((_path, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return assignmentReceipt();
+  });
+  const view = mount({ ...assigned(), assignments: [], assignment_tracking: [] });
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  expect(view.getByText("No current Subject assignment.")).toBeTruthy();
+  expect(view.queryByRole("combobox", { name: "Subject" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Assign Subject" })).toBeNull();
+  await chooseSubject(view);
+  const select = view.getByRole("combobox", { name: "Subject" }) as HTMLSelectElement;
+  expect(select.value).toBe("");
+  expect((view.getByRole("button", { name: "Assign Subject" }) as HTMLButtonElement).disabled).toBe(true);
+  await fireEvent.change(select, { target: { value: "subject-a" } });
+  expect(view.getByText("No current Subject assignment.")).toBeTruthy();
+  expect(view.getByRole("form", { name: "Change responsible Subject" }).contains(view.getByRole("button", { name: "Assign Subject" }))).toBe(true);
+  await fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+  expect(view.queryByRole("combobox", { name: "Subject" })).toBeNull();
+  expect(requests).toEqual([]);
+  expect(document.activeElement).toBe(view.getByRole("button", { name: "Change responsible Subject" }));
+  await chooseSubject(view);
+  expect((view.getByRole("combobox", { name: "Subject" }) as HTMLSelectElement).value).toBe("");
+  expect((view.getByRole("button", { name: "Assign Subject" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(requests).toHaveLength(0);
+  // Initial native option selection and submission belong to real Browser coverage;
+  // happy-dom's select :checked binding does not model that interaction faithfully.
+});
+
+test("assignment response loss retains selection and exact CAS/principal/key across responsibility changes", async () => {
+  const sent: string[] = [];
+  installFetch((_path, init) => {
+    sent.push(String(init?.body));
+    if (sent.length === 1) throw new Error("Response lost");
+    return assignmentReceipt();
+  });
+  const view = mount(assigned("done"));
+  await chooseSubject(view);
+  await fireEvent.click(view.getByRole("button", { name: "Request again (new assignment)" }));
+  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Outcome unknown"));
+  expect((view.getByRole("combobox", { name: "Subject" }) as HTMLSelectElement).value).toBe("subject-a");
+  expect((view.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
+  const next = assigned("done");
+  next.assignments[0].assignment_id = "assignment-other";
+  next.assignment_tracking[0].assignment_id = "assignment-other";
+  await view.rerender({ ticket: next });
+  expect((view.getByRole("button", { name: "Request again (new assignment)" }) as HTMLButtonElement).disabled).toBe(true);
+  await fireEvent.click(view.getByRole("button", { name: "Retry exact operation" }));
+  await waitFor(() => expect(sent).toHaveLength(2));
+  expect(sent[1]).toBe(sent[0]);
+  expect(JSON.parse(sent[1])).toMatchObject({ expected_assignment_id: "assignment-1", principal: { kind: "subject", subject_id: "subject-a" } });
+});
+
+test("an assignment changed during selection cannot silently rebase the draft onto the new responsibility", async () => {
+  const fetcher = installFetch();
+  const view = mount(assigned("done"));
+  await chooseSubject(view);
+  const next = assigned("done");
+  next.assignments[0].assignment_id = "assignment-other";
+  next.assignment_tracking[0].assignment_id = "assignment-other";
+  await view.rerender({ ticket: next });
+  expect(view.getByText(/Responsibility changed while editing/)).toBeTruthy();
+  expect((view.getByRole("button", { name: "Request again (new assignment)" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((view.getByRole("combobox", { name: "Subject" }) as HTMLSelectElement).value).toBe("subject-a");
+  await fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+  await chooseSubject(view);
+  expect(view.queryByText(/Responsibility changed while editing/)).toBeNull();
+  expect((view.getByRole("button", { name: "Request again (new assignment)" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
+});
+
+test("assignment controls follow independent assign and release eligibility without hiding current handling", async () => {
+  const fetcher = installFetch();
+  const ticket = assigned();
+  ticket.action_eligibility.can_assign_orchestrator = false;
+  ticket.action_eligibility.can_unassign_orchestrator = false;
+  const view = mount(ticket);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+  expect(view.getByText("Self-reported handling: waiting")).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Change responsible Subject" })).toBeNull();
+  expect(fetcher.mock.calls.some(([path]) => String(path).includes("/subjektiv/subjects"))).toBe(false);
+  await view.rerender({ ticket: { ...ticket, action_eligibility: { ...ticket.action_eligibility, can_unassign_orchestrator: true } } });
+  await fireEvent.click(view.getByRole("button", { name: "Change responsible Subject" }));
+  expect(view.queryByRole("combobox", { name: "Subject" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Replace assignment" })).toBeNull();
+  expect(view.getByRole("button", { name: "Release assignment" })).toBeTruthy();
+  expect(view.getByRole("button", { name: "Cancel" })).toBeTruthy();
+});
+
+test("Subject read denial keeps current handling visible and can retry candidates without a mutation", async () => {
+  let subjectReads = 0;
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes("/subjektiv/subjects")) {
+      if (++subjectReads === 1) return new Response("", { status: 403 });
+      return Response.json(subjectPage);
+    }
+    return Response.json({ items: [], next_assignment_id: null });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const view = mount(assigned("done"));
+  await fireEvent.click(view.getByRole("button", { name: "Change responsible Subject" }));
+  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Permission denied"));
+  expect(view.getByText("Self-reported handling: done")).toBeTruthy();
+  expect((view.getByRole("button", { name: "Request again (new assignment)" }) as HTMLButtonElement).disabled).toBe(true);
+  await fireEvent.click(view.getByRole("button", { name: "Retry Subjects" }));
+  await waitFor(() => expect(view.queryByRole("alert")).toBeNull());
+  expect((view.getByRole("button", { name: "Request again (new assignment)" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(subjectReads).toBe(2);
+});
+
+test("replacement confirmation cancels without changing the chosen Subject or request observation", async () => {
+  const confirmations = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  vi.stubGlobal("confirm", confirmations);
+  const sent: unknown[] = [];
+  installFetch((_path, init) => { sent.push(JSON.parse(String(init?.body))); return assignmentReceipt(); });
+  const view = mount();
+  expect(view.queryByRole("button", { name: "Replace assignment" })).toBeNull();
+  await chooseSubject(view);
+  await fireEvent.click(view.getByRole("button", { name: "Replace assignment" }));
+  expect(sent).toHaveLength(0);
+  expect((view.getByRole("combobox", { name: "Subject" }) as HTMLSelectElement).value).toBe("subject-a");
+  await fireEvent.click(view.getByRole("button", { name: "Replace assignment" }));
+  await waitFor(() => expect(sent).toHaveLength(1));
+  expect(sent[0]).toMatchObject({ expected_assignment_id: "assignment-1", principal: { kind: "subject", subject_id: "subject-a" } });
+});
+
+test("release response loss retains the exact DELETE identity even after another assignment is observed", async () => {
+  vi.stubGlobal("confirm", vi.fn(() => true));
+  const sent: string[] = [];
+  installFetch((path, init) => {
+    expect(init?.method).toBe("DELETE");
+    sent.push(path);
+    if (sent.length === 1) throw new Error("response lost");
+    return Response.json({ workspace_id: "team", ticket_id: "internal-T-1", assignment: null });
+  });
+  const ticket = assigned();
+  ticket.action_eligibility.can_unassign_orchestrator = true;
+  const view = mount(ticket);
+  await chooseSubject(view);
+  await fireEvent.click(view.getByRole("button", { name: "Release assignment" }));
+  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Outcome unknown"));
+  const next = assigned();
+  next.action_eligibility.can_unassign_orchestrator = true;
+  next.assignments[0].assignment_id = "assignment-other";
+  next.assignment_tracking[0].assignment_id = "assignment-other";
+  await view.rerender({ ticket: next });
+  expect((view.getByRole("button", { name: "Release assignment" }) as HTMLButtonElement).disabled).toBe(true);
+  await fireEvent.click(view.getByRole("button", { name: "Retry exact operation" }));
+  await waitFor(() => expect(sent).toHaveLength(2));
+  expect(sent[1]).toBe(sent[0]);
+  const query = new URL(sent[1], "http://fixture.invalid").searchParams;
+  expect(query.get("assignment_id")).toBe("assignment-1");
+  expect(query.get("operation_id")).toBeTruthy();
 });

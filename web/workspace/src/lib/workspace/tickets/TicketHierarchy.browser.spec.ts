@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
+import type { ComponentProps } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import type {
   TicketBrowseQueryItem,
@@ -99,7 +100,10 @@ function reads(ticket: TicketDetail, path: string): Response {
   }
   throw new Error(`Unexpected request ${path}`);
 }
-async function chooseCandidate(view: ReturnType<typeof render>) {
+function mount(props: ComponentProps<typeof TicketHierarchy>) {
+  return render(TicketHierarchy, props);
+}
+async function chooseCandidate(view: ReturnType<typeof mount>) {
   await fireEvent.input(view.getByLabelText("Search existing Tickets"), {
     target: { value: "Existing" },
   });
@@ -109,7 +113,7 @@ async function chooseCandidate(view: ReturnType<typeof render>) {
   );
   await fireEvent.click(view.getByRole("radio", { name: /T-9 Existing work/ }));
 }
-function expectNoReload(view: ReturnType<typeof render>) {
+function expectNoReload(view: ReturnType<typeof mount>) {
   expect(view.queryByRole("button", { name: "Reread parent" })).toBeNull();
   expect(view.queryByRole("button", { name: "Refresh children" })).toBeNull();
   expect(view.queryByRole("button", { name: /Retry loading/ })).toBeNull();
