@@ -412,6 +412,8 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
 
     #[test]
     fn retained_inputs_upgrade_to_fresh_shape_without_rewriting_assignment_or_claim_evidence() {
+        let body_started = std::time::Instant::now();
+        let mut reference_elapsed = std::time::Duration::ZERO;
         for version in OLDEST_SCHEMA_VERSION..=150 {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("server.db");
@@ -445,10 +447,12 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
                 assert_eq!(rows(conn, &format!("SELECT * FROM __yoi_schema_migrations WHERE version <= {version} ORDER BY version")), before["__yoi_schema_migrations"]);
                 assert_eq!(rows(conn, "SELECT * FROM ticket_schema_migrations WHERE version <= 17 ORDER BY version"), before["ticket_schema_migrations"]);
                 let mut actual = storage_formats::convergence_schema_signature(conn)?;
+                let reference_started = std::time::Instant::now();
                 let mut expected = storage_formats::convergence_schema_signature(&storage_formats::current_reference()?)?;
+                expected.remove("__yoi_storage_identity");
+                reference_elapsed += reference_started.elapsed();
                 // Database identity is installed by open, not by schema composition.
                 actual.remove("__yoi_storage_identity");
-                expected.remove("__yoi_storage_identity");
                 let differences = actual.keys().chain(expected.keys()).filter(|name| actual.get(*name) != expected.get(*name)).collect::<std::collections::BTreeSet<_>>();
                 assert!(differences.is_empty(), "schema differences: {differences:?}");
                 assert_eq!(rows(conn, "SELECT record_id,worker_id,actor,at,json_extract(provenance_json,'$.assignment_id'),json_extract(provenance_json,'$.role') FROM typed_ticket_related_workers ORDER BY record_id"), vec![
@@ -470,6 +474,12 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
                 Ok(())
             }).unwrap();
         }
+        eprintln!(
+            "retained_schema_fixture_timing reference_ns={} body_ns={} inputs={}",
+            reference_elapsed.as_nanos(),
+            body_started.elapsed().as_nanos(),
+            150 - OLDEST_SCHEMA_VERSION + 1
+        );
     }
 
     #[test]
