@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/svelte";
-import { activityFixture } from "#lib/workspace/tickets/ticket-activity.test-fixtures.ts";
+import { conversationFixture } from "#lib/workspace/tickets/ticket-conversation.test-fixtures.ts";
 import { afterEach, expect, test, vi } from "vitest";
 import PageContent from "./PageContent.svelte";
 import {
@@ -200,10 +200,10 @@ test("same-Ticket route refresh preserves composer and post drafts; a different 
   expect(view.queryByRole("textbox", { name: "Post body" })).toBeNull();
 });
 
-test("history refresh connects latest evidence and Subject handling while preserving comment and title drafts", async () => {
-  const { ticket } = activityFixture();
+test("history refresh connects latest Subject handling while preserving comment and title drafts", async () => {
+  const { ticket } = conversationFixture();
   const first = {
-    ...data("T-948", "Activity context"),
+    ...data(ticket.id, "Conversation context"),
     ticket: { data: ticket, error: null },
   };
   const latest = structuredClone(ticket);
@@ -232,10 +232,8 @@ test("history refresh connects latest evidence and Subject handling while preser
   await waitFor(() =>
     expect(view.getByText("Self-reported handling: waiting")).toBeTruthy()
   );
-  const evidence = within(
-    view.getByRole("region", { name: "Conversation evidence" }),
-  );
-  expect(evidence.getByText("waiting — Need the sync interface")).toBeTruthy();
+  expect(view.getByText("Need the sync interface")).toBeTruthy();
+  expect(view.queryByRole("region", { name: "Conversation evidence" })).toBeNull();
   expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
     "value",
     "Unsent comment",

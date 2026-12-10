@@ -17,6 +17,7 @@ import type {
   WorkspaceTag,
 } from "../../../web/workspace/src/lib/generated/ticket-api.ts";
 import { emptyLaunchOptions } from "../../../web/workspace/src/lib/workspace/sidebar/worker-launch.test-fixtures.ts";
+import { conversationFixture } from "../../../web/workspace/src/lib/workspace/tickets/ticket-conversation.test-fixtures.ts";
 const port = Number(Deno.args[0]);
 const root = Deno.args[1];
 const legacy = Deno.args.includes("--legacy");
@@ -338,6 +339,24 @@ function ticket(key: string) {
     value.event_count = value.events.length;
     value.event_page = fixturePage(value.events.length);
   }
+    if (key === "T-960") {
+      const conversation = conversationFixture();
+      value.title = "Conversation after Evidence removal (synthetic demo)";
+      value.body = "Read and reply to the conversation. The redundant Evidence panel has been removed; saved reports and handling remain accessible.";
+      value.initial_post.body = value.body;
+      value.initial_post.body_digest = createHash("sha256").update(value.body).digest("hex");
+      value.events = [
+        ...Array.from({ length: 100 }, (_, sequence) => fixturePost(sequence === 20 ? "Previously saved report: comparison complete" : "Earlier conversation " + sequence, {
+          is_initial: false, sequence, event_ref: "post:" + sequence,
+          kind: sequence === 20 ? "implementation_report" : "comment",
+        })),
+        ...conversation.ticket.events,
+      ];
+      value.event_count = value.events.length;
+      tracking.tracking = conversation.ticket.assignment_tracking[0].tracking;
+      value.implementation_reports = [{ event_ref: "post:20", kind: "implementation_report", sequence: 20, author: "Mika", at: "2026-01-01T00:00:00Z", excerpt: "Previously saved report: comparison complete" }];
+      remember(tracking);
+    }
     tickets.set(key, value);
   }
   const stored = tickets.get(key)!;
@@ -370,6 +389,7 @@ function projectedAssignment(
 }
 function projectedTicket(key: string, workspaceId: string) {
   const value = ticket(key);
+  if (key === "T-960") value.events = value.events.slice(-3);
   value.tags = value.tags.map((tag) =>
     tags.find((canonical) => canonical.id === tag.id) ?? tag
   )
@@ -516,6 +536,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         },
       });
     }
+    if (path === "/ticket-mentions") return Response.json({ workspace_id: id, items: [], next_cursor: null });
     if (path === "/repositories") {
       return Response.json({
         workspace_id: id,
@@ -817,6 +838,37 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       const key = decodeURIComponent(tm[1]).match(/T-\d+/)?.[0] ?? "T-1";
       const stored = tickets.get(key) ?? (ticket(key), tickets.get(key)!);
       const suffix = tm[2];
+      if (["/conversation-members", "/conversation-candidates"].includes(suffix)) {
+        return Response.json(conversationFixture().directory);
+      }
+      if (suffix === "/show" && key === "T-960") {
+        const body = await request.json();
+        bodies.push({ path, method: request.method, body });
+        const before = Number(body.event_cursor ?? Infinity);
+        const result = projectedTicket(key, id);
+        result.events = stored.events.filter(post => post.sequence < before).slice(-100);
+        return Response.json(result);
+      }
+      if (suffix === "/conversation-comments" && request.method === "POST") {
+        const body = await request.json();
+        bodies.push({ path, method: request.method, body });
+        const previous = receipts.get(body.operation_key);
+        if (previous) return previous.fingerprint === JSON.stringify(body)
+          ? Response.json(previous.result)
+          : Response.json({ message: "Operation key conflict" }, { status: 409 });
+        const sequence = stored.events.at(-1)?.sequence ?? -1;
+        const eventRef = "post:" + (sequence + 1);
+        const at = "2026-01-03T00:00:00Z";
+        const author = { kind: "user", account_id: "u-1" };
+        stored.events.push(fixturePost(body.body, {
+          is_initial: false, event_ref: eventRef, sequence: sequence + 1, author: "Mika", at,
+          attributes: { conversation_author: JSON.stringify(author), mentions: JSON.stringify(body.mentions), ...(body.reply_to ? { reply_to: body.reply_to } : {}) },
+        }));
+        stored.event_count = stored.events.length;
+        const result = { ticket_id: stored.id, event_ref: eventRef, operation_key: body.operation_key, author, body: body.body, mentions: body.mentions, reply_to: body.reply_to, at };
+        receipts.set(body.operation_key, { fingerprint: JSON.stringify(body), result });
+        return Response.json(result);
+      }
       if (suffix.startsWith("/posts/")) {
         const eventRef = decodeURIComponent(suffix.slice("/posts/".length));
         const post = [stored.initial_post, ...stored.events].find((post) => post.event_ref === eventRef);
