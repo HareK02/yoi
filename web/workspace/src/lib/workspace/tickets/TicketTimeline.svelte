@@ -2,19 +2,17 @@
   import { onDestroy, tick, untrack } from "svelte";
   import type { TicketDetail, TicketEventDetail } from "#lib/generated/ticket-api.ts";
   import TicketPost from "./TicketPost.svelte";
-  import TicketActivity from "./TicketActivity.svelte";
-  import type { ActivityConversation } from "./ticket-activity.ts";
+  import TicketActivityReader from "./TicketActivityReader.svelte";
   import { relationLabel } from "./ticket-panel.ts";
   import { historyGaps, historyRefreshCursors, mergeHistory, readHistoryPage, refreshHistory, replacePost } from "./ticket-timeline.ts";
 
-  const { ticket, path, postRef = null, busy, load, save, conversation, onrefresh } = $props<{
+  const { ticket, path, postRef = null, busy, load, save, onrefresh } = $props<{
     ticket: TicketDetail;
     path: string;
     postRef?: string | null;
     busy: boolean;
     load: (post: TicketEventDetail) => Promise<TicketEventDetail>;
     save: (post: TicketEventDetail, body: string) => Promise<void>;
-    conversation?: ActivityConversation;
     onrefresh?: (latest: TicketDetail) => void;
   }>();
   const initial = untrack(() => ticket);
@@ -150,7 +148,7 @@
       <TicketPost post={initialPost} {busy} {load} save={saveAndReload} href={link(initialPost.event_ref)} />
     </div>
   </section>
-  <TicketActivity ticket={evidenceTicket} posts={[...events, ...referenced]} {conversation} busy={busy || reading} openPost={openPost} />
+  <TicketActivityReader ticket={evidenceTicket} posts={[...events, ...referenced]} {path} busy={busy || reading} openPost={openPost} />
   <section class="ticket-discussion" aria-label="Conversation and activity">
     <header class="ticket-thread-heading"><h2>Conversation and activity</h2>
       <button type="button" class="workspace-secondary-button" disabled={reading || busy} onclick={() => void refresh()}>{reading ? "Loading history…" : "Refresh history"}</button>

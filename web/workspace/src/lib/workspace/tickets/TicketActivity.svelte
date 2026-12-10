@@ -2,10 +2,11 @@
   import type { TicketDetail, TicketEventDetail } from "#lib/generated/ticket-api.ts";
   import { activityKindLabel, projectTicketActivity, type ActivityConversation } from "./ticket-activity.ts";
 
-  const { ticket, posts, conversation, busy = false, openPost } = $props<{
+  const { ticket, posts, conversation, membershipNotice = null, busy = false, openPost } = $props<{
     ticket: TicketDetail;
     posts: readonly TicketEventDetail[];
     conversation?: ActivityConversation;
+    membershipNotice?: string | null;
     busy?: boolean;
     openPost: (reference: string) => Promise<void>;
   }>();
@@ -19,13 +20,15 @@
 <section class="ticket-evidence-overview" aria-label="Conversation evidence">
   <h2>Evidence at a glance</h2>
   <p class="workspace-empty-copy">Current activity unknown. These are saved posts and last self-reports, not live execution.</p>
-  <p class="workspace-empty-copy">{conversation ? "Members and loaded conversation" : "Loaded conversation and reports; not a member roster"}. Earlier or unavailable evidence may be missing.</p>
+  <p class="workspace-empty-copy">{conversation?.members ? "Members and loaded conversation" : "Loaded conversation and reports; not a member roster"}. Earlier or unavailable evidence may be missing.</p>
+  {#if membershipNotice}<p class="workspace-callout" role="status">{membershipNotice}</p>{/if}
   <ul>
     {#each sources.slice(0, limit) as source (source.key)}
       <li>
         <div class="evidence-attribution"><strong>{source.actor}</strong><span>{source.actorKind === "recorded" ? "Recorded author" : source.actorKind === "user" ? "User" : source.actorKind === "subject" ? "Subject" : "Worker post"}</span></div>
         <div class="evidence-provenance"><span>{activityKindLabel(source)}</span><span>{source.kind === "self_report" ? "Record updated · " : ""}<time datetime={source.at ?? undefined}>{date(source.at)}</time></span></div>
         {#if source.editedAt}<p class="workspace-empty-copy">Edited <time datetime={source.editedAt}>{date(source.editedAt)}</time></p>{/if}
+        {#if source.postRef && conversation?.invalidPosts?.has(source.postRef)}<p class="workspace-empty-copy">Post identity or reply context unavailable. Read the source post.</p>{/if}
         <p class="evidence-excerpt">{source.excerpt || "Text unavailable. Read the source post."}</p>
         <div class="evidence-actions">
           {#if source.postRef}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => void openPost(source.postRef!)}>Read source post</button>{/if}

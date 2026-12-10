@@ -22,7 +22,8 @@ export type ActivityMember = {
   label: string;
 };
 export type ActivityConversation = {
-  members: readonly ActivityMember[];
+  members: readonly ActivityMember[] | null;
+  invalidPosts?: ReadonlySet<string>;
   posts: ReadonlyMap<
     string,
     { author: ConversationPrincipal; replyTo: string | null }
@@ -72,7 +73,7 @@ export function projectTicketActivity(
   conversation?: ActivityConversation,
 ): ActivitySource[] {
   const members = new Map(
-    conversation?.members.map(
+    conversation?.members?.map(
       (member) => [activityMemberKey(member.principal), member],
     ),
   );
@@ -94,7 +95,7 @@ export function projectTicketActivity(
     sources.push({
       key: `post:${post.event_ref}`,
       actor: member?.label ?? author.label,
-      actorKind: member?.principal.kind ?? author.kind,
+      actorKind: context?.author.kind ?? author.kind,
       kind: post.kind === "implementation_report"
         ? "report"
         : context?.replyTo
