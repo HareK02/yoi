@@ -44,6 +44,8 @@ pub(crate) mod permission_declaration;
 
 mod assignment_public;
 mod assignment_tracking;
+#[cfg(test)]
+mod authorization_mapping_tests;
 mod native;
 mod notification_diagnostics;
 mod parent_links;
@@ -310,7 +312,7 @@ impl WorkspaceTicketReadTool {
                         "ticket.relation.query",
                         &TicketIdOrSlug::from(ticket.as_str()),
                     )
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                    .map_err(|error| ticket::tool::backend_error("QueryTicket", error))?;
                 }
                 for (name, ids) in [
                     ("tag_ids", &input.tag_ids),
@@ -359,12 +361,12 @@ impl WorkspaceTicketReadTool {
         match target {
             Some(id) => {
                 authorize_ticket_item(self.client.as_ref(), "ticket.read", &id)
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                    .map_err(|error| ticket::tool::backend_error("ShowTicket", error))?;
                 authorize_ticket_item(self.client.as_ref(), "ticket.relation.read", &id)
             }
             None => authorize_ticket_operation(self.client.as_ref(), "ticket.query"),
         }
-        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        .map_err(|error| ticket::tool::backend_error("Ticket read", error))?;
         let response = self
             .client
             .execute(if method == WorkspaceRequestMethod::Get {
@@ -978,13 +980,11 @@ fn authorize_ticket_operation(client: &dyn WorkspaceClient, operation: &str) -> 
             },
         )
         .map_err(|error| {
-            // Synthesize the legacy domain status only from validated typed Host denial.
-            let message = if error.is_authorization_denial() {
-                format!("Ticket Host authorization failed with HTTP status 403: {error}")
+            if error.is_authorization_denial() {
+                TicketError::AuthorizationDenied(error.to_string())
             } else {
-                format!("Ticket operation authorization failed: {error}")
-            };
-            TicketError::Conflict(message)
+                TicketError::AuthorizationUnconfirmed(error.to_string())
+            }
         })
 }
 
@@ -1000,15 +1000,12 @@ fn authorize_ticket_item(
     };
     assignment_tracking::authorize_ticket_target(client, operation, ticket_id).map_err(|error| {
         match error {
-            // Preserve the trusted typed marker through the domain's legacy error seam.
             ToolError::StructuredConflict { code, message }
                 if code == "host_authorization_denied" =>
             {
-                TicketError::Conflict(format!(
-                    "Ticket Host authorization failed with HTTP status 403: {message}"
-                ))
+                TicketError::AuthorizationDenied(message)
             }
-            other => TicketError::Conflict(other.to_string()),
+            other => TicketError::AuthorizationUnconfirmed(other.to_string()),
         }
     })
 }
@@ -2654,7 +2651,10 @@ fn map_ticket_authorization_error(error: crate::worker::WorkspaceClientError) ->
             message: error.to_string(),
         }
     } else {
-        ToolError::ExecutionFailed(error.to_string())
+        ToolError::StructuredConflict {
+            code: "host_authorization_unconfirmed".into(),
+            message: error.to_string(),
+        }
     }
 }
 
@@ -2707,6 +2707,11 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
         ToolError::Interrupted(output) => WipOperationError::Interrupted(output),
         ToolError::StructuredConflict { code, message } if code == "host_authorization_denied" => {
             protocol_failure(ProtocolErrorCode::PermissionDenied, message)
+        }
+        ToolError::StructuredConflict { code, message }
+            if code == "host_authorization_unconfirmed" =>
+        {
+            WipOperationError::OutcomeUnknown(message)
         }
         ToolError::StructuredConflict { code, message } => protocol_failure(
             ProtocolErrorCode::InvalidArguments,

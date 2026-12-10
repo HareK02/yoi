@@ -1251,7 +1251,7 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
     let (_, signature) = native(&runtime, "/drive").await;
     assert!(signature.contains("operation search\n"));
     for operation in ["create_folder", "create_text", "save_workdir"] {
-        assert!(!signature.contains(&format!("operation {operation}(")));
+        assert!(!signature.contains(&format!("operation {operation}\n")));
         assert!(
             runtime
                 .invoke(
@@ -1277,7 +1277,7 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
     let (_, signature) = native(&runtime, selected).await;
     assert!(signature.contains("operation read\n"));
     for operation in ["relocate", "delete", "write", "edit"] {
-        assert!(!signature.contains(&format!("operation {operation}(")));
+        assert!(!signature.contains(&format!("operation {operation}\n")));
     }
     let object = inspect(&runtime, selected).await;
     for interface in object["interfaces"].as_array().unwrap() {

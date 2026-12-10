@@ -1760,8 +1760,20 @@ fn parse_input<T: for<'de> Deserialize<'de>>(tool: &str, input_json: &str) -> Re
         .map_err(|error| ToolError::InvalidArgument(format!("invalid {tool} input: {error}")))
 }
 
-fn backend_error(tool: &str, error: TicketError) -> ToolError {
-    ToolError::ExecutionFailed(format!("{tool} failed: {error}"))
+/// Preserve Host preflight classification across domain adapters. General Backend errors
+/// retain their existing path; only the dedicated authorization variants use these codes.
+pub fn backend_error(tool: &str, error: TicketError) -> ToolError {
+    match error {
+        TicketError::AuthorizationDenied(message) => ToolError::StructuredConflict {
+            code: "host_authorization_denied".into(),
+            message,
+        },
+        TicketError::AuthorizationUnconfirmed(message) => ToolError::StructuredConflict {
+            code: "host_authorization_unconfirmed".into(),
+            message,
+        },
+        other => ToolError::ExecutionFailed(format!("{tool} failed: {other}")),
+    }
 }
 
 fn bounded(value: Option<usize>, default: usize, max: usize) -> usize {
