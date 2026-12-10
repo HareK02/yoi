@@ -49,6 +49,7 @@ const CAUSES = {
   stop_terminated_persistence_outcome_unknown: "unknown",
   stop_terminated_cleanup_failed: "dependency",
   create_request_conflict: "conflict",
+  spawn_workdir_missing: "invalid_input",
   invalid_request: "invalid_input",
   workspace_binding_mismatch: "authorization",
   configuration_unavailable: "dependency",

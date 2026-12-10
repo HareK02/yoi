@@ -652,7 +652,17 @@ fn decision_for_source(
     source: &Source,
 ) -> Result<(&'static str, NotificationReason, NotificationPurpose)> {
     let workspace = &source.workspace;
-    let kind = NotificationEventKind::from_source(&source.kind);
+    // Conversation kind is not delivery intent. The immutable sent input owns
+    // the recipient fence, including for comments edited before their first send.
+    let sent_assignment: Option<String> = conn.query_row(
+        "SELECT assignment_id FROM typed_ticket_assignment_comment_inputs WHERE workspace_id=?1 AND ticket_id=?2 AND event_index=?3",
+        params![workspace,source.ticket,source.event_index], |row| row.get(0),
+    ).optional()?;
+    let kind = if sent_assignment.is_some() {
+        NotificationEventKind::Answer
+    } else {
+        NotificationEventKind::from_source(&source.kind)
+    };
     let (mut disposition, mut reason) = policy(
         kind,
         &source.role,
@@ -661,8 +671,7 @@ fn decision_for_source(
         self_notification(conn, source)?,
     );
     if kind == NotificationEventKind::Answer && source.role == "orchestrator" {
-        let fence:Option<String>=conn.query_row("SELECT value FROM typed_ticket_event_attributes WHERE workspace_id=?1 AND ticket_id=?2 AND event_index=?3 AND key='orchestrator_assignment_id'",params![workspace,source.ticket,source.event_index],|r|r.get(0)).optional()?;
-        if fence.as_deref() != Some(&source.assignment) {
+        if sent_assignment.as_deref() != Some(&source.assignment) {
             disposition = "suppress";
             reason = NotificationReason::AssignmentChanged;
         }

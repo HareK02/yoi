@@ -20,6 +20,54 @@ BEFORE UPDATE ON backend_job_result_handling WHEN OLD.state='completed'
 BEGIN SELECT RAISE(ABORT,'result handling receipt is complete'); END;
 "#;
 
+pub(super) const CONVERGENCE_NAME: &str =
+    "Ticket comment inputs and Job result delivery schema convergence";
+
+pub(super) fn results_first_history(conn: &Connection, current: i64) -> Result<bool> {
+    let history = workspace_schema_migration_history(conn)?;
+    if let Some((_, name)) = history.iter().find(|(version, _)| *version == 153) {
+        if name == MIGRATION_NAME {
+            return Ok(true);
+        }
+        if current == 153 && name == SCHEMA_BASELINE_NAME {
+            return table_exists(conn, "backend_job_result_handling");
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn converge(conn: &Connection) -> Result<()> {
+    if !conn.is_autocommit() || current_schema_version(conn)? != 153 {
+        return Err(Error::Store(
+            "Job result convergence requires schema 153".into(),
+        ));
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Exclusive)?;
+    storage_formats::verify_history(&tx, 153)?;
+    if results_first_history(&tx, 153)? {
+        ticket::migrate_sqlite_ticket_schema_in_transaction(&tx).map_err(|error| {
+            Error::Store(format!("Ticket comment input migration failed: {error}"))
+        })?;
+    } else {
+        install(&tx)?;
+    }
+    tx.execute(
+        "INSERT INTO __yoi_schema_migrations(version,name) VALUES(154,?1)",
+        [CONVERGENCE_NAME],
+    )?;
+    storage_formats::verify_history(&tx, 154)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn install(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    install_notification_guard(conn)?;
+    conn.execute("INSERT INTO backend_job_result_handling SELECT a.workspace_id,a.job_id,a.attempt_id,'pending',NULL,a.updated_at FROM backend_job_attempts a JOIN backend_jobs j USING(workspace_id,job_id) WHERE j.state IN ('completed','failed') AND a.attempt=j.current_attempt AND a.state IN ('completed','failed')", [])?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     if !conn.is_autocommit() || current_schema_version(conn)? != 152 {
         return Err(Error::Store(

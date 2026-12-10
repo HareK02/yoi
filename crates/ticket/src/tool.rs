@@ -36,7 +36,7 @@ const MAX_BODY_MAX_BYTES: usize = 64 * 1024;
 const DEFAULT_DIAGNOSTIC_LIMIT: usize = 100;
 const MAX_DIAGNOSTIC_LIMIT: usize = 500;
 
-pub const TICKET_BASE_TOOL_NAMES: [&str; 14] = [
+pub const TICKET_BASE_TOOL_NAMES: [&str; 13] = [
     "TicketCreate",
     "TicketEditItem",
     "TicketEditPost",
@@ -44,7 +44,6 @@ pub const TICKET_BASE_TOOL_NAMES: [&str; 14] = [
     "ShowTicket",
     "TicketComment",
     "TicketPlan",
-    "TicketDecision",
     "TicketImplementationReport",
     "TicketMarkReady",
     "TicketQueue",
@@ -68,7 +67,7 @@ pub const TICKET_ORCHESTRATION_TOOL_NAMES: [&str; 3] = [
 
 pub const TICKET_ORCHESTRATION_READ_ONLY_TOOL_NAMES: [&str; 1] = ["TicketRelationQuery"];
 
-pub const TICKET_TOOL_NAMES: [&str; 18] = [
+pub const TICKET_TOOL_NAMES: [&str; 17] = [
     "TicketCreate",
     "TicketEditItem",
     "TicketEditPost",
@@ -76,7 +75,6 @@ pub const TICKET_TOOL_NAMES: [&str; 18] = [
     "ShowTicket",
     "TicketComment",
     "TicketPlan",
-    "TicketDecision",
     "TicketImplementationReport",
     "TicketMarkReady",
     "TicketIntakeReady",
@@ -97,13 +95,12 @@ pub const TICKET_READ_ONLY_TOOL_NAMES: [&str; 5] = [
     "TicketRelationQuery",
 ];
 
-pub const TICKET_MUTATING_TOOL_NAMES: [&str; 13] = [
+pub const TICKET_MUTATING_TOOL_NAMES: [&str; 12] = [
     "TicketCreate",
     "TicketEditItem",
     "TicketEditPost",
     "TicketComment",
     "TicketPlan",
-    "TicketDecision",
     "TicketImplementationReport",
     "TicketMarkReady",
     "TicketIntakeReady",
@@ -127,7 +124,6 @@ text/event/evidence/relation/parent/time/attention query.";
 const SHOW_DESCRIPTION: &str = "Read one Ticket by id or exact query. Use view=summary for status/CAS without prose or history; detail (default) for canonical initial_post and bounded recent discussion; history with event_cursor for older thread pages; post with an observed event_ref for the exact full post. Never use truncated bodies for edit CAS or guess event identities. Workspace-backed Workers retain the same views with authoritative delegation and MR evidence.";
 const COMMENT_DESCRIPTION: &str = "Append an ordinary Ticket comment. Body-only input without operation_key uses the existing comment path and does not establish a Subject identity or an exact-replay receipt. Optional stable User/Subject mentions or an observed reply_to post reference require operation_key; never generate a new key after an unknown outcome. The Host authenticates the conversation author. Mentions immediately add conversation members, not work obligations or permissions. With a key, retain the complete input for exact replay of the original post receipt, even after edits. A receipt does not attest delivery, processing or completion.";
 const PLAN_DESCRIPTION: &str = "Append a typed Ticket plan event. `body` is Markdown.";
-const DECISION_DESCRIPTION: &str = "Append a typed Ticket decision event. `body` is Markdown.";
 const IMPLEMENTATION_REPORT_DESCRIPTION: &str =
     "Append a typed Ticket implementation_report event. `body` is Markdown.";
 const MARK_READY_DESCRIPTION: &str = "Mark an open Ticket ready for routing through the typed Ticket backend. \
@@ -161,7 +157,6 @@ fn base_tool_description(name: &str) -> &'static str {
         "ShowTicket" => SHOW_DESCRIPTION,
         "TicketComment" => COMMENT_DESCRIPTION,
         "TicketPlan" => PLAN_DESCRIPTION,
-        "TicketDecision" => DECISION_DESCRIPTION,
         "TicketImplementationReport" => IMPLEMENTATION_REPORT_DESCRIPTION,
         "TicketMarkReady" => MARK_READY_DESCRIPTION,
         "TicketIntakeReady" => INTAKE_READY_DESCRIPTION,
@@ -822,11 +817,6 @@ struct TicketPlanTool {
 }
 
 #[derive(Clone)]
-struct TicketDecisionTool {
-    backend: TicketToolBackend,
-}
-
-#[derive(Clone)]
 struct TicketImplementationReportTool {
     backend: TicketToolBackend,
 }
@@ -1261,11 +1251,6 @@ macro_rules! impl_ticket_thread_event_tool {
 }
 
 impl_ticket_thread_event_tool!(TicketPlanTool, "TicketPlan", TicketEventKind::Plan);
-impl_ticket_thread_event_tool!(
-    TicketDecisionTool,
-    "TicketDecision",
-    TicketEventKind::Decision
-);
 impl_ticket_thread_event_tool!(
     TicketImplementationReportTool,
     "TicketImplementationReport",
@@ -1731,12 +1716,6 @@ fn execute_ticket_command_result(
             TicketEventKind::Plan,
             convert(command)?,
         ),
-        "TicketDecision" => execute_ticket_thread_event(
-            &backend,
-            operation,
-            TicketEventKind::Decision,
-            convert(command)?,
-        ),
         "TicketImplementationReport" => execute_ticket_thread_event(
             &backend,
             operation,
@@ -1968,6 +1947,11 @@ fn ticket_event_json(event: &crate::TicketEvent, body_max_bytes: usize) -> Value
         "mentions": crate::ticket_comment_mentions(event),
         "reply_to": crate::ticket_comment_reply_to(event),
         "body_digest": Sha256::digest(event.body.as_str().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        "sent_input": event.sent_input.as_ref().map(|input| json!({
+            "assignment_id": input.assignment_id,
+            "body": truncate_text(&input.body, body_max_bytes),
+            "body_truncated": input.body.len() > body_max_bytes,
+        })),
         "editable": event.kind == TicketEventKind::Comment,
         "event_ref": event.event_ref,
         "is_initial": event.is_initial,
@@ -2189,7 +2173,7 @@ fn input_schema(name: &str) -> Value {
         "QueryTicket" => serde_json::to_value(schemars::schema_for!(QueryTicketParams)),
         "ShowTicket" => serde_json::to_value(schemars::schema_for!(ShowTicketParams)),
         "TicketComment" => serde_json::to_value(schemars::schema_for!(TicketCommentParams)),
-        "TicketPlan" | "TicketDecision" | "TicketImplementationReport" => {
+        "TicketPlan" | "TicketImplementationReport" => {
             serde_json::to_value(schemars::schema_for!(TicketThreadEventParams))
         }
         "TicketMarkReady" => serde_json::to_value(schemars::schema_for!(TicketMarkReadyParams)),
@@ -2231,7 +2215,6 @@ impl_from_backend!(QueryTicketTool);
 impl_from_backend!(ShowTicketTool);
 impl_from_backend!(TicketCommentTool);
 impl_from_backend!(TicketPlanTool);
-impl_from_backend!(TicketDecisionTool);
 impl_from_backend!(TicketImplementationReportTool);
 impl_from_backend!(TicketMarkReadyTool);
 impl_from_backend!(TicketIntakeReadyTool);
@@ -2254,7 +2237,6 @@ pub fn ticket_tools(backend: impl Into<TicketToolBackend>) -> Vec<ToolDefinition
         tool_definition::<ShowTicketTool>("ShowTicket", backend.clone()),
         tool_definition::<TicketCommentTool>("TicketComment", backend.clone()),
         tool_definition::<TicketPlanTool>("TicketPlan", backend.clone()),
-        tool_definition::<TicketDecisionTool>("TicketDecision", backend.clone()),
         tool_definition::<TicketImplementationReportTool>(
             "TicketImplementationReport",
             backend.clone(),
@@ -2686,8 +2668,8 @@ mod tests {
             before.events[0].event_ref
         );
         assert_eq!(clipped["initial_post"]["author"], "creator");
-        let decision = tool_by_name(backend.clone(), "TicketDecision");
-        decision
+        let system_post = tool_by_name(backend.clone(), "TicketPlan");
+        system_post
             .execute(
                 &json!({"ticket": reference.id, "body": "Immutable judgment"}).to_string(),
                 Default::default(),
@@ -2956,7 +2938,6 @@ mod tests {
                 "TicketEditPost",
                 "TicketComment",
                 "TicketPlan",
-                "TicketDecision",
                 "TicketImplementationReport",
                 "TicketMarkReady",
                 "TicketIntakeReady",
@@ -3624,7 +3605,6 @@ mod tests {
             "TicketEditPost",
             "TicketComment",
             "TicketPlan",
-            "TicketDecision",
             "TicketImplementationReport",
             "TicketMarkReady",
             "TicketQueue",
@@ -3644,7 +3624,7 @@ mod tests {
             );
             if matches!(
                 name,
-                "TicketComment" | "TicketPlan" | "TicketDecision" | "TicketImplementationReport"
+                "TicketComment" | "TicketPlan" | "TicketImplementationReport"
             ) {
                 assert!(!properties.contains_key("role"), "{name} exposes role");
             }

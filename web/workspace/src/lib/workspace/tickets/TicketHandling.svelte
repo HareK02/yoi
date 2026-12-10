@@ -57,9 +57,9 @@
     busy = true; error = null; pending = operation; pendingKind = kind; savedNotice = null;
     try {
       if (kind === "answer") {
-        const receipt = await workspaceApiJsonWithBody(operation.path, { method: operation.method, body: operation.body }, parseAnswerReceipt, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+        await workspaceApiJsonWithBody(operation.path, { method: operation.method, body: operation.body }, parseAnswerReceipt, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
         if (!alive) return;
-        savedNotice = `Answer saved to assignment ${receipt.assignment_id}, input ${receipt.input_event_id}. Handling status is unchanged.`;
+        savedNotice = "Comment saved for the Subject. Handling status is unchanged.";
         answer = "";
       } else {
         const result = await workspaceApiJsonWithBody(operation.path, { method: operation.method, body: operation.body }, parseTicketRoleAssignmentMutationResponse, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
@@ -172,9 +172,9 @@
     {#if ticket.action_eligibility.can_unassign_orchestrator}<button class="workspace-danger-button" disabled={busy || pending !== null} onclick={() => { if (confirm("Release responsibility? This does not stop any running Worker.")) delegate(true); }}>Release assignment</button>{/if}
   </div>
   {#if ticket.state === "open" && current?.last_event_id && current.tracking && current.tracking.status !== "done" && current.principal.kind === "subject"}
-    <form class="ticket-control-form ticket-answer" onsubmit={submitAnswer}>
-      <label>Answer / continue this handling<textarea bind:value={answer} rows="3" required disabled={busy || pending !== null}></textarea></label>
-      <button class="workspace-secondary-button" disabled={busy || pending !== null || !answer.trim()}>Send answer to this assignment</button>
+    <form class="ticket-control-form ticket-subject-comment" aria-label="Send comment to Subject" onsubmit={submitAnswer}>
+      <label>Comment to Subject<textarea bind:value={answer} rows="3" required disabled={busy || pending !== null}></textarea></label>
+      <button class="workspace-secondary-button" disabled={busy || pending !== null || !answer.trim()}>Send comment to Subject</button>
     </form>
   {/if}
   <details class="ticket-assignment-history"><summary>Past assignment and release history</summary>

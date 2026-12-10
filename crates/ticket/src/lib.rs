@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod assignment_answer;
+mod comment_inputs;
 pub use assignment_answer::*;
 mod assignment_tracking;
 mod worker_assignment_history;
@@ -446,7 +447,6 @@ pub enum TicketEventKind {
     Create,
     Comment,
     Plan,
-    Decision,
     ImplementationReport,
     StateChanged,
     TagsChanged,
@@ -463,7 +463,6 @@ impl TicketEventKind {
             Self::Create => "create",
             Self::Comment => "comment",
             Self::Plan => "plan",
-            Self::Decision => "decision",
             Self::ImplementationReport => "implementation_report",
             Self::StateChanged => "state_changed",
             Self::TagsChanged => "tags_changed",
@@ -480,7 +479,6 @@ impl TicketEventKind {
             Self::Create => "Created".to_string(),
             Self::Comment => "Comment".to_string(),
             Self::Plan => "Plan".to_string(),
-            Self::Decision => "Decision".to_string(),
             Self::ImplementationReport => "Implementation report".to_string(),
             Self::StateChanged => "State changed".to_string(),
             Self::TagsChanged => "Tags changed".to_string(),
@@ -499,7 +497,6 @@ impl From<&str> for TicketEventKind {
             "create" => Self::Create,
             "comment" => Self::Comment,
             "plan" => Self::Plan,
-            "decision" => Self::Decision,
             "implementation_report" => Self::ImplementationReport,
             "review" => Self::Comment,
             "state_changed" => Self::StateChanged,
@@ -1645,8 +1642,19 @@ pub struct TicketDocument {
     pub raw_frontmatter: BTreeMap<String, String>,
 }
 
+/// Frozen continuing-input payload, independent of the editable comment body.
+/// Assignment is retained delivery context, never required for ordinary conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketSentInput {
+    pub assignment_id: String,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TicketEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_input: Option<TicketSentInput>,
     /// Persisted identity, independent of display position and legacy event_id attributes.
     #[serde(default)]
     pub event_ref: String,
@@ -2940,7 +2948,13 @@ impl SqliteTicketBackend {
             let mut attributes = self.load_event_attributes(conn, ticket_id, index)?;
             attributes.insert("event_id".to_string(), event_ref.clone());
             attributes.insert("event_sequence".to_string(), index.to_string());
+            let sent_input = conn.query_row(
+                "SELECT assignment_id, body FROM typed_ticket_assignment_comment_inputs WHERE workspace_id=?1 AND ticket_id=?2 AND event_index=?3",
+                params![self.workspace_id, ticket_id, index],
+                |row| Ok(TicketSentInput { assignment_id: row.get(0)?, body: row.get(1)? }),
+            ).optional().map_err(sqlite_err)?;
             events.push(TicketEvent {
+                sent_input,
                 event_ref,
                 is_initial: index == -1,
                 edited_at,
@@ -3274,6 +3288,7 @@ impl TicketBackend for SqliteTicketBackend {
                     raw_frontmatter: BTreeMap::new(),
                 },
                 events: vec![TicketEvent {
+                    sent_input: None,
                     event_ref: String::new(),
                     is_initial: true,
                     edited_at: None,
@@ -3427,6 +3442,11 @@ impl TicketBackend for SqliteTicketBackend {
     }
 
     fn add_event(&self, id: TicketIdOrSlug, event: NewTicketEvent) -> Result<()> {
+        if matches!(event.kind.as_str(), "decision" | "assignment_answer") {
+            return Err(TicketError::Conflict(
+                "Retired post kinds are not accepted; append a comment".into(),
+            ));
+        }
         self.with_write(|conn| {
             let ticket_id = self.resolve_ticket_id(conn, id)?;
             let at = now_utc();
@@ -3434,6 +3454,7 @@ impl TicketBackend for SqliteTicketBackend {
                 conn,
                 &ticket_id,
                 &TicketEvent {
+                    sent_input: None,
                     event_ref: String::new(),
                     is_initial: false,
                     edited_at: None,
@@ -3471,6 +3492,7 @@ impl TicketBackend for SqliteTicketBackend {
                 conn,
                 &ticket_id,
                 &TicketEvent {
+                    sent_input: None,
                     event_ref: String::new(),
                     is_initial: false,
                     edited_at: None,
@@ -3551,7 +3573,7 @@ impl TicketBackend for SqliteTicketBackend {
             self.insert_case_history(conn, &ticket_id, &entry, &fingerprint)?;
             conn.execute("UPDATE typed_tickets SET workflow_state = ?3, workflow_state_explicit = 1, status = ?3, updated_at = ?4, resolution = CASE WHEN ?3 = 'closed' THEN ?5 ELSE NULL END WHERE workspace_id = ?1 AND ticket_id = ?2", params![self.workspace_id, ticket_id, state.as_str(), at, request.explanation]).map_err(sqlite_err)?;
             let kind = if matches!(request.action, TicketCaseAction::Close { .. }) { TicketEventKind::Close } else { TicketEventKind::StateChanged };
-            self.insert_event(conn, &ticket_id, &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+            self.insert_event(conn, &ticket_id, &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                 heading: Some(kind.heading()), kind, author: Some(entry.author), at: Some(at), status: Some(state.to_string()), from: Some(previous.meta.workflow_state.to_string()), to: Some(state.to_string()), reason: Some(request.explanation.clone()), state_field: Some("case".into()), body: MarkdownText::new(&request.explanation), references: request.references.clone(),
                 attributes: BTreeMap::from([("operation_key".into(), request.operation_key.clone()), ("fingerprint_version".into(), "case-update-v1".into()), ("request_fingerprint".into(), fingerprint.clone()), ("case_action".into(), serde_json::to_string(&request.action).map_err(sqlite_err)?), ("expected_content_digest".into(), request.expected_content_digest.clone())]),
             })?;
@@ -3610,7 +3632,7 @@ impl TicketBackend for SqliteTicketBackend {
                 self.insert_event(
                     conn,
                     &ticket_id,
-                    &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+                    &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                         kind: TicketEventKind::IntakeSummary,
                         author: summary.author,
                         at: None,
@@ -3629,7 +3651,7 @@ impl TicketBackend for SqliteTicketBackend {
             self.insert_event(
                 conn,
                 &ticket_id,
-                &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+                &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                     kind: TicketEventKind::StateChanged,
                     author: Some(request.author.unwrap_or_else(default_author)),
                     at: Some(at.clone()),
@@ -3695,7 +3717,7 @@ impl TicketBackend for SqliteTicketBackend {
                 "UPDATE typed_tickets SET queued_by = ?3, queued_at = ?4, updated_at = ?4 WHERE workspace_id = ?1 AND ticket_id = ?2",
                 params![self.workspace_id, requested_ticket, queued_by, at],
             ).map_err(sqlite_err)?;
-            self.insert_event(conn, &requested_ticket, &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+            self.insert_event(conn, &requested_ticket, &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                 kind: TicketEventKind::StateChanged,
                 author: Some(queued_by.to_owned()),
                 at: Some(at),

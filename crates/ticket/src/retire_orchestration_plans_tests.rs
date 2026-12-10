@@ -2,6 +2,17 @@ use crate::*;
 use rusqlite::types::Value;
 use std::collections::BTreeMap;
 
+fn compose_retired_host_boundary(conn: &Connection) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(sqlite_err)?;
+    let result = migrate_historical_sqlite_ticket_schema_in_transaction(
+        conn,
+        HistoricalTicketSchemaTarget::PlanRetired17,
+    );
+    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .map_err(sqlite_err)?;
+    result
+}
+
 fn old_database(conn: &Connection, count: usize) {
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     conn.execute_batch(include_str!("../tests/fixtures/schema16.sql"))
@@ -39,15 +50,13 @@ fn old_database(conn: &Connection, count: usize) {
         body: "Existing continuing input".into(),
     };
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    sqlite_answer_ticket_assignment_in_transaction(
-        conn,
-        "w",
-        "t",
-        &answer,
-        &serde_json::json!({"kind":"account","account_id":"human","user_id":"human"}),
-        "human",
-    )
-    .unwrap();
+    // Frozen schema16 fixture: do not invoke the current comment writer here.
+    conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body,author,at) VALUES('w','t',8,'t:8','assignment_answer',?1,'human','original answer time')", [&answer.body]).unwrap();
+    conn.execute_batch("INSERT INTO typed_ticket_event_attributes VALUES('w','t',8,'orchestrator_assignment_id','assignment'),('w','t',8,'operation_key','answer-key');").unwrap();
+    let input =
+        serde_json::to_string(&serde_json::json!({"kind":"assignment_answer","answer":answer}))
+            .unwrap();
+    conn.execute("INSERT INTO typed_ticket_assignment_tracking_operations VALUES('w','answer-key','t',?1,'{}','{}')", [input]).unwrap();
     conn.execute_batch("COMMIT").unwrap();
     for index in 0..count {
         let workspace = if index % 2 == 0 { "w" } else { "other" };
@@ -97,7 +106,8 @@ fn unaffected(conn: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
 fn no_plan_storage(conn: &Connection) {
     let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='typed_ticket_orchestration_plans')",[],|r|r.get(0)).unwrap();
     assert!(!exists);
-    verify_sqlite_ticket_schema(conn).unwrap();
+    verify_historical_sqlite_ticket_schema(conn, HistoricalTicketSchemaTarget::PlanRetired17)
+        .unwrap();
 }
 
 #[test]
@@ -111,7 +121,7 @@ fn retirement_preserves_every_row_across_workspaces_without_turning_memos_into_a
     let original_events = rows(&conn, "typed_ticket_events");
     let before = unaffected(&conn);
     let history = rows(&conn, "ticket_schema_migrations");
-    migrate_sqlite_ticket_schema(&conn).unwrap();
+    compose_retired_host_boundary(&conn).unwrap();
     no_plan_storage(&conn);
     assert_eq!(unaffected(&conn), before);
     assert_eq!(
@@ -189,7 +199,7 @@ fn retirement_preserves_every_row_across_workspaces_without_turning_memos_into_a
     drop(statement);
     drop(conn);
     let reopened = Connection::open(path).unwrap();
-    migrate_sqlite_ticket_schema(&reopened).unwrap();
+    compose_retired_host_boundary(&reopened).unwrap();
     no_plan_storage(&reopened);
     assert_eq!(rows(&reopened, "typed_ticket_events"), events);
     assert_eq!(unaffected(&reopened), before);
@@ -209,12 +219,12 @@ fn empty_old_database_and_fresh_database_retire_storage_and_reopen_without_extra
         } else {
             Vec::new()
         };
-        migrate_sqlite_ticket_schema(&conn).unwrap();
+        compose_retired_host_boundary(&conn).unwrap();
         no_plan_storage(&conn);
         assert_eq!(rows(&conn, "typed_ticket_events"), original);
         drop(conn);
         let conn = Connection::open(path).unwrap();
-        migrate_sqlite_ticket_schema(&conn).unwrap();
+        compose_retired_host_boundary(&conn).unwrap();
         no_plan_storage(&conn);
         assert_eq!(rows(&conn, "typed_ticket_events"), original);
     }
@@ -229,7 +239,7 @@ fn failed_preservation_rolls_back_all_comments_table_drop_and_receipt_then_can_r
     let history = rows(&conn, "ticket_schema_migrations");
     conn.execute_batch("CREATE TRIGGER reject_second_preserved_memo BEFORE INSERT ON typed_ticket_events WHEN NEW.heading='Historical memo from retired storage' AND EXISTS(SELECT 1 FROM typed_ticket_events WHERE heading='Historical memo from retired storage') BEGIN SELECT RAISE(ABORT,'injected preservation failure'); END;").unwrap();
     assert!(
-        migrate_sqlite_ticket_schema(&conn)
+        compose_retired_host_boundary(&conn)
             .unwrap_err()
             .to_string()
             .contains("injected preservation failure")
@@ -239,7 +249,7 @@ fn failed_preservation_rolls_back_all_comments_table_drop_and_receipt_then_can_r
     assert_eq!(rows(&conn, "ticket_schema_migrations"), history);
     conn.execute_batch("DROP TRIGGER reject_second_preserved_memo")
         .unwrap();
-    migrate_sqlite_ticket_schema(&conn).unwrap();
+    compose_retired_host_boundary(&conn).unwrap();
     no_plan_storage(&conn);
     assert_eq!(rows(&conn, "typed_ticket_events").len(), events.len() + 3);
 }
@@ -255,7 +265,7 @@ fn retirement_keeps_maximum_legacy_text_and_json_escaping_without_truncation() {
         "UPDATE typed_ticket_orchestration_plans SET note=?1, accepted_summary=?2, accepted_role_plan=?3",
         params![note, summary, roles],
     ).unwrap();
-    migrate_sqlite_ticket_schema(&conn).unwrap();
+    compose_retired_host_boundary(&conn).unwrap();
     let body: String = conn.query_row(
         "SELECT body FROM typed_ticket_events WHERE heading='Historical memo from retired storage'",
         [], |r| r.get(0),

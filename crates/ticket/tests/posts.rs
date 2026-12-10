@@ -132,7 +132,7 @@ fn editing_rejects_system_judgments_other_tickets_and_missing_identity() {
     let first = backend.create(NewTicket::new("first")).unwrap();
     let second = backend.create(NewTicket::new("second")).unwrap();
     let mut event = comment("System judgment", "system");
-    event.kind = TicketEventKind::Decision;
+    event.kind = TicketEventKind::Plan;
     backend.add_event(first.id.clone().into(), event).unwrap();
     let ticket = backend.show(first.id.clone().into()).unwrap();
     let system = &ticket.events[1];

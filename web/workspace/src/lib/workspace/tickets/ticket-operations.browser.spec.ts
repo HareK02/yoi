@@ -57,7 +57,7 @@ function reads(path: string, row: TicketAssignmentTrackingProjection) {
   }
   throw new Error(`Unexpected read ${path}`);
 }
-test("an answer response loss keeps exact assignment/event/key/body for retry even when observed responsibility changes", async () => {
+test("a comment to Subject response loss keeps exact assignment/event/key/body for retry even when observed responsibility changes", async () => {
   const row = assignment();
   const sent: string[] = [];
   let attempts = 0;
@@ -84,14 +84,14 @@ test("an answer response loss keeps exact assignment/event/key/body for retry ev
     refresh,
   });
   await fireEvent.input(
-    view.getByLabelText("Answer / continue this handling"),
+    view.getByLabelText("Comment to Subject"),
     { target: { value: "Use option B" } },
   );
-  await fireEvent.click(view.getByText("Send answer to this assignment"));
+  await fireEvent.click(view.getByText("Send comment to Subject"));
   await waitFor(() => expect(view.getByText(/Outcome unknown\./)).toBeTruthy());
   await view.rerender({ ticket: detail(assignment("delegation-2")) });
   expect(
-    (view.getByText("Send answer to this assignment") as HTMLButtonElement)
+    (view.getByText("Send comment to Subject") as HTMLButtonElement)
       .disabled,
   ).toBe(true);
   await fireEvent.click(view.getByText("Retry exact operation"));

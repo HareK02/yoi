@@ -320,6 +320,13 @@ fn historical(conn: &Connection) {
       INSERT INTO ticket_assignment_operations(workspace_id,operation_id,action,ticket_id,role,principal_kind,runtime_id,worker_id,created_at,claim_state,failure_reason)
         VALUES('w','failed','assign','t','worker','worker','failed-runtime','failed-worker','failed-time','failed','original failure');
     ").unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    crate::migrate_historical_sqlite_ticket_schema_in_transaction(
+        conn,
+        crate::HistoricalTicketSchemaTarget::PlanRetired17,
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     // Historical non-Subject orchestrators predate the guard. Restore the canonical
     // guard after seeding evidence, without weakening the migration input contract.
     let trigger: String = conn.query_row("SELECT sql FROM sqlite_schema WHERE name='typed_ticket_assignment_orchestrator_principal_insert'",[],|r|r.get(0)).unwrap();
@@ -435,6 +442,13 @@ fn post_migration_database() -> Connection {
         "INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES('w','t','t','Evidence','open','task','P2','open',1);",
     ).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    migrate_historical_sqlite_ticket_schema_in_transaction(
+        &conn,
+        HistoricalTicketSchemaTarget::PlanRetired17,
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     migrate_sqlite_ticket_schema(&conn).unwrap();
     conn
 }

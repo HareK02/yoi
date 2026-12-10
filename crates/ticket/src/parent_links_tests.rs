@@ -361,6 +361,13 @@ fn parent_schema_preimage() -> Connection {
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     conn.execute_batch(include_str!("../tests/fixtures/schema16.sql"))
         .unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    crate::migrate_historical_sqlite_ticket_schema_in_transaction(
+        &conn,
+        crate::HistoricalTicketSchemaTarget::PlanRetired17,
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     conn
 }
 

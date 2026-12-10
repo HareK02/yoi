@@ -1811,3 +1811,46 @@ async fn assignment_delivery_cached_pending_stops_after_positive_ack_but_unknown
         Ok(())
     }).unwrap();
 }
+
+// Production Store + Ticket backend + API projection: the editable post is not
+// the sent input, and an unknown Runtime receipt must keep its original bytes.
+#[tokio::test]
+async fn comment_input_edit_preserves_pending_delivery_snapshot_receipt_and_handling() {
+    use ticket::TicketBackend;
+    let (directory, store) = delivery_tracking_fixture().await;
+    delivery_tracking_assign(&store, "a", "assign-a");
+    let source = delivery_tracking_source();
+    let initial = delivery_store_reserve_initial(&store, &source);
+    store.ack_ticket_assignment_delivery("w", &initial.delivery_id, &source).unwrap();
+    let before = store.get_ticket_assignment_tracking("w", "tracking", "a").unwrap();
+    delivery_store_answer(&store, "comment-input-key");
+    let input = store.list_pending_ticket_assignment_deliveries("w", 100).unwrap().remove(0);
+    let reserved = store.reserve_ticket_assignment_delivery("w", "a", &input.input_event_id, &source).unwrap();
+    store.prepare_ticket_assignment_delivery_content("w", &reserved.delivery_id, "fixed request bytes", &source).unwrap();
+    let backend = ticket::SqliteTicketBackend::open_verified(directory.path().join("workspace.db"), "w").unwrap();
+    let original = backend.show("tracking".into()).unwrap().events.last().unwrap().clone();
+    assert_eq!(original.kind, ticket::TicketEventKind::Comment);
+    assert_eq!(original.sent_input.as_ref().unwrap().body, "Explicit continuing answer");
+    backend.edit_post("tracking".into(), ticket::TicketPostEdit {
+        event_ref: original.event_ref.clone(), expected_body: original.body.clone(),
+        body: ticket::MarkdownText::new("Edited conversation, not a resend"), author: "fixture-editor".into(),
+    }).unwrap();
+    let post = backend.show("tracking".into()).unwrap().events.last().unwrap().clone();
+    assert_eq!(post.event_ref, original.event_ref);
+    assert_eq!(post.author, original.author);
+    assert_eq!(post.sent_input, original.sent_input);
+    let public = crate::authority::ticket_event_detail(0, &post);
+    assert!(public.editable);
+    assert_eq!(public.kind, "comment");
+    assert_eq!(public.sent_input.unwrap().body, "Explicit continuing answer");
+    assert_eq!(public.body.as_deref(), Some("Edited conversation, not a resend"));
+    assert_eq!(store.list_pending_ticket_assignment_deliveries("w", 100).unwrap(), vec![reserved.clone()]);
+    assert_eq!(store.prepare_ticket_assignment_delivery_content("w", &reserved.delivery_id, "new renderer bytes", &source).unwrap(), "fixed request bytes");
+    delivery_store_answer(&store, "comment-input-key");
+    assert_eq!(store.get_ticket_assignment_tracking("w", "tracking", "a").unwrap(), before);
+    assert_eq!(backend.show("tracking".into()).unwrap().events.len(), 2);
+    drop(backend);
+    drop(store);
+    let store = SqliteWorkspaceStore::open_for_test(directory.path().join("workspace.db")).unwrap();
+    assert_eq!(store.list_pending_ticket_assignment_deliveries("w", 100).unwrap(), vec![reserved]);
+}

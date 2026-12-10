@@ -389,43 +389,46 @@ impl FailureTail {
 
 type Shape = BTreeMap<String, (String, String, Vec<String>)>;
 pub(super) fn current_reference() -> Result<Connection> {
-    reference_for(super::LATEST_SCHEMA_VERSION)
+    reference_for(super::LATEST_SCHEMA_VERSION, false)
 }
 
-fn reference_for(current: i64) -> Result<Connection> {
+fn reference_for(current: i64, results_first: bool) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     super::configure_sqlite(&conn)?;
-    if current >= 151 {
+    if current >= 154 || (current == 153 && !results_first) {
         ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
     } else {
         let tx = conn.unchecked_transaction()?;
-        ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
-            &tx,
-            ticket::HistoricalTicketSchemaTarget::PlanRetired17,
-        )
-        .map_err(invalid)?;
+        let target = if current >= 151 {
+            ticket::HistoricalTicketSchemaTarget::RelatedWorkers18
+        } else {
+            ticket::HistoricalTicketSchemaTarget::PlanRetired17
+        };
+        ticket::migrate_historical_sqlite_ticket_schema_in_transaction(&tx, target)
+            .map_err(invalid)?;
         tx.commit()?;
     }
     merge_request::migrate(&conn).map_err(invalid)?;
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
     let tx = conn.unchecked_transaction()?;
     super::create_workspace_schema_for_ticket(&tx, current >= 151)?;
-    tx.execute_batch(super::backend_job_result_handling::SCHEMA)?;
-    super::backend_job_result_handling::install_notification_guard(&tx)?;
+    if current >= 154 || (current == 153 && results_first) {
+        tx.execute_batch(super::backend_job_result_handling::SCHEMA)?;
+        super::backend_job_result_handling::install_notification_guard(&tx)?;
+    }
+    super::ticket_worker_separation::verify_workspace_ticket_boundary(
+        &tx,
+        if current == 153 && results_first {
+            152
+        } else {
+            current
+        },
+    )?;
     tx.commit()?;
     Ok(conn)
 }
-fn reference_shape(current: i64) -> Result<Shape> {
-    let conn = reference_for(current)?;
-    if current < 153 {
-        conn.execute_batch("DROP TRIGGER backend_job_result_handling_completed; DROP TABLE backend_job_result_handling; DROP TRIGGER notification_job_source_guard;
-        CREATE TRIGGER notification_job_source_guard BEFORE INSERT ON notification_sources WHEN NEW.role='backend_job' BEGIN
-        SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM backend_jobs j JOIN backend_job_attempts a USING(workspace_id,job_id)
-        WHERE j.workspace_id=NEW.workspace_id AND j.job_id=json_extract(NEW.facts_json,'$.backend_job.job_id') AND a.attempt_id=json_extract(NEW.facts_json,'$.backend_job.attempt_id')
-        AND j.state='completed' AND a.state='completed' AND a.attempt=j.current_attempt AND j.result_digest=json_extract(NEW.facts_json,'$.result_digest'))
-        THEN RAISE(ABORT,'Job notification requires a committed current result') END;
-        END;")?;
-    }
+fn reference_shape(current: i64, results_first: bool) -> Result<Shape> {
+    let conn = reference_for(current, results_first)?;
     if current < 152 {
         conn.execute_batch("DROP TRIGGER external_workdir_retired_grant_identity; DROP TRIGGER external_workdir_retired_registry_identity; DROP TABLE external_workdir_cleanup_receipts;")?;
     }
@@ -441,14 +444,18 @@ fn reference_shape(current: i64) -> Result<Shape> {
     }
     snapshot(&conn)
 }
-fn expected(current: i64) -> Result<&'static Shape> {
-    static SHAPES: OnceLock<std::result::Result<BTreeMap<i64, Shape>, String>> = OnceLock::new();
+fn expected(current: i64, results_first: bool) -> Result<&'static Shape> {
+    static SHAPES: OnceLock<std::result::Result<BTreeMap<(i64, bool), Shape>, String>> =
+        OnceLock::new();
     SHAPES
         .get_or_init(|| {
             (|| {
                 let mut shapes = BTreeMap::new();
                 for v in super::OLDEST_SCHEMA_VERSION..=super::LATEST_SCHEMA_VERSION {
-                    shapes.insert(v, reference_shape(v)?);
+                    shapes.insert((v, false), reference_shape(v, false)?);
+                    if v == 153 {
+                        shapes.insert((v, true), reference_shape(v, true)?);
+                    }
                 }
                 Ok::<_, Error>(shapes)
             })()
@@ -456,11 +463,14 @@ fn expected(current: i64) -> Result<&'static Shape> {
         })
         .as_ref()
         .map_err(invalid)?
-        .get(&current)
+        .get(&(current, current == 153 && results_first))
         .ok_or_else(|| invalid("missing supported reference"))
 }
 fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
-    let expected = expected(current)?;
+    let expected = expected(
+        current,
+        super::backend_job_result_handling::results_first_history(conn, current)?,
+    )?;
     let actual = snapshot(conn)?;
     verify_assignment_workspace_parents(conn)?;
     let receipts = super::workspace_schema_migration_history(conn)?;
@@ -518,7 +528,7 @@ fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
             return Err(invalid(format!("schema drift: {name}")));
         }
     }
-    super::ticket_worker_separation::verify_ticket_boundary(conn, current >= 151)?;
+    super::ticket_worker_separation::verify_workspace_ticket_boundary(conn, current)?;
     super::objective_retirement::verify_shape(conn, current)?;
     super::backend_job_current::verify(conn)?;
     Ok(())
