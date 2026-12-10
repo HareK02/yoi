@@ -641,7 +641,7 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     reason: optionalNullableString(item.reason, `${label}.reason`),
     references: strings(item.references, `${label}.references`),
     sequence: integer(item.sequence, `${label}.sequence`),
-    ...(item.sent_input === undefined ? {} : {
+    ...(item.sent_input == null ? {} : {
       sent_input: parseTicketSentInput(item.sent_input, `${label}.sent_input`),
     }),
     state_field: optionalNullableString(

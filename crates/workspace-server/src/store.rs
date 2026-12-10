@@ -15565,6 +15565,10 @@ fn create_workspace_schema_structure_from_sql(
                 ticket::TICKET_ASSIGNMENT_SCHEMA_SQL,
             )
             .replace(
+                "-- Repository registration removal schema is composed by store.rs.",
+                repository_unregistration::SCHEMA,
+            )
+            .replace(
                 "-- Subject deletion schema is composed by store.rs.",
                 include_str!("subject_deletion_schema.sql"),
             ),

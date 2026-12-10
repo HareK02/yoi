@@ -187,8 +187,10 @@ fn repository_unregister_migration_preserves_rows_and_rolls_back_on_failure() {
     store.with_conn(|conn| {
         conn.execute_batch("DROP TRIGGER repository_retired_identity; DROP TRIGGER workdir_create_repository_insert; DROP TRIGGER workdir_create_repository_retry; DROP TABLE repository_unregistration_receipts; UPDATE __yoi_schema_migrations SET version=153 WHERE version=154;")?;
         storage_formats::verify_history(conn, 153)?;
-        // A noncanonical preimage is rejected without mutating rows or receipts.
-        conn.execute_batch("CREATE TRIGGER repository_retired_identity BEFORE INSERT ON repositories BEGIN SELECT 1; END;")?;
+        // Force failure after the receipt table DDL, not in preflight validation.
+        // This unrelated migration-table trigger collides with the new trigger name.
+        conn.execute_batch("CREATE TRIGGER repository_retired_identity BEFORE INSERT ON __yoi_schema_migrations BEGIN SELECT 1; END;")?;
+        storage_formats::verify_history(conn, 153)?;
         assert!(migrate(conn).is_err());
         assert!(!table_exists(conn, "repository_unregistration_receipts")?);
         assert_eq!(current_schema_version(conn)?,153);
@@ -264,6 +266,47 @@ fn repository_unregister_configuration_binding_is_current_not_historical() {
         assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM workspace_config_tree_history WHERE workspace_id='ws')", [], |row| row.get::<_,bool>(0))?);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn repository_unregister_failed_delete_rolls_back_success_receipt_and_registration() {
+    let (dir, store, record) = fixture();
+    store.with_conn(|conn| {
+        conn.execute_batch("CREATE TRIGGER fail_repository_delete BEFORE DELETE ON repositories BEGIN SELECT RAISE(ABORT, 'injected delete failure after receipt insert'); END;")?;
+        Ok(())
+    }).unwrap();
+    let error = store
+        .unregister_repository("ws", "project", "owner", &request(), "2")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("injected delete failure"),
+        "{error}"
+    );
+    assert_eq!(
+        store.get_repository_by_key("ws", "project").unwrap(),
+        Some(record)
+    );
+    assert!(!store.repository_was_unregistered("ws", "project").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("source/keep")).unwrap(),
+        "untouched"
+    );
+    store
+        .with_conn(|conn| {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM repository_unregistration_receipts",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                0
+            );
+            conn.execute_batch("DROP TRIGGER fail_repository_delete;")?;
+            Ok(())
+        })
+        .unwrap();
+    // Rolled-back receipt cannot poison an exact retry or falsely report success.
+    assert_eq!(remove(&store, &request()).outcome, Outcome::Unregistered);
 }
 
 #[test]
