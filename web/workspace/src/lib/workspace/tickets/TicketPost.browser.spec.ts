@@ -107,8 +107,15 @@ test.each([false, true])("edited comment discloses its frozen sent text (shorten
   expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
 });
 
+test("null sent input is absent under the optional-nullable API contract and never replaces current text", () => {
+  const value = parseTicketEvent(post({ body: "Current text", sent_input: null }));
+  expect(value).not.toHaveProperty("sent_input");
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getByText("Current text")).toBeTruthy();
+  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
+});
+
 test.each([
-  ["null", null],
   ["extra private request field", { assignment_id: "assignment-1", body: "Sent text", body_truncated: false, runtime_request: {} }],
   ["missing assignment", { body: "Sent text", body_truncated: false }],
   ["missing body", { assignment_id: "assignment-1", body_truncated: false }],
