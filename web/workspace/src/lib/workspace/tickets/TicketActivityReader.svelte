@@ -5,8 +5,9 @@
   import { normalizeActivityConversation, readActivityMembers } from "./ticket-activity-reader.ts";
   import TicketActivity from "./TicketActivity.svelte";
 
-  const { ticket, posts, path, busy, openPost } = $props<{
+  const { ticket, refreshToken, posts, path, busy, openPost } = $props<{
     ticket: TicketDetail;
+    refreshToken?: object;
     posts: readonly TicketEventDetail[];
     path: string;
     busy: boolean;
@@ -18,7 +19,8 @@
 
   $effect(() => {
     const currentPath = path;
-    // 同Ticketの最新detail到着・手動refreshでだけ名簿を再読する。投稿の範囲追加では再購読しない。
+    // 同値detailのroute再配信も名簿の更新契機にする。本文/rangeのresetとは分ける。
+    const delivery = refreshToken;
     const snapshot = ticket;
     const controller = new AbortController();
     let active = true;
@@ -26,7 +28,7 @@
       members = null;
       membershipNotice = "Loading conversation members; participation is not work in progress.";
       void readActivityMembers(currentPath, controller.signal).then(value => {
-        if (!active || snapshot.id !== ticket.id || currentPath !== path) return;
+        if (!active || snapshot.id !== ticket.id || currentPath !== path || delivery !== refreshToken) return;
         members = value;
         membershipNotice = null;
       }).catch(cause => {
