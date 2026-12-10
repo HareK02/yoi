@@ -796,7 +796,7 @@ impl WipMountRegistry {
             || projection.object.name != object.name
             || projection.object.r#ref != object.r#ref
             || projection.object.validator != object.validator
-            || projection.object.description != object.description
+            || projection.object.documentation != object.documentation
         {
             return Err(WipMountError::InvalidProjection {
                 route: projection.route,
@@ -1849,7 +1849,10 @@ impl WipHost {
             };
             return Some(Object {
                 name,
-                description: Some("WIP Worldspace namespace".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "WIP Worldspace namespace".into(),
+                    details: String::new(),
+                },
                 interfaces: Vec::new(),
                 r#ref: Some(format!("namespace:{path}")),
                 validator: Some(self.generation.clone()),
@@ -2224,39 +2227,38 @@ fn compatibility_projection(
     let validator = digest.finalize().to_vec();
     let descriptor = InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: meta.description.clone(),
-            details: Some(format!(
+            details: format!(
                 "Compatibility projection of tool `{}`. The `input` parameter preserves and is validated against this exact JSON Schema before the original tool runs:\n{}",
                 meta.name, schema
-            )),
-        }),
+            ),
+        },
         types: Vec::new(),
         operations: vec![OperationDeclaration {
             name: "call".into(),
-            documentation: Some(Documentation {
+            documentation: Documentation {
                 summary: format!("Invoke {} through its existing authority boundary", meta.name),
-                details: Some(
+                details:
                     "Pass the original tool argument object as `input`; IDs remain ordinary values and are never interpreted as Worldspace object paths."
                         .into(),
-                ),
-            }),
+            },
             parameters: vec![ParameterDeclaration {
                 name: "input".into(),
                 required: true,
-                documentation: Some(Documentation {
+                documentation: Documentation {
                     summary: format!(
                         "Pass the original tool arguments unchanged as input. The WIP type is a structural guide; JSON-only shapes remain json, not tagged unions. Authoritative input JSON Schema (including all constraints and local definitions): {schema}"
                     ),
-                    details: Some(schema),
-                }),
+                    details: schema,
+                },
                 r#type: compatibility_schema::input_type(&meta.input_schema),
             }],
             returns: ReturnDeclaration {
-                documentation: Some(Documentation {
+                documentation: Documentation {
                     summary: "Existing ToolOutput projected as JSON".into(),
-                    details: None,
-                }),
+                    details: String::new(),
+                },
                 r#type: TypeExpr::Json,
             },
         }],
@@ -2271,7 +2273,10 @@ fn compatibility_projection(
         kind: WipProjectionKind::Compatibility,
         object: Object {
             name: meta.name.clone(),
-            description: Some(meta.description),
+            documentation: wip_protocol::Documentation {
+                summary: meta.description,
+                details: String::new(),
+            },
             interfaces: vec![interface.clone()],
             r#ref: Some(format!("tool:{}", meta.name)),
             validator: Some(validator.clone()),
@@ -3394,7 +3399,7 @@ mod tests {
             definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("operation call(")
+                .contains("operation call\n")
         );
         let tree = transport_output_json(
             tools
@@ -3541,7 +3546,7 @@ mod tests {
             documentation: documentation(name),
             parameters: Vec::new(),
             returns: ReturnDeclaration {
-                documentation: None,
+                documentation: Default::default(),
                 r#type: TypeExpr::Unit,
             },
         }
@@ -3560,7 +3565,10 @@ mod tests {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: "A-1".into(),
-                description: Some("host-resolved asset".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "host-resolved asset".into(),
+                    details: String::new(),
+                },
                 interfaces: vec![root_reference("test.asset/item/v1")],
                 r#ref: Some("asset:A-1".into()),
                 validator: Some(vec![1]),
@@ -4288,7 +4296,7 @@ mod tests {
             Some(WipDynamicItem {
                 object: Object {
                     name: item_reference.into(),
-                    description: None,
+                    documentation: Default::default(),
                     interfaces: vec![root_reference("test.dynamic/v1")],
                     r#ref: Some(format!("record:{item_reference}")),
                     validator: Some(self.content.lock().unwrap().as_bytes().to_vec()),
@@ -5267,11 +5275,11 @@ mod tests {
         }
     }
 
-    fn documentation(summary: &str) -> Option<Documentation> {
-        Some(Documentation {
+    fn documentation(summary: &str) -> Documentation {
+        Documentation {
             summary: summary.into(),
-            details: None,
-        })
+            details: String::new(),
+        }
     }
 
     fn native_typed_projection() -> WipProjection {
@@ -5281,7 +5289,10 @@ mod tests {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: "typed".into(),
-                description: Some("native typed sample".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "native typed sample".into(),
+                    details: String::new(),
+                },
                 interfaces: vec![root_reference("yoi.native/typed/v1")],
                 r#ref: Some("native:typed".into()),
                 validator: Some(vec![1]),
@@ -5357,18 +5368,18 @@ mod tests {
                         ParameterDeclaration {
                             name: "number".into(),
                             required: true,
-                            documentation: None,
+                            documentation: Default::default(),
                             r#type: TypeExpr::Number,
                         },
                         ParameterDeclaration {
                             name: "bytes".into(),
                             required: true,
-                            documentation: None,
+                            documentation: Default::default(),
                             r#type: TypeExpr::Bytes,
                         },
                     ],
                     returns: ReturnDeclaration {
-                        documentation: None,
+                        documentation: Default::default(),
                         r#type: TypeExpr::Bytes,
                     },
                 }],
@@ -5416,7 +5427,7 @@ mod tests {
                 kind: WipProjectionKind::Native,
                 object: Object {
                     name: "image".into(),
-                    description: None,
+                    documentation: Default::default(),
                     interfaces: vec![root_reference("yoi.native/image/v1")],
                     r#ref: Some("native:image".into()),
                     validator: Some(vec![1]),
@@ -5424,14 +5435,14 @@ mod tests {
                 interface: root_reference("yoi.native/image/v1"),
                 descriptor: InterfaceDescriptor {
                     format: INTERFACE_FORMAT_V1.into(),
-                    documentation: None,
+                    documentation: Default::default(),
                     types: Vec::new(),
                     operations: vec![OperationDeclaration {
                         name: "view".into(),
-                        documentation: None,
+                        documentation: Default::default(),
                         parameters: Vec::new(),
                         returns: ReturnDeclaration {
-                            documentation: None,
+                            documentation: Default::default(),
                             r#type: TypeExpr::String,
                         },
                     }],
@@ -5611,7 +5622,7 @@ mod tests {
                 kind: WipProjectionKind::Native,
                 object: Object {
                     name: "failure".into(),
-                    description: None,
+                    documentation: Default::default(),
                     interfaces: vec![interface.clone()],
                     r#ref: Some("native:failure".into()),
                     validator: Some(vec![1]),
@@ -5619,16 +5630,16 @@ mod tests {
                 interface,
                 descriptor: InterfaceDescriptor {
                     format: INTERFACE_FORMAT_V1.into(),
-                    documentation: None,
+                    documentation: Default::default(),
                     types: Vec::new(),
                     operations: ["reject", "unknown"]
                         .into_iter()
                         .map(|name| OperationDeclaration {
                             name: name.into(),
-                            documentation: None,
+                            documentation: Default::default(),
                             parameters: Vec::new(),
                             returns: ReturnDeclaration {
-                                documentation: None,
+                                documentation: Default::default(),
                                 // Deliberately not the compatibility ToolOutput record.
                                 r#type: TypeExpr::String,
                             },
@@ -6020,9 +6031,9 @@ mod tests {
         let signature = definition["interface_signature"].as_str().unwrap();
         assert!(signature.contains("type Payload"));
         assert!(signature.contains("red tag"));
-        assert!(signature.contains("tags?: [enum"));
+        assert!(signature.contains("tags?: [("));
         assert!(signature.contains("found(entry)"));
-        assert!(signature.contains("operation accept("));
+        assert!(signature.contains("operation accept\n"));
         let output = runtime
             .call(
                 "/native/typed".into(),
@@ -6252,7 +6263,7 @@ mod tests {
             Some(WipDynamicItem {
                 object: Object {
                     name: item_reference.into(),
-                    description: None,
+                    documentation: Default::default(),
                     interfaces: vec![root_reference("test.dynamic/v1")],
                     r#ref: Some(format!("record:{item_reference}")),
                     validator: Some(self.content.lock().unwrap().as_bytes().to_vec()),

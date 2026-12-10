@@ -64,25 +64,25 @@ impl Provider {
         let interface = contextual_reference("yoi.bash/command/v1", ROOT);
         let descriptor = InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
-            documentation: Some(Documentation {
+            documentation: Documentation {
                 summary: "Run Bash with bounded ephemeral output; retained bytes are accessed via result entries, not listed".into(),
-                details: None,
-            }),
+                details: String::new(),
+            },
             types: vec![],
             operations: vec![OperationDeclaration {
                 name: "run".into(),
-                documentation: None,
+                documentation: Default::default(),
                 parameters: vec![ParameterDeclaration {
                     name: "input".into(),
                     required: true,
-                    documentation: Some(Documentation {
+                    documentation: Documentation {
                         summary: "Bash input, validated by the existing Tool argument contract".into(),
-                        details: Some(BashTool::input_schema().to_string()),
-                    }),
+                        details: BashTool::input_schema().to_string(),
+                    },
                     r#type: TypeExpr::Json,
                 }],
                 returns: ReturnDeclaration {
-                    documentation: None,
+                    documentation: Default::default(),
                     r#type: TypeExpr::Record {
                         fields: vec![
                             field("summary", TypeExpr::String),
@@ -104,7 +104,10 @@ impl Provider {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: "bash-output".into(),
-                description: Some("Bash command and nonindexable retained output".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "Bash command and nonindexable retained output".into(),
+                    details: String::new(),
+                },
                 interfaces: vec![interface.clone()],
                 r#ref: Some(format!("bash:{}", self.incarnation)),
                 validator: Some(self.incarnation.as_bytes().to_vec()),
@@ -167,10 +170,13 @@ impl WipSubtreeProvider for Arc<Provider> {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: path.rsplit('/').next().unwrap().into(),
-                description: Some(format!(
-                    "Read-only output component (stdout={} bytes, stderr={} bytes); text is UTF-8 lossy; storage_truncated={}",
-                    metadata.stdout_saved, metadata.stderr_saved, metadata.storage_truncated
-                )),
+                documentation: wip_protocol::Documentation {
+                    summary: format!(
+                        "Read-only output component (stdout={} bytes, stderr={} bytes); text is UTF-8 lossy; storage_truncated={}",
+                        metadata.stdout_saved, metadata.stderr_saved, metadata.storage_truncated
+                    ),
+                    details: String::new(),
+                },
                 interfaces: vec![interface.clone()],
                 r#ref: Some(format!("bash:{}:{id}:{stream:?}", self.incarnation)),
                 validator: Some(validator.clone()),
@@ -405,7 +411,7 @@ fn field(name: &str, r#type: TypeExpr) -> FieldDeclaration {
     FieldDeclaration {
         name: name.into(),
         required: true,
-        documentation: None,
+        documentation: Default::default(),
         r#type,
     }
 }

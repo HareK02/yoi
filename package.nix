@@ -43,8 +43,8 @@ rustPlatform.buildRustPackage rec {
     filter = sourceFilter;
   };
 
-  # All four WIP SDK crates resolve from crates.io 0.2.0 via Cargo.lock checksums.
-  cargoHash = "sha256-ikCD2DBORUchmnPk6bLZjgPVPbnNh4rVsSz43S164Eo=";
+  # All four WIP SDK crates resolve from crates.io 0.3.0 via Cargo.lock checksums.
+  cargoHash = "sha256-v37ZG6HiLKe6ePIAPc1AwqDNjnRIS0KL2CmVz9qe9v4=";
 
   depsExtraArgs = {
     # Older fetchCargoVendor utilities used crates.io's API download endpoint,

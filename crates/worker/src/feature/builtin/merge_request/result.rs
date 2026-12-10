@@ -24,7 +24,7 @@ fn field(name: &str, required: bool, ty: TypeExpr) -> FieldDeclaration {
     FieldDeclaration {
         name: name.into(),
         required,
-        documentation: None,
+        documentation: Default::default(),
         r#type: ty,
     }
 }
@@ -39,10 +39,10 @@ pub(super) fn declaration() -> ReturnDeclaration {
         }),
     };
     ReturnDeclaration {
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: "Bounded MR result: entry is the subject; data retains domain evidence; links contains typed navigation only.".into(),
-            details: Some("IDs, source refs, bodies, state and page metadata remain data, not inferred references. Related entry is omitted for unpublished spaces or unroutable IDs; publication is not existence, permission, or observed state. Inspect only selected Entries, then invoke their read operations. Failed target resolution never retries the originating mutation.".into()),
-        }),
+            details: "IDs, source refs, bodies, state and page metadata remain data, not inferred references. Related entry is omitted for unpublished spaces or unroutable IDs; publication is not existence, permission, or observed state. Inspect only selected Entries, then invoke their read operations. Failed target resolution never retries the originating mutation.".into(),
+        },
         r#type: TypeExpr::Record { fields: vec![
             field("entry", true, TypeExpr::Entry),
             field("data", true, TypeExpr::Json),

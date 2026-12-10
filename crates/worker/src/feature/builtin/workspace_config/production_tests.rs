@@ -775,8 +775,8 @@ async fn workspace_config_production_revocation_ro_cross_workspace_and_cache_iso
         .unwrap();
     let descriptor: Json = serde_json::from_str(&descriptor).unwrap();
     let signature = descriptor["interface_signature"].as_str().unwrap();
-    assert!(signature.contains("operation read("));
-    assert!(!signature.contains("operation write("));
+    assert!(signature.contains("operation read\n"));
+    assert!(!signature.contains("operation write\n"));
     assert!(
         call(&runtime, path, "write", json!({"content":"DENIED"}))
             .await

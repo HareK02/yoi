@@ -45,7 +45,7 @@ fn schema_parameters(schema: &schemars::Schema) -> Vec<ParameterDeclaration> {
                 name: name.clone(),
                 required: required
                     .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name))),
-                documentation: None,
+                documentation: Default::default(),
                 r#type,
             }
         })
@@ -212,16 +212,16 @@ impl Contract {
         InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
             types: vec![],
-            documentation: Some(Documentation {
+            documentation: Documentation {
                 summary: summary.into(),
-                details: Some(details.into()),
-            }),
+                details: details.into(),
+            },
             operations: vec![OperationDeclaration {
                 name: self.operation().into(),
-                documentation: None,
+                documentation: Default::default(),
                 parameters,
                 returns: ReturnDeclaration {
-                    documentation: None,
+                    documentation: Default::default(),
                     r#type: result,
                 },
             }],
@@ -441,7 +441,7 @@ fn parameter(n: &str, r: bool, t: TypeExpr) -> ParameterDeclaration {
     ParameterDeclaration {
         name: n.into(),
         required: r,
-        documentation: None,
+        documentation: Default::default(),
         r#type: t,
     }
 }
@@ -449,7 +449,7 @@ fn field(n: &str, r: bool, t: TypeExpr) -> FieldDeclaration {
     FieldDeclaration {
         name: n.into(),
         required: r,
-        documentation: None,
+        documentation: Default::default(),
         r#type: t,
     }
 }

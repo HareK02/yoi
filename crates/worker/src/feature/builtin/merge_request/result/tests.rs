@@ -232,9 +232,9 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
         let collection = model.inspect(&json!("/changes")).await;
         let definition = model.inspect(&collection["interfaces"][0]["path"]).await;
         let signature = definition["interface_signature"].as_str().unwrap();
-        assert!(signature.contains("`entry`: entry"), "{signature}");
+        assert!(signature.contains("\"entry\": entry"), "{signature}");
         assert!(signature.contains("data: json"), "{signature}");
-        assert!(signature.contains("`entry`?: entry"), "{signature}");
+        assert!(signature.contains("\"entry\"?: entry"), "{signature}");
         assert!(client.requests.lock().unwrap().is_empty());
         let before = runtime.metrics();
         let opened = model.invoke(&collection, "open", json!({"ticket":"/cases/T-1", "repository":{"key":"main","source":"work","target":"develop"}})).await.unwrap();
@@ -258,7 +258,7 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
             item_definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("`entry`: entry")
+                .contains("\"entry\": entry")
         );
         assert_eq!(
             client.requests.lock().unwrap().len(),
@@ -284,7 +284,7 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
             ticket_definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("operation read(")
+                .contains("operation read\n")
         );
         let ticket_read = model.invoke(&ticket, "read", json!({})).await.unwrap();
         assert!(ticket_read.to_string().contains("Intent"));

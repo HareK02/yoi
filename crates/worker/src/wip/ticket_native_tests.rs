@@ -73,9 +73,9 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     let interface = &object["interfaces"][0];
     let declaration = inspect(&runtime, interface["path"].as_str().unwrap()).await;
     let signature = declaration["interface_signature"].as_str().unwrap();
-    assert!(signature.contains("query("));
+    assert!(signature.contains("operation query\n"));
     assert!(signature.contains("filter?"));
-    assert!(signature.contains("`entry`: entry"), "{signature}");
+    assert!(signature.contains("\"entry\": entry"), "{signature}");
     assert!(signature.contains("data: json"));
     assert!(signature.contains("next_cursor?: string"));
     assert!(signature.contains("states?"));
@@ -102,14 +102,14 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     let interface = &object["interfaces"][0];
     let declaration = inspect(&runtime, interface["path"].as_str().unwrap()).await;
     let signature = declaration["interface_signature"].as_str().unwrap();
-    assert!(signature.contains("read("));
+    assert!(signature.contains("operation read\n"));
     assert!(signature.contains("page?"));
-    assert!(signature.contains("comment("));
-    assert!(signature.contains("orchestrator_assign("));
-    assert!(signature.contains("assignment_tracking_query("));
-    assert!(signature.contains("assignment_answer("));
-    assert!(!signature.contains("record_orchestration_plan("));
-    assert!(!signature.contains("query_orchestration_plans("));
+    assert!(signature.contains("operation comment\n"));
+    assert!(signature.contains("operation orchestrator_assign\n"));
+    assert!(signature.contains("operation assignment_tracking_query\n"));
+    assert!(signature.contains("operation assignment_answer\n"));
+    assert!(!signature.contains("operation record_orchestration_plan\n"));
+    assert!(!signature.contains("operation query_orchestration_plans\n"));
     assert!(signature.contains("body: string"));
     assert!(!signature.contains("ticket: string"));
     let reference = InterfaceReference {
@@ -238,9 +238,9 @@ async fn large_ticket_interface_is_explicitly_bounded_and_selected_operation_rem
         json!({"operation":"comment","complete_interface":false,"complete_operation":true})
     );
     let signature = selected["interface_signature"].as_str().unwrap();
-    assert!(signature.contains("comment("));
+    assert!(signature.contains("operation comment\n"));
     assert!(signature.contains("body: string"));
-    assert!(!signature.contains("case_update("));
+    assert!(!signature.contains("operation case_update\n"));
     assert!(
         runtime
             .inspect_operation("/cases/T-42".into(), false, Some("comment"))
@@ -339,8 +339,8 @@ async fn ticket_inspect_explains_unpublished_mr_input_root() {
         let prefix = format!("{domain} Entry: collection root ");
         let doc = signature
             .lines()
-            .filter_map(|line| line.trim().strip_prefix("/// "))
-            .map(|text| serde_json::from_str::<String>(text).unwrap())
+            .filter_map(|line| line.trim().strip_prefix("* "))
+            .filter_map(|text| serde_json::from_str::<String>(text).ok())
             .find(|text| text.starts_with(&prefix))
             .unwrap();
         let encoded = doc
@@ -532,8 +532,8 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         let interface =
             ticket_result_model_inspect(&tools, &collection["interfaces"][0]["path"]).await;
         let signature = interface["interface_signature"].as_str().unwrap();
-        assert!(signature.contains("`entry`: entry"), "{signature}");
-        assert!(signature.contains("`entry`?: entry"));
+        assert!(signature.contains("\"entry\": entry"), "{signature}");
+        assert!(signature.contains("\"entry\"?: entry"));
         assert!(signature.contains("data: json"));
         let query =
             ticket_result_model_invoke(&tools, &collection, "query", json!({"page":{"limit":2}}))
@@ -591,7 +591,7 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
                 interface["interface_signature"]
                     .as_str()
                     .unwrap()
-                    .contains("read(")
+                    .contains("operation read\n")
             );
             ticket_result_model_invoke(&tools, &related, "read", json!({})).await;
         }
@@ -937,7 +937,7 @@ fn result_namespace_registration_rejects_failed_partial_mounts_and_final_hidden_
             kind: WipProjectionKind::Native,
             object: Object {
                 name: "conflicting-item-interface".into(),
-                description: None,
+                documentation: Default::default(),
                 interfaces: vec![reference.clone()],
                 r#ref: None,
                 validator: None,
@@ -946,7 +946,7 @@ fn result_namespace_registration_rejects_failed_partial_mounts_and_final_hidden_
             interface_validator: None,
             descriptor: InterfaceDescriptor {
                 format: INTERFACE_FORMAT_V1.into(),
-                documentation: None,
+                documentation: Default::default(),
                 types: vec![],
                 operations: vec![],
             },
@@ -1086,7 +1086,7 @@ async fn retained_ticket_result_mr_reference_is_model_navigation_not_body_or_sna
         interface["interface_signature"]
             .as_str()
             .unwrap()
-            .contains("read(")
+            .contains("operation read\n")
     );
     ticket_result_model_invoke(&tools, &related, "read", json!({})).await;
     assert_eq!(client.requests().len(), 2);
@@ -1182,7 +1182,7 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
                 interface["interface_signature"]
                     .as_str()
                     .unwrap()
-                    .contains("read(")
+                    .contains("operation read\n")
             );
             ticket_result_model_invoke(&tools, &mr, "read", json!({})).await;
             assert_eq!(client.requests().len(), 2);

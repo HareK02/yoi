@@ -33,10 +33,10 @@ impl AncestorProvider {
     }
 
     fn version(&self, mut p: WipProjection, generation: usize) -> WipProjection {
-        p.descriptor.documentation = Some(Documentation {
+        p.descriptor.documentation = Documentation {
             summary: format!("Published generation {generation}"),
-            details: None,
-        });
+            details: String::new(),
+        };
         if self.blocked {
             p.interface_validator = Some(vec![generation as u8]);
             if generation != 0 {
@@ -510,7 +510,7 @@ async fn same_name_scope_replacement_or_loss_of_ref_rejects_old_metadata_without
         let fetched = runtime.host.fetch_interface_live(&selected).await.unwrap();
         assert_eq!(fetched.scope_ref.as_deref(), identity);
         assert_eq!(
-            fetched.descriptor.documentation.unwrap().summary,
+            fetched.descriptor.documentation.summary,
             if identity.is_some() {
                 "Published generation 1"
             } else {

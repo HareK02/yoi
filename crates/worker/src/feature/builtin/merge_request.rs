@@ -473,9 +473,11 @@ pub fn mount_workspace_http_merge_request_wip(
         kind: WipProjectionKind::Native,
         object: Object {
             name: collection_route.trim_start_matches('/').into(),
-            description: Some(
-                "Authoritative Merge Request collection through scoped Backend authority".into(),
-            ),
+            documentation: wip_protocol::Documentation {
+                summary: "Authoritative Merge Request collection through scoped Backend authority"
+                    .into(),
+                details: String::new(),
+            },
             interfaces: vec![crate::wip::root_reference(
                 MERGE_REQUEST_COLLECTION_INTERFACE,
             )],
@@ -596,7 +598,10 @@ impl WipDynamicItemResolver for MergeRequestItemResolver {
         Some(WipDynamicItem {
             object: Object {
                 name: item_reference.into(),
-                description: Some("Authoritative Merge Request bound to this object route".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "Authoritative Merge Request bound to this object route".into(),
+                    details: String::new(),
+                },
                 interfaces: vec![crate::wip::root_reference(MERGE_REQUEST_ITEM_INTERFACE)],
                 r#ref: Some(format!("merge-request:{item_reference}")),
                 validator: content_digest
@@ -841,10 +846,10 @@ fn merge_request_descriptor(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: summary.into(),
-            details: Some(details.into()),
-        }),
+            details: details.into(),
+        },
         types: Vec::new(),
         operations,
     })

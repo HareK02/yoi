@@ -432,7 +432,7 @@ async fn workspace_config_apply_inspect_publishes_typed_cases_constraints_and_re
         .collect::<Vec<_>>()
         .join(" ");
     for expected in [
-        "operation apply_changes(",
+        "operation apply_changes\n",
         "changes: [union {",
         "create({ path: string, content: string, content_type?: enum { decodal, text, }, }),",
         "update({ path: string, content: string, }),",
@@ -783,7 +783,7 @@ async fn workspace_config_apply_cached_contract_cannot_bypass_readonly_or_revoca
             definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("apply_changes(")
+                .contains("operation apply_changes\n")
         );
         let before = fixture.state();
         if revoke {
@@ -820,7 +820,7 @@ async fn workspace_config_apply_cached_contract_cannot_bypass_readonly_or_revoca
                 !readonly["interface_signature"]
                     .as_str()
                     .unwrap()
-                    .contains("apply_changes("),
+                    .contains("operation apply_changes\n"),
                 "{readonly}"
             );
         }
@@ -1336,7 +1336,7 @@ async fn assert_config_production_http_adapter(
             !definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("delete("),
+                .contains("operation delete\n"),
             "required entrypoint cannot advertise delete: {definition}"
         );
     }

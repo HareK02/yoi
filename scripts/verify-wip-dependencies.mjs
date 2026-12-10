@@ -15,10 +15,10 @@ const expected = ['wip-client', 'wip-http', 'wip-protocol', 'wip-text-view'];
 const source = 'registry+https://github.com/rust-lang/crates.io-index';
 const sdk = metadata.packages.filter(pkg => pkg.name.startsWith('wip-'));
 for (const pkg of sdk) {
-  assert.equal(pkg.version, '0.2.0', `${pkg.name}: no old WIP version is permitted`);
+  assert.equal(pkg.version, '0.3.0', `${pkg.name}: no old WIP version is permitted`);
   assert.equal(pkg.source, source, `${pkg.name}: must resolve from crates.io, not a path/Git substitute`);
 }
 for (const name of expected) {
   assert.equal(sdk.filter(pkg => pkg.name === name).length, 1, `${name}: expected one package source`);
 }
-console.log(`Verified ${expected.join(', ')} at crates.io 0.2.0; one Protocol source (${host})`);
+console.log(`Verified ${expected.join(', ')} at crates.io 0.3.0; one Protocol source (${host})`);

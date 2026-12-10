@@ -26,7 +26,7 @@ use wip_protocol::{FieldDeclaration, ReturnDeclaration, TypeExpr};
 fn field(name: &str, required: bool, r#type: TypeExpr) -> FieldDeclaration {
     FieldDeclaration {
         name: name.into(),
-        documentation: None,
+        documentation: Default::default(),
         required,
         r#type,
     }
@@ -80,10 +80,10 @@ pub(super) fn declaration(operation: &str, item: bool) -> Option<ReturnDeclarati
         _ if item => item_type(true),
         _ => return None,
     };
-    Some(ReturnDeclaration{documentation:Some(Documentation{
+    Some(ReturnDeclaration{documentation:Documentation{
         summary:"Typed subject/related Entries separate from bounded domain data and paging. Entries are lazy coordinates, never authority or existence attestations.".into(),
-        details:Some("Inspect the selected entry, then its Interface, and read. IDs, cursors and body/event/evidence JSON in data are not navigation. Missing cross-domain publication omits link.entry; unpublished, deleted, or denied targets fail only when selected, without replaying the successful operation.".into()),
-    }),r#type:ty})
+        details: "Inspect the selected entry, then its Interface, and read. IDs, cursors and body/event/evidence JSON in data are not navigation. Missing cross-domain publication omits link.entry; unpublished, deleted, or denied targets fail only when selected, without replaying the successful operation.".into(),
+    },r#type:ty})
 }
 fn failure(message: &str) -> WipOperationError {
     WipOperationError::OutcomeUnknown(format!("Ticket result projection: {message}"))

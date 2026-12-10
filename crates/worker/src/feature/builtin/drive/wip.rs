@@ -73,10 +73,12 @@ pub fn mount_drive_wip(
         kind: WipProjectionKind::Native,
         object: Object {
             name: "drive".into(),
-            description: Some(
-                "Authorized Workspace Drive; discover entries via bounded list/search, not tree"
-                    .into(),
-            ),
+            documentation: wip_protocol::Documentation {
+                summary:
+                    "Authorized Workspace Drive; discover entries via bounded list/search, not tree"
+                        .into(),
+                details: String::new(),
+            },
             interfaces: vec![contextual_reference(INTERFACE, ROOT)],
             r#ref: None,
             validator: None,
@@ -191,14 +193,17 @@ impl WipSubtreeProvider for DriveProvider {
             } else {
                 entry.entry.node_id.clone()
             },
-            description: Some(if root {
-                "Workspace Drive service; root discovery, bounded Workspace search and request receipts. Not a folder; use root's returned Entry as a destination.".into()
-            } else {
-                format!(
-                    "Workspace Drive {:?} {:?}; stable ID {}, bodies only through bounded operations",
-                    entry.kind, entry.name, entry.entry.node_id
-                )
-            }),
+            documentation: wip_protocol::Documentation {
+                summary: if root {
+                    "Workspace Drive service; root discovery, bounded Workspace search and request receipts. Not a folder; use root's returned Entry as a destination.".into()
+                } else {
+                    format!(
+                        "Workspace Drive {:?} {:?}; stable ID {}, bodies only through bounded operations",
+                        entry.kind, entry.name, entry.entry.node_id
+                    )
+                },
+                details: String::new(),
+            },
             interfaces: vec![reference.clone()],
             r#ref: Some(if root {
                 format!("drive-service:{}", entry.entry.workspace_id)
@@ -307,7 +312,7 @@ fn parameter(name: &str, required: bool, r#type: TypeExpr) -> ParameterDeclarati
     ParameterDeclaration {
         name: name.into(),
         required,
-        documentation: None,
+        documentation: Default::default(),
         r#type,
     }
 }
@@ -315,7 +320,7 @@ fn field(name: &str, required: bool, r#type: TypeExpr) -> FieldDeclaration {
     FieldDeclaration {
         name: name.into(),
         required,
-        documentation: None,
+        documentation: Default::default(),
         r#type,
     }
 }
@@ -358,7 +363,7 @@ fn result_type(operation: &str) -> TypeExpr {
                         .into_iter()
                         .map(|name| EnumCase {
                             name: name.into(),
-                            documentation: None,
+                            documentation: Default::default(),
                         })
                         .collect(),
                 },
@@ -382,18 +387,18 @@ fn result_type(operation: &str) -> TypeExpr {
 fn descriptor(specs: &[Spec], root: bool) -> InterfaceDescriptor {
     InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: if root { "Workspace Drive service; root discovery, paged search and original-request receipts" } else { "Workspace-bound Drive entry; operations apply to this stable folder/file ID" }.into(),
-            details: Some("Entry paths are typed navigation, not authority or mutation observations. Metadata is an opaque Backend snapshot: its IDs, parent, URL and names are data, not WIP references. Inspect only selected paths; list/search never expand Tree. Optional next_after/response/entry are omitted when absent; uncommitted does not prove failure. The Host/Client retain committed-request observations; do not supply validators or retry conflicts/unknown mutations. request_status queries the original receipt. Images attach to durable ToolOutput. Workdir source read and Drive destination write remain independent.".into()),
-        }),
+            details: "Entry paths are typed navigation, not authority or mutation observations. Metadata is an opaque Backend snapshot: its IDs, parent, URL and names are data, not WIP references. Inspect only selected paths; list/search never expand Tree. Optional next_after/response/entry are omitted when absent; uncommitted does not prove failure. The Host/Client retain committed-request observations; do not supply validators or retry conflicts/unknown mutations. request_status queries the original receipt. Images attach to durable ToolOutput. Workdir source read and Drive destination write remain independent.".into(),
+        },
         types: vec![TypeDeclaration {
             name: "DriveEntryResult".into(),
-            documentation: Some(Documentation { summary: "Stable navigable Entry and ordinary Backend metadata; only path is a WIP reference".into(), details: None }),
+            documentation: Documentation { summary: "Stable navigable Entry and ordinary Backend metadata; only path is a WIP reference".into(), details: String::new() },
             definition: record(vec![field("path", true, TypeExpr::Entry), field("metadata", true, TypeExpr::Json)]),
         }],
         operations: specs.iter().filter(|spec| !matches!(spec.operation, "edit" | "write")).map(|spec| OperationDeclaration {
             name: spec.operation.into(),
-            documentation: Some(Documentation { summary: spec.description.into(), details: None }),
+            documentation: Documentation { summary: spec.description.into(), details: String::new() },
             parameters: match spec.operation {
                 "list" => vec![parameter("limit",false,TypeExpr::Integer),parameter("after",false,TypeExpr::String)],
                 "search" => vec![parameter("query",true,TypeExpr::String),parameter("include_text",false,TypeExpr::Boolean),parameter("limit",false,TypeExpr::Integer),parameter("after",false,TypeExpr::String)],
@@ -405,7 +410,7 @@ fn descriptor(specs: &[Spec], root: bool) -> InterfaceDescriptor {
                 "request_status" => vec![parameter("request_id",true,TypeExpr::String)],
                 _ => vec![],
             },
-            returns: ReturnDeclaration { documentation: None, r#type: result_type(spec.operation) },
+            returns: ReturnDeclaration { documentation: Default::default(), r#type: result_type(spec.operation) },
         }).collect(),
     }
 }

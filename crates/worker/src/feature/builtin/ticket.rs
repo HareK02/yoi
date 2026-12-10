@@ -2201,9 +2201,10 @@ pub fn mount_workspace_http_ticket_wip(
                 .next()
                 .unwrap_or_default()
                 .into(),
-            description: Some(
-                "Authoritative Ticket collection through scoped Backend authority".into(),
-            ),
+            documentation: wip_protocol::Documentation {
+                summary: "Authoritative Ticket collection through scoped Backend authority".into(),
+                details: String::new(),
+            },
             interfaces: vec![crate::wip::root_reference(TICKET_COLLECTION_INTERFACE)],
             r#ref: Some("ticket:collection".into()),
             validator: Some(route_validator(&collection_route, "collection")),
@@ -2312,7 +2313,10 @@ impl WipDynamicItemResolver for TicketItemResolver {
         Some(WipDynamicItem {
             object: Object {
                 name: item_reference.into(),
-                description: Some("Authoritative Ticket bound to this object route".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "Authoritative Ticket bound to this object route".into(),
+                    details: String::new(),
+                },
                 interfaces: vec![crate::wip::root_reference(TICKET_ITEM_INTERFACE)],
                 r#ref: Some(format!("ticket:{item_reference}")),
                 validator: content_digest
@@ -2805,10 +2809,10 @@ fn ticket_descriptor(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: summary.into(),
-            details: Some(details.into()),
-        }),
+            details: details.into(),
+        },
         types: Vec::new(),
         operations,
     })
@@ -3643,7 +3647,7 @@ mod tests {
                     .any(|p| p.name == field && p.required)
             );
         }
-        let summary = &case_update.documentation.as_ref().unwrap().summary;
+        let summary = &case_update.documentation.summary;
         assert!(summary.contains("Only completed asserts fulfillment"));
         assert!(summary.contains("never automatically replay"));
         let resolver = TicketItemResolver {

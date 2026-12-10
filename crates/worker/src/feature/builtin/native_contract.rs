@@ -7,7 +7,7 @@
 //! exposes these coordinates even for unpublished domains, without claiming an Object observation;
 //! the Interface validator changes with the coordinates and Backend authority is checked at execution.
 //!
-//! WIP 0.2 represents unions as records with `$case` and an optional `value`, and has no nullable
+//! WIP represents unions as records with `$case` and an optional `value`, and has no nullable
 //! type. Nullable inputs therefore expose an explicit `null | value(T)` union rather than an
 //! opaque JSON escape hatch. Omission and explicit null remain distinct.
 
@@ -92,10 +92,10 @@ impl Contract {
     pub fn declaration(&self, roots: &ReferenceRoots<'_>) -> OperationDeclaration {
         OperationDeclaration {
             name: self.name.into(),
-            documentation: Some(Documentation {
+            documentation: Documentation {
                 summary: self.summary.into(),
-                details: None,
-            }),
+                details: String::new(),
+            },
             parameters: self
                 .parameters
                 .iter()
@@ -108,7 +108,7 @@ impl Contract {
                 .collect(),
             // Typed result Entries are owned separately from this input contract.
             returns: ReturnDeclaration {
-                documentation: None,
+                documentation: Default::default(),
                 r#type: TypeExpr::Json,
             },
         }
@@ -121,7 +121,7 @@ impl Contract {
     ) -> Result<Json, WipOperationError> {
         let descriptor = InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
-            documentation: None,
+            documentation: Default::default(),
             types: Vec::new(),
             operations: vec![self.declaration(roots)],
         };
@@ -151,7 +151,7 @@ impl Contract {
 }
 
 impl Shape {
-    fn documentation(&self, roots: &ReferenceRoots<'_>) -> Option<Documentation> {
+    fn documentation(&self, roots: &ReferenceRoots<'_>) -> Documentation {
         let summary = match self {
             Self::Reference(kind) => {
                 let name = match kind {
@@ -181,12 +181,12 @@ impl Shape {
                 "Explicit null uses {$case: null}; a present value uses {$case: value, value: T}"
                     .into()
             }
-            _ => return None,
+            _ => return Documentation::default(),
         };
-        Some(Documentation {
+        Documentation {
             summary,
-            details: None,
-        })
+            details: String::new(),
+        }
     }
 
     fn declaration(&self, roots: &ReferenceRoots<'_>) -> TypeExpr {
@@ -199,7 +199,7 @@ impl Shape {
                     .iter()
                     .map(|name| EnumCase {
                         name: (*name).into(),
-                        documentation: None,
+                        documentation: Default::default(),
                     })
                     .collect(),
             },
@@ -207,7 +207,7 @@ impl Shape {
                 cases: vec![
                     UnionCase {
                         name: "null".into(),
-                        documentation: None,
+                        documentation: Default::default(),
                         payload: None,
                     },
                     UnionCase {
@@ -236,7 +236,7 @@ impl Shape {
                     .iter()
                     .map(|case| UnionCase {
                         name: case.name.into(),
-                        documentation: None,
+                        documentation: Default::default(),
                         payload: case
                             .payload
                             .as_ref()

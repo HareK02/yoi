@@ -896,7 +896,10 @@ fn object(
     digest.update(value.to_string());
     Object {
         name: path.rsplit('/').next().unwrap_or_default().into(),
-        description: Some(format!("Workspace authority Object: {identity}")),
+        documentation: wip_protocol::Documentation {
+            summary: format!("Workspace authority Object: {identity}"),
+            details: String::new(),
+        },
         interfaces: vec![interface.clone()],
         r#ref: Some(identity.into()),
         validator: Some(digest.finalize().to_vec()),
@@ -1037,7 +1040,7 @@ fn parameter(name: &str, required: bool, r#type: TypeExpr) -> ParameterDeclarati
     ParameterDeclaration {
         name: name.into(),
         required,
-        documentation: None,
+        documentation: Default::default(),
         r#type,
     }
 }
@@ -1049,13 +1052,13 @@ fn operation(
 ) -> OperationDeclaration {
     OperationDeclaration {
         name: name.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: summary.into(),
-            details: None,
-        }),
+            details: String::new(),
+        },
         parameters,
         returns: ReturnDeclaration {
-            documentation: None,
+            documentation: Default::default(),
             r#type: returns,
         },
     }
@@ -1065,10 +1068,10 @@ fn descriptor(
     item: bool,
     operations: Vec<OperationDeclaration>,
 ) -> InterfaceDescriptor {
-    InterfaceDescriptor { format: INTERFACE_FORMAT_V1.into(), documentation: Some(Documentation {
+    InterfaceDescriptor { format: INTERFACE_FORMAT_V1.into(), documentation: Documentation {
         summary: format!("Workspace {} {}", domain.owner(), if item { "item" } else { "collection" }),
-        details: Some("Object identity is route-bound. Feature implementation, target capability and subject permission are independent. Inventory does not grant content or command access.".into()),
-    }), types: Vec::new(), operations }
+        details: "Object identity is route-bound. Feature implementation, target capability and subject permission are independent. Inventory does not grant content or command access.".into(),
+    }, types: Vec::new(), operations }
 }
 fn collection_descriptor(domain: Domain, management: bool) -> InterfaceDescriptor {
     descriptor(

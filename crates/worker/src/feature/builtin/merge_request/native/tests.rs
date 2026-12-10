@@ -286,7 +286,7 @@ async fn inspect_then_invoke_native_open_and_read_reaches_shared_domain() {
     runtime.invoke("/changes".into(), crate::wip::root_reference(MERGE_REQUEST_COLLECTION_INTERFACE), "open".into(),
         json!({"ticket":"/cases/T-797","repository":{"key":"main","source":"work","target":"develop"}}), ToolExecutionContext::direct()).await.unwrap();
     let item = inspect_interface(&runtime, "/changes/MR-1").await;
-    assert!(item.contains("operation read("));
+    assert!(item.contains("operation read\n"));
     assert!(item.contains("findings?:"));
     assert!(!item.contains("merge_request_id:"));
     for (operation, input) in [(
