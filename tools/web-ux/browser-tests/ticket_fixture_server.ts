@@ -18,6 +18,7 @@ import type {
   WorkspaceTag,
 } from "../../../web/workspace/src/lib/generated/ticket-api.ts";
 import { emptyLaunchOptions } from "../../../web/workspace/src/lib/workspace/sidebar/worker-launch.test-fixtures.ts";
+import { conversationFixture } from "../../../web/workspace/src/lib/workspace/tickets/ticket-conversation.test-fixtures.ts";
 const port = Number(Deno.args[0]);
 const root = Deno.args[1];
 const legacy = Deno.args.includes("--legacy");
@@ -344,6 +345,24 @@ function ticket(key: string) {
     value.event_count = value.events.length;
     value.event_page = fixturePage(value.events.length);
   }
+    if (key === "T-960") {
+      const conversation = conversationFixture();
+      value.title = "Conversation after Evidence removal (synthetic demo)";
+      value.body = "Read and reply to the conversation. The redundant Evidence panel has been removed; saved reports and handling remain accessible.";
+      value.initial_post.body = value.body;
+      value.initial_post.body_digest = createHash("sha256").update(value.body).digest("hex");
+      value.events = [
+        ...Array.from({ length: 100 }, (_, sequence) => fixturePost(sequence === 20 ? "Previously saved report: comparison complete" : "Earlier conversation " + sequence, {
+          is_initial: false, sequence, event_ref: "post:" + sequence,
+          kind: sequence === 20 ? "implementation_report" : "comment",
+        })),
+        ...conversation.ticket.events,
+      ];
+      value.event_count = value.events.length;
+      tracking.tracking = conversation.ticket.assignment_tracking[0].tracking;
+      value.implementation_reports = [{ event_ref: "post:20", kind: "implementation_report", sequence: 20, author: "Mika", at: "2026-01-01T00:00:00Z", excerpt: "Previously saved report: comparison complete" }];
+      remember(tracking);
+    }
     tickets.set(key, value);
   }
   const stored = tickets.get(key)!;
@@ -376,6 +395,7 @@ function projectedAssignment(
 }
 function projectedTicket(key: string, workspaceId: string) {
   const value = ticket(key);
+  if (key === "T-960") value.events = value.events.slice(-3);
   value.tags = value.tags.map((tag) =>
     tags.find((canonical) => canonical.id === tag.id) ?? tag
   )
@@ -827,29 +847,42 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       const suffix = tm[2];
       if (suffix === "/parent" && request.method === "GET") return Response.json(stored.parent_link);
       if (suffix === "/children" && request.method === "GET") return Response.json({ parent_ticket_id: stored.id, items: [], next_cursor: null, has_more: false });
+      if (key === "T-960" && ["/conversation-members", "/conversation-candidates"].includes(suffix)) return Response.json(conversationFixture().directory);
       if (suffix === "/conversation-members") return Response.json({ candidates: conversationMembers.get(key) ?? people.slice(0, 2), next_cursor: null });
       if (suffix === "/conversation-candidates") return Response.json(url.searchParams.has("cursor")
         ? { candidates: people.slice(2), next_cursor: null }
         : { candidates: people.slice(0, 2), next_cursor: "people-2" });
+      if (suffix === "/show" && key === "T-960") {
+        const body = await request.json();
+        bodies.push({ path, method: request.method, body });
+        const before = Number(body.event_cursor ?? Infinity);
+        const result = projectedTicket(key, id);
+        result.events = stored.events.filter(post => post.sequence < before).slice(-100);
+        return Response.json(result);
+      }
       if (suffix === "/conversation-comments" && request.method === "POST") {
         const body = await request.json();
         bodies.push({ path, method: request.method, body });
         if (id === "tickets-readonly") return new Response(null, { status: 403 });
-        const fingerprint = JSON.stringify(body);
-        const prior = receipts.get(body.operation_key);
-        if (prior) return prior.fingerprint === fingerprint ? Response.json(prior.result) : new Response(null, { status: 409 });
-        const author = { kind: "user", account_id: "fixture-owner" };
+        const previous = receipts.get(body.operation_key);
+        if (previous) return previous.fingerprint === JSON.stringify(body)
+          ? Response.json(previous.result)
+          : Response.json({ message: "Operation key conflict" }, { status: 409 });
+        const sequence = stored.events.at(-1)?.sequence ?? -1;
+        const eventRef = "post:" + (sequence + 1);
         const at = "2026-01-03T00:00:00Z";
-        const event_ref = "conversation-" + stored.events.length;
-        const mentions: ConversationIdentity[] = body.mentions ?? [];
-        stored.events.push(fixturePost(body.body, { event_ref, is_initial: false, sequence: stored.events.length, at, author: "Alice",
-          attributes: { mentions: JSON.stringify(mentions), ...(body.reply_to ? { reply_to: body.reply_to } : {}) } }));
+        const author = { kind: "user", account_id: "u-1" };
+        stored.events.push(fixturePost(body.body, {
+          is_initial: false, event_ref: eventRef, sequence: sequence + 1, author: "Mika", at,
+          attributes: { conversation_author: JSON.stringify(author), mentions: JSON.stringify(body.mentions), ...(body.reply_to ? { reply_to: body.reply_to } : {}) },
+        }));
         stored.event_count = stored.events.length;
         const members = conversationMembers.get(key) ?? people.slice(0, 2);
-        conversationMembers.set(key, [...new Map([...members, ...mentions.map((mention: { kind: string; account_id?: string; subject_id?: string }) => people.find((person) => person.kind === mention.kind && (person.kind === "user" ? person.account_id === mention.account_id : person.subject_id === mention.subject_id))).filter((person): person is ConversationCandidate => person !== undefined)].map((person) => [JSON.stringify(person), person])).values()]);
-        const receipt = { ticket_id: stored.id, event_ref, operation_key: body.operation_key, author, body: body.body, mentions, reply_to: body.reply_to ?? null, at };
-        receipts.set(body.operation_key, { fingerprint, result: receipt });
-        return Response.json(receipt);
+        const mentioned = (body.mentions as ConversationIdentity[]).map((mention) => people.find((person) => person.kind === mention.kind && (person.kind === "user" ? person.account_id === (mention as { account_id: string }).account_id : person.subject_id === (mention as { subject_id: string }).subject_id))).filter((person): person is ConversationCandidate => person !== undefined);
+        conversationMembers.set(key, [...new Map([...members, ...mentioned].map((person) => [JSON.stringify(person), person])).values()]);
+        const result = { ticket_id: stored.id, event_ref: eventRef, operation_key: body.operation_key, author, body: body.body, mentions: body.mentions, reply_to: body.reply_to, at };
+        receipts.set(body.operation_key, { fingerprint: JSON.stringify(body), result });
+        return Response.json(result);
       }
 
       if (suffix.startsWith("/posts/")) {

@@ -154,7 +154,7 @@
   }
   onMount(() => { void readAssignments(); if (ticket.action_eligibility.can_assign_orchestrator) void readSubjects(); });
 </script>
-<section id="ticket-subject-handling" class="ticket-detail-section ticket-handling">
+<section class="ticket-detail-section ticket-handling">
   <div class="ticket-section-heading">
     <h2>Subject handling</h2>
     <div class="handling-heading-actions">
