@@ -978,7 +978,13 @@ fn authorize_ticket_operation(client: &dyn WorkspaceClient, operation: &str) -> 
             },
         )
         .map_err(|error| {
-            TicketError::Conflict(format!("Ticket operation authorization failed: {error}"))
+            // Synthesize the legacy domain status only from validated typed Host denial.
+            let message = if error.is_authorization_denial() {
+                format!("Ticket Host authorization failed with HTTP status 403: {error}")
+            } else {
+                format!("Ticket operation authorization failed: {error}")
+            };
+            TicketError::Conflict(message)
         })
 }
 
@@ -992,8 +998,19 @@ fn authorize_ticket_item(
             value
         }
     };
-    assignment_tracking::authorize_ticket_target(client, operation, ticket_id)
-        .map_err(|error| TicketError::Conflict(error.to_string()))
+    assignment_tracking::authorize_ticket_target(client, operation, ticket_id).map_err(|error| {
+        match error {
+            // Preserve the trusted typed marker through the domain's legacy error seam.
+            ToolError::StructuredConflict { code, message }
+                if code == "host_authorization_denied" =>
+            {
+                TicketError::Conflict(format!(
+                    "Ticket Host authorization failed with HTTP status 403: {message}"
+                ))
+            }
+            other => TicketError::Conflict(other.to_string()),
+        }
+    })
 }
 
 #[derive(Clone, Debug)]
