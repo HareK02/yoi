@@ -77,6 +77,9 @@ impl HttpError for WorkerCreateApiError {
                 body: projected.body().to_vec().into(),
             });
         }
+        if self.failure.is_none() {
+            return self.legacy.custom_response();
+        }
         // Projection failure does not serialize a possibly private internal result.
         self.failure.as_ref().map(|_| {
             error_contract::problem::problem_fallback(error_contract::Budget::new(
@@ -121,9 +124,23 @@ impl<'de> Deserialize<'de> for WorkerCreateApiError {
 #[derive(JsonSchema)]
 #[serde(untagged)]
 enum WorkerCreateErrorWire {
-    Problem(StartupProblemDetails),
+    Problem(WorkerCreateProblemDetails),
     Legacy(RepositoryApiError),
 }
+
+struct WorkerCreateProblemDetails;
+impl JsonSchema for WorkerCreateProblemDetails {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "WorkerCreateProblemDetails".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({"oneOf": [
+            StartupProblemDetails::json_schema(generator),
+            crate::RepositoryProblemPublicationSchema::json_schema(generator)
+        ]})
+    }
+}
+impl api_macros::openapi::OpenApiSchema for WorkerCreateProblemDetails {}
 impl JsonSchema for WorkerCreateApiError {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "WorkerCreateApiError".into()
@@ -141,7 +158,7 @@ impl api_macros::openapi::OpenApiSchema for WorkerCreateApiError {
         match content_type {
             "application/json" => builder.schema_ref::<RepositoryApiError>(),
             runtime_api::startup::PROBLEM_CONTENT_TYPE => {
-                builder.schema_ref::<StartupProblemDetails>()
+                builder.schema_ref::<WorkerCreateProblemDetails>()
             }
             _ => Err(api_macros::openapi::OpenApiError::InvalidContract(
                 "unsupported Worker creation error representation".into(),
@@ -183,14 +200,12 @@ impl api_macros::reqwest::HttpClientError for WorkerCreateApiError {
                     limit: runtime_api::startup::MAX_STARTUP_PROBLEM_BYTES,
                 }),
                 DecodeStartupProblem::UnsupportedVersion
-                | DecodeStartupProblem::UnsupportedReason => {
-                    Err(ClientFailure::UnsupportedErrorResponse {
-                        status: response.status().as_u16(),
-                    })
+                | DecodeStartupProblem::UnsupportedReason
+                | DecodeStartupProblem::Invalid => {
+                    // Creation also returns the existing typed preflight/control contract.
+                    // Its decoder checks domain, status, media and budget; prose is not a verdict.
+                    RepositoryApiError::decode_error(response).map(Into::into)
                 }
-                DecodeStartupProblem::Invalid => Err(ClientFailure::ErrorResponseDecode {
-                    status: response.status().as_u16(),
-                }),
             };
         }
         let legacy = response

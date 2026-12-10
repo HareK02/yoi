@@ -6861,7 +6861,7 @@ impl WorkspaceApi {
             )
             .into());
         }
-        self.validate_worker_spawn_repository_scope(&mut request)?;
+        self.validate_worker_spawn_repository_scope(runtime_id, &mut request)?;
         if let Some(grant) = request.resolved_execution_grant.as_ref() {
             for claim in &mut request.resolved_workdir_attachments {
                 claim.capabilities = workdir_authorization::intersect_capabilities(
@@ -7719,6 +7719,7 @@ impl WorkspaceApi {
 
     fn validate_worker_spawn_repository_scope(
         &self,
+        runtime_id: &str,
         request: &mut WorkerSpawnRequest,
     ) -> ApiResult<()> {
         for attachment in &request.resolved_workdir_attachment_requests {
@@ -7728,7 +7729,12 @@ impl WorkspaceApi {
             let workdir = self
                 .store
                 .get_workdir_registry(&self.config.workspace_id, &claim.working_directory_id)?
-                .ok_or_else(|| Error::InvalidInput("unknown Workdir in this Workspace".into()))?;
+                .ok_or_else(|| Error::RuntimeControlFailed {
+                    runtime_id: runtime_id.to_string(),
+                    // This producer runs before identity/attachment reservation or create dispatch.
+                    // Do not infer the settlement of an earlier attempt with the same operation ID.
+                    cause: protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing,
+                })?;
             claim.capabilities = workdir_source_capabilities(self, &workdir)?;
             claim.provider = match &workdir.source {
                 WorkdirRegistrySource::Repository { .. } => {
@@ -48953,7 +48959,7 @@ mod tests {
             resolved_core_execution_grant: None,
         };
         assert!(
-            api.validate_worker_spawn_repository_scope(&mut workdir_flow_launch)
+            api.validate_worker_spawn_repository_scope("runtime-1", &mut workdir_flow_launch)
                 .is_err()
         );
 

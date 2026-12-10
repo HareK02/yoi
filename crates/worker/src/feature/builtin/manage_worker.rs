@@ -1591,9 +1591,14 @@ fn tool_output(
             Some(cause) => cause,
             None => C::ResultUnavailable,
         };
+        let boundary = if operation == WorkerOperation::Spawn && cause == C::SpawnWorkdirMissing {
+            B::Execution
+        } else {
+            B::Observation
+        };
         return Err(worker_tool_failure(
             cause,
-            B::Observation,
+            boundary,
             &HttpObservation {
                 status: response.status,
                 command: details.and_then(|details| details.command),
