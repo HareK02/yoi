@@ -58,7 +58,7 @@ export const load = deferPage(async ({ fetch, params, url }: Parameters<PageLoad
           after = next;
         }
       }
-      queryRequest = { ...compileTicketSearch(search, tags), page_number: pageNumber };
+      queryRequest = { ...compileTicketSearch(search, tags), page_number: pageNumber as TicketBrowseQueryRequest["page_number"] };
       const tickets = await loadJson(
         fetch,
         workspaceApiPath(workspaceId, "/tickets/browse"),

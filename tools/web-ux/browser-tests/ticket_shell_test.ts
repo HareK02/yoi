@@ -451,7 +451,7 @@ async function assertThreadDividers(page: Page) {
 }
 
 async function boundedGate(promise: Promise<void>) {
-  let timer: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       promise,
@@ -1444,14 +1444,14 @@ Deno.test("Ticket state totals and numbered controls remain usable at desktop, n
         await page.setViewportSize({ width, height: 900 });
         await page.goto(`${base}/w/tickets-numbered/tickets?q=state%3Aopen&page=4`);
         await page.locator('[aria-label="Page 4"][aria-current="page"]').waitFor();
-        assertEquals(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
+        assertEquals(await page.evaluate("document.documentElement.scrollWidth > window.innerWidth"), false);
         assert(await page.getByRole("link", { name: "Open: 199", exact: true }).isVisible());
         const counts = await page.locator(".ticket-state-counts").screenshot({ path: join(directory, `${colorScheme}-${width}-counts.png`) });
         const controls = await page.locator(".ticket-pagination").screenshot({ path: join(directory, `${colorScheme}-${width}-pages.png`) });
         assert(counts.length > 0 && controls.length > 0);
         // Real keyboard focus on the actual navigation, not a screenshot-only shell.
         await page.getByRole("link", { name: "Page 4", exact: true }).focus();
-        assertEquals(await page.getByRole("link", { name: "Page 4", exact: true }).evaluate((node) => node === document.activeElement), true);
+        assertEquals(await page.evaluate(`document.activeElement?.getAttribute("aria-label") === "Page 4"`), true);
         await page.getByRole("link", { name: "Next page", exact: true }).click();
         await page.locator('[aria-label="Page 5"][aria-current="page"]').waitFor();
       }

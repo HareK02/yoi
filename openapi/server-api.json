@@ -18578,6 +18578,42 @@
         ],
         "type": "object"
       },
+      "TicketBrowsePagination": {
+        "additionalProperties": false,
+        "properties": {
+          "page_number": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "uint",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_items": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "page_number",
+          "page_size",
+          "total_items",
+          "total_pages"
+        ],
+        "type": "object"
+      },
       "TicketBrowseQueryItem": {
         "additionalProperties": false,
         "properties": {
@@ -18682,6 +18718,16 @@
               "null"
             ]
           },
+          "page_number": {
+            "description": "Direct numbered lookup, mutually exclusive with cursor. Valid pages beyond\nthe result set clamp to the last page; an empty result is page 1 of 1.",
+            "format": "uint32",
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "parent": {
             "anyOf": [
               {
@@ -18735,14 +18781,52 @@
           "page": {
             "$ref": "#/components/schemas/QueryPage"
           },
+          "pagination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketBrowsePagination"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present only for numbered requests; counts and items share a read snapshot."
+          },
           "record_authority": {
             "type": "string"
+          },
+          "state_totals": {
+            "$ref": "#/components/schemas/TicketBrowseStateTotals",
+            "description": "Counts with every browse filter applied except states (and pagination)."
           }
         },
         "required": [
           "items",
           "page",
+          "state_totals",
           "record_authority"
+        ],
+        "type": "object"
+      },
+      "TicketBrowseStateTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "closed": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "open",
+          "closed"
         ],
         "type": "object"
       },
@@ -27198,7 +27282,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:741685ad5573d87107abad0764da4bc61bff7cada739df1e776394706aa00cf6"
+    "x-yoi-source-digest": "sha256:baaa3e1c9ce1b5524fe811ac9d1396c1ecafdf1729565cd01a6c276832bad61b"
   },
   "openapi": "3.1.0",
   "paths": {

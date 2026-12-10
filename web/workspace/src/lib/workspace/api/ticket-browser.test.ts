@@ -1210,7 +1210,8 @@ Deno.test("Ticket browse rejects unknown totals and incoherent numbered position
   const fixture = browseFixture();
   const pagination = { page_number: 2, page_size: 30, total_items: 40, total_pages: 2 };
   assertEquals(parseTicketBrowseQueryResponse({ ...fixture, pagination }).pagination, pagination);
-  for (const state_totals of [null, {}, { open: -1, closed: 0 }, { open: 0, closed: "0" }]) {
+  assertEquals(parseTicketBrowseQueryResponse({ ...fixture, state_totals: { open: Number.MAX_SAFE_INTEGER, closed: 0 } }).state_totals.open, Number.MAX_SAFE_INTEGER);
+  for (const state_totals of [null, {}, { open: -1, closed: 0 }, { open: 0, closed: "0" }, { open: Number.MAX_SAFE_INTEGER + 1, closed: 0 }]) {
     assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, state_totals }), "state_totals");
   }
   for (const changed of [{ page_number: 0 }, { page_number: 3 }, { page_size: 0 }, { total_items: -1 }, { total_pages: 3 }]) {

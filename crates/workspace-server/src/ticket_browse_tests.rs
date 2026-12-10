@@ -823,6 +823,13 @@ async fn ticket_browse_state_totals_ignore_only_states_and_numbered_total_respec
             .unwrap();
     }
     f.closure(&closed, "close", TicketClosureReason::Completed, true);
+    // Parent mutations touch updated_at; pin ordering after all fixture writes.
+    f.authority.store.with_conn(|conn| {
+        for (id, time) in [(&open, "3"), (&closed, "2"), (&noise, "4")] {
+            conn.execute("UPDATE typed_tickets SET updated_at=?1 WHERE workspace_id='w' AND ticket_id=?2", params![time, id])?;
+        }
+        Ok(())
+    }).unwrap();
     let query = TicketBrowseQueryRequest {
         parent: Some(ticket::TicketParentFilter::Parent { ticket: parent }),
         query: Some("needle".into()),
