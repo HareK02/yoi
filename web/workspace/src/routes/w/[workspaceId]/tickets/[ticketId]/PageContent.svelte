@@ -510,7 +510,7 @@
     <main class="ticket-detail-main" aria-label="Ticket thread">
       <section class="ticket-thread">
         {#key JSON.stringify([data.workspaceId, ticket.id])}
-          <TicketTimeline {ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} onreply={beginReply} />
+          <TicketTimeline {ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} onrefresh={applyTicket} onreply={beginReply} />
         {/key}
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />

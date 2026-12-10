@@ -64,6 +64,20 @@ function browseFixture(): TicketBrowseQueryResponse {
   };
 }
 
+Deno.test("Ticket sent input is optional-nullable and remains separate from the current edited body", () => {
+  const post = fixturePost("Current edited body");
+  for (const value of [undefined, null]) {
+    const parsed = parseTicketEvent({ ...post, sent_input: value });
+    assertEquals(parsed.sent_input, undefined);
+    assertEquals(parsed.body, "Current edited body");
+  }
+  const sent = { assignment_id: "assignment-original", body: "Original sent body", body_truncated: true };
+  const parsed = parseTicketEvent({ ...post, sent_input: sent });
+  assertEquals(parsed.sent_input, sent);
+  assertEquals(parsed.body, "Current edited body");
+  assertThrows(() => parseTicketEvent({ ...post, sent_input: { ...sent, body_truncated: "yes" } }), "body_truncated");
+});
+
 Deno.test("Ticket browse accepts the generated minimal row and preserves cursor metadata without enriched query fields", () => {
   const fixture = browseFixture();
   const parsed = parseTicketBrowseQueryResponse(fixture);
