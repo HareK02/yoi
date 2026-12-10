@@ -532,6 +532,8 @@ impl_openapi_schema!(
     WorkspaceMemberMutationResponse,
     CreateWorkspaceRepositoryRequest,
     CreateWorkspaceRepositoryResponse,
+    UnregisterWorkspaceRepositoryRequest,
+    UnregisterWorkspaceRepositoryResponse,
     WorkdirOperationApiError,
     RepositoryListResponse,
     RepositoryDetailResponse,
@@ -3282,6 +3284,25 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[body] request: CreateWorkspaceRepositoryRequest,
     ) -> Result<CreateWorkspaceRepositoryResponse, RepositoryApiError>;
+
+    #[post(
+        "/api/w/{workspace_id}/repositories/{repository_key}/unregister",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500],
+        bearer_auth = true,
+        browser_auth = true,
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"],
+        normalize_body_errors = true
+    )]
+    async fn repository_unregister(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+        #[path] repository_key: String,
+        #[body] request: UnregisterWorkspaceRepositoryRequest,
+    ) -> Result<UnregisterWorkspaceRepositoryResponse, RepositoryApiError>;
 
     #[post(
         "/api/w/{workspace_id}/repositories/{repository_key}/ssh-connection-test",
@@ -7768,8 +7789,50 @@ pub struct RepositoryListResponse {
 #[serde(deny_unknown_fields)]
 pub struct RepositoryDetailResponse {
     pub workspace_id: String,
+    pub registration_id: String,
     pub item: RepositorySummary,
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UnregisterWorkspaceRepositoryRequest {
+    pub expected_registration_id: String,
+    pub operation_key: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryUnregisterOutcome {
+    Unregistered,
+    Blocked,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryUnregisterBlocker {
+    TicketTarget,
+    MergeRequest,
+    Artifact,
+    Workdir,
+    ConfigurationBinding,
+    InProgressOperation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UnregisterWorkspaceRepositoryResponse {
+    pub workspace_id: String,
+    pub repository_key: String,
+    pub registration_id: String,
+    pub operation_key: String,
+    pub outcome: RepositoryUnregisterOutcome,
+    pub blockers: Vec<RepositoryUnregisterBlocker>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

@@ -12250,6 +12250,9 @@
           "item": {
             "$ref": "#/components/schemas/RepositorySummary"
           },
+          "registration_id": {
+            "type": "string"
+          },
           "source": {
             "type": "string"
           },
@@ -12259,6 +12262,7 @@
         },
         "required": [
           "workspace_id",
+          "registration_id",
           "item",
           "source"
         ],
@@ -12951,6 +12955,25 @@
           "record_authority"
         ],
         "type": "object"
+      },
+      "RepositoryUnregisterBlocker": {
+        "enum": [
+          "ticket_target",
+          "merge_request",
+          "artifact",
+          "workdir",
+          "configuration_binding",
+          "in_progress_operation"
+        ],
+        "type": "string"
+      },
+      "RepositoryUnregisterOutcome": {
+        "enum": [
+          "unregistered",
+          "blocked",
+          "conflict"
+        ],
+        "type": "string"
       },
       "RequestActor": {
         "additionalProperties": false,
@@ -22242,6 +22265,57 @@
         ],
         "type": "array"
       },
+      "UnregisterWorkspaceRepositoryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_registration_id": {
+            "type": "string"
+          },
+          "operation_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_registration_id",
+          "operation_key"
+        ],
+        "type": "object"
+      },
+      "UnregisterWorkspaceRepositoryResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "blockers": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryUnregisterBlocker"
+            },
+            "type": "array"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RepositoryUnregisterOutcome"
+          },
+          "registration_id": {
+            "type": "string"
+          },
+          "repository_key": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "repository_key",
+          "registration_id",
+          "operation_key",
+          "outcome",
+          "blockers"
+        ],
+        "type": "object"
+      },
       "UpdateRemoteRuntimeRequest": {
         "additionalProperties": false,
         "properties": {
@@ -27198,7 +27272,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:741685ad5573d87107abad0764da4bc61bff7cada739df1e776394706aa00cf6"
+    "x-yoi-source-digest": "sha256:d9d91ccc18fbc69817a8e0e3213e906c9103adee598a47041c1b4eb5ff91245e"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -40041,6 +40115,153 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/repositories/{repository_key}/unregister": {
+      "post": {
+        "operationId": "repository_unregister",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "repository_key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnregisterWorkspaceRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnregisterWorkspaceRepositoryResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
                 }
               }
             },

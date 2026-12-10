@@ -182,7 +182,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 153;
+const LATEST_SCHEMA_VERSION: i64 = 154;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -197,6 +197,8 @@ pub(crate) mod managed_workdirs;
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
 mod objective_retirement;
+#[path = "store/repository_unregistration.rs"]
+mod repository_unregistration;
 #[path = "runtime_enrollment_store.rs"]
 mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
@@ -445,6 +447,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 153,
         name: ticket_comment_inputs::MIGRATION_NAME,
         apply: ticket_comment_inputs::migrate,
+    },
+    Migration {
+        version: 154,
+        name: repository_unregistration::MIGRATION_NAME,
+        apply: repository_unregistration::migrate,
     },
 ];
 
@@ -1749,6 +1756,16 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
             .find(|repository| repository.repository_key == repository_key))
     }
     fn list_repositories(&self, workspace_id: &str) -> Result<Vec<RepositoryRecord>>;
+    fn repository_was_unregistered(&self, workspace_id: &str, repository_key: &str)
+    -> Result<bool>;
+    fn unregister_repository(
+        &self,
+        workspace_id: &str,
+        repository_key: &str,
+        actor_account_id: &str,
+        request: &server_api::UnregisterWorkspaceRepositoryRequest,
+        now: &str,
+    ) -> Result<server_api::UnregisterWorkspaceRepositoryResponse>;
 
     fn put_flow_source_for_kind(
         &self,
@@ -7297,6 +7314,31 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         repository_key: &str,
     ) -> Result<Option<RepositoryRecord>> {
         self.with_conn(|conn| read_repository_by_key(conn, workspace_id, repository_key))
+    }
+
+    fn repository_was_unregistered(
+        &self,
+        workspace_id: &str,
+        repository_key: &str,
+    ) -> Result<bool> {
+        self.repository_was_unregistered_impl(workspace_id, repository_key)
+    }
+
+    fn unregister_repository(
+        &self,
+        workspace_id: &str,
+        repository_key: &str,
+        actor_account_id: &str,
+        request: &server_api::UnregisterWorkspaceRepositoryRequest,
+        now: &str,
+    ) -> Result<server_api::UnregisterWorkspaceRepositoryResponse> {
+        self.unregister_repository_impl(
+            workspace_id,
+            repository_key,
+            actor_account_id,
+            request,
+            now,
+        )
     }
 
     fn list_repositories(&self, workspace_id: &str) -> Result<Vec<RepositoryRecord>> {
