@@ -1,10 +1,12 @@
 import {
+  assertDailyRustSelection,
+  DAILY_RUST_PACKAGES,
   defaultJobs,
   discoverRustCommands,
   execute,
   installCancellationHandlers,
   mapConcurrent,
-  parseJobs,
+  parseOptions,
   parseRustListing,
   prepareTestIsolation,
   resultSummary,
@@ -12,6 +14,7 @@ import {
   rustDocTestCommand,
   rustTestCommands,
   shardRustCommand,
+  supportTestCommands,
 } from "./test.ts";
 import { spawn } from "node:child_process";
 import process from "node:process";
@@ -57,7 +60,7 @@ Deno.test("compile preparation inherits explicit or absent compiler caches witho
   const checkout = await Deno.realPath(await Deno.makeTempDir());
   try {
     const isolation = await prepareTestIsolation(checkout, "compiler-cache");
-    const build = rustBuildCommand(checkout);
+    const build = rustBuildCommand(checkout, "full");
     assert(build.command === "cargo");
     assert(
       build.args.join(" ") ===
@@ -405,10 +408,20 @@ for (const compileFailure of [false, true]) {
       const result = await execute({
         name: "main-fixture",
         command: Deno.execPath(),
-        args: ["run", "-A", checkout + "/tools/test.ts", "--jobs", "2"],
+        args: [
+          "run",
+          "-A",
+          checkout + "/tools/test.ts",
+          "--suite",
+          "full",
+          "--jobs",
+          "2",
+        ],
         cwd: checkout,
       }, { output: checkout, label: "main", timeoutMs: 30_000 });
-      const raw = /Logs: ([^;\n]+); suite timeout:/.exec(result.stdout)?.[1];
+      const raw = /Logs: ([^;\n]+); suite: full; suite timeout:/.exec(
+        result.stdout,
+      )?.[1];
       assert(raw, result.stdout + result.stderr);
       const summary = JSON.parse(
         await Deno.readTextFile(raw + "/summary.json"),
@@ -519,9 +532,9 @@ Deno.test("default jobs bound suite pressure independently of explicit CLI concu
   assert(defaultJobs(2) === 3);
   assert(defaultJobs(1) === 2);
   assert(defaultJobs(0) === 1);
-  assert(parseJobs([]) === defaultJobs());
-  assert(parseJobs(["--jobs", "64"]) === 64);
-  assert(parseJobs(["--jobs", "1"]) === 1);
+  assert(parseOptions([]).jobs === defaultJobs());
+  assert(parseOptions(["--jobs", "64"]).jobs === 64);
+  assert(parseOptions(["--jobs", "1"]).jobs === 1);
   for (
     const args of [
       ["--jobs", "65"],
@@ -532,8 +545,54 @@ Deno.test("default jobs bound suite pressure independently of explicit CLI concu
       ["--other", "4"],
     ]
   ) {
-    assertThrows(() => parseJobs(args));
+    assertThrows(() => parseOptions(args));
   }
+});
+
+Deno.test("daily is the default; full is explicit and ambiguous options fail closed", () => {
+  assert(parseOptions([]).suite === "daily");
+  assert(parseOptions(["--jobs", "2", "--suite", "full"]).suite === "full");
+  assert(parseOptions(["--suite", "daily", "--jobs", "2"]).jobs === 2);
+  for (
+    const args of [["--suite", "impact"], ["--suite"], [
+      "--suite",
+      "full",
+      "--suite",
+      "daily",
+    ], ["--jobs", "1", "--jobs", "2"]]
+  ) {
+    assertThrows(() => parseOptions(args));
+  }
+  const build = rustBuildCommand("/repo", "daily");
+  assert(!build.args.includes("--workspace") && !build.args.includes("--lib"));
+  for (const name of DAILY_RUST_PACKAGES) assert(build.args.includes(name));
+  assert(build.args.includes("contracts") && build.args.includes("--no-run"));
+  const commands = DAILY_RUST_PACKAGES.map((name) => ({
+    name: name + "/contracts",
+    command: "/binary/" + name,
+    args: [],
+    cwd: "/repo",
+  }));
+  assertDailyRustSelection(commands);
+  for (
+    const selected of [[], commands.slice(1), [...commands, commands[0]], [
+      ...commands,
+      { ...commands[0], name: "unselected/lib" },
+    ]]
+  ) {
+    assertThrows(() => assertDailyRustSelection(selected));
+  }
+  const daily = supportTestCommands("/repo", "daily");
+  assert(new Set(daily.map((task) => task.name)).size === daily.length);
+  assert(
+    daily.every((task) => !task.args.includes("task")),
+    "no implicit Web schema/build or full task",
+  );
+  const full = supportTestCommands("/repo", "full");
+  assert(
+    full.map((task) => task.name).join() ===
+      "web/unit,web/component,web-ux/unit,tools/unit",
+  );
 });
 
 Deno.test("Rust terse listing accepts every name and fails closed on unknown or duplicate lines", () => {
@@ -1342,6 +1401,101 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       }
     },
   });
+}
+
+for (const outcome of ["success", "failure", "empty"] as const) {
+  Deno.test(
+    "daily main retains selected targets, ignored evidence and " + outcome,
+    async () => {
+      const checkout = await Deno.realPath(await Deno.makeTempDir());
+      try {
+        await Deno.mkdir(checkout + "/tools", { recursive: true });
+        await Deno.copyFile(
+          new URL("./test.ts", import.meta.url),
+          checkout + "/tools/test.ts",
+        );
+        await Deno.writeTextFile(
+          checkout + "/Cargo.toml",
+          '[workspace]\nresolver="2"\nmembers=' +
+            JSON.stringify(DAILY_RUST_PACKAGES) + "\n",
+        );
+        for (const name of DAILY_RUST_PACKAGES) {
+          await Deno.mkdir(checkout + "/" + name + "/tests", {
+            recursive: true,
+          });
+          await Deno.writeTextFile(
+            checkout + "/" + name + "/Cargo.toml",
+            '[package]\nname="' + name + '"\nversion="0.0.0"\nedition="2024"\n',
+          );
+          const source = outcome === "empty" && name === DAILY_RUST_PACKAGES[0]
+            ? ""
+            : "#[test] fn selected_body() {" +
+              (outcome === "failure" ? 'panic!("selected failure");' : "") +
+              '}\n#[test] #[ignore] fn opt_in_body() {panic!("must stay ignored");}\n';
+          await Deno.writeTextFile(
+            checkout + "/" + name + "/tests/contracts.rs",
+            source,
+          );
+        }
+        for (
+          const path of [
+            "web/workspace/src/lib/workspace/api",
+            "web/workspace/src/lib/workspace/failure",
+          ]
+        ) {
+          await Deno.mkdir(checkout + "/" + path, { recursive: true });
+        }
+        for (
+          const path of [
+            "web/workspace/src/lib/workspace/api/http.test.ts",
+            "web/workspace/src/lib/workspace/failure/receive.test.ts",
+            "tools/check-state-contract-names.test.ts",
+          ]
+        ) {
+          await Deno.writeTextFile(
+            checkout + "/" + path,
+            'Deno.test("selected",()=>{}); Deno.test({name:"opt-in",ignore:true,fn:()=>{throw Error("ignored")}});',
+          );
+        }
+        const result = await execute({
+          name: "daily-main",
+          command: Deno.execPath(),
+          args: ["run", "-A", checkout + "/tools/test.ts", "--jobs", "2"],
+          cwd: checkout,
+        }, { output: checkout, label: "daily", timeoutMs: 30000 });
+        const output = /Logs: ([^;\n]+); suite: daily;/.exec(result.stdout)
+          ?.[1];
+        assert(output, result.stdout + result.stderr);
+        const summary = JSON.parse(
+          await Deno.readTextFile(output + "/summary.json"),
+        );
+        assert(summary.suite === "daily" && !summary.doctest);
+        if (outcome === "empty") {
+          assert(result.code !== 0 && summary.failed && !summary.results);
+          assert(summary.error.includes("listed no tests"));
+        } else {
+          assert(summary.results.length === 4 && summary.selectedCases === 4);
+          assert(
+            new Set(summary.results.map((r: { name: string }) => r.name))
+              .size === 4,
+          );
+          assert(
+            (result.code === 0) === (outcome === "success"),
+            result.stdout + result.stderr,
+          );
+          assert(summary.failed === (outcome === "failure"));
+          for (const body of summary.results) {
+            const log = await Deno.readTextFile(
+              output + "/" + body.log + ".stdout",
+            );
+            assert(log.includes("ignored"), log);
+          }
+        }
+      } finally {
+        await Deno.remove(checkout, { recursive: true });
+      }
+    },
+  );
 }
 
 // Real subprocess fixtures live here rather than introducing another executable.

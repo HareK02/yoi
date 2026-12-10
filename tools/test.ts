@@ -1,5 +1,5 @@
 // Bound top-level suites/shards, not total processes; large shards normally use two threads.
-// Cargo selects targets/features. Retain all listed names; never skip cached successes.
+// Cargo selects targets/features within the chosen suite. Never skip cached successes.
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { availableParallelism } from "node:os";
@@ -19,16 +19,50 @@ export function defaultJobs(cpus = availableParallelism()): number {
   return Math.min(cap, Math.max(1, Math.ceil(cpus * 4 / 3)));
 }
 
-export function parseJobs(args: string[]): number {
-  if (!args.length) return defaultJobs();
-  if (args.length !== 2 || args[0] !== "--jobs") {
-    throw new Error("usage: deno task test [--jobs N]");
+export type TestSuite = "daily" | "full";
+
+export function parseOptions(
+  args: string[],
+): { suite: TestSuite; jobs: number } {
+  let suite: TestSuite = "daily", jobs = defaultJobs();
+  const seen = new Set<string>();
+  for (let i = 0; i < args.length; i += 2) {
+    const key = args[i], value = args[i + 1];
+    if (seen.has(key) || value === undefined) {
+      throw new Error("duplicate or missing option");
+    }
+    seen.add(key);
+    if (key === "--suite" && (value === "daily" || value === "full")) {
+      suite = value;
+    } else if (key === "--jobs") {
+      jobs = Number(value);
+      if (!Number.isInteger(jobs) || jobs < 1 || jobs > MAX_JOBS) {
+        throw new Error("jobs must be 1.." + MAX_JOBS);
+      }
+    } else {
+      throw new Error(
+        "usage: deno task test [--suite daily|full] [--jobs N]; impact: use Cargo/Web target/filter (docs/development/validation.md)",
+      );
+    }
   }
-  const jobs = Number(args[1]);
-  if (!Number.isInteger(jobs) || jobs < 1 || jobs > MAX_JOBS) {
-    throw new Error(`jobs must be 1..${MAX_JOBS}`);
+  return { suite, jobs };
+}
+
+// 実測した公開契約targetを選ぶ。--libはこの2crateでは本体0件になる。
+// 集合変更時はcold/warmの準備・fixture込みコストと検出範囲を再評価する。
+export const DAILY_RUST_PACKAGES = [
+  "content-history",
+  "error-contract",
+] as const;
+
+export function assertDailyRustSelection(commands: TestCommand[]) {
+  const expected = DAILY_RUST_PACKAGES.map((name) => name + "/contracts")
+    .sort();
+  if (
+    commands.map((task) => task.name).sort().join("\n") !== expected.join("\n")
+  ) {
+    throw new Error("daily Rust targets missing, duplicated or unexpected");
   }
-  return jobs;
 }
 
 /** libtest's terse --list has one `name: test`/`name: benchmark` per line.
@@ -732,15 +766,20 @@ export function rustDocTestCommand(checkout: string): TestCommand {
   };
 }
 
-export function rustBuildCommand(checkout: string): TestCommand {
+export function rustBuildCommand(
+  checkout: string,
+  suite: TestSuite,
+): TestCommand {
   return {
     name: "build",
     command: "cargo",
     args: [
       "test",
-      "--workspace",
-      "--exclude",
-      "yoi-e2e",
+      ...(suite === "full" ? ["--workspace", "--exclude", "yoi-e2e"] : [
+        ...DAILY_RUST_PACKAGES.flatMap((name) => ["-p", name]),
+        "--test",
+        "contracts",
+      ]),
       "--no-run",
       "--message-format=json",
     ],
@@ -808,13 +847,81 @@ function jsonLines(text: string): CargoArtifact[] {
   );
 }
 
+export function supportTestCommands(
+  root: string,
+  suite: TestSuite,
+): TestCommand[] {
+  if (suite === "daily") {
+    return [
+      {
+        name: "web/contracts",
+        command: "deno",
+        args: [
+          "test",
+          "--allow-read",
+          "--allow-env",
+          "src/lib/workspace/api/http.test.ts",
+          "src/lib/workspace/failure/receive.test.ts",
+        ],
+        cwd: root + "/web/workspace",
+      },
+      {
+        name: "tools/names",
+        command: "deno",
+        args: [
+          "test",
+          "--allow-read",
+          "--allow-run",
+          "tools/check-state-contract-names.test.ts",
+        ],
+        cwd: root,
+      },
+    ];
+  }
+  return [
+    {
+      name: "web/unit",
+      command: "deno",
+      args: ["task", "test"],
+      cwd: `${root}/web/workspace`,
+    },
+    {
+      name: "web/component",
+      command: "deno",
+      args: ["task", "test:component"],
+      cwd: `${root}/web/workspace`,
+    },
+    {
+      name: "web-ux/unit",
+      command: "deno",
+      args: ["task", "test"],
+      cwd: `${root}/tools/web-ux`,
+    },
+    {
+      name: "tools/unit",
+      command: "deno",
+      args: [
+        "test",
+        "--allow-read",
+        "--allow-write",
+        "--allow-run",
+        "--allow-env",
+        "--allow-sys=uid",
+        "tools/test.test.ts",
+        "tools/check-state-contract-names.test.ts",
+      ],
+      cwd: root,
+    },
+  ];
+}
+
 async function main() {
   const start = performance.now();
   const root = fileURLToPath(new URL("../", import.meta.url)).replace(
     /[/\\]$/,
     "",
   );
-  const jobs = parseJobs(Deno.args);
+  const { suite, jobs } = parseOptions(Deno.args);
   const outputId = `${
     new Date().toISOString().replaceAll(":", "-")
   }-${crypto.randomUUID()}`;
@@ -845,6 +952,7 @@ async function main() {
       `${output}/summary.json`,
       JSON.stringify(
         {
+          suite,
           jobs,
           concurrency:
             "top-level suites/shards; worker, worker-runtime and yoi-workspace-server use 1 test thread; other large Rust shards use 2, other suites retain internal parallelism",
@@ -858,11 +966,9 @@ async function main() {
       ),
     );
   console.log(
-    `Logs: ${output}; suite timeout: ${
+    `Logs: ${output}; suite: ${suite}; suite timeout: ${
       SUITE_TIMEOUT_MS / 1000
-    }s; build timeout: ${
-      BUILD_TIMEOUT_MS / 1000
-    }s (not the 60s performance goal).`,
+    }s; build timeout: ${BUILD_TIMEOUT_MS / 1000}s.`,
   );
   try {
     const metadata = await run({
@@ -878,10 +984,10 @@ async function main() {
     }
     summary.phase = "build";
     console.log(
-      "Building all normal Rust test targets (separate from execution timing)…",
+      `Building ${suite} Rust test targets (separate from execution timing)…`,
     );
     const build = await run(
-      rustBuildCommand(root),
+      rustBuildCommand(root, suite),
       "build",
       BUILD_TIMEOUT_MS,
     );
@@ -897,6 +1003,7 @@ async function main() {
       jsonLines(build.stdout),
       JSON.parse(metadata.stdout).packages,
     );
+    if (suite === "daily") assertDailyRustSelection(rust);
     // Cargo reports dependencies first; running that order leaves the largest
     // application suites until the end. Use executable size only as a scheduling
     // hint. Every discovered target still runs, with no cached success/skip state.
@@ -931,72 +1038,49 @@ async function main() {
         "Rust discovery failed; see summary.json, inventory.json and list-*.stderr",
       );
     }
-    summary.phase = "doctest_preparation";
-    let ready!: (complete: boolean) => void;
-    const prepared = new Promise<boolean>((resolve) => ready = resolve);
-    doctest = run(
-      rustDocTestCommand(root),
-      "000-rust-doctests",
-      SUITE_TIMEOUT_MS,
-      {
-        timeoutMs: BUILD_TIMEOUT_MS,
-        onComplete: (seconds) => {
-          summary.doctestPreparationSeconds = seconds;
-          executionStart = performance.now();
-          ready(true);
+    if (
+      suite === "daily" &&
+      discovery.inventory.binaries.some((binary) => !binary.selectedCases)
+    ) {
+      throw new Error("daily target listed no tests");
+    }
+    if (suite === "daily") executionStart = performance.now();
+    if (suite === "full") {
+      summary.phase = "doctest_preparation";
+      let ready!: (complete: boolean) => void;
+      const prepared = new Promise<boolean>((resolve) => ready = resolve);
+      doctest = run(
+        rustDocTestCommand(root),
+        "000-rust-doctests",
+        SUITE_TIMEOUT_MS,
+        {
+          timeoutMs: BUILD_TIMEOUT_MS,
+          onComplete: (seconds) => {
+            summary.doctestPreparationSeconds = seconds;
+            executionStart = performance.now();
+            ready(true);
+          },
         },
-      },
-    );
-    if (!await Promise.race([prepared, doctest.then(() => false)])) {
-      throw new Error(
-        "doctest compile preparation failed; no remaining suites launched",
+      );
+      if (!await Promise.race([prepared, doctest.then(() => false)])) {
+        throw new Error(
+          "doctest compile preparation failed; no remaining suites launched",
+        );
+      }
+      console.log(
+        `Doctest compile preparation: ${
+          Number(summary.doctestPreparationSeconds).toFixed(2)
+        }s; body budget: ${SUITE_TIMEOUT_MS / 1000}s.`,
       );
     }
-    console.log(
-      `Doctest compile preparation: ${
-        Number(summary.doctestPreparationSeconds).toFixed(2)
-      }s; body budget: ${SUITE_TIMEOUT_MS / 1000}s.`,
-    );
     summary.phase = "execution";
     const tasks: TestCommand[] = [
-      rustDocTestCommand(root),
-      {
-        name: "web/unit",
-        command: "deno",
-        args: ["task", "test"],
-        cwd: `${root}/web/workspace`,
-      },
-      {
-        name: "web/component",
-        command: "deno",
-        args: ["task", "test:component"],
-        cwd: `${root}/web/workspace`,
-      },
-      {
-        name: "web-ux/unit",
-        command: "deno",
-        args: ["task", "test"],
-        cwd: `${root}/tools/web-ux`,
-      },
-      {
-        name: "tools/unit",
-        command: "deno",
-        args: [
-          "test",
-          "--allow-read",
-          "--allow-write",
-          "--allow-run",
-          "--allow-env",
-          "--allow-sys=uid",
-          "tools/test.test.ts",
-          "tools/check-state-contract-names.test.ts",
-        ],
-        cwd: root,
-      },
+      ...(suite === "full" ? [rustDocTestCommand(root)] : []),
+      ...supportTestCommands(root, suite),
       ...discovery.tasks,
     ];
     console.log(
-      `Running ${rust.length} Rust binaries (${discovery.inventory.selectedCases} selected names, including ignored; ${discovery.tasks.length} suites/shards), doctests, Web and runner suites; at most ${jobs} top-level suites/shards (worker/worker-runtime/yoi-workspace-server: 1 test thread; other large Rust shards: 2; other internal parallelism unchanged; NOT a total process limit). Logs: ${output}`,
+      `Running ${suite}: ${rust.length} Rust binaries (${discovery.inventory.selectedCases} selected names, including ignored; ${discovery.tasks.length} suites/shards), ${tasks.length} total suites/shards; at most ${jobs} top-level suites/shards (worker/worker-runtime/yoi-workspace-server: 1 test thread; other large Rust shards: 2; other internal parallelism unchanged; NOT a total process limit). Logs: ${output}`,
     );
     const results: ReturnType<typeof resultSummary>[] = [];
     summary.results = results;
@@ -1004,7 +1088,9 @@ async function main() {
       const label = `${String(index).padStart(3, "0")}-${
         task.name.replaceAll(/[^\w.-]/g, "-")
       }`;
-      const result = index === 0 ? await doctest! : await run(task, label);
+      const result = task.name === "rust/doctests"
+        ? await doctest!
+        : await run(task, label);
       console.log(
         `${result.code ? "FAIL" : "PASS"} ${task.name} (${
           result.seconds.toFixed(2)

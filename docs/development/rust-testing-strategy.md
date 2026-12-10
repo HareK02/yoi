@@ -84,4 +84,4 @@ Cargo test-target間の補助処理は`tests/common/mod.rs`、crate内ではテ�
 
 DB・socket・子プロセスが必要なだけではopt-inにしない。特殊なtool・権限・platformが必要なら、その前提と実行選択を定義する。この例外も自動的にE2Eを意味しない。target、CIの選択、timeout、cleanup、診断を共有harnessとrunnerの設定に反映する。
 
-テスト設計の最小化と、既存suiteを最終候補で計測することは別である。本指針を性能計測や変更影響の検証を免除する理由にせず、AGENTSのコード変更MR最終候補での標準suite全体の計測要件と、[検証規則](validation.md)に従う。未実行、skip、未配線のCIを成功の証拠にしない。
+開発中も最終候補も、[検証規則](validation.md)に従って常用集合に必要な変更影響検証を追加する。常用への選定はunit/integrationの呼称や配置だけで判断せず、検出する失敗とcompile・生成・fixture・内部buildを含む実測コストから見直す。フルは横断的な影響を狭い検証では説明できない場合や明示要求等で選び、すべてのMRの必須条件にしない。関連回帰や必要な性能計測を免除せず、未実行、skip、未配線のCIを成功の証拠にしない。
