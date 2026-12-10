@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ConversationCandidate, ConversationIdentity } from "../../../web/workspace/src/lib/workspace/api/ticket-conversation.ts";
 // Synthetic API fixture serving the production static UI; no Worker/Git execution.
 import { extname, join, normalize } from "jsr:@std/path@1.1.4";
 import {
@@ -21,6 +22,13 @@ const port = Number(Deno.args[0]);
 const root = Deno.args[1];
 const legacy = Deno.args.includes("--legacy");
 const tickets = new Map<string, TicketDetail>();
+const people: ConversationCandidate[] = [
+  { kind: "user", account_id: "user-mika", display_name: "Mika" },
+  { kind: "subject", subject_id: "subject-mika-a", display_name: "Mika" },
+  { kind: "subject", subject_id: "subject-mika-b", display_name: "Mika" },
+  { kind: "subject", subject_id: "subject-review", display_name: "Review partner" },
+];
+const conversationMembers = new Map<string, ConversationCandidate[]>();
 const bodies: unknown[] = [];
 const retained = new Map<string, TicketAssignmentTrackingProjection>();
 const handlingHistory = new Map<
@@ -89,8 +97,6 @@ function queryItem(t: TicketDetail): TicketQueryItem {
     evidence: t.evidence,
     merge_request: t.merge_request,
     merge_requests: t.merge_requests,
-    linked_objective_ids: [],
-    linked_objective_keys: [],
     matched_fields: [],
     snippet: t.body,
     matching_event: null,
@@ -270,7 +276,7 @@ function ticket(key: string) {
       value.merge_requests = [{
         merge_request_id: "mr-1",
         repository_key: "main",
-        state: "open",
+        state: { kind: "implementation" },
         selector_from: "work/fixture",
         selector_to: "develop",
         review_status: "none",
@@ -457,6 +463,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
     const control = await request.json();
     if (control.reset) {
       tickets.clear();
+      conversationMembers.clear();
       retained.clear();
       handlingHistory.clear();
       receipts.clear();
@@ -516,6 +523,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         },
       });
     }
+    if (path === "/ticket-mentions") return Response.json({ workspace_id: id, items: [], next_cursor: null });
     if (path === "/repositories") {
       return Response.json({
         workspace_id: id,
@@ -817,6 +825,33 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       const key = decodeURIComponent(tm[1]).match(/T-\d+/)?.[0] ?? "T-1";
       const stored = tickets.get(key) ?? (ticket(key), tickets.get(key)!);
       const suffix = tm[2];
+      if (suffix === "/parent" && request.method === "GET") return Response.json(stored.parent_link);
+      if (suffix === "/children" && request.method === "GET") return Response.json({ parent_ticket_id: stored.id, items: [], next_cursor: null, has_more: false });
+      if (suffix === "/conversation-members") return Response.json({ candidates: conversationMembers.get(key) ?? people.slice(0, 2), next_cursor: null });
+      if (suffix === "/conversation-candidates") return Response.json(url.searchParams.has("cursor")
+        ? { candidates: people.slice(2), next_cursor: null }
+        : { candidates: people.slice(0, 2), next_cursor: "people-2" });
+      if (suffix === "/conversation-comments" && request.method === "POST") {
+        const body = await request.json();
+        bodies.push({ path, method: request.method, body });
+        if (id === "tickets-readonly") return new Response(null, { status: 403 });
+        const fingerprint = JSON.stringify(body);
+        const prior = receipts.get(body.operation_key);
+        if (prior) return prior.fingerprint === fingerprint ? Response.json(prior.result) : new Response(null, { status: 409 });
+        const author = { kind: "user", account_id: "fixture-owner" };
+        const at = "2026-01-03T00:00:00Z";
+        const event_ref = "conversation-" + stored.events.length;
+        const mentions: ConversationIdentity[] = body.mentions ?? [];
+        stored.events.push(fixturePost(body.body, { event_ref, is_initial: false, sequence: stored.events.length, at, author: "Alice",
+          attributes: { mentions: JSON.stringify(mentions), ...(body.reply_to ? { reply_to: body.reply_to } : {}) } }));
+        stored.event_count = stored.events.length;
+        const members = conversationMembers.get(key) ?? people.slice(0, 2);
+        conversationMembers.set(key, [...new Map([...members, ...mentions.map((mention: { kind: string; account_id?: string; subject_id?: string }) => people.find((person) => person.kind === mention.kind && (person.kind === "user" ? person.account_id === mention.account_id : person.subject_id === mention.subject_id))).filter((person): person is ConversationCandidate => person !== undefined)].map((person) => [JSON.stringify(person), person])).values()]);
+        const receipt = { ticket_id: stored.id, event_ref, operation_key: body.operation_key, author, body: body.body, mentions, reply_to: body.reply_to ?? null, at };
+        receipts.set(body.operation_key, { fingerprint, result: receipt });
+        return Response.json(receipt);
+      }
+
       if (suffix.startsWith("/posts/")) {
         const eventRef = decodeURIComponent(suffix.slice("/posts/".length));
         const post = [stored.initial_post, ...stored.events].find((post) => post.event_ref === eventRef);

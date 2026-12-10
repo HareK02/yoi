@@ -413,7 +413,7 @@ async function assertThreadLayout(page: Page) {
   assertEquals(await page.locator(".ticket-delivery").count(), 0);
   assertEquals(await page.getByText("Delivery and execution", { exact: true }).count(), 0);
   assertEquals(await rail.locator(".ticket-thread-event[data-initial=true], .ticket-thread-event, .ticket-thread-composer").count(), 0);
-  for (const selector of [".ticket-subject-worker", ".ticket-worker-observation", ".ticket-worker-card", ".ticket-resource-editor"]) {
+  for (const selector of [".ticket-subject-worker", ".ticket-worker-observation", ".ticket-worker-card"]) {
     const details = rail.locator(selector);
     assertEquals(await details.evaluate((element) => element.tagName), "DETAILS");
     assertEquals(await details.getAttribute("open"), null);
@@ -426,7 +426,7 @@ async function assertThreadLayout(page: Page) {
   assert(await rail.locator(".ticket-resources").evaluate((element) =>
     element.getBoundingClientRect().bottom <= element.parentElement!.querySelector(".ticket-handling")!.getBoundingClientRect().top
   ));
-  assertEquals(await rail.locator(".ticket-resource-editor > summary").textContent(), "Edit resources");
+  assert(await rail.getByRole("button", { name: "Edit resources", exact: true }).isVisible());
   const evidence = rail.locator("details").filter({ has: page.locator("summary", { hasText: /^MR requirement evidence$/ }) });
   if (await evidence.count()) assertEquals(await evidence.getAttribute("open"), null);
 }
@@ -568,6 +568,7 @@ Deno.test("waiting answers retain a delegation, done reissue retains results, an
     await page.getByText("Self-reported handling: done", { exact: true })
       .waitFor();
     const original = (await detail(base, "T-1")).assignment_tracking[0];
+    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
     const reissueResponse = page.waitForResponse((response) =>
       response.url().endsWith("/assignments/orchestrator") &&
       response.request().method() === "PUT"
@@ -807,7 +808,7 @@ Deno.test("repository-free creation and canonical tag create/attach/rename/delet
     await page.getByText("No current Subject assignment.", { exact: true })
       .waitFor();
     await page.getByText("Manage Workspace tags", { exact: true }).click();
-    await page.getByLabel("Tag name", { exact: true }).fill("Comparisons");
+    await page.getByLabel("New tag name", { exact: true }).fill("Comparisons");
     const tagCreate = page.waitForResponse((response) =>
       response.url().endsWith("/ticket-tags") &&
       response.request().method() === "POST"
@@ -819,7 +820,7 @@ Deno.test("repository-free creation and canonical tag create/attach/rename/delet
       kind: "create",
       name: "Comparisons",
     });
-    await page.getByText("Edit classification", { exact: true }).click();
+    await page.getByRole("button", { name: "Edit tags", exact: true }).click();
     await page.getByRole("checkbox", { name: "Comparisons", exact: true })
       .check();
     await page.getByRole("checkbox", { name: "Investigation", exact: true })
@@ -840,7 +841,7 @@ Deno.test("repository-free creation and canonical tag create/attach/rename/delet
     }).waitFor();
     await page.getByRole("combobox", { name: "Existing tag", exact: true })
       .selectOption(tag.id);
-    await page.getByLabel("Tag name", { exact: true }).fill("Options");
+    await page.getByRole("textbox", { name: "Rename tag", exact: true }).fill("Options");
     const renamed = page.waitForResponse((response) =>
       response.url().endsWith("/ticket-tags") &&
       response.request().method() === "POST"
@@ -887,6 +888,7 @@ Deno.test("ambiguous saved Assign retries exact JSON once, while stale and permi
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
     await page.goto(`${base}/w/tickets/tickets/T-1`);
+    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
     await page.getByRole("button", {
       name: "Request again (new assignment)",
       exact: true,
@@ -933,6 +935,7 @@ Deno.test("ambiguous saved Assign retries exact JSON once, while stale and permi
         failure: failure === "stale" ? "none" : failure,
       });
       await page.goto(`${base}/w/tickets/tickets/T-1`);
+      await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
       await page.getByRole("button", {
         name: "Request again (new assignment)",
         exact: true,

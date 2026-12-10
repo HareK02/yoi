@@ -113,7 +113,7 @@ Deno.test("Subject selection, paging, audit, permission failure and exact retry 
               exact: true,
             },
           ).waitFor();
-          await page.getByText("Choose responsible Subject", { exact: true })
+          await page.getByRole("button", { name: "Change responsible Subject", exact: true })
             .click();
           const select = page.getByRole("combobox", {
             name: "Subject",
@@ -162,8 +162,6 @@ Deno.test("Subject selection, paging, audit, permission failure and exact retry 
               await route.abort("failed");
             } else await route.continue();
           });
-          await page.getByText("Replace this delegation", { exact: true })
-            .click();
           page.once("dialog", (dialog) => dialog.accept());
           await page.getByRole("button", {
             name: "Replace assignment",
@@ -224,21 +222,15 @@ Deno.test("Subject selection, paging, audit, permission failure and exact retry 
               );
             } else if (persona === "readonly") {
               assertEquals(
-                await page.getByText("Choose responsible Subject", {
-                  exact: true,
-                }).count(),
+                await page.getByRole("button", { name: "Change responsible Subject", exact: true }).count(),
                 0,
               );
             } else {
-              await page.getByText("Choose responsible Subject", {
-                exact: true,
-              }).click();
+              await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
               if (persona === "empty") {
                 await page.getByText(/No Subjects available/).waitFor();
               } else {await page.getByRole("button", { name: "Retry Subjects" })
                   .waitFor();}
-              await page.getByText("Replace this delegation", { exact: true })
-                .click();
               assert(
                 await page.getByRole("button", {
                   name: "Replace assignment",

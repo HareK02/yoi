@@ -84,6 +84,8 @@
     if (matches.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       active = (active + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length;
+      const optionId = `${listId}-${active}`;
+      void tick().then(() => input?.ownerDocument.getElementById(optionId)?.scrollIntoView?.({ block: "nearest" }));
     } else if (event.key === "Enter" && matches.length) {
       event.preventDefault();
       void choose(matches[Math.min(active, matches.length - 1)]);
