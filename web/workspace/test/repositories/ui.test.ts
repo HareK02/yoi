@@ -60,6 +60,6 @@ test("Repository Add form keeps access secrets outside registration input", () =
   }
   assert(
     pageSource.includes("/settings/repository-access"),
-    "remote Repository rows should link to Repository Access",
+    "Repository settings retain a shared Repository Access entry",
   );
 });

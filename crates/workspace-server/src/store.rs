@@ -18847,6 +18847,9 @@ mod tests {
         if version >= 152 {
             external_workdir_retirement::migrate(&conn).unwrap();
         }
+        if version >= 153 {
+            ticket_comment_inputs::migrate(&conn).unwrap();
+        }
         storage_formats::verify_history(&conn, version).unwrap();
     }
 

@@ -677,13 +677,17 @@ export function parseRepositoryDetailResponse(
   const response = object(value, "repository detail response");
   exactKeys(
     response,
-    ["workspace_id", "item", "source"],
+    ["workspace_id", "registration_id", "item", "source"],
     "repository detail response",
   );
   return {
     workspace_id: repositoryString(
       response.workspace_id,
       "repository detail response.workspace_id",
+    ),
+    registration_id: repositoryString(
+      response.registration_id,
+      "repository detail response.registration_id",
     ),
     item: repositorySummary(response.item, "repository detail response.item"),
     source: repositoryString(
