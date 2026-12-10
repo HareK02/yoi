@@ -30,6 +30,123 @@ function data(key: string, body: string) {
   };
 }
 
+async function unknownComment() {
+  const first = data("T-1", "Original body");
+  const writes: { path: string; method: string; body: string }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        writes.push({ path, method: init.method, body: String(init.body) });
+        throw new TypeError("Response lost");
+      }
+      if (path.endsWith("/conversation-candidates")) {
+        return Response.json({
+          candidates: [{
+            kind: "subject",
+            subject_id: "producer",
+            display_name: path.includes("/internal-T-2/")
+              ? "Second Producer"
+              : "Producer",
+          }],
+          next_cursor: null,
+        });
+      }
+      return new Response(null, { status: 403 });
+    }),
+  );
+  const view = render(PageContent, { data: first });
+  const picker = view.getByText("Mention people").closest("details")!;
+  picker.open = true;
+  await fireEvent(picker, new Event("toggle"));
+  await waitFor(() =>
+    expect(view.getByRole("checkbox", { name: "Producer · Subject" }))
+      .toBeTruthy()
+  );
+  await fireEvent.click(
+    view.getByRole("checkbox", { name: "Producer · Subject" }),
+  );
+  await fireEvent.click(view.getByRole("button", { name: "Reply" }));
+  await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
+    target: { value: "Unknown comment draft" },
+  });
+  await fireEvent.click(view.getByRole("button", { name: "Add comment" }));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Retry exact comment" }))
+      .toHaveProperty("disabled", false)
+  );
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(writes[0].body)).toMatchObject({
+    body: "Unknown comment draft",
+    mentions: [{ kind: "subject", subject_id: "producer" }],
+    reply_to: first.ticket.data.initial_post.event_ref,
+  });
+  return { view, writes };
+}
+
+test("same-Ticket refresh preserves unknown comment draft, mention, reply and exact retry input", async () => {
+  const { view, writes } = await unknownComment();
+  await view.rerender({ data: data("T-1", "Fresh server body") });
+  expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
+    "value",
+    "Unknown comment draft",
+  );
+  expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
+    "disabled",
+    true,
+  );
+  expect(view.getByRole("checkbox", { name: "Producer · Subject" }))
+    .toHaveProperty("checked", true);
+  expect(view.getByRole("button", { name: "Cancel reply" })).toBeTruthy();
+  await fireEvent.click(
+    view.getByRole("button", { name: "Retry exact comment" }),
+  );
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toEqual(writes[0]);
+});
+
+test("different Ticket isolates draft, mention candidates and selection, reply and old retry operation", async () => {
+  const { view, writes } = await unknownComment();
+  const second = data("T-2", "Second Ticket body");
+  await view.rerender({ data: second });
+  expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
+    "value",
+    "",
+  );
+  expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
+    "disabled",
+    false,
+  );
+  expect(view.queryByRole("checkbox", { name: "Producer · Subject" }))
+    .toBeNull();
+  expect(view.queryByText("Mentioning: Producer")).toBeNull();
+  expect(view.queryByRole("button", { name: "Cancel reply" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Retry exact comment" }))
+    .toBeNull();
+  const picker = view.getByText("Mention people").closest("details")!;
+  picker.open = true;
+  await fireEvent(picker, new Event("toggle"));
+  await waitFor(() =>
+    expect(view.getByRole("checkbox", { name: "Second Producer · Subject" }))
+      .toHaveProperty("checked", false)
+  );
+  await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
+    target: { value: "New Ticket comment" },
+  });
+  await fireEvent.click(view.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1].path).toBe(
+    `/api/w/test/tickets/${second.ticketId}/conversation-comments`,
+  );
+  const next = JSON.parse(writes[1].body);
+  expect(next).toMatchObject({
+    body: "New Ticket comment",
+    mentions: [],
+    reply_to: null,
+  });
+  expect(next.operation_key).not.toBe(JSON.parse(writes[0].body).operation_key);
+});
+
 test("same-Ticket route refresh preserves composer and post drafts; a different Ticket resets and rejects old PATCH", async () => {
   let resolvePatch!: (response: Response) => void;
   const first = data("T-1", "Original body");

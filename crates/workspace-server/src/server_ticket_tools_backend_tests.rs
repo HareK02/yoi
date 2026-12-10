@@ -71,7 +71,8 @@ impl WorkspaceClient for TicketRouterClient {
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let body = String::from_utf8(bytes.to_vec()).unwrap();
             let mutation = request.path.ends_with("/assignment-answer")
-                || request.path.ends_with("/implementation-results");
+                || request.path.ends_with("/implementation-results")
+                || request.path.ends_with("/conversation-comments");
             self.requests
                 .lock()
                 .unwrap()
@@ -819,4 +820,33 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_witho
         let suppressed: i64 = conn.query_row("SELECT count(*) FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE s.kind='implementation_result' AND d.disposition='suppress' AND d.reason='no_recipient'", [], |r| r.get(0)).unwrap();
         assert_eq!(suppressed, 2);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_receipt_without_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, _, identity, source, ticket) = tracking_fixture(dir.path()).await;
+    let subject = current_assignment_subject_source(&api, &source).unwrap();
+    grant_test_ticket_operations(&api, &subject, &ticket, &["ticket.event.add", "ticket.read"]);
+    let backend = browser_ticket_backend(&api).unwrap();
+    let root = backend.conversation_comment(ticket.clone().into(), ticket::TicketConversationComment {
+        operation_key: "conversation-user-root".into(), body: "Original user question".into(),
+        mentions: vec![], reply_to: None,
+        author: Some(ticket::TicketConversationPrincipal::User { account_id: test_owner_actor().account_id.clone() }),
+    }).unwrap();
+    let client = ticket_client(&api, identity, &source);
+    let surface = TicketSurface::new(dir.path(), client.clone(), false).await;
+    let input = serde_json::json!({"ticket":ticket,"operation_key":"conversation-reply-tool","body":"Authenticated Subject reply","mentions":[{"kind":"user","account_id":test_owner_actor().account_id}],"reply_to":root.event_ref});
+    client.lose_next_response.store(true, Ordering::SeqCst);
+    let error = surface.call("TicketComment", input.clone(), context("conversation-lost")).await.unwrap_err();
+    assert!(error.to_string().contains("outcome unknown"), "{error}");
+    let replay = surface.call("TicketComment", input.clone(), context("conversation-replay")).await.unwrap();
+    assert_eq!(replay["receipt"]["author"], serde_json::json!({"kind":"subject","subject_id":subject}));
+    assert_eq!(replay["receipt"]["reply_to"], root.event_ref);
+    assert_eq!(surface.call("TicketComment",input.clone(),context("conversation-again")).await.unwrap(),replay);
+    let record = backend.show(ticket.clone().into()).unwrap();
+    assert_eq!(record.events.iter().filter(|post|ticket::ticket_comment_author(post).is_some()).count(),2);
+    assert!(api.store.get_current_ticket_role_assignment(TEST_WORKSPACE_ID,&ticket,TicketAssignmentRole::Orchestrator).unwrap().is_none());
+    let mut changed = input; changed["body"] = "Not the original input".into();
+    assert!(surface.call("TicketComment",changed,context("conversation-changed")).await.is_err());
 }

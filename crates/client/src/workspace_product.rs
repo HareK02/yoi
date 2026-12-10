@@ -661,6 +661,31 @@ impl TicketBackend for BackendWorkspaceProductClient {
             .map_err(ticket_client_error)
     }
 
+    fn conversation_comment(
+        &self,
+        id: TicketIdOrSlug,
+        comment: ticket::TicketConversationComment,
+    ) -> ticket::Result<ticket::TicketConversationCommentReceipt> {
+        let workspace_id = self.workspace_id.clone();
+        let id = ticket_reference(&id);
+        self.generated(move |client| async move {
+            client
+                .ticket_conversation_comment(
+                    workspace_id,
+                    id,
+                    server_api::TicketConversationCommentRequest {
+                        operation_key: comment.operation_key,
+                        body: comment.body.as_str().to_owned(),
+                        mentions: comment.mentions,
+                        reply_to: comment.reply_to,
+                    },
+                )
+                .await
+                .map(|response| response.0)
+        })
+        .map_err(ticket_client_error)
+    }
+
     fn add_state_changed(
         &self,
         _id: TicketIdOrSlug,
