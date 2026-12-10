@@ -902,7 +902,11 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
             },
         )
         .await
-        .unwrap_or_else(|error| panic!("read: {error:?}"));
+        .unwrap_or_else(|error| match error {
+            WipOperationError::Protocol(error) | WipOperationError::ProtocolWithFailure { error, .. } => panic!("read protocol: {error:?}"),
+            WipOperationError::OutcomeUnknown(message) | WipOperationError::OutcomeUnknownWithFailure { message, .. } => panic!("read unknown: {message}"),
+            WipOperationError::ExecutionFailure(output) | WipOperationError::Cancelled(output) | WipOperationError::Interrupted(output) => panic!("read failure: {}", output.content.as_deref().unwrap_or("no public content")),
+        });
     let output = wip_to_json(&output.value).unwrap();
     assert_eq!(output["links"]["merge_requests"], json!([{"id":"MR-1"}]));
     assert_eq!(client.requests().len(), 1);
