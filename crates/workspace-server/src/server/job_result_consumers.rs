@@ -83,6 +83,7 @@ pub(super) fn schedule(api: &WorkspaceApi, job: &str, attempt: &str) {
         }
         drop(admission);
         api.backend_job_recovery.running.lock().unwrap_or_else(|p|p.into_inner()).remove(&key);
+        api.backend_job_recovery.changed.notify_waiters();
     });
 }
 

@@ -246,7 +246,8 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
     fn seed_terminal_jobs(conn: &Connection) {
         for id in ["pending-receipt", "failed-receipt", "completed-receipt"] {
             conn.execute("INSERT INTO backend_jobs(workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,state,current_attempt,failure_category,failure_detail,created_at,updated_at,completed_at) VALUES('w',?1,'storage-fixture','digest','retained-input','{}','intent','failed',1,'timeout','saved execution failure','1','2','2')", [id]).unwrap();
-            conn.execute("INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,failure_category,failure_detail,worker_cleanup_state,created_at,updated_at,completed_at,allocation_precluded_at) VALUES('w',?1,?1,1,'digest','failed','2','timeout','saved execution failure','completed','1','2','2','1')", [id]).unwrap();
+            conn.execute("INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,created_at,updated_at) VALUES('w',?1,?1,1,'digest','reserved','2','1','1')", [id]).unwrap();
+            conn.execute("UPDATE backend_job_attempts SET state='failed',failure_category='execution_rejected',failure_detail='saved admission refusal',worker_cleanup_state='completed',completed_at='2',allocation_precluded_at='2',updated_at='2' WHERE workspace_id='w' AND attempt_id=?1", [id]).unwrap();
         }
     }
 

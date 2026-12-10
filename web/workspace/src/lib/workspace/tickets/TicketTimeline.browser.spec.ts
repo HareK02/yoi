@@ -63,6 +63,9 @@ const full = async (value: TicketEventDetail) => ({
 test("older page, exact reference and edit-response refresh retain order, context and another draft", async () => {
   let oldBody = "Conversation 103";
   const fetcher = vi.fn(async (_path: string, init: RequestInit) => {
+    if (_path.endsWith("/conversation-members")) {
+      return Response.json({ candidates: [], next_cursor: null });
+    }
     const request = JSON.parse(String(init.body));
     return Response.json(
       detail(
@@ -91,7 +94,10 @@ test("older page, exact reference and edit-response refresh retain order, contex
   await fireEvent.click(
     view.getByRole("button", { name: "Load earlier history" }),
   );
-  await waitFor(() => expect(view.getByText("Conversation 103")).toBeTruthy());
+  await waitFor(() =>
+    expect(view.getByText("Conversation 103", { selector: ".rich-markdown p" }))
+      .toBeTruthy()
+  );
   const latest = view.getAllByRole("article", { name: "Discussion post" }).find(
     (node) => node.textContent?.includes("Conversation 204"),
   )!;
@@ -103,7 +109,10 @@ test("older page, exact reference and edit-response refresh retain order, contex
     target: { value: "Unsent draft" },
   });
   await fireEvent.click(view.getByRole("button", { name: "Refresh history" }));
-  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4));
+  await waitFor(() =>
+    expect(fetcher.mock.calls.filter(([path]) => path.endsWith("/show")))
+      .toHaveLength(4)
+  );
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty(
     "value",
     "Unsent draft",
@@ -119,7 +128,11 @@ test("older page, exact reference and edit-response refresh retain order, contex
   await waitFor(() =>
     expect(view.getByRole("region", { name: "Referenced post" })).toBeTruthy()
   );
-  expect(view.getByText("Referenced outside history")).toBeTruthy();
+  expect(
+    view.getByText("Referenced outside history", {
+      selector: ".rich-markdown p",
+    }),
+  ).toBeTruthy();
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty(
     "value",
     "Unsent draft",
@@ -143,10 +156,15 @@ test("older page, exact reference and edit-response refresh retain order, contex
       : full(value)
   );
   await fireEvent.click(view.getByRole("button", { name: "Save post" }));
-  await waitFor(() => expect(view.getByText("Edited old post")).toBeTruthy());
+  await waitFor(() =>
+    expect(view.getByText("Edited old post", { selector: ".rich-markdown p" }))
+      .toBeTruthy()
+  );
   expect(save).toHaveBeenCalled();
-  expect(view.getByText("Conversation 102")).toBeTruthy();
-  expect(view.getByText("Conversation 204")).toBeTruthy();
+  expect(view.getByText("Conversation 102", { selector: ".rich-markdown p" }))
+    .toBeTruthy();
+  expect(view.getByText("Conversation 204", { selector: ".rich-markdown p" }))
+    .toBeTruthy();
 });
 
 test("partial page permission failure is an error, not empty or discarded history", async () => {
@@ -167,7 +185,8 @@ test("partial page permission failure is an error, not empty or discarded histor
   await waitFor(() =>
     expect(view.getByRole("alert").textContent).toContain("403")
   );
-  expect(view.getByText("Conversation 203")).toBeTruthy();
+  expect(view.getByText("Conversation 203", { selector: ".rich-markdown p" }))
+    .toBeTruthy();
   expect(view.queryByText("No conversation or activity yet.")).toBeNull();
   expect(view.getByRole("button", { name: "Load earlier history" }))
     .toHaveProperty("disabled", false);
@@ -175,10 +194,15 @@ test("partial page permission failure is an error, not empty or discarded histor
 
 test("late old-Ticket history and referenced-post responses cannot alter the next mounted Ticket", async () => {
   let resolvePage!: (response: Response) => void;
-  vi.stubGlobal("fetch", () =>
-    new Promise<Response>((resolve) => {
-      resolvePage = resolve;
-    }));
+  vi.stubGlobal(
+    "fetch",
+    (path: string) =>
+      path.endsWith("/conversation-members")
+        ? Promise.resolve(Response.json({ candidates: [], next_cursor: null }))
+        : new Promise<Response>((resolve) => {
+          resolvePage = resolve;
+        }),
+  );
   const old = render(TicketTimeline, {
     ticket: initial(),
     path: "/api/old",
@@ -199,7 +223,8 @@ test("late old-Ticket history and referenced-post responses cannot alter the nex
   });
   resolvePage(Response.json(detail([post(1, "Stale history")])));
   await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(current.getByText("New Ticket only")).toBeTruthy();
+  expect(current.getByText("New Ticket only", { selector: ".rich-markdown p" }))
+    .toBeTruthy();
   expect(current.queryByText("Stale history")).toBeNull();
   current.unmount();
   let resolvePost!: (post: TicketEventDetail) => void;
@@ -229,6 +254,10 @@ test("late old-Ticket history and referenced-post responses cannot alter the nex
 });
 
 test("opening another reference preserves the first referenced editor and never merges post sequences into ranges", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ candidates: [], next_cursor: null })),
+  );
   const view = render(TicketTimeline, {
     ticket: initial(),
     path: "/api/ticket",
@@ -253,7 +282,9 @@ test("opening another reference preserves the first referenced editor and never 
   });
   await fireEvent.click(view.getByRole("button", { name: "Open post" }));
   await waitFor(() =>
-    expect(view.getByText("Reference ticket:3")).toBeTruthy()
+    expect(
+      view.getByText("Reference ticket:3", { selector: ".rich-markdown p" }),
+    ).toBeTruthy()
   );
   const first = view.getByRole("region", { name: "Referenced post" });
   await fireEvent.click(first.querySelector("button")!);
@@ -268,7 +299,9 @@ test("opening another reference preserves the first referenced editor and never 
   });
   await fireEvent.click(view.getByRole("button", { name: "Open post" }));
   await waitFor(() =>
-    expect(view.getByText("Reference ticket:4")).toBeTruthy()
+    expect(
+      view.getByText("Reference ticket:4", { selector: ".rich-markdown p" }),
+    ).toBeTruthy()
   );
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty(
     "value",

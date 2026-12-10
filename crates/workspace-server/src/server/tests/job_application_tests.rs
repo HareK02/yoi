@@ -902,7 +902,12 @@ async fn journal_receiver_storage_failures_preserve_common_outcome_and_reopen_sa
             .stopping
             .store(false, Ordering::Release);
         api.run_backend_job_cleanup(current).await.unwrap();
-        api.stop_backend_job_recovery().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            api.stop_backend_job_recovery(),
+        )
+        .await
+        .expect("failed domain receiver must wake recovery shutdown");
         let reopened = f.reopened_api();
         let child = &dispatched.job.request.job_id;
         let outcome = reopened

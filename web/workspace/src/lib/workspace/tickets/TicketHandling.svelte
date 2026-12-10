@@ -118,7 +118,7 @@
   }
   onMount(() => { void readAssignments(); if (ticket.action_eligibility.can_assign_orchestrator) void readSubjects(); });
 </script>
-<section class="ticket-detail-section ticket-handling">
+<section id="ticket-subject-handling" class="ticket-detail-section ticket-handling">
   <div class="ticket-section-heading"><h2>Subject handling</h2><a href={`/w/${encodeURIComponent(workspaceId)}/orchestrator`}>All handling</a></div>
   {#if current}
     <p>{assignmentPrincipalLabel(current.principal)}</p>

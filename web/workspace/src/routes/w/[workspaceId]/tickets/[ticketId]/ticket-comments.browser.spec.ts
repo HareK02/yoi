@@ -37,6 +37,7 @@ function installFetch(handle: (path: string, init?: RequestInit) => Response | P
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (path.endsWith("/assignment-tracking/assignments?limit=20")) return Response.json({ items: [], next_assignment_id: null });
+    if (path.endsWith("/conversation-members")) return Response.json({ candidates: [], next_cursor: null });
     if (path.endsWith("/tags")) return Response.json([]);
     return await handle(path, init);
   });
@@ -207,7 +208,7 @@ test("comment composer follows the timeline, and Add comment does not close the 
   expect(view.composer.getByRole("button", { name: "Comment and close" })).toHaveProperty("disabled", true);
   await typeComment(view, "Still investigating");
   await fireEvent.click(view.composer.getByRole("button", { name: "Add comment" }));
-  await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating")).toBeTruthy());
+  await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating", { selector: ".rich-markdown p" })).toBeTruthy());
   expect(posts).toEqual([{ path: `${detailPath}/conversation-comments`, body: {
     operation_key: expect.any(String), body: "Still investigating", mentions: [], reply_to: null,
   } }]);

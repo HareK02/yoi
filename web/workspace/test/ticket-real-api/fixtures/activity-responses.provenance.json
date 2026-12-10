@@ -1,0 +1,36 @@
+{
+  "origin": "Authorized isolated Backend HTTP/SQLite test response capture, replayed here without starting a Backend",
+  "retained_source": "871b7c3edb36f2f59dc0b84ce8733620a0058e4c",
+  "retained_tree": "10824a34a7157c56632d00080a8038776ea4d4bd",
+  "origin_log": "target/t947-fixed-40m/final-signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignment.log",
+  "origin_log_sha256": "c32ac090df286ebc9a4a2e6f200593f1f3c8fb836e194d5848c98d0705f2df31",
+  "marker": "T947_CONVERSATION_CONTRACT=",
+  "marker_line": 8,
+  "marker_byte_range": [
+    331,
+    9063
+  ],
+  "marker_bytes_without_lf": 8732,
+  "marker_sha256": "75cd1436551ac34c3a5df736d4a8dde082b979c91d68127f0fae6193bac0c574",
+  "origin_command": "timeout 55s target/debug/deps/yoi_workspace_server-f593306f31175af1 server::tests::ticket_conversation_tests::signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignment --exact --test-threads=1 --nocapture",
+  "origin_result": {
+    "passed": 1,
+    "failed": 0,
+    "test_seconds": 4.62,
+    "rerun_here": false
+  },
+  "transfer": "Subject read authorized W1430 ToolOutput E01a25d6d-240e-78a0-bfed-6e3da6cce29f and supplied the exact marker. T948 independently verified the transferred marker length and SHA256; it did not read the other Workdir directly.",
+  "retained_body_fields": [
+    "detail",
+    "members",
+    "receipt"
+  ],
+  "body_transform": "No body-byte edits. Outer marker prefix and unused personal-feed fields omitted from the minimized response fixture; JSON string escaping is storage only.",
+  "conditions": "T947 authorized isolated router/SQLite; default features, serial selected libtest; Runtime execution/transport deterministic. No live Workspace, secrets, Controller/model processing or human-read acknowledgement.",
+  "applicability": "Current T947 member/author/reply contract retained after T946 normalization. T946 sent_input=None is omitted by the HTTP serializer; these captured comments have no sent_input. Current parser optional-nullable handling is tested separately. New execution replays captured HTTP into current loadJson/parser/activity reader/Timeline DOM, not a fresh Backend execution.",
+  "body_sha256": {
+    "detail": "a65aa4196a426a48087288cd0600afdd328b1bd5d97426a47ee0509112ec7028",
+    "members": "6e64351d94591be7349c0a352ae34435f75773b0f01dbc285e0a2764b1338115",
+    "receipt": "3d6250f8ad19c8a8ff881a80a6d2c25c1a80de90190c4529d8617d3cb3149c91"
+  }
+}

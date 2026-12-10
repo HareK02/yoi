@@ -81,6 +81,7 @@ Deno.test("Controller causes use the owner category independently of HTTP status
     ["command_conflict", "conflict"],
     ["command_acknowledgement_timed_out", "unknown"],
     ["command_send_failed", "unknown"],
+    ["spawn_workdir_missing", "invalid_input"],
   ]) {
     const value = problem({ cause: reason }, reason, category);
     const receipt = decode(value);

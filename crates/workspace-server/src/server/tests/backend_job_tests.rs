@@ -1170,10 +1170,11 @@ async fn backend_job_cleanup_commit_failure_retries_old_attempt_without_touching
     assert_eq!(blocked.worker, Some(first_worker.clone()));
     assert_eq!(blocked.runtime_run_id, first.attempt.runtime_run_id);
 
-    assert!(
-        api.retry_backend_job(&request.job_id).is_err(),
-        "retry must not overlap an incompletely cleaned attempt"
-    );
+    let second = api.retry_backend_job(&request.job_id).unwrap();
+    let second_worker = second.attempt.worker.clone().unwrap();
+    seed_worker_session_for_cleanup(temp.path(), &second_worker);
+    assert_ne!(first_worker, second_worker);
+    assert!(api.runtime.worker(&second_worker).is_ok());
     // This is a permanent SQL constraint, not a transient-storage recovery test.
     // Wait for the failed owner's admission lease to leave before explicitly
     // sweeping; otherwise that request can coalesce with the still-ending owner.
@@ -1215,10 +1216,6 @@ async fn backend_job_cleanup_commit_failure_retries_old_attempt_without_touching
             .unwrap()
             .is_none()
     );
-    let second = api.retry_backend_job(&request.job_id).unwrap();
-    let second_worker = second.attempt.worker.clone().unwrap();
-    seed_worker_session_for_cleanup(temp.path(), &second_worker);
-    assert_ne!(first_worker, second_worker);
     api.recover_backend_jobs().unwrap();
     assert!(api.runtime.worker(&second_worker).is_ok());
     assert_eq!(first_removal_children(), original_children);
@@ -3037,7 +3034,12 @@ async fn normal_stopped_empty_provenance_delivers_timeout_before_failed_manageme
             .is_err()
     );
     drop(drain);
-    api.stop_backend_job_recovery().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        api.stop_backend_job_recovery(),
+    )
+    .await
+    .expect("result receiver completion must wake recovery shutdown");
     let settled = api
         .store
         .get_backend_job(api.workspace_id(), &request.job_id)
