@@ -217,6 +217,10 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                 WorkspaceSchemaMigrationStep {
                     version: 154,
                     name: backend_job_result_handling::CONVERGENCE_NAME.into(),
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 155,
+                    name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
                 }
             ]
         );
@@ -280,10 +284,16 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                 assert_eq!(plan.current_schema_version, 153);
                 assert_eq!(
                     plan.migrations,
-                    vec![WorkspaceSchemaMigrationStep {
-                        version: 154,
-                        name: backend_job_result_handling::CONVERGENCE_NAME.into()
-                    }]
+                    vec![
+                        WorkspaceSchemaMigrationStep {
+                            version: 154,
+                            name: backend_job_result_handling::CONVERGENCE_NAME.into(),
+                        },
+                        WorkspaceSchemaMigrationStep {
+                            version: 155,
+                            name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
+                        },
+                    ]
                 );
                 assert_eq!(snapshot(&conn), before, "preflight changed source");
                 drop(conn);
@@ -292,7 +302,7 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                     if results_first {
                         assert_migrated_without_rewriting_evidence(conn, &before);
                     } else {
-                        storage_formats::verify_history(conn, 154)?;
+                        storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
                         assert_eq!(table_rows(conn, "typed_ticket_assignment_comment_inputs"), before["typed_ticket_assignment_comment_inputs"]);
                         assert_eq!(table_rows(conn, "backend_jobs"), before["backend_jobs"]);
                         assert_eq!(table_rows(conn, "backend_job_attempts"), before["backend_job_attempts"]);
@@ -304,7 +314,7 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                 drop(store);
                 let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
                 reopened.with_conn(|conn| {
-                    storage_formats::verify_history(conn, 154)?;
+                    storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
                     assert_eq!(table_rows(conn, "backend_job_result_handling"), receipts);
                     assert_eq!(rows(conn, "SELECT * FROM __yoi_schema_migrations WHERE version<=153 ORDER BY version"), before["__yoi_schema_migrations"]);
                     let mut actual = storage_formats::convergence_schema_signature(conn)?;
@@ -331,12 +341,266 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
             drop(store);
             let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
             reopened.with_conn(|conn| {
-                storage_formats::verify_history(conn, 154)?;
+                storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
                 assert_eq!(rows(conn, &format!("SELECT * FROM __yoi_schema_migrations WHERE version<={version} ORDER BY version")), before);
                 assert!(table_exists(conn, "backend_job_result_handling")?);
                 assert!(table_exists(conn, "typed_ticket_assignment_comment_inputs")?);
                 Ok(())
             }).unwrap();
+        }
+    }
+
+    fn prepare_published154(conn: &Connection, repository_first: bool, baseline: bool) {
+        seed_legacy_posts_and_delivery_evidence(conn);
+        seed_terminal_jobs(conn);
+        // Successful result bytes and execution failures are independent of handling.
+        conn.execute("INSERT INTO backend_jobs(workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at) VALUES('w','saved-result','storage-fixture','digest','retained-input','{}','intent','completed',1,'{\"saved\":true}','original-result','1','2','2')", []).unwrap();
+        conn.execute("INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,result_json,result_digest,worker_cleanup_state,created_at,updated_at,completed_at) VALUES('w','saved-result','saved-result',1,'digest','completed','2','{\"saved\":true}','original-result','completed','1','2','2')", []).unwrap();
+        migrate(conn).unwrap();
+        if repository_first {
+            repository_unregistration::migrate(conn).unwrap();
+            let source = RepositorySource {
+                kind: server_api::RepositorySourceKind::LocalPath,
+                uri: "/isolated/retained-source".into(),
+            };
+            let record = RepositoryRecord {
+                workspace_id: "w".into(),
+                repository_id: "removed-registration".into(),
+                repository_key: "removed-project".into(),
+                kind: "git".into(),
+                provider: Some("git".into()),
+                source_fingerprint: crate::repository_source::repository_source_fingerprint(
+                    &source,
+                ),
+                source,
+                default_ref: Some("develop".into()),
+                observed_status: RepositoryObservedStatus::Unverified,
+                observed_at: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            };
+            conn.execute("INSERT INTO repository_unregistration_receipts(workspace_id,operation_key,repository_key,registration_id,registration_json,unregistered_by_account_id,unregistered_at) VALUES('w','original-removal','removed-project','removed-registration',?1,'owner','original-removal-time')", [serde_json::to_string(&record).unwrap()]).unwrap();
+        } else {
+            backend_job_result_handling::converge(conn).unwrap();
+            conn.execute("UPDATE backend_job_result_handling SET state='failed',detail='original delivery refusal',updated_at='original-failed-time' WHERE job_id='failed-receipt'", []).unwrap();
+            conn.execute("UPDATE backend_job_result_handling SET state='completed',updated_at='original-completed-time' WHERE job_id='completed-receipt'", []).unwrap();
+        }
+        conn.execute(
+            "UPDATE __yoi_schema_migrations SET applied_at='original154-time' WHERE version=154",
+            [],
+        )
+        .unwrap();
+        if baseline {
+            conn.execute("DELETE FROM __yoi_schema_migrations", [])
+                .unwrap();
+            conn.execute("INSERT INTO __yoi_schema_migrations(version,name,applied_at) VALUES(154,?1,'original154-baseline-time')", [SCHEMA_BASELINE_NAME]).unwrap();
+        }
+        storage_formats::verify_history(conn, 154).unwrap();
+    }
+
+    fn assert_union155_preserves_snapshot(
+        conn: &Connection,
+        before: &BTreeMap<String, Vec<Vec<Value>>>,
+    ) {
+        storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION).unwrap();
+        assert_eq!(current_schema_version(conn).unwrap(), 155);
+        for (table, saved) in before {
+            if table != "!schema" && table != "__yoi_schema_migrations" {
+                assert_eq!(&table_rows(conn, table), saved, "rewrote retained {table}");
+            }
+        }
+        // Full receipt rows include the original name and applied_at.
+        assert_eq!(
+            rows(
+                conn,
+                "SELECT * FROM __yoi_schema_migrations WHERE version<=154 ORDER BY version"
+            ),
+            before["__yoi_schema_migrations"]
+        );
+        assert!(table_exists(conn, "backend_job_result_handling").unwrap());
+        assert!(table_exists(conn, "repository_unregistration_receipts").unwrap());
+        let mut actual = storage_formats::convergence_schema_signature(conn).unwrap();
+        let mut fresh = storage_formats::convergence_schema_signature(
+            &storage_formats::current_reference().unwrap(),
+        )
+        .unwrap();
+        actual.remove("__yoi_storage_identity");
+        fresh.remove("__yoi_storage_identity");
+        assert_eq!(actual, fresh);
+    }
+
+    #[test]
+    fn both_published154_histories_and_fresh_baselines_preserve_evidence_at155_and_reopen() {
+        for repository_first in [false, true] {
+            for baseline in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("union155.db");
+                super::super::tests::prepare_retained_schema(&path, 152);
+                let conn = Connection::open(&path).unwrap();
+                configure_sqlite(&conn).unwrap();
+                prepare_published154(&conn, repository_first, baseline);
+                let before = snapshot(&conn);
+                let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
+                assert_eq!(plan.current_schema_version, 154);
+                assert_eq!(
+                    plan.migrations,
+                    vec![WorkspaceSchemaMigrationStep {
+                        version: 155,
+                        name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
+                    }]
+                );
+                assert_eq!(snapshot(&conn), before, "preflight must be read-only");
+                drop(conn);
+                let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+                let after = store
+                    .with_conn(|conn| {
+                        assert_union155_preserves_snapshot(conn, &before);
+                        if repository_first {
+                            assert_eq!(
+                                rows(
+                                    conn,
+                                    "SELECT state FROM backend_job_result_handling ORDER BY job_id"
+                                ),
+                                vec![vec![Value::Text("pending".into())]; 4]
+                            );
+                        }
+                        Ok(snapshot(conn))
+                    })
+                    .unwrap();
+                drop(store);
+                let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+                if repository_first {
+                    let replay = reopened
+                        .unregister_repository(
+                            "w",
+                            "removed-project",
+                            "owner",
+                            &server_api::UnregisterWorkspaceRepositoryRequest {
+                                expected_registration_id: "removed-registration".into(),
+                                operation_key: "original-removal".into(),
+                            },
+                            "later-replay-time",
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        replay.outcome,
+                        server_api::RepositoryUnregisterOutcome::Unregistered
+                    );
+                    assert!(
+                        reopened
+                            .repository_was_unregistered("w", "removed-project")
+                            .unwrap()
+                    );
+                }
+                reopened
+                    .with_conn(|conn| {
+                        assert_eq!(snapshot(conn), after, "reopen/replay must be idempotent");
+                        assert_union155_preserves_snapshot(conn, &before);
+                        assert!(super::super::job_repository_convergence::migrate(conn).is_err());
+                        assert_eq!(
+                            snapshot(conn),
+                            after,
+                            "duplicate migration changed evidence"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn schema155_receipt_failure_rolls_back_each154_shape_then_retry_preserves_evidence() {
+        for repository_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rollback155.db");
+            super::super::tests::prepare_retained_schema(&path, 152);
+            let conn = Connection::open(&path).unwrap();
+            configure_sqlite(&conn).unwrap();
+            prepare_published154(&conn, repository_first, false);
+            conn.execute_batch("CREATE TRIGGER fail_workspace155 BEFORE INSERT ON __yoi_schema_migrations WHEN NEW.version=155 BEGIN SELECT RAISE(ABORT,'injected155'); END;").unwrap();
+            let before = snapshot(&conn);
+            let error = super::super::job_repository_convergence::migrate(&conn).unwrap_err();
+            assert!(error.to_string().contains("injected155"), "{error}");
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                snapshot(&conn),
+                before,
+                "failed155 must roll back DDL and all data"
+            );
+            storage_formats::verify_history(&conn, 154).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_workspace155")
+                .unwrap();
+            let before_retry = snapshot(&conn);
+            super::super::job_repository_convergence::migrate(&conn).unwrap();
+            assert_union155_preserves_snapshot(&conn, &before_retry);
+        }
+    }
+
+    #[test]
+    fn schema154_unknown_or_mismatched_receipt_and_shape_are_rejected_without_mutation() {
+        for repository_first in [false, true] {
+            for invalid in [
+                "unknown-name",
+                "other-published-name",
+                "missing-table",
+                "baseline-missing-table",
+                "baseline-both-tables",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("invalid154.db");
+                super::super::tests::prepare_retained_schema(&path, 152);
+                let conn = Connection::open(&path).unwrap();
+                configure_sqlite(&conn).unwrap();
+                prepare_published154(&conn, repository_first, invalid.starts_with("baseline-"));
+                match invalid {
+                    "baseline-both-tables" => {
+                        if repository_first {
+                            backend_job_result_handling::install(&conn).unwrap();
+                        } else {
+                            conn.execute_batch(repository_unregistration::SCHEMA)
+                                .unwrap();
+                        }
+                    }
+                    "unknown-name" => {
+                        conn.execute("UPDATE __yoi_schema_migrations SET name='unknown154' WHERE version=154", []).unwrap();
+                    }
+                    "other-published-name" => {
+                        let wrong_name = if repository_first {
+                            backend_job_result_handling::CONVERGENCE_NAME
+                        } else {
+                            repository_unregistration::MIGRATION_NAME
+                        };
+                        conn.execute(
+                            "UPDATE __yoi_schema_migrations SET name=?1 WHERE version=154",
+                            [wrong_name],
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        let table = if repository_first {
+                            "repository_unregistration_receipts"
+                        } else {
+                            "backend_job_result_handling"
+                        };
+                        conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+                    }
+                }
+                let before = snapshot(&conn);
+                assert!(
+                    storage_formats::verify_history(&conn, 154).is_err(),
+                    "{repository_first}/{invalid}"
+                );
+                assert!(SqliteWorkspaceStore::migration_plan(&path).is_err());
+                assert_eq!(snapshot(&conn), before);
+                assert!(super::super::job_repository_convergence::migrate(&conn).is_err());
+                assert!(conn.is_autocommit());
+                assert_eq!(snapshot(&conn), before);
+                drop(conn);
+                assert!(SqliteWorkspaceStore::open_for_test(&path).is_err());
+                let conn = Connection::open(&path).unwrap();
+                assert_eq!(snapshot(&conn), before);
+            }
         }
     }
 

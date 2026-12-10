@@ -18,8 +18,9 @@ import { parseBrowserWorkspaceOrchestratorResponse } from "#lib/workspace/api/wo
 import { compileTicketSearch } from "#lib/workspace/tickets/ticket-search.ts";
 import TicketsPage from "./PageContent.svelte";
 import { load } from "./+page.ts";
+import { goto, invalidateAll } from "$app/navigation";
 
-vi.mock("$app/navigation", () => ({ goto: vi.fn(async () => {}) }));
+vi.mock("$app/navigation", () => ({ goto: vi.fn(async () => {}), invalidateAll: vi.fn(async () => {}) }));
 type Data = ComponentProps<typeof TicketsPage>["data"];
 
 function deferred<T>() {
@@ -45,15 +46,18 @@ function ticket(id = "1", title = "First ticket"): TicketBrowseQueryItem {
 }
 function browse(
   items = [ticket()],
-  cursor: string | null = null,
+  number = 1,
+  total = items.length,
 ): TicketBrowseQueryResponse {
   return {
     items,
     record_authority: "sqlite",
+    state_totals: { open: total, closed: 1000 },
+    pagination: { page_number: number, page_size: 30, total_items: total, total_pages: Math.max(1, Math.ceil(total / 30)) },
     page: {
-      has_more: cursor !== null,
-      next_cursor: cursor,
-      limit: 50,
+      has_more: number < Math.ceil(total / 30),
+      next_cursor: null,
+      limit: 30,
       returned: items.length,
       sort: "updated_desc",
       source_limit: null,
@@ -69,6 +73,7 @@ function data(
   return {
     workspaceId,
     search,
+    queryString: new URLSearchParams({ q: search }).toString(),
     queryRequest: compileTicketSearch(search, []),
     tickets: { data: result, error: null },
   } as Data;
@@ -105,6 +110,7 @@ async function loadPage(
   fetchFn: typeof fetch,
   workspaceId = "workspace-a",
   search = "state:open",
+  pageNumber = 1,
 ) {
   const result = await load(
     {
@@ -114,7 +120,7 @@ async function loadPage(
       url: new URL(
         `https://example.test/w/${workspaceId}/tickets?q=${
           encodeURIComponent(search)
-        }`,
+        }${pageNumber > 1 ? "&page=" + pageNumber : ""}`,
       ),
     } as Parameters<typeof load>[0],
   ).deferredPage;
@@ -146,7 +152,7 @@ test("actual loader posts browse only; no singleton status request or startup UI
   expect(request.mock.calls[0][0]).toBe("/api/w/workspace-a/tickets/browse");
   expect(request.mock.calls[0][1]?.method).toBe("POST");
   expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual(
-    compileTicketSearch("state:open", []),
+    { ...compileTicketSearch("state:open", []), page_number: 1 },
   );
   rows.resolve(Response.json(browse()));
   const view = render(TicketsPage, { data: await pending });
@@ -274,98 +280,50 @@ test("late prior-Workspace status and repository responses cannot replace curren
   );
 });
 
-test("pagination posts browse with the query and cursor, preserves server order, and merges duplicate ids", async () => {
-  const next = deferred<Response>();
-  const request = requests({
-    "/api/w/workspace-a/orchestrator": async () => Response.json(status()),
-    "/api/w/workspace-a/tickets/browse": () => next.promise,
-  });
-  const initial = data("workspace-a", browse([ticket()], "cursor-1"));
+test("state counts and page links preserve query parameters; new search resets page", async () => {
+  const initial = { ...data("workspace-a", browse([ticket()], 3, 300), "state:open parent:none HTTP"), queryString: "q=state%3Aopen+parent%3Anone+HTTP&page=3&sort=updated_desc&extra=keep" };
   const view = render(TicketsPage, { data: initial });
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Load more tickets" }),
-  );
-  const call = request.mock.calls.find(([path]) =>
-    String(path).endsWith("/tickets/browse")
-  )!;
-  expect(call[1]?.method).toBe("POST");
-  expect(JSON.parse(String(call[1]?.body))).toEqual({
-    ...initial.queryRequest,
-    cursor: "cursor-1",
-  });
-  expect(screen.getByText("First ticket")).toBeTruthy();
-  next.resolve(
-    Response.json(
-      browse([
-        ticket("1", "Updated first ticket"),
-        ticket("2", "Second ticket"),
-      ]),
-    ),
-  );
-  expect(await screen.findByText("2 tickets loaded")).toBeTruthy();
-  expect(
-    [...view.container.querySelectorAll(".ticket-list-title")].map((node) =>
-      node.textContent
-    ),
-  ).toEqual(["Updated first ticket", "Second ticket"]);
-  expect(screen.queryByRole("button", { name: "Load more tickets" }))
-    .toBeNull();
+  expect(screen.getByRole("link", { name: "Open: 300" }).getAttribute("aria-current")).toBe("page");
+  const closed = new URL(screen.getByRole("link", { name: "Closed: 1,000" }).getAttribute("href")!, "https://example.test");
+  expect(closed.searchParams.get("q")).toBe("parent:none HTTP state:closed");
+  expect(closed.searchParams.has("page")).toBe(false);
+  expect(closed.searchParams.get("extra")).toBe("keep");
+  const next = new URL(screen.getByRole("link", { name: "Next page" }).getAttribute("href")!, "https://example.test");
+  expect(next.searchParams.get("page")).toBe("4");
+  expect(next.searchParams.get("q")).toBe(initial.search);
+  expect(screen.getByRole("link", { name: "Page 3" }).getAttribute("aria-current")).toBe("page");
+  expect(view.container.querySelector(".ticket-page-ellipsis")).toBeTruthy();
+  await fireEvent.input(screen.getByRole("searchbox", { name: "Search tickets" }), { target: { value: "state:closed" } });
+  await fireEvent.submit(screen.getByRole("form", { name: "Search tickets" }));
+  const [href] = vi.mocked(goto).mock.calls.at(-1)!;
+  expect(new URL(String(href), "https://example.test").searchParams.get("page")).toBe(null);
+  expect(new URL(String(href), "https://example.test").searchParams.get("extra")).toBe("keep");
 });
 
-for (const staleFailure of [false, true]) {
-  test(`prior-query pagination ${staleFailure ? "failure" : "success"} cannot overwrite current rows, cursor, or busy state`, async () => {
-    const oldPage = deferred<Response>();
-    const newPage = deferred<Response>();
-    const pageRequest = vi.fn().mockReturnValueOnce(oldPage.promise)
-      .mockReturnValueOnce(newPage.promise);
-    const request = requests({
-      "/api/w/workspace-a/orchestrator": async () => Response.json(status()),
-      "/api/w/workspace-a/tickets/browse": pageRequest,
-    });
-    const view = render(TicketsPage, {
-      data: data("workspace-a", browse([ticket()], "old-cursor")),
-    });
-    await fireEvent.click(
-      screen.getByRole("button", { name: "Load more tickets" }),
-    );
-    const current = data(
-      "workspace-a",
-      browse([ticket("2", "Current query ticket")], "new-cursor"),
-      "state:closed",
-    );
-    await view.rerender({ data: current });
-    await fireEvent.click(
-      screen.getByRole("button", { name: "Load more tickets" }),
-    );
-    oldPage.resolve(
-      staleFailure
-        ? new Response("stale error", { status: 500 })
-        : Response.json(
-          browse([ticket("3", "Stale page ticket")], "stale-cursor"),
-        ),
-    );
-    await flushResponses();
-    expect(screen.queryByText("Stale page ticket")).toBeNull();
-    expect(screen.queryByText("First ticket")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText("Current query ticket")).toBeTruthy();
-    expect(screen.getByText("Loading…")).toBeTruthy();
-    expect(
-      screen.getByRole("region", { name: "Tickets" }).getAttribute("aria-busy"),
-    ).toBe("true");
-    const calls = request.mock.calls.filter(([path]) =>
-      String(path).endsWith("/tickets/browse")
-    );
-    expect(JSON.parse(String(calls[1][1]?.body))).toEqual({
-      ...current.queryRequest,
-      cursor: "new-cursor",
-    });
-    newPage.resolve(Response.json(browse([ticket("4", "Current next page")])));
-    expect(await screen.findByText("Current next page")).toBeTruthy();
-    expect(screen.getByText("2 tickets loaded")).toBeTruthy();
-    expect(screen.queryByText("Loading…")).toBeNull();
-  });
-}
+test("page replacement retains server order without appended rows; single/empty page disables both directions", async () => {
+  const view = render(TicketsPage, { data: data("workspace-a", browse([ticket()], 1, 40)) });
+  expect(screen.queryByRole("link", { name: "Previous page" })).toBeNull();
+  await view.rerender({ data: data("workspace-a", browse([ticket("3", "Last"), ticket("2", "Before")], 2, 40)) });
+  expect(screen.queryByText("First ticket")).toBeNull();
+  expect([...view.container.querySelectorAll(".ticket-list-title")].map((node) => node.textContent)).toEqual(["Last", "Before"]);
+  expect(screen.queryByRole("link", { name: "Next page" })).toBeNull();
+  await view.rerender({ data: data("workspace-a", browse([], 1, 0)) });
+  expect(screen.getByText("No tickets match this query.")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Open: 0" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Previous page" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Next page" })).toBeNull();
+});
+
+test("failed totals are unavailable, never loaded-count or zero, and retry retains the URL", async () => {
+  const failed = { ...data(), tickets: { data: null, error: "HTTP 503" } };
+  render(TicketsPage, { data: failed });
+  expect(screen.getByRole("link", { name: "Open: —" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Open: 0" })).toBeNull();
+  expect(screen.queryByRole("navigation", { name: "Ticket pages" })).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(invalidateAll).toHaveBeenCalledTimes(1);
+  expect(goto).not.toHaveBeenCalled();
+});
 
 test("controlled loader-to-component timing isolates the former blocking Promise.all dependency gate", async () => {
   // A local dependency-gating comparison, NOT a production latency benchmark.
@@ -425,4 +383,18 @@ test("controlled loader-to-component timing isolates the former blocking Promise
     "Controlled mocked loader-to-component timing (not production):",
     JSON.stringify({ delaysMs: delays, ...measurements }),
   );
+});
+
+test("actual loader requests an arbitrary numbered page with unchanged bounded filters instead of walking cursors", async () => {
+  const request = requests({ "/api/w/workspace-a/tickets/browse": async () => Response.json(browse([ticket("99")], 4, 300)) });
+  const result = await loadPage(request, "workspace-a", "state:closed parent:none words", 4);
+  expect(request).toHaveBeenCalledTimes(1);
+  const body = JSON.parse(String(request.mock.calls[0][1]?.body));
+  expect(body.page_number).toBe(4);
+  expect(body.cursor).toBeNull();
+  expect(body.limit).toBe(30);
+  expect(body.states).toEqual(["closed"]);
+  expect(body.parent).toEqual({ kind: "none" });
+  expect(body.query).toBe("words");
+  expect(result.tickets.data?.items.map((row) => row.id)).toEqual(["99"]);
 });

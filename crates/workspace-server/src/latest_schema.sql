@@ -1606,6 +1606,8 @@ BEGIN
     SELECT RAISE(ABORT, 'Runtime enrollment intent and terminal receipt are immutable');
 END;
 
+-- Repository registration removal schema is composed by store.rs.
+
 -- Ticket case assignment work constraints (schema 91).
 DROP VIEW IF EXISTS ticket_active_worker_assignments;
 CREATE VIEW ticket_active_worker_assignments AS

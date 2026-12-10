@@ -2,6 +2,10 @@ import {
   compileTicketSearch,
   DEFAULT_TICKET_SEARCH,
   ticketSearchNeedsTags,
+  ticketSearchWithState,
+  ticketPageNumber,
+  ticketPageWindow,
+  ticketListHref,
 } from "./ticket-search.ts";
 import type { WorkspaceTag } from "../../generated/ticket-api.ts";
 
@@ -375,4 +379,30 @@ Deno.test("Subject search preserves exact identity, rejects blanks and conflicts
     "assignee:subject:a assignee:subject:b",
     "Conflicting assignee:",
   );
+});
+
+Deno.test("state navigation preserves text and every non-state qualifier and resets page only", () => {
+  const input = 'state:"open" tag:"Needs review" assignee:subject:s parent:T-804 reason:completed "state:closed" HTTP';
+  const changed = ticketSearchWithState(input, "closed");
+  const before = compileTicketSearch(input, tags);
+  const after = compileTicketSearch(changed, tags);
+  assertEquals(after, { ...before, states: ["closed"] });
+  const href = ticketListHref("workspace", "q=old&page=9&sort=updated_desc&other=keep", changed);
+  const query = new URL(href, "https://example.test").searchParams;
+  assertEquals(query.get("q"), changed);
+  assertEquals(query.get("page"), null);
+  assertEquals(query.get("sort"), "updated_desc");
+  assertEquals(query.get("other"), "keep");
+  assertEquals(new URL(ticketListHref("workspace", query.toString(), changed, 7), "https://example.test").searchParams.get("page"), "7");
+});
+
+Deno.test("page URL inputs normalize invalid positions and page windows stay bounded", () => {
+  for (const raw of [null, "", "0", "-1", "1.2", "01", "NaN", "4294967296", "9007199254740993"]) assertEquals(ticketPageNumber(raw), 1);
+  assertEquals(ticketPageNumber("1000000"), 1000000);
+  assertEquals(ticketPageWindow(1, 1), [1]);
+  assertEquals(ticketPageWindow(1, 4), [1, 2, 3, 4]);
+  assertEquals(ticketPageWindow(1, 100), [1, 2, 3, 4, "ellipsis", 100]);
+  assertEquals(ticketPageWindow(50, 100), [1, "ellipsis", 49, 50, 51, "ellipsis", 100]);
+  assertEquals(ticketPageWindow(100, 100), [1, "ellipsis", 97, 98, 99, 100]);
+  assertEquals(ticketPageWindow(4, 7), [1, 2, 3, 4, 5, 6, 7]);
 });

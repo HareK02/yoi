@@ -173,7 +173,10 @@ impl Provider {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: path.rsplit('/').next().unwrap_or_default().into(),
-                description: Some(format!("Attached Workdir {kind}")),
+                documentation: wip_protocol::Documentation {
+                    summary: format!("Attached Workdir {kind}"),
+                    details: String::new(),
+                },
                 interfaces: vec![interface.clone()],
                 r#ref: None,
                 validator: Some(validator),
@@ -786,13 +789,13 @@ fn operation(
 ) -> OperationDeclaration {
     OperationDeclaration {
         name: name.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: summary.into(),
-            details: None,
-        }),
+            details: String::new(),
+        },
         parameters,
         returns: ReturnDeclaration {
-            documentation: None,
+            documentation: Default::default(),
             r#type: TypeExpr::Json,
         },
     }
@@ -815,7 +818,7 @@ fn cursor_value(alias: &str, cursor: &workdir::ListCursor) -> Value {
     ]))
 }
 fn descriptor(operations: Vec<OperationDeclaration>) -> InterfaceDescriptor {
-    InterfaceDescriptor{format:INTERFACE_FORMAT_V1.into(),documentation:Some(Documentation{summary:"AI-oriented attached Workdir operations".into(),details:Some("The route binds attachment and target. Line offsets are zero-based; text output numbers lines from one. Read-before-write and provider validators are both required. Paths are Worldspace references, never host paths.".into())}),types:Vec::new(),operations}
+    InterfaceDescriptor{format:INTERFACE_FORMAT_V1.into(),documentation:Documentation{summary:"AI-oriented attached Workdir operations".into(),details: "The route binds attachment and target. Line offsets are zero-based; text output numbers lines from one. Read-before-write and provider validators are both required. Paths are Worldspace references, never host paths.".into()},types:Vec::new(),operations}
 }
 fn error(code: ProtocolErrorCode, message: &str) -> ProtocolError {
     ProtocolError {

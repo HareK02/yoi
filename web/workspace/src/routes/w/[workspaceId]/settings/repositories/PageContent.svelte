@@ -2,6 +2,8 @@
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import { workspaceRoute } from '#lib/workspace/api/http.ts';
   import { createWorkspaceRepository } from '#lib/workspace/api/repositories.ts';
+  import { onMount } from 'svelte';
+  import { takeUnregisteredNotice } from '#lib/workspace/repositories/unregister.ts';
   import type {
     CreateWorkspaceRepositoryRequest,
     RepositorySourceKind,
@@ -18,18 +20,35 @@
     return 'Remote Git';
   }
 
-  function supportsRepositoryAccess(kind: RepositorySourceKind): boolean {
-    return kind === 'ssh' || kind === 'https';
-  }
+  const canManageRepositories = $derived(data.workspace.permissions.manage_repositories);
+  const canManageAccess = $derived(data.workspace.permissions.manage_secrets);
   let showAddRepository = $state(false);
   let repositoryKey = $state('');
   let source = $state('');
   let defaultRef = $state('');
   let pending = $state(false);
   let requestError = $state<string | null>(null);
+  let completionMessage = $state<string | null>(null);
+  let refreshError = $state<string | null>(null);
+  let refreshingList = $state(false);
+
+  async function retryList(): Promise<void> {
+    if (refreshingList) return;
+    refreshingList = true;
+    refreshError = null;
+    try { await refreshPageData(); }
+    catch { refreshError = 'Repositories could not be refreshed. Retry this page.'; }
+    finally { refreshingList = false; }
+  }
+
+  onMount(() => {
+    const key = takeUnregisteredNotice(data.workspaceId);
+    if (key) completionMessage = `${key}: the saved registration was unregistered. A later registration under the same key is not affected. No Git, source directory, Workdir or SSH resources were deleted.`;
+  });
 
   async function addRepository(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    if (pending || !canManageRepositories) return;
     pending = true;
     requestError = null;
     const request: CreateWorkspaceRepositoryRequest = {
@@ -60,17 +79,22 @@
 <section class="repositories-page" aria-labelledby="repositories-heading">
   <header class="page-header-row">
     <div>
-      <p class="eyebrow">owner only</p>
       <h1 id="repositories-heading">Repositories</h1>
-      <p>Register the local and remote Git repositories available to this Workspace.</p>
     </div>
-    <button type="button" onclick={() => showAddRepository = !showAddRepository}>
-      {showAddRepository ? 'Close' : 'Add Repository'}
-    </button>
+    <div class="settings-repository-page-actions">
+      {#if canManageAccess}
+        <a class="inline-link" href={workspaceRoute(data.workspaceId, '/settings/repository-access')}>Shared Repository Access</a>
+      {/if}
+      {#if canManageRepositories}
+        <button class="workspace-secondary-button" type="button" aria-expanded={showAddRepository} aria-controls="add-repository-form" disabled={pending} onclick={() => showAddRepository = !showAddRepository}>
+          {showAddRepository ? 'Close form' : 'Add Repository'}
+        </button>
+      {/if}
+    </div>
   </header>
 
-  {#if showAddRepository}
-    <form class="settings-repository-form" onsubmit={addRepository}>
+  {#if showAddRepository && canManageRepositories}
+    <form id="add-repository-form" class="settings-repository-form" onsubmit={addRepository}>
       <h2>Add Repository</h2>
       <div class="settings-form-grid">
         <label>
@@ -103,45 +127,41 @@
     <p class="section-state error">{requestError}</p>
   {/if}
 
+  {#if completionMessage}<p role="status">{completionMessage}</p>{/if}
+  {#if refreshError}<p role="alert" class="section-state error">{refreshError}</p>{/if}
+
+
   {#if data.repositoriesError}
-    <p class="section-state error">{data.repositoriesError}</p>
+    <p class="section-state error" role="alert">{data.repositoriesError}</p>
+    <button class="workspace-secondary-button" type="button" disabled={refreshingList} onclick={retryList}>{refreshingList ? 'Refreshing…' : 'Retry list'}</button>
   {:else if !data.repositories}
     <p class="section-state">Loading Repositories…</p>
   {:else if data.repositories.items.length === 0}
     <p class="section-state">No Repositories are registered.</p>
   {:else}
-    <div class="settings-repository-table-wrap">
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this bounded comparison table.) -->
+    <div class="settings-repository-table-wrap" role="region" aria-label="Registered Repositories" tabindex="0">
       <table class="settings-repository-table">
         <thead>
           <tr>
-            <th>Repository</th>
-            <th>Source</th>
-            <th>Default ref</th>
-            <th>Status</th>
-            <th>Access</th>
+            <th scope="col">Repository</th>
+            <th scope="col">Source</th>
+            <th scope="col">Default ref</th>
           </tr>
         </thead>
         <tbody>
           {#each data.repositories.items as repository (repository.repository_key)}
             <tr>
-              <td>
-                <a class="inline-link" href={workspaceRoute(data.workspaceId, `/repositories/${encodeURIComponent(repository.repository_key)}`)}>
-                  <strong><code>{repository.repository_key}</code></strong>
-                </a>
-              </td>
-              <td>
-                <span>{sourceLabel(repository.source.kind)}</span>
-                <small><code>{repository.source.uri}</code></small>
-              </td>
-              <td>{repository.default_selector ?? '—'}</td>
-              <td>{repository.observed_status}</td>
-              <td>
-                {#if supportsRepositoryAccess(repository.source.kind)}
-                  <a class="inline-link" href={workspaceRoute(data.workspaceId, '/settings/repository-access')}>Configure access</a>
-                {:else}
-                  <span class="settings-muted-action">Not required</span>
-                {/if}
-              </td>
+              <th scope="row">
+                <div class="settings-repository-cell">
+                  <a class="inline-link" href={workspaceRoute(data.workspaceId, `/repositories/${encodeURIComponent(repository.repository_key)}`)}>
+                    <code>{repository.repository_key}</code>
+                  </a>
+                  <small>{sourceLabel(repository.source.kind)}{repository.observed_status === 'invalid' ? ' · Invalid source' : ''}</small>
+                </div>
+              </th>
+              <td><code>{repository.source.uri}</code></td>
+              <td><code>{repository.default_selector ?? '—'}</code></td>
             </tr>
           {/each}
         </tbody>

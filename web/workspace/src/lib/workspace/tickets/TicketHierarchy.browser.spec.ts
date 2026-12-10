@@ -83,6 +83,8 @@ test("existing Ticket search selection sends observed CAS body and keeps exact r
       if (path.endsWith("/tickets/browse")) {
         return Response.json({
           record_authority: "sqlite",
+          state_totals: { open: 1, closed: 0 },
+          pagination: null,
           items: [{
             id: "candidate-id",
             resource_key: "T-9",

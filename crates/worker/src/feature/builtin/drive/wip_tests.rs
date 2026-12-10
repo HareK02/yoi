@@ -480,18 +480,18 @@ async fn service_and_root_have_distinct_identity_scope_and_official_typed_signat
     assert_eq!(folder.scope, path(&root));
     assert_ne!(service, folder);
     for op in [
-        "root(",
-        "search(",
-        "request_status(",
-        "list(",
-        "save_workdir(",
+        "operation root\n",
+        "operation search\n",
+        "operation request_status\n",
+        "operation list\n",
+        "operation save_workdir\n",
     ] {
         assert!(service_signature.contains(op), "{service_signature}");
     }
-    assert!(!folder_signature.contains("root("));
-    assert!(!folder_signature.contains("search("));
-    assert!(!folder_signature.contains("request_status("));
-    assert!(folder_signature.contains("list("));
+    assert!(!folder_signature.contains("operation root\n"));
+    assert!(!folder_signature.contains("operation search\n"));
+    assert!(!folder_signature.contains("operation request_status\n"));
+    assert!(folder_signature.contains("operation list\n"));
     assert!(
         service_signature.contains("path: entry"),
         "{service_signature}"
@@ -620,10 +620,10 @@ async fn returned_paths_navigate_paged_list_search_and_read_without_indexable_ex
     );
     let selected = path(&next["entries"][0]);
     let (file, signature) = native(&runtime, selected).await;
-    assert!(signature.contains("read("));
-    assert!(signature.contains("view_image("));
+    assert!(signature.contains("operation read\n"));
+    assert!(signature.contains("operation view_image\n"));
     assert!(signature.contains("parent: entry"));
-    assert!(!signature.contains("create_text("));
+    assert!(!signature.contains("operation create_text\n"));
     let read = invoke(&runtime, selected, &file, "read", json!({})).await;
     assert_eq!(path(&read["entry"]), selected);
     assert_eq!(read["text"], "beta body");
@@ -916,9 +916,9 @@ async fn image_result_keeps_typed_entry_and_real_attachment() {
     .await;
     let image_path = path(&found["entries"][0]);
     let (file, signature) = native(&runtime, image_path).await;
-    assert!(signature.contains("attached: bool"), "{signature}");
+    assert!(signature.contains("attached: boolean"), "{signature}");
     assert!(signature.contains("mime_type: string"));
-    assert!(signature.contains("`bytes`: integer"), "{signature}");
+    assert!(signature.contains("\"bytes\": integer"), "{signature}");
     let result = runtime
         .invoke(
             image_path.into(),
@@ -1249,9 +1249,9 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
     let (runtime, _) = runtime(client.clone(), Arc::new(WorkdirSessionRouter::new()));
     let (service, root) = root(&runtime).await;
     let (_, signature) = native(&runtime, "/drive").await;
-    assert!(signature.contains("operation search("));
+    assert!(signature.contains("operation search\n"));
     for operation in ["create_folder", "create_text", "save_workdir"] {
-        assert!(!signature.contains(&format!("operation {operation}(")));
+        assert!(!signature.contains(&format!("operation {operation}\n")));
         assert!(
             runtime
                 .invoke(
@@ -1275,9 +1275,9 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
     .await;
     let selected = path(&found["entries"][0]);
     let (_, signature) = native(&runtime, selected).await;
-    assert!(signature.contains("operation read("));
+    assert!(signature.contains("operation read\n"));
     for operation in ["relocate", "delete", "write", "edit"] {
-        assert!(!signature.contains(&format!("operation {operation}(")));
+        assert!(!signature.contains(&format!("operation {operation}\n")));
     }
     let object = inspect(&runtime, selected).await;
     for interface in object["interfaces"].as_array().unwrap() {
@@ -1291,7 +1291,7 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
         );
     }
     let (_, signature) = native(&runtime, path(&root)).await;
-    assert!(signature.contains("operation list("));
+    assert!(signature.contains("operation list\n"));
     assert!(client.0.lock().unwrap().mutations.is_empty());
     assert!(client.0.lock().unwrap().uploads.is_empty());
 }

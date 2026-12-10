@@ -110,6 +110,12 @@ pub enum TicketError {
     Locked { path: PathBuf },
     #[error("ticket conflict: {0}")]
     Conflict(String),
+    /// A Host preflight rejection with validated, typed denial evidence.
+    #[error("ticket Host authorization denied: {0}")]
+    AuthorizationDenied(String),
+    /// Host preflight failed without definitive denial evidence. Never parse this prose as REST status.
+    #[error("ticket Host authorization unconfirmed: {0}")]
+    AuthorizationUnconfirmed(String),
     #[error("ticket target repository is required")]
     MissingTargetRepository,
     #[error("ticket target repository `{0}` is not registered in this workspace")]

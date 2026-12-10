@@ -82,7 +82,7 @@ fn project(
                             .iter()
                             .map(|value| EnumCase {
                                 name: value.as_str().unwrap().into(),
-                                documentation: None,
+                                documentation: Default::default(),
                             })
                             .collect(),
                     };
@@ -123,12 +123,14 @@ fn project(
                         required: required.is_some_and(|required| {
                             required.iter().any(|field| field.as_str() == Some(name))
                         }),
-                        documentation: value.get("description").and_then(Json::as_str).map(
-                            |summary| Documentation {
-                                summary: summary.into(),
-                                details: None,
-                            },
-                        ),
+                        documentation: Documentation {
+                            summary: value
+                                .get("description")
+                                .and_then(Json::as_str)
+                                .unwrap_or_default()
+                                .into(),
+                            details: String::new(),
+                        },
                         r#type: project(value, root, visiting, depth + 1, budget),
                     })
                     .collect(),

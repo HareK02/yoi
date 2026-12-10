@@ -8,7 +8,7 @@
 //!
 //! Inspect displays an Object signature with ordered Interface references, or one Interface signature.
 //! It neither expands referenced descriptors automatically nor requires a prior Tree. Official Text
-//! View signatures remain unchanged; paths and structured references sit in the outer envelope.
+//! View signatures use observed Object placement; structured references remain in the outer envelope.
 //! Rendering/envelope bound violations fail the whole display; incomplete contracts never return success.
 //! An oversized Interface display supplies a complete operation-name index when it fits. An explicit
 //! operation selector retrieves that operation's full contract, marking partial-Interface coverage;
@@ -22,7 +22,7 @@
 use super::*;
 use wip_client::{InterfaceObservation, PreparedRequest};
 use wip_protocol::InterfaceReference;
-use wip_text_view::{Interface, render_interface, render_object};
+use wip_text_view::{Interface, render_interface, render_object_at};
 
 mod inspect_target;
 
@@ -343,7 +343,7 @@ impl WipRuntime {
                         .map_err(|issue| issue.error("inspect object"))?
                 };
                 let object = observation.object.as_ref().expect("fresh Object");
-                let signature = render_object(object)
+                let signature = render_object_at(object, &object_path)
                     .map_err(|error| binding_render_error(json!({"path": path}), error))?;
                 let interfaces: Vec<_> = object
                     .interfaces
@@ -657,31 +657,34 @@ mod tests {
     fn descriptor() -> InterfaceDescriptor {
         InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
-            documentation: Some(Documentation {
+            documentation: Documentation {
                 summary: "Fixture operations".into(),
-                details: Some("NOT_DISPLAYED".into()),
-            }),
+                details: "NOT_DISPLAYED".into(),
+            },
             types: vec![TypeDeclaration {
                 name: "Message".into(),
-                documentation: None,
+                documentation: Documentation {
+                    summary: String::new(),
+                    details: "TYPE_NOT_DISPLAYED".into(),
+                },
                 definition: TypeExpr::String,
             }],
             operations: vec![OperationDeclaration {
                 name: "read".into(),
-                documentation: Some(Documentation {
+                documentation: Documentation {
                     summary: "Return the selected scope".into(),
-                    details: None,
-                }),
+                    details: String::new(),
+                },
                 parameters: vec![ParameterDeclaration {
                     name: "message".into(),
                     required: false,
-                    documentation: None,
+                    documentation: Default::default(),
                     r#type: TypeExpr::Named {
                         name: "Message".into(),
                     },
                 }],
                 returns: ReturnDeclaration {
-                    documentation: None,
+                    documentation: Default::default(),
                     r#type: TypeExpr::String,
                 },
             }],
@@ -738,7 +741,10 @@ mod tests {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: path.rsplit('/').next().unwrap().into(),
-                description: Some("Object description with \"quotes\" and\nnewlines".into()),
+                documentation: wip_protocol::Documentation {
+                    summary: "Object description with \"quotes\" and\nnewlines".into(),
+                    details: "OBJECT_NOT_DISPLAYED".into(),
+                },
                 interfaces: vec![interface.clone()],
                 r#ref: Some(format!("private-identity:{path}")),
                 validator: Some(vec![0xaa]),
@@ -832,7 +838,10 @@ mod tests {
             } else {
                 path.rsplit('/').next().unwrap().into()
             },
-            description: Some("wire fixture".into()),
+            documentation: wip_protocol::Documentation {
+                summary: "wire fixture".into(),
+                details: String::new(),
+            },
             interfaces,
             r#ref: Some(identity.into()),
             validator: Some(vec![0xaa]),
@@ -995,7 +1004,7 @@ mod tests {
             definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("read(")
+                .contains("operation read\n")
         );
         assert!(definition.get("object_signature").is_none());
         assert!(definition.get("interfaces").is_none());
@@ -1071,7 +1080,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inspect_path_context_is_json_escaped_and_not_inserted_into_signatures() {
+    async fn inspect_observed_path_uses_official_escaped_placement_and_preserves_envelope() {
         let path = "/tools/item\"\n} injected";
         let fixture = fixture(path, reference("/", "fixture"));
         let output = fixture.runtime.inspect(path.into(), false).await.unwrap();
@@ -1080,11 +1089,17 @@ mod tests {
         assert!(raw.contains("\\\"\\n} injected"));
         let output: Json = serde_json::from_str(&raw).unwrap();
         assert_eq!(output["path"], path);
+        let state = fixture.runtime.state.lock().unwrap();
+        let observed = fresh_object(&state, path).unwrap().object.unwrap();
+        assert_eq!(
+            output["object_signature"],
+            render_object_at(&observed, path).unwrap()
+        );
         assert!(
             output["object_signature"]
                 .as_str()
                 .unwrap()
-                .starts_with("object {\n")
+                .starts_with("object ")
         );
     }
 
@@ -1739,7 +1754,7 @@ mod tests {
                 definition["interface_signature"]
                     .as_str()
                     .unwrap()
-                    .contains("read(")
+                    .contains("operation read\n")
             );
         }
     }
@@ -1786,6 +1801,84 @@ mod tests {
             ObservationState::Error(_)
         ));
         assert!(state.client.refresh_object(&session, "/other").is_ok());
+    }
+
+    // Exercise the production Host -> strict HTTP codec -> Client cache -> Inspect path.
+    // Empty summaries and hidden details must survive acquisition without being displayed.
+    #[tokio::test]
+    async fn required_documentation_survives_http_acquisition_with_summary_only_inspect() {
+        let fixture = fixture("/tools/item", reference("/", "fixture"));
+        let object = content(
+            fixture
+                .runtime
+                .inspect("/tools/item".into(), false)
+                .await
+                .unwrap(),
+        );
+        let interface = content(
+            fixture
+                .runtime
+                .inspect("/::fixture".into(), false)
+                .await
+                .unwrap(),
+        );
+        assert!(
+            !object["object_signature"]
+                .as_str()
+                .unwrap()
+                .contains("OBJECT_NOT_DISPLAYED")
+        );
+        assert!(
+            !interface["interface_signature"]
+                .as_str()
+                .unwrap()
+                .contains("NOT_DISPLAYED")
+        );
+        let state = fixture.runtime.state.lock().unwrap();
+        let observed = fresh_object(&state, "/tools/item").unwrap().object.unwrap();
+        assert_eq!(observed.documentation.details, "OBJECT_NOT_DISPLAYED");
+        let acquired = fresh_interface(&state, &reference("/", "fixture"))
+            .unwrap()
+            .descriptor
+            .unwrap();
+        assert_eq!(acquired, descriptor());
+        assert!(acquired.types[0].documentation.summary.is_empty());
+        assert_eq!(
+            acquired.types[0].documentation.details,
+            "TYPE_NOT_DISPLAYED"
+        );
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn hidden_documentation_budget_fails_whole_inspect_even_with_operation_selection() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut mounted = projection(
+            "/tools/item",
+            reference("/", "fixture"),
+            Arc::new(Handler {
+                calls: calls.clone(),
+                unknown: Arc::new(AtomicBool::new(false)),
+                visible: Arc::new(AtomicBool::new(true)),
+                label: "unused".into(),
+            }),
+        );
+        // Beyond the SDK's full-input budget, but below the HTTP response budget.
+        mounted.descriptor.types[0].documentation.details = "x".repeat(1024 * 1024 + 1);
+        let mut registry = WipMountRegistry::new();
+        registry.mount(mounted).unwrap();
+        let runtime = WipRuntime::from_mounts(registry, "documentation-budget".into()).unwrap();
+        for operation in [None, Some("read")] {
+            let error = runtime
+                .inspect_operation("/::fixture".into(), false, operation)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ToolError::ExecutionFailed(message) if message.contains("ResourceLimit"))
+            );
+        }
+        assert_eq!(runtime.metrics().inspect_round_trips, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1852,14 +1945,14 @@ mod tests {
     fn entry_descriptor(operation: &str, returns: TypeExpr) -> InterfaceDescriptor {
         InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
-            documentation: None,
+            documentation: Default::default(),
             types: vec![],
             operations: vec![OperationDeclaration {
                 name: operation.into(),
-                documentation: None,
+                documentation: Default::default(),
                 parameters: vec![],
                 returns: ReturnDeclaration {
-                    documentation: None,
+                    documentation: Default::default(),
                     r#type: returns,
                 },
             }],

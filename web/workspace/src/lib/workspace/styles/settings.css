@@ -965,7 +965,28 @@
 
   .repositories-page {
     display: grid;
+    min-width: 0;
     gap: var(--space-5);
+  }
+  .repositories-page > .page-header-row {
+    flex-wrap: wrap;
+  }
+  .repositories-page .settings-action-row button {
+    border: 1px solid var(--line-strong);
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-strong);
+  }
+  .repositories-page .settings-action-row button[type='submit'] {
+    background: var(--text-strong);
+    color: var(--bg);
+  }
+  .repositories-page .settings-action-row button:not(:disabled):hover {
+    border-color: var(--text-strong);
+  }
+  .repositories-page .settings-action-row button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .settings-repository-form {
     display: grid;
@@ -1007,13 +1028,26 @@
   .settings-form-field-wide {
     grid-column: 1 / -1;
   }
+  .settings-repository-page-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+  }
   .settings-repository-table-wrap {
+    min-width: 0;
     overflow-x: auto;
     border: 1px solid var(--line);
     background: var(--bg-raised);
   }
+  .settings-repository-table-wrap:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .settings-repository-table {
     width: 100%;
+    min-width: 42rem;
+    table-layout: fixed;
     border-collapse: collapse;
   }
   .settings-repository-table th,
@@ -1022,22 +1056,43 @@
     border-bottom: 1px solid var(--line);
     text-align: left;
     vertical-align: top;
+    overflow-wrap: anywhere;
   }
-  .settings-repository-table th {
+  .settings-repository-table thead th {
     color: var(--text-muted);
     font-size: var(--font-size-compact);
     text-transform: uppercase;
   }
-  .settings-repository-table tbody tr:last-child td {
+  .settings-repository-table th:first-child {
+    width: 28%;
+  }
+  .settings-repository-table th:nth-child(2) {
+    width: 48%;
+  }
+  .settings-repository-table tbody tr:last-child > * {
     border-bottom: 0;
   }
-  .settings-repository-table td:first-child,
-  .settings-repository-table td:nth-child(2) {
+  .settings-repository-cell {
     display: grid;
     gap: var(--space-1);
+    min-width: 0;
+    font-weight: 400;
+  }
+  .settings-repository-cell > a {
+    font-weight: 700;
   }
   .settings-repository-table code {
     overflow-wrap: anywhere;
+  }
+  .repositories-page .inline-link {
+    color: var(--text-strong);
+  }
+  .repositories-page .inline-link:hover {
+    text-decoration-thickness: 2px;
+  }
+  .repositories-page .inline-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .settings-muted-action {
     color: var(--text-muted);

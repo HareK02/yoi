@@ -13,7 +13,7 @@ async fn ticket_browse_http_projects_only_list_fields_and_rejects_evidence_queri
         build_router(api.clone()),
         "POST",
         &path,
-        Some(json!({})),
+        Some(json!({"page_number":1})),
         StatusCode::UNAUTHORIZED,
     )
     .await;
@@ -22,7 +22,9 @@ async fn ticket_browse_http_projects_only_list_fields_and_rejects_evidence_queri
         app.clone(),
         "POST",
         &path,
-        Some(json!({"states":["open"],"query":"Lightweight browse HTTP","limit":30})),
+        Some(
+            json!({"states":["open"],"query":"Lightweight browse HTTP","limit":30,"page_number":9}),
+        ),
         StatusCode::OK,
     )
     .await;
@@ -31,6 +33,40 @@ async fn ticket_browse_http_projects_only_list_fields_and_rejects_evidence_queri
     assert_eq!(parsed.items.len(), 1);
     assert_eq!(parsed.items[0].id, created.id);
     assert_eq!(parsed.record_authority, "workspace-sqlite");
+    assert_eq!(response["state_totals"], json!({"open":1,"closed":0}));
+    assert_eq!(
+        response["pagination"],
+        json!({"page_number":1,"page_size":30,"total_items":1,"total_pages":1})
+    );
+    for invalid in [
+        json!({"page_number":0}),
+        json!({"page_number":1_000_001}),
+        json!({"page_number":1,"cursor":"anything"}),
+    ] {
+        request_json(
+            app.clone(),
+            "POST",
+            &path,
+            Some(invalid),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    for invalid in [
+        json!({"page_number":-1}),
+        json!({"page_number":1.5}),
+        json!({"page_number":"2"}),
+        json!({"page_number":u64::MAX}),
+    ] {
+        request_json(
+            app.clone(),
+            "POST",
+            &path,
+            Some(invalid),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
     for absent in [
         "evidence",
         "merge_requests",

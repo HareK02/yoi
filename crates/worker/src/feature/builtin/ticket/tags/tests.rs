@@ -169,6 +169,7 @@ async fn classification_reads_forward_id_filters_and_preserve_tag_observations()
     detail["content_digest"] = json!("content-1");
     detail["tags"] = json!([tag()]);
     detail["parent_link"]["ticket_id"] = json!("T-740");
+    detail["related_workers"]["ticket_id"] = json!("T-740");
     let client = recording(
         detail,
         [

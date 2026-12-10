@@ -240,7 +240,7 @@ pub(super) fn project_detail(
             ToolError::ExecutionFailed(format!("decode Ticket parent_link: {error}"))
         })?;
     authorize_link(client, &parent_link)
-        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        .map_err(|error| ticket::tool::backend_error("Ticket parent link", error))?;
     let detail = project_ticket_detail(value).map_err(ToolError::ExecutionFailed)?;
     serde_json::to_value(detail).map_err(|error| ToolError::Internal(error.to_string()))
 }
@@ -277,7 +277,7 @@ pub(super) fn execute_value(
     Some((|| {
         let backend = WorkspaceHttpTicketBackend::new(client);
         let parse = |error: serde_json::Error| ToolError::InvalidArgument(error.to_string());
-        let failure = |error: TicketError| ToolError::ExecutionFailed(error.to_string());
+        let failure = |error: TicketError| ticket::tool::backend_error(name, error);
         let invalid = |error: TicketError| ToolError::InvalidArgument(error.to_string());
         match name {
             "TicketParentSet" => {

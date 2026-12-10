@@ -60,7 +60,7 @@ pub(super) fn converge(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn install(conn: &Connection) -> Result<()> {
+pub(super) fn install(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     install_notification_guard(conn)?;
     conn.execute("INSERT INTO backend_job_result_handling SELECT a.workspace_id,a.job_id,a.attempt_id,'pending',NULL,a.updated_at FROM backend_job_attempts a JOIN backend_jobs j USING(workspace_id,job_id) WHERE j.state IN ('completed','failed') AND a.attempt=j.current_attempt AND a.state IN ('completed','failed')", [])?;

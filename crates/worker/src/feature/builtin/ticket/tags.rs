@@ -255,7 +255,7 @@ async fn execute_domain(
                     after: input.after,
                     limit: Some(limit),
                 })
-                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                .map_err(|error| ticket::tool::backend_error(kind.name(), error))?;
             tags.truncate(limit);
             json!(tags)
         }
@@ -273,7 +273,7 @@ async fn execute_domain(
                         operation_key: input.operation_key,
                     },
                 )
-                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                .map_err(|error| ticket::tool::backend_error(kind.name(), error))?;
             if tags.len() > 100 {
                 return Err(ToolError::ExecutionFailed(
                     "Backend returned more than 100 Ticket tags".into(),
@@ -326,7 +326,7 @@ async fn execute_domain(
             json!(
                 backend
                     .mutate_workspace_tag(request)
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
+                    .map_err(|error| ticket::tool::backend_error(kind.name(), error))?
             )
         }
     };

@@ -128,7 +128,7 @@ pub(super) fn authorize_ticket_target(
                 ticket_id: ticket_id.into(),
             },
         )
-        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))
+        .map_err(map_ticket_authorization_error)
 }
 
 #[derive(Clone)]

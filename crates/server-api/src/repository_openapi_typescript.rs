@@ -843,6 +843,14 @@ fn validate_repository_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/repositories/{repository_key}/unregister",
+            method: "post",
+            operation_id: "repository_unregister",
+            request: Some("UnregisterWorkspaceRepositoryRequest"),
+            successes: &[("200", "UnregisterWorkspaceRepositoryResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/repositories/{repository_key}/ssh-connection-test",
             method: "post",
             operation_id: "repository_ssh_connection_probe",

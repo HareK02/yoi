@@ -3,8 +3,8 @@
 use super::{Error, RECORD_SOURCE_WORKSPACE_SQLITE, Result, SqliteWorkspaceAuthority};
 use rusqlite::{Connection, params_from_iter, types::Value};
 use server_api::{
-    BrowserTicketState, QueryPage, TicketBrowseQueryItem, TicketBrowseQueryRequest,
-    TicketBrowseQueryResponse,
+    BrowserTicketState, QueryPage, TicketBrowsePagination, TicketBrowseQueryItem,
+    TicketBrowseQueryRequest, TicketBrowseQueryResponse, TicketBrowseStateTotals,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -28,6 +28,10 @@ impl SqliteWorkspaceAuthority {
         &self,
         mut query: TicketBrowseQueryRequest,
     ) -> Result<TicketBrowseQueryResponse> {
+        query
+            .validate_pagination()
+            .map_err(|message| Error::InvalidInput(message.into()))?;
+        let page_number = query.page_number.take();
         if query
             .sort
             .as_deref()
@@ -77,7 +81,6 @@ impl SqliteWorkspaceAuthority {
                 Ok(cursor)
             })
             .transpose()?;
-        let (sql, values) = page_sql(&self.workspace_id, &query, after.as_ref(), limit);
         self.store.with_conn_mut(|conn| {
             if query.query.is_some() {
                 // SQLite lower() only folds ASCII. Use the same Unicode lowercasing
@@ -105,6 +108,47 @@ impl SqliteWorkspaceAuthority {
                 )?;
             }
             let tx = conn.transaction()?;
+            // Only aggregate state scalars: no detail hydration, key joins, or
+            // rich evidence work for rows outside the bounded result page.
+            let (where_sql, count_values) = browse_predicates(&self.workspace_id, &query, false);
+            let state_totals = {
+                let mut totals = TicketBrowseStateTotals::default();
+                let mut statement = tx.prepare(&format!(
+                    "SELECT t.workflow_state,COUNT(*) FROM typed_tickets t WHERE {where_sql} GROUP BY t.workflow_state"
+                ))?;
+                let mut rows = statement.query(params_from_iter(count_values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let state: String = row.get(0)?;
+                    let count: u64 = row.get(1)?;
+                    match state.as_str() {
+                        "open" => totals.open = count,
+                        "closed" => totals.closed = count,
+                        _ => return Err(Error::Store(format!("invalid Ticket case state {state}"))),
+                    }
+                }
+                if totals.open.checked_add(totals.closed).is_none_or(|count| count > 9_007_199_254_740_991) {
+                    return Err(Error::Store("Ticket browse count exceeds JSON safe-integer range".into()));
+                }
+                totals
+            };
+            let pagination = page_number.map(|requested| {
+                let mut total_items = 0u64;
+                if query.states.is_empty() || query.states.contains(&ticket::TicketState::Open) {
+                    total_items += state_totals.open;
+                }
+                if query.states.is_empty() || query.states.contains(&ticket::TicketState::Closed) {
+                    total_items += state_totals.closed;
+                }
+                let total_pages = total_items.div_ceil(limit as u64).max(1);
+                TicketBrowsePagination {
+                    page_number: u64::from(requested).min(total_pages),
+                    page_size: limit,
+                    total_items,
+                    total_pages,
+                }
+            });
+            let offset = pagination.as_ref().map(|page| (page.page_number - 1) * limit as u64);
+            let (sql, values) = page_sql(&self.workspace_id, &query, after.as_ref(), limit, offset);
             let mut items = {
                 let mut statement = tx.prepare(&sql)?;
                 let rows = statement.query_map(params_from_iter(values.iter()), |row| {
@@ -143,7 +187,7 @@ impl SqliteWorkspaceAuthority {
             let has_more = items.len() > limit;
             items.truncate(limit);
             enrich_page(&tx, &self.workspace_id, &mut items)?;
-            let next_cursor = if has_more {
+            let next_cursor = if has_more && pagination.is_none() {
                 items
                     .last()
                     .map(|item| {
@@ -170,17 +214,18 @@ impl SqliteWorkspaceAuthority {
                     source_truncated: false,
                 },
                 items,
+                state_totals,
+                pagination,
                 record_authority: RECORD_SOURCE_WORKSPACE_SQLITE.into(),
             })
         })
     }
 }
 
-fn page_sql(
+fn browse_predicates(
     workspace: &str,
     query: &TicketBrowseQueryRequest,
-    after: Option<&BrowseCursor>,
-    limit: usize,
+    include_states: bool,
 ) -> (String, Vec<Value>) {
     let mut values = vec![Value::Text(workspace.into())];
     let mut predicates = vec!["t.workspace_id=?1".to_string()];
@@ -197,7 +242,7 @@ fn page_sql(
             }
         }
     }
-    if !query.states.is_empty() {
+    if include_states && !query.states.is_empty() {
         let states = query
             .states
             .iter()
@@ -277,20 +322,39 @@ fn page_sql(
                   WHEN 'object' THEN 'other ' || json_extract(h.judgment_json,'$.action.reason.other')
                   ELSE json_extract(h.judgment_json,'$.action.reason') END,{needle})))"));
     }
+    (predicates.join(" AND "), values)
+}
+
+fn page_sql(
+    workspace: &str,
+    query: &TicketBrowseQueryRequest,
+    after: Option<&BrowseCursor>,
+    limit: usize,
+    offset: Option<u64>,
+) -> (String, Vec<Value>) {
+    let (mut predicates, mut values) = browse_predicates(workspace, query, true);
+    let mut bind = |value: String| {
+        values.push(Value::Text(value));
+        format!("?{}", values.len())
+    };
     if let Some(after) = after {
         let id = bind(after.id.clone());
         if let Some(time) = &after.updated_at {
             let time = bind(time.clone());
-            predicates.push(format!("(t.updated_at<{time} OR t.updated_at IS NULL OR (t.updated_at={time} AND t.ticket_id>{id}))"));
+            predicates.push_str(&format!(" AND (t.updated_at<{time} OR t.updated_at IS NULL OR (t.updated_at={time} AND t.ticket_id>{id}))"));
         } else {
-            predicates.push(format!("(t.updated_at IS NULL AND t.ticket_id>{id})"));
+            predicates.push_str(&format!(" AND (t.updated_at IS NULL AND t.ticket_id>{id})"));
         }
     }
     values.push(Value::Integer((limit + 1) as i64));
-    let sql = format!("SELECT t.ticket_id,k.resource_key,t.title,t.workflow_state,t.updated_at
+    let mut sql = format!("SELECT t.ticket_id,k.resource_key,t.title,t.workflow_state,t.updated_at
         FROM typed_tickets t LEFT JOIN workspace_resource_keys k
           ON k.workspace_id=t.workspace_id AND k.resource_kind='ticket' AND k.resource_id=t.ticket_id
-        WHERE {} ORDER BY t.updated_at DESC,t.ticket_id ASC LIMIT ?{}", predicates.join(" AND "), values.len());
+        WHERE {} ORDER BY t.updated_at DESC,t.ticket_id ASC LIMIT ?{}", predicates, values.len());
+    if let Some(offset) = offset {
+        values.push(Value::Integer(offset as i64));
+        sql.push_str(&format!(" OFFSET ?{}", values.len()));
+    }
     (sql, values)
 }
 

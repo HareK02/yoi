@@ -896,7 +896,10 @@ fn object(
     digest.update(value.to_string());
     Object {
         name: path.rsplit('/').next().unwrap_or_default().into(),
-        description: Some(format!("Workspace authority Object: {identity}")),
+        documentation: wip_protocol::Documentation {
+            summary: format!("Workspace authority Object: {identity}"),
+            details: String::new(),
+        },
         interfaces: vec![interface.clone()],
         r#ref: Some(identity.into()),
         validator: Some(digest.finalize().to_vec()),
@@ -1037,7 +1040,7 @@ fn parameter(name: &str, required: bool, r#type: TypeExpr) -> ParameterDeclarati
     ParameterDeclaration {
         name: name.into(),
         required,
-        documentation: None,
+        documentation: Default::default(),
         r#type,
     }
 }
@@ -1049,13 +1052,13 @@ fn operation(
 ) -> OperationDeclaration {
     OperationDeclaration {
         name: name.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: summary.into(),
-            details: None,
-        }),
+            details: String::new(),
+        },
         parameters,
         returns: ReturnDeclaration {
-            documentation: None,
+            documentation: Default::default(),
             r#type: returns,
         },
     }
@@ -1065,10 +1068,10 @@ fn descriptor(
     item: bool,
     operations: Vec<OperationDeclaration>,
 ) -> InterfaceDescriptor {
-    InterfaceDescriptor { format: INTERFACE_FORMAT_V1.into(), documentation: Some(Documentation {
+    InterfaceDescriptor { format: INTERFACE_FORMAT_V1.into(), documentation: Documentation {
         summary: format!("Workspace {} {}", domain.owner(), if item { "item" } else { "collection" }),
-        details: Some("Object identity is route-bound. Feature implementation, target capability and subject permission are independent. Inventory does not grant content or command access.".into()),
-    }), types: Vec::new(), operations }
+        details: "Object identity is route-bound. Feature implementation, target capability and subject permission are independent. Inventory does not grant content or command access.".into(),
+    }, types: Vec::new(), operations }
 }
 fn collection_descriptor(domain: Domain, management: bool) -> InterfaceDescriptor {
     descriptor(
@@ -1226,10 +1229,28 @@ pub(crate) mod tests {
                     _ => panic!("unexpected bound target"),
                 };
                 state.bound_authorizations.push(auth);
+                let status = if state.authorization_denied {
+                    403
+                } else if connection.is_none() {
+                    409
+                } else {
+                    200
+                };
+                let body = if status == 403 {
+                    use workdir::authorization::{
+                        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                        HostAuthorizationReason as R,
+                    };
+                    json!({"error":"authorization", "message":"Host denied", "authorization": F::local(C::Denied, R::HostDenied)})
+                } else if status == 409 {
+                    json!({"error":"conflict", "message":"Attachment lifetime changed"})
+                } else {
+                    json!({"scope":{"kind":"workdir_attachment", "workspace_id":"test-workspace", "connection_id":connection.unwrap()}})
+                };
                 return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if state.authorization_denied { 403 } else if connection.is_none() { 409 } else { 200 },
-                    body: json!({"scope":{"kind":"workdir_attachment", "workspace_id":"test-workspace", "connection_id":connection.unwrap_or_default()}}).to_string(),
+                    content_type: Some("application/json".into()),
+                    status,
+                    body: body.to_string(),
                 });
             }
             if request.path.ends_with("/authorization/check") {

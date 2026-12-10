@@ -33,6 +33,43 @@ function tokens(input: string): string[] {
   return result;
 }
 
+/** state以外のqualifierと引用された検索語を保ち、状態だけを置き換える。 */
+export function ticketSearchWithState(input: string, state: "open" | "closed"): string {
+  return [...tokens(input).filter((token) => !token.startsWith("state:")), `state:${state}`].join(" ");
+}
+
+/** URLは履歴からも入力されるため、不正なページ位置は先頭として正規化する。 */
+export function ticketPageNumber(raw: string | null): number {
+  if (raw === null || !/^[1-9][0-9]*$/.test(raw)) return 1;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value <= 1_000_000 ? value : 1;
+}
+
+export function ticketListHref(workspaceId: string, queryString: string, search: string, page = 1): string {
+  const query = new URLSearchParams(queryString);
+  query.set("q", search);
+  query.delete("page");
+  if (page > 1) query.set("page", String(page));
+  return `/w/${encodeURIComponent(workspaceId)}/tickets?${query}`;
+}
+
+/** 先頭・末尾と現在位置の近傍だけを表示し、件数に比例してDOMを増やさない。 */
+export function ticketPageWindow(current: number, total: number): (number | "ellipsis")[] {
+  const pages = new Set([1, total]);
+  for (let page = Math.max(1, current - 1); page <= Math.min(total, current + 1); page++) pages.add(page);
+  if (current <= 3) for (let page = 1; page <= Math.min(4, total); page++) pages.add(page);
+  if (current >= total - 2) for (let page = Math.max(1, total - 3); page <= total; page++) pages.add(page);
+  const result: (number | "ellipsis")[] = [];
+  let previous = 0;
+  for (const page of [...pages].filter((page) => page >= 1).sort((a, b) => a - b)) {
+    if (page - previous === 2) result.push(previous + 1);
+    else if (page - previous > 2) result.push("ellipsis");
+    result.push(page);
+    previous = page;
+  }
+  return result;
+}
+
 export function ticketSearchNeedsTags(input: string): boolean {
   return tokens(input).some((token) => token.startsWith("tag:"));
 }

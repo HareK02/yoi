@@ -74,11 +74,11 @@ fn input() -> Contract {
     }
 }
 
-fn documentation(summary: impl Into<String>) -> Option<Documentation> {
-    Some(Documentation {
+fn documentation(summary: impl Into<String>) -> Documentation {
+    Documentation {
         summary: summary.into(),
-        details: None,
-    })
+        details: String::new(),
+    }
 }
 
 pub(super) fn declaration() -> OperationDeclaration {

@@ -4,6 +4,9 @@ import type {
   RepositoryDetailResponse,
   RepositoryListResponse,
   RepositoryLogResponse,
+  RepositoryUnregisterBlocker,
+  UnregisterWorkspaceRepositoryRequest,
+  UnregisterWorkspaceRepositoryResponse,
 } from "#lib/generated/repository-api.ts";
 import type { DomainFailureDetails } from "#lib/generated/domain-failures.ts";
 import {
@@ -100,6 +103,92 @@ export async function createWorkspaceRepository(
     },
     parseCreateWorkspaceRepositoryResponse,
   );
+}
+
+export function parseUnregisterWorkspaceRepositoryResponse(
+  value: unknown,
+): UnregisterWorkspaceRepositoryResponse {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid unregister response");
+  }
+  const item = value as Record<string, unknown>;
+  const fields = [
+    "workspace_id",
+    "repository_key",
+    "registration_id",
+    "operation_key",
+    "outcome",
+    "blockers",
+  ];
+  if (Object.keys(item).sort().join() !== fields.sort().join()) {
+    throw new Error("Invalid unregister response fields");
+  }
+  for (
+    const field of [
+      "workspace_id",
+      "repository_key",
+      "registration_id",
+      "operation_key",
+    ]
+  ) {
+    if (
+      typeof item[field] !== "string" || !item[field] ||
+      (item[field] as string).length > 128
+    ) throw new Error("Invalid unregister identity");
+  }
+  const outcomes = ["unregistered", "blocked", "conflict"];
+  const blockers: RepositoryUnregisterBlocker[] = [
+    "ticket_target",
+    "merge_request",
+    "artifact",
+    "workdir",
+    "configuration_binding",
+    "in_progress_operation",
+  ];
+  if (
+    !outcomes.includes(item.outcome as string) ||
+    !Array.isArray(item.blockers) ||
+    !item.blockers.every((blocker) => blockers.includes(blocker)) ||
+    (item.outcome === "blocked"
+      ? item.blockers.length === 0
+      : item.blockers.length !== 0)
+  ) {
+    throw new Error("Invalid unregister outcome");
+  }
+  return item as UnregisterWorkspaceRepositoryResponse;
+}
+
+export type RepositoryUnregisterResult =
+  | { kind: "result"; data: UnregisterWorkspaceRepositoryResponse }
+  | { kind: "denied" | "rejected" | "unknown"; error: string; status?: number };
+
+export async function unregisterWorkspaceRepository(
+  fetchFn: typeof fetch,
+  workspaceId: string,
+  repositoryKey: string,
+  request: UnregisterWorkspaceRepositoryRequest,
+): Promise<RepositoryUnregisterResult> {
+  const result = await repositoryJson(
+    fetchFn,
+    `${workspaceRepositoryDetailPath(workspaceId, repositoryKey)}/unregister`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request),
+    },
+    parseUnregisterWorkspaceRepositoryResponse,
+  );
+  if (result.data !== null) return { kind: "result", data: result.data };
+  return {
+    kind: result.status === 401 || result.status === 403
+      ? "denied"
+      : result.status !== undefined && result.status >= 400 &&
+          result.status < 500
+      ? "rejected"
+      : "unknown",
+    error: result.error ?? "Unregister result is unknown",
+    status: result.status,
+  };
 }
 
 async function repositoryJson<T>(

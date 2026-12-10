@@ -1915,6 +1915,50 @@ mod operation_authorization_tests {
     }
 
     #[test]
+    fn typed_authorization_denied_unavailable_and_malformed_remain_distinct() {
+        use workdir::authorization::{
+            HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+            HostAuthorizationReason as R,
+        };
+        for (status, classification, reason) in [
+            (403, C::Denied, R::HostDenied),
+            (503, C::Unavailable, R::HostUnavailable),
+        ] {
+            let diagnostic = F::local(classification, reason);
+            let mut body = server_api::RepositoryApiError::new(
+                status,
+                "Authorization",
+                "Host check failed",
+                vec![],
+            );
+            body.authorization = Some(diagnostic);
+            let mut response = WorkspaceResponse {
+                status,
+                content_type: Some("application/json; charset=utf-8".into()),
+                body: serde_json::to_string(&body).unwrap(),
+            };
+            let error = authorization_response_error(&response);
+            assert_eq!(error.is_authorization_denial(), status == 403);
+            assert!(
+                matches!(error, WorkspaceClientError::AuthorizationFailed(actual) if actual == diagnostic)
+            );
+            response.content_type = None;
+            assert!(
+                matches!(authorization_response_error(&response), WorkspaceClientError::AuthorizationFailed(actual) if actual.classification == C::InvalidResponse)
+            );
+            response.content_type = Some("application/json".into());
+            response.status = if status == 403 { 503 } else { 403 };
+            assert!(
+                matches!(authorization_response_error(&response), WorkspaceClientError::AuthorizationFailed(actual) if actual.classification == C::InvalidResponse)
+            );
+            response.body = "not JSON".into();
+            assert!(
+                matches!(authorization_response_error(&response), WorkspaceClientError::AuthorizationFailed(actual) if actual.classification == C::InvalidResponse)
+            );
+        }
+    }
+
+    #[test]
     fn untyped_authorization_status_or_prose_does_not_attest_denial() {
         let resource = PermissionResource::Workspace {
             workspace_id: "workspace/test".into(),

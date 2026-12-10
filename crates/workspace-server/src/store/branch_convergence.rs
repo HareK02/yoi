@@ -70,6 +70,14 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
             ticket_comment_inputs::MIGRATION_NAME
         },
     ));
-    tail.push((154, backend_job_result_handling::CONVERGENCE_NAME));
+    tail.push((
+        154,
+        if job_repository_convergence::repository_first_history(conn, current)? {
+            repository_unregistration::MIGRATION_NAME
+        } else {
+            backend_job_result_handling::CONVERGENCE_NAME
+        },
+    ));
+    tail.push((155, job_repository_convergence::MIGRATION_NAME));
     Ok(tail)
 }
