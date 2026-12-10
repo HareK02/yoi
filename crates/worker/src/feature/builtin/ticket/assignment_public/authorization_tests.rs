@@ -21,7 +21,7 @@ async fn public_operations_require_exact_ticket_grants_on_tool_and_wip() {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("HTTP status 403"),
+            error.to_string().contains("host_authorization_denied"),
             "{}: {error}",
             kind.name()
         );

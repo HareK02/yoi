@@ -739,6 +739,7 @@ async fn show_and_wip_read_expose_parent_observation_and_lazy_navigation() {
     let mut detail = super::super::tests::target_detail_fixture(json!([]));
     detail["resource_key"] = json!("T-1");
     detail["parent_link"] = link();
+    detail["related_workers"]["ticket_id"] = json!("internalchild");
     let client = Client::new(detail);
     client.grant("ticket.read", "internalchild");
     client.grant("ticket.relation.read", "internalchild");

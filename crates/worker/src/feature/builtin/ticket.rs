@@ -2629,6 +2629,56 @@ fn ticket_api_error_message(status: u16, body: &str) -> String {
     message
 }
 
+// Preserve a typed Host denial across the Tool adapter; never infer it from error prose.
+fn map_ticket_authorization_error(error: crate::worker::WorkspaceClientError) -> ToolError {
+    if error.is_authorization_denial() {
+        ToolError::StructuredConflict {
+            code: "host_authorization_denied".into(),
+            message: error.to_string(),
+        }
+    } else {
+        ToolError::ExecutionFailed(error.to_string())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn typed_host_denial_mapping_does_not_classify_unavailable_or_malformed_as_denied() {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+    for (classification, reason) in [
+        (C::Denied, R::HostDenied),
+        (C::Unavailable, R::HostUnavailable),
+        (C::InvalidResponse, R::ResponseInvalid),
+    ] {
+        let error = crate::worker::WorkspaceClientError::AuthorizationFailed(F::local(
+            classification,
+            reason,
+        ));
+        let mapped = map_ticket_tool_error(map_ticket_authorization_error(error));
+        if classification == C::Denied {
+            assert!(matches!(
+                mapped,
+                WipOperationError::Protocol(ProtocolError {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(mapped, WipOperationError::OutcomeUnknown(_)));
+        }
+    }
+    // An untyped failure mentioning a denial is not an attestation.
+    assert!(matches!(
+        map_ticket_tool_error(map_ticket_authorization_error(
+            crate::worker::WorkspaceClientError::Request("host_authorization_denied".into())
+        )),
+        WipOperationError::OutcomeUnknown(_)
+    ));
+}
+
 fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
     match error {
         ToolError::InvalidArgument(message) => protocol_failure(
@@ -2638,6 +2688,9 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
         ToolError::ExecutionFailure(output) => WipOperationError::ExecutionFailure(output),
         ToolError::Cancelled(output) => WipOperationError::Cancelled(output),
         ToolError::Interrupted(output) => WipOperationError::Interrupted(output),
+        ToolError::StructuredConflict { code, message } if code == "host_authorization_denied" => {
+            protocol_failure(ProtocolErrorCode::PermissionDenied, message)
+        }
         ToolError::StructuredConflict { code, message } => protocol_failure(
             ProtocolErrorCode::InvalidArguments,
             format!("{code}: {message}"),
@@ -3149,6 +3202,7 @@ mod tests {
         json!({
             "resource_key": "T-739", "title": "Work location", "body": "Requirements",
             "body_truncated": false, "content_digest": "observed-content", "targets": targets,
+            "related_workers": {"workspace_id":"workspace","ticket_id":"internal739","items":[],"next_cursor":null},
             "parent_link": {"ticket_id":"internal739","observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
             "initial_post": {
                 "sequence": 0, "event_ref": "initial", "is_initial": true,
@@ -4676,7 +4730,7 @@ mod tests {
             }
             self.requests.lock().unwrap().push(request);
             Ok(crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: if authorization {
                     if permitted { 200 } else { 403 }
                 } else {
@@ -4686,10 +4740,12 @@ mod tests {
                     if permitted {
                         "{}".into()
                     } else {
-                        json!({"message":"Ticket permission revoked"}).to_string()
+                        assignment_tracking::authorization_tests::denial_body(
+                            "Ticket permission revoked",
+                        )
                     }
                 } else if self.backend_status != 200 {
-                    json!({"error":"Forbidden", "message":"backend create denied", "diagnostics":[]}).to_string()
+                    assignment_tracking::authorization_tests::denial_body("backend create denied")
                 } else {
                     serde_json::to_string(&TicketRef {
                         id: "created-1".into(),
@@ -4869,7 +4925,10 @@ mod tests {
         let error = service
             .create(NewTicket::new("Revoked operation"))
             .unwrap_err();
-        assert!(error.to_string().contains("HTTP status 403"), "{error}");
+        assert!(
+            error.to_string().contains("host_authorization_denied"),
+            "{error}"
+        );
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1, "denial must precede the backend effect");
         assert!(requests[0].path.ends_with("/authorization/check"));
@@ -5075,14 +5134,15 @@ mod tests {
                     .find(|permission| permission.covers(&needed))
                     .map(|permission| permission.resource.clone());
                 return Ok(crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: if scope.is_some() { 200 } else { 403 },
                     body: scope
-                        .map(|scope| json!({"scope":scope}))
-                        .unwrap_or_else(
-                            || json!({"message":"operation or resource is not granted"}),
-                        )
-                        .to_string(),
+                        .map(|scope| json!({"scope":scope}).to_string())
+                        .unwrap_or_else(|| {
+                            assignment_tracking::authorization_tests::denial_body(
+                                "operation or resource is not granted",
+                            )
+                        }),
                 });
             }
             assert_eq!(
@@ -5421,7 +5481,7 @@ mod tests {
                 .invoke(operation)
                 .unwrap_err();
             assert!(
-                error.to_string().contains("HTTP status 403"),
+                error.to_string().contains("host_authorization_denied"),
                 "{name}: {error}"
             );
             assert_eq!(client.downstream_count(), 0, "{name}");
@@ -5469,7 +5529,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("HTTP status 403")
+                    .contains("host_authorization_denied")
             );
             assert_eq!(client.downstream_count(), 0);
         }
@@ -5483,7 +5543,7 @@ mod tests {
                 .ticket_handoff("T-739")
                 .unwrap_err()
                 .to_string()
-                .contains("HTTP status 403")
+                .contains("host_authorization_denied")
         );
         assert_eq!(client.downstream_count(), 0);
         let handler = TicketItemWipHandler {
@@ -5531,7 +5591,7 @@ mod tests {
                     .show(TicketIdOrSlug::from("T-739"))
                     .unwrap_err()
                     .to_string()
-                    .contains("HTTP status 403")
+                    .contains("host_authorization_denied")
             );
             assert_eq!(client.downstream_count(), 0);
         }
@@ -5554,7 +5614,7 @@ mod tests {
                 )
                 .unwrap_err()
                 .to_string()
-                .contains("HTTP status 403")
+                .contains("host_authorization_denied")
         );
         assert_eq!(
             client.downstream_count(),
@@ -5604,10 +5664,12 @@ mod tests {
                     calls >= 2 && operation == "ticket.relation.record"
                 };
                 return Ok(crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: if revoked { 403 } else { 200 },
                     body: if revoked {
-                        json!({"message":"permission revoked during operation"}).to_string()
+                        assignment_tracking::authorization_tests::denial_body(
+                            "permission revoked during operation",
+                        )
                     } else {
                         "{}".into()
                     },
@@ -5662,7 +5724,10 @@ mod tests {
                     )
                     .unwrap_err()
             };
-            assert!(error.to_string().contains("HTTP status 403"), "{error}");
+            assert!(
+                error.to_string().contains("host_authorization_denied"),
+                "{error}"
+            );
             let requests = client.provider_requests.lock().unwrap();
             if case {
                 assert_eq!(

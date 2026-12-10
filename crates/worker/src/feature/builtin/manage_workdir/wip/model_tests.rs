@@ -23,6 +23,7 @@ struct ContentClient {
     reference_unavailable: AtomicBool,
     content_denied: AtomicBool,
     content_read_checks: AtomicUsize,
+    content_observations: AtomicUsize,
     content_reads: AtomicUsize,
 }
 impl WorkspaceClient for ContentClient {
@@ -361,6 +362,7 @@ impl Fixture {
             reference_unavailable: AtomicBool::new(false),
             content_denied: AtomicBool::new(false),
             content_read_checks: AtomicUsize::new(0),
+            content_observations: AtomicUsize::new(0),
             content_reads: AtomicUsize::new(0),
         });
         let router = Arc::new(workdir::WorkdirSessionRouter::new().with_attachment_opener(
@@ -732,8 +734,26 @@ async fn model_alias_reuse_rejects_old_attachment_and_content_observations() {
         "coordinate reuse is not observation reuse"
     );
     let before = f.client.content_read_checks.load(Ordering::SeqCst);
+    let observed_before = f.client.content_observations.load(Ordering::SeqCst);
+    let reads_before = f.client.content_reads.load(Ordering::SeqCst);
     assert!(f.execute("Invoke", old_read).await.is_err());
-    assert_eq!(f.client.content_read_checks.load(Ordering::SeqCst), before);
+    // Host may reobserve current metadata (and authorize that observation) before comparing
+    // the old generation validator. That is not dispatch of the stale content operation.
+    let observations = f.client.content_observations.load(Ordering::SeqCst) - observed_before;
+    let checks = f.client.content_read_checks.load(Ordering::SeqCst) - before;
+    assert_eq!(
+        checks, observations,
+        "only metadata observation authorizes a read"
+    );
+    assert!(observations > 0, "the Host rechecks the live projection");
+    assert_eq!(
+        f.client.content_reads.load(Ordering::SeqCst),
+        reads_before,
+        "stale lifetime must not dispatch any content read"
+    );
+    eprintln!(
+        "stale lifetime: authorization_checks={checks}, observations={observations}, content_dispatches=0"
+    );
     assert!(f.execute("Invoke", old_detach).await.is_err());
     assert_eq!(f.client.catalog.state.lock().unwrap().attachments.len(), 1);
     assert!(

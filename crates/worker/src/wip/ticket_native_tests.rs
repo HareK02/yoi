@@ -400,7 +400,8 @@ fn ticket_result_detail(key: &str) -> Json {
         "parent_link":{"ticket_id":key,"observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
-        "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[]
+        "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[],
+        "related_workers":{"workspace_id":"workspace","ticket_id":key,"items":[],"next_cursor":null}
     })
 }
 
@@ -901,7 +902,7 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
             },
         )
         .await
-        .unwrap_or_else(|_| panic!("read"));
+        .unwrap_or_else(|error| panic!("read: {error:?}"));
     let output = wip_to_json(&output.value).unwrap();
     assert_eq!(output["links"]["merge_requests"], json!([{"id":"MR-1"}]));
     assert_eq!(client.requests().len(), 1);

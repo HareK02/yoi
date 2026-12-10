@@ -1229,10 +1229,28 @@ pub(crate) mod tests {
                     _ => panic!("unexpected bound target"),
                 };
                 state.bound_authorizations.push(auth);
+                let status = if state.authorization_denied {
+                    403
+                } else if connection.is_none() {
+                    409
+                } else {
+                    200
+                };
+                let body = if status == 403 {
+                    use workdir::authorization::{
+                        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                        HostAuthorizationReason as R,
+                    };
+                    json!({"error":"authorization", "message":"Host denied", "authorization": F::local(C::Denied, R::HostDenied)})
+                } else if status == 409 {
+                    json!({"error":"conflict", "message":"Attachment lifetime changed"})
+                } else {
+                    json!({"scope":{"kind":"workdir_attachment", "workspace_id":"test-workspace", "connection_id":connection.unwrap()}})
+                };
                 return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if state.authorization_denied { 403 } else if connection.is_none() { 409 } else { 200 },
-                    body: json!({"scope":{"kind":"workdir_attachment", "workspace_id":"test-workspace", "connection_id":connection.unwrap_or_default()}}).to_string(),
+                    content_type: Some("application/json".into()),
+                    status,
+                    body: body.to_string(),
                 });
             }
             if request.path.ends_with("/authorization/check") {
