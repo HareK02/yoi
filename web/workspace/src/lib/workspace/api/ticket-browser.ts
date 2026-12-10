@@ -581,12 +581,27 @@ export function parseTicketListResponse(value: unknown): TicketListResponse {
   };
 }
 
+function parseTicketSentInput(
+  value: unknown,
+  label: string,
+): NonNullable<TicketEventDetail["sent_input"]> {
+  const item = object(value, label);
+  exact(item, ["assignment_id", "body", "body_truncated"], label);
+  return {
+    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
+    body: string(item.body, `${label}.body`),
+    body_truncated: boolean(item.body_truncated, `${label}.body_truncated`),
+  };
+}
+
 export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketEventDetail {
   const item = object(value, label);
   exact(item, [
     "is_initial",
     "edited_at",
     "edited_by",
+    "author_worker_key",
+    "edited_by_worker_key",
     "body_digest",
     "body_truncated",
     "editable",
@@ -601,6 +616,7 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     "reason",
     "references",
     "sequence",
+    "sent_input",
     "state_field",
     "status",
     "to",
@@ -609,6 +625,8 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     is_initial: boolean(item.is_initial, `${label}.is_initial`),
     edited_at: optionalNullableString(item.edited_at, `${label}.edited_at`),
     edited_by: optionalNullableString(item.edited_by, `${label}.edited_by`),
+    author_worker_key: nullableString(item.author_worker_key, `${label}.author_worker_key`),
+    edited_by_worker_key: nullableString(item.edited_by_worker_key, `${label}.edited_by_worker_key`),
     body_digest: string(item.body_digest, `${label}.body_digest`),
     body_truncated: boolean(item.body_truncated, `${label}.body_truncated`),
     editable: boolean(item.editable, `${label}.editable`),
@@ -623,6 +641,9 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     reason: optionalNullableString(item.reason, `${label}.reason`),
     references: strings(item.references, `${label}.references`),
     sequence: integer(item.sequence, `${label}.sequence`),
+    ...(item.sent_input == null ? {} : {
+      sent_input: parseTicketSentInput(item.sent_input, `${label}.sent_input`),
+    }),
     state_field: optionalNullableString(
       item.state_field,
       `${label}.state_field`,
@@ -1885,8 +1906,30 @@ export function parseMergeRequestDetailResponse(
 export function parseTicketBrowseQueryResponse(value: unknown): TicketBrowseQueryResponse {
   const label = "Ticket browse response";
   const page = object(value, label);
-  exact(page, ["items", "page", "record_authority"], label);
+  exact(page, ["items", "page", "record_authority", "state_totals", "pagination"], label);
+  const totals = object(page.state_totals, `${label}.state_totals`);
+  exact(totals, ["open", "closed"], `${label}.state_totals`);
+  const state_totals = {
+    open: integer(totals.open, `${label}.state_totals.open`),
+    closed: integer(totals.closed, `${label}.state_totals.closed`),
+  };
+  let pagination: TicketBrowseQueryResponse["pagination"] = null;
+  if (page.pagination !== null) {
+    const numbered = object(page.pagination, `${label}.pagination`);
+    exact(numbered, ["page_number", "page_size", "total_items", "total_pages"], `${label}.pagination`);
+    pagination = {
+      page_number: integer(numbered.page_number, `${label}.pagination.page_number`, 1),
+      page_size: integer(numbered.page_size, `${label}.pagination.page_size`, 1, 100),
+      total_items: integer(numbered.total_items, `${label}.pagination.total_items`),
+      total_pages: integer(numbered.total_pages, `${label}.pagination.total_pages`, 1),
+    } as NonNullable<TicketBrowseQueryResponse["pagination"]>;
+    if (pagination.total_pages !== Math.max(1, Math.ceil(pagination.total_items / pagination.page_size)) || pagination.page_number > pagination.total_pages) {
+      throw new TicketBrowserContractError(`${label}.pagination is inconsistent`);
+    }
+  }
   return {
+    state_totals,
+    pagination,
     page: parseQueryPage(page.page, `${label}.page`),
     record_authority: string(page.record_authority, `${label}.record_authority`),
     items: array(page.items, `${label}.items`, (value, label): TicketBrowseQueryItem => {

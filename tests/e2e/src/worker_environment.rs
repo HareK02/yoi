@@ -350,6 +350,9 @@ impl WorkerE2eEnvironment {
             #[cfg(feature = "restore-checkpoints")]
             restore_checkpoint_config: None,
         };
+        // 通常のrestart／toolシナリオは隔離方式ではなくcommandの再送・副作用を検証する。
+        // user managerを前提にせず、fixture所有の設定で明示的にunconfinedを選ぶ。
+        environment.write_command_host_config("isolation = \"unconfined\"\n")?;
         environment.write_metadata("created")?;
         Ok(environment)
     }
@@ -1592,8 +1595,8 @@ impl WorkerE2eEnvironment {
         Ok(command)
     }
 
-    /// Configure only owned Runtime/share children, never the caller or user manager.
-    /// The small fixed limit belongs to the explicit command-isolation scenario.
+    /// fixture所有の設定だけを切り替え、呼出元やuser managerの設定は変更しない。
+    /// 小さい固定上限は明示選択するcommand隔離シナリオ専用とする。
     pub fn use_systemd_command_host(
         &mut self,
         executable_path: std::ffi::OsString,
@@ -1604,6 +1607,9 @@ impl WorkerE2eEnvironment {
                 "command host must be selected before startup".into(),
             ));
         }
+        self.write_command_host_config(
+            "isolation = \"systemd\"\nmemory_max = 33554432\nparallel = 2\n",
+        )?;
         self.command_host_environment = Some((executable_path, user_bus_address));
         Ok(())
     }
@@ -1673,16 +1679,20 @@ impl WorkerE2eEnvironment {
         if let Some((path, bus)) = &self.command_host_environment {
             command
                 .env("PATH", path)
-                .env("DBUS_SESSION_BUS_ADDRESS", bus)
-                .env("YOI_WORKDIR_COMMAND_ISOLATION", "systemd")
-                .env("YOI_WORKDIR_COMMAND_MEMORY_MAX", "33554432")
-                .env("YOI_WORKDIR_COMMAND_PARALLEL", "2");
+                .env("DBUS_SESSION_BUS_ADDRESS", bus);
         }
         #[cfg(feature = "fixture-support")]
         if let Some(home) = &self.acquisition_codex_home {
             command.env("CODEX_HOME", home);
         }
         command
+    }
+
+    fn write_command_host_config(&self, configuration: &str) -> Result<()> {
+        let config_dir = self.xdg_config_home.join("yoi");
+        fs::create_dir_all(&config_dir)?;
+        fs::write(config_dir.join("command-host.toml"), configuration)?;
+        Ok(())
     }
 
     fn isolated_command(&self, binary: &Path) -> Command {
@@ -2490,6 +2500,49 @@ fn io_error(operation: &str, error: std::io::Error) -> HarnessError {
 #[cfg(test)]
 mod startup_address_tests {
     use super::*;
+
+    #[test]
+    fn command_host_selection_uses_owned_config_without_environment_overrides() -> Result<()> {
+        let artifacts = tempfile::tempdir()?;
+        let mut environment = synthetic_environment(artifacts.path())?;
+        environment.write_command_host_config("isolation = \"unconfined\"\n")?;
+        let config = environment.xdg_config_home.join("yoi/command-host.toml");
+        let unconfined: toml::Value = toml::from_str(&fs::read_to_string(&config)?).unwrap();
+        assert_eq!(unconfined["isolation"].as_str(), Some("unconfined"));
+
+        environment.use_systemd_command_host("/owned/bin".into(), "unix:path=/owned/bus".into())?;
+        let systemd: toml::Value = toml::from_str(&fs::read_to_string(&config)?).unwrap();
+        assert_eq!(systemd["isolation"].as_str(), Some("systemd"));
+        assert_eq!(systemd["memory_max"].as_integer(), Some(33554432));
+        assert_eq!(systemd["parallel"].as_integer(), Some(2));
+        for command in [
+            environment.isolated_command(Path::new("server")),
+            environment.runtime_command(Path::new("runtime")),
+        ] {
+            let config_home = command
+                .get_envs()
+                .find_map(|(key, value)| (key == "XDG_CONFIG_HOME").then_some(value).flatten())
+                .expect("owned child config directory");
+            assert_eq!(Path::new(config_home).join("yoi/command-host.toml"), config);
+            assert!(
+                !command
+                    .get_envs()
+                    .any(|(key, _)| key.to_string_lossy().starts_with("YOI_WORKDIR_COMMAND_"))
+            );
+        }
+        let runtime = environment.runtime_command(Path::new("runtime"));
+        let selected = |name: &str| {
+            runtime
+                .get_envs()
+                .find_map(|(key, value)| (key == name).then_some(value).flatten())
+        };
+        assert_eq!(selected("PATH"), Some(std::ffi::OsStr::new("/owned/bin")));
+        assert_eq!(
+            selected("DBUS_SESSION_BUS_ADDRESS"),
+            Some(std::ffi::OsStr::new("unix:path=/owned/bus"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn remote_diagnostics_are_explicit_finite_and_process_only() -> Result<()> {

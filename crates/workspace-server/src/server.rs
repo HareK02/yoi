@@ -45,12 +45,17 @@ mod mr_publication;
 mod mr_source;
 mod provider_source_environment;
 mod provider_source_policy;
+mod review_status;
 mod service_authority;
 mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
+mod ticket_conversation;
+#[path = "ticket_conversation_delivery.rs"]
+mod ticket_conversation_delivery;
 mod ticket_related_workers;
+mod ticket_user_mentions;
 mod worker_lifecycle_notifications;
 mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
@@ -6898,7 +6903,7 @@ impl WorkspaceApi {
             )
             .into());
         }
-        self.validate_worker_spawn_repository_scope(&mut request)?;
+        self.validate_worker_spawn_repository_scope(runtime_id, &mut request)?;
         if let Some(grant) = request.resolved_execution_grant.as_ref() {
             for claim in &mut request.resolved_workdir_attachments {
                 claim.capabilities = workdir_authorization::intersect_capabilities(
@@ -7756,6 +7761,7 @@ impl WorkspaceApi {
 
     fn validate_worker_spawn_repository_scope(
         &self,
+        runtime_id: &str,
         request: &mut WorkerSpawnRequest,
     ) -> ApiResult<()> {
         for attachment in &request.resolved_workdir_attachment_requests {
@@ -7765,7 +7771,12 @@ impl WorkspaceApi {
             let workdir = self
                 .store
                 .get_workdir_registry(&self.config.workspace_id, &claim.working_directory_id)?
-                .ok_or_else(|| Error::InvalidInput("unknown Workdir in this Workspace".into()))?;
+                .ok_or_else(|| Error::RuntimeControlFailed {
+                    runtime_id: runtime_id.to_string(),
+                    // This producer runs before identity/attachment reservation or create dispatch.
+                    // Do not infer the settlement of an earlier attempt with the same operation ID.
+                    cause: protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing,
+                })?;
             claim.capabilities = workdir_source_capabilities(self, &workdir)?;
             claim.provider = match &workdir.source {
                 WorkdirRegistrySource::Repository { .. } => {
@@ -8167,6 +8178,11 @@ fn import_configured_repositories(
     }
     let now = crate::auth::now_rfc3339();
     for repository in &config.repositories {
+        // Bootstrap configuration cannot resurrect a removed registration or
+        // overwrite a later explicit registration under the same key.
+        if store.repository_was_unregistered(&config.workspace_id, &repository.repository_key)? {
+            continue;
+        }
         let repository_id = store
             .get_repository_by_key(&config.workspace_id, &repository.repository_key)?
             .map(|record| record.repository_id)
@@ -8764,6 +8780,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::repository_create(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::repository_unregister(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::repository_ssh_connection_probe(service.clone()))
         .merge(server_api::server_api_axum::repository_ssh_host_trust_confirm(service.clone()))
         .merge(server_api::server_api_axum::repository_log(service.clone()))
@@ -8844,6 +8863,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_list_alias(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::ticket_mentions(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_list(service.clone()))
         .merge(server_api::server_api_axum::ticket_create_record(
             service.clone(),
@@ -8871,6 +8893,15 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_dependency_check(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_conversation_comment(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_conversation_candidates(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_conversation_members(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_thread_event_add(
@@ -10422,6 +10453,18 @@ impl server_api::ServerApi for ServerApiContractService {
                 Vec::new(),
             )
         })
+    }
+
+    async fn ticket_mentions(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        query: server_api::TicketMentionsQuery,
+    ) -> std::result::Result<server_api::TicketMentionsResponse, server_api::RepositoryApiError>
+    {
+        ticket_user_mentions::read(self.workspace_api()?, context, workspace_id, query)
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn workspace_members_list(
@@ -13579,6 +13622,37 @@ impl server_api::ServerApi for ServerApiContractService {
         .map_err(ApiError::into_repository_api_error)
     }
 
+    async fn repository_unregister(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        repository_key: String,
+        request: server_api::UnregisterWorkspaceRepositoryRequest,
+    ) -> std::result::Result<
+        server_api::UnregisterWorkspaceRepositoryResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?.clone();
+        require_workspace_owner(&api, &workspace_id, &actor, "ManageRepositories")
+            .await
+            .map_err(ApiError::into_repository_api_error)?;
+        api.store
+            .db_executor()
+            .run(move || {
+                api.config_store
+                    .unregister_repository(
+                        &workspace_id,
+                        &repository_key,
+                        &actor.account_id,
+                        &request,
+                        &Utc::now().to_rfc3339(),
+                    )
+                    .map_err(ApiError::from)
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
     async fn ticket_list_alias(
         &self,
         query: server_api::TicketListHttpQuery,
@@ -13849,6 +13923,97 @@ impl server_api::ServerApi for ServerApiContractService {
         Ok(server_api::TicketDependencyCheckResponse(response))
     }
 
+    async fn ticket_conversation_comment(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+        request: server_api::TicketConversationCommentRequest,
+    ) -> std::result::Result<
+        server_api::TicketConversationCommentResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::append_on_host(
+                    &api,
+                    &context,
+                    &workspace_id,
+                    &id,
+                    ticket::TicketConversationComment {
+                        operation_key: request.operation_key,
+                        body: MarkdownText::new(request.body),
+                        mentions: request.mentions,
+                        reply_to: request.reply_to,
+                        author: None,
+                    },
+                )
+                .map(server_api::TicketConversationCommentResponse)
+                .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
+    async fn ticket_conversation_candidates(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+        query: server_api::TicketConversationDirectoryQuery,
+    ) -> std::result::Result<server_api::TicketConversationDirectory, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::directory_on_host(
+                    &api,
+                    &context,
+                    &workspace_id,
+                    &id,
+                    query,
+                    false,
+                )
+                .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
+    async fn ticket_conversation_members(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+    ) -> std::result::Result<server_api::TicketConversationDirectory, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::directory_on_host(
+                    &api,
+                    &context,
+                    &workspace_id,
+                    &id,
+                    Default::default(),
+                    true,
+                )
+                .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
     async fn ticket_thread_event_add(
         &self,
         context: server_api::ServerRequestContext,
@@ -14043,8 +14208,8 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         id: String,
         request: server_api::RegisterMergeRequestReviewCapabilityRequest,
-    ) -> std::result::Result<(), server_api::RepositoryApiError> {
-        scoped_register_merge_request_review_capability(
+    ) -> std::result::Result<server_api::ReviewRequestReceipt, server_api::RepositoryApiError> {
+        let Json(response) = scoped_register_merge_request_review_capability(
             State(self.workspace_api()?.clone()),
             contract_request_headers(&context)?,
             AxumPath((workspace_id, id)),
@@ -14052,7 +14217,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        Ok(())
+        Ok(response)
     }
 
     async fn merge_request_review_submit(
@@ -14060,7 +14225,8 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         id: String,
         request: server_api::SubmitMergeRequestReviewRequest,
-    ) -> std::result::Result<server_api::ReviewEvent, server_api::RepositoryApiError> {
+    ) -> std::result::Result<server_api::ReviewSubmissionResponse, server_api::RepositoryApiError>
+    {
         let Json(response) = scoped_submit_merge_request_review(
             State(self.workspace_api()?.clone()),
             AxumPath((workspace_id, id)),
@@ -18028,9 +18194,11 @@ async fn scoped_show_ticket(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             let backend = browser_ticket_backend(&api)?;
-            Ok(Json(api.authority.read_ticket_detail_with_backend(
-                &path.id, query, &backend,
-            )?))
+            let mut detail = api
+                .authority
+                .read_ticket_detail_with_backend(&path.id, query, &backend)?;
+            ticket_conversation::project_detail(&api, &mut detail);
+            Ok(Json(detail))
         })
         .await
 }
@@ -19558,11 +19726,13 @@ fn browser_ticket_backend(api: &WorkspaceApi) -> Result<SqliteTicketBackend> {
 
 fn browser_ticket_detail(api: &WorkspaceApi, ticket_id: &str) -> ApiResult<Json<TicketDetail>> {
     let backend = browser_ticket_backend(api)?;
-    Ok(Json(api.authority.read_ticket_detail_with_backend(
+    let mut detail = api.authority.read_ticket_detail_with_backend(
         ticket_id,
         TicketShowRequest::default(),
         &backend,
-    )?))
+    )?;
+    ticket_conversation::project_detail(api, &mut detail);
+    Ok(Json(detail))
 }
 
 async fn scoped_edit_ticket_item(
@@ -19630,7 +19800,6 @@ async fn scoped_append_ticket_event(
     let role = match request.role {
         server_api::BrowserTicketThreadRole::Comment => TicketEventKind::Comment,
         server_api::BrowserTicketThreadRole::Plan => TicketEventKind::Plan,
-        server_api::BrowserTicketThreadRole::Decision => TicketEventKind::Decision,
         server_api::BrowserTicketThreadRole::ImplementationReport => {
             TicketEventKind::ImplementationReport
         }
@@ -19700,6 +19869,12 @@ async fn scoped_get_ticket_post(
             let mut detail = crate::authority::ticket_event_detail(sequence, post);
             detail.body = Some(post.body.as_str().to_string());
             detail.body_truncated = false;
+            ticket_conversation::project_post(&api, &mut detail);
+            crate::authority::project_ticket_post_worker_keys(
+                api.store.as_ref(),
+                &workspace_id,
+                std::iter::once(&mut detail),
+            )?;
             Ok(detail)
         })
         .await
@@ -20031,6 +20206,24 @@ fn execute_ticket_rest_operation_on_host(
     context: Option<&server_api::ServerRequestContext>,
     mut operation: TicketBackendOperation,
 ) -> ApiResult<TicketBackendOperationResult> {
+    if let TicketBackendOperation::ConversationComment { id, comment } = operation {
+        let context = context.ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "Conversation requires verified request context".into(),
+            )
+        })?;
+        let reference = match id {
+            TicketIdOrSlug::Id(id) | TicketIdOrSlug::Slug(id) | TicketIdOrSlug::Query(id) => id,
+        };
+        return ticket_conversation::append_on_host(
+            api,
+            context,
+            workspace_id,
+            &reference,
+            comment,
+        )
+        .map(TicketBackendOperationResult::ConversationComment);
+    }
     validate_ticket_operation_repository_keys(api, workspace_id, &operation)?;
     let mut backend = SqliteTicketBackend::open_verified(
         api.config.database_path.clone(),
@@ -21031,14 +21224,8 @@ fn internal_review_decision(decision: server_api::ReviewDecision) -> merge_reque
 }
 
 fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::ReviewFinding {
-    let severity = match finding.severity {
-        merge_request::FindingSeverity::Blocker => server_api::FindingSeverity::Blocker,
-        merge_request::FindingSeverity::Major => server_api::FindingSeverity::Major,
-        merge_request::FindingSeverity::Minor => server_api::FindingSeverity::Minor,
-        merge_request::FindingSeverity::Note => server_api::FindingSeverity::Note,
-    };
     server_api::ReviewFinding {
-        severity,
+        severity: finding.severity,
         code: finding.code,
         path: finding.path,
         line: finding.line,
@@ -21047,14 +21234,8 @@ fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::R
 }
 
 fn internal_review_finding(finding: server_api::ReviewFinding) -> merge_request::ReviewFinding {
-    let severity = match finding.severity {
-        server_api::FindingSeverity::Blocker => merge_request::FindingSeverity::Blocker,
-        server_api::FindingSeverity::Major => merge_request::FindingSeverity::Major,
-        server_api::FindingSeverity::Minor => merge_request::FindingSeverity::Minor,
-        server_api::FindingSeverity::Note => merge_request::FindingSeverity::Note,
-    };
     merge_request::ReviewFinding {
-        severity,
+        severity: finding.severity,
         code: finding.code,
         path: finding.path,
         line: finding.line,
@@ -21808,6 +21989,26 @@ async fn scoped_show_merge_request(
                     review: report.review.map(public_review_event),
                 },
             );
+            let current_snapshot = source
+                .resolved_ref
+                .as_ref()
+                .filter(|_| source.status == "known")
+                .and_then(|subject| {
+                    review_status::current_snapshot(
+                        &api,
+                        &store,
+                        &workspace_id,
+                        ticket_id,
+                        subject.clone(),
+                    )
+                    .ok()
+                });
+            let review_attempt = store.review_attempt_status(
+                &workspace_id,
+                &merge_request_id,
+                None,
+                current_snapshot.as_ref(),
+            )?;
             let event_page = project_merge_request_thread(&mut mr, &query);
             let linked_tickets = mr
                 .ticket_ids
@@ -21834,6 +22035,7 @@ async fn scoped_show_merge_request(
                 worker_assignment,
                 worker_resource_key,
                 event_page,
+                review_attempt,
             }))
         })
         .await
@@ -21968,7 +22170,7 @@ async fn scoped_register_merge_request_review_capability(
     headers: HeaderMap,
     AxumPath((workspace_id, merge_request_id)): AxumPath<(String, String)>,
     Json(input): Json<server_api::RegisterMergeRequestReviewCapabilityRequest>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<server_api::ReviewRequestReceipt>> {
     api.host_executors
         .host()?
         .run(move || {
@@ -22019,39 +22221,18 @@ async fn scoped_register_merge_request_review_capability(
                     .into());
                 }
             };
-            let mut ticket_merge_request_subjects = Vec::new();
-            for linked in store.list_for_ticket(&workspace_id, &ticket_id)? {
-                let linked_subject_ref = if linked.state.is_completed() {
-                    merged_result_source_ref(&linked)?
-                } else {
-                    let linked_selector = linked.selector_from.as_deref().ok_or_else(|| {
-                        Error::InvalidInput(format!(
-                            "Merge Request `{}` selector_from requires repair",
-                            linked.merge_request_id
-                        ))
-                    })?;
-                    let (_, linked_worker) =
-                        current_mr_worker(&store, &workspace_id, &linked.merge_request_id)?;
-                    observe_published_source_ref(
-                        &api,
-                        &workspace_id,
-                        &linked_worker.runtime_id,
-                        &linked.repository_id,
-                        linked_selector,
-                    )?
-                    .resolved_ref
-                };
-                ticket_merge_request_subjects.push(merge_request::MergeRequestReviewSubject {
-                    merge_request_id: linked.merge_request_id,
-                    subject_ref: linked_subject_ref,
-                });
-            }
-            let ticket_content_digest = api.authority.ticket(&ticket_id)?.content_digest;
-            store.request_review(merge_request::RequestMergeRequestReview {
+            let snapshot = review_status::current_snapshot(
+                &api,
+                &store,
+                &workspace_id,
+                &ticket_id,
+                subject_ref.clone(),
+            )?;
+            let requested = store.request_review(merge_request::RequestMergeRequestReview {
                 merge_request_id,
                 ticket_id,
-                ticket_content_digest,
-                ticket_merge_request_subjects,
+                ticket_content_digest: snapshot.ticket_content_digest,
+                ticket_merge_request_subjects: snapshot.ticket_merge_request_subjects,
                 subject_ref,
                 child_session_id: input.child_session_id,
                 capability_token: input.capability_token,
@@ -22064,7 +22245,9 @@ async fn scoped_register_merge_request_review_capability(
                 },
                 now: Utc::now(),
             })?;
-            Ok(StatusCode::NO_CONTENT)
+            Ok(Json(server_api::ReviewRequestReceipt {
+                request_event_id: requested.request_event.event_id,
+            }))
         })
         .await
 }
@@ -22073,12 +22256,24 @@ async fn scoped_submit_merge_request_review(
     State(api): State<WorkspaceApi>,
     AxumPath((workspace_id, merge_request_id)): AxumPath<(String, String)>,
     Json(input): Json<server_api::SubmitMergeRequestReviewRequest>,
-) -> ApiResult<Json<server_api::ReviewEvent>> {
+) -> ApiResult<Json<server_api::ReviewSubmissionResponse>> {
     api.host_executors
         .host()?
         .run(move || {
             let workspace_id = parse_workspace_id(&workspace_id)?;
             let store = merge_request_store(&api, &workspace_id)?;
+            if let Some(status) = store.review_capability_status(
+                &workspace_id,
+                &merge_request_id,
+                &input.capability_token,
+                None,
+            )? {
+                if status.grant != merge_request::ReviewGrantState::Issued
+                    || status.verdict != merge_request::ReviewVerdictState::NotSaved
+                {
+                    return Err(review_status::rejection(status));
+                }
+            }
             let review_authorization =
                 store.authorize_review_submission(&merge_request_id, &input.capability_token)?;
             if review_authorization.workspace_id != workspace_id
@@ -22119,6 +22314,27 @@ async fn scoped_submit_merge_request_review(
                     .into());
                 }
             };
+            let snapshot = review_status::current_snapshot(
+                &api,
+                &store,
+                &workspace_id,
+                &ticket_id,
+                current_subject_ref.clone(),
+            )?;
+            if let Some(status) = store.review_capability_status(
+                &workspace_id,
+                &merge_request_id,
+                &input.capability_token,
+                Some(&snapshot),
+            )? {
+                // Source movement uses the Store's existing cancel/revoke transaction.
+                // Requirements/linked-snapshot movement needs a fresh formal request too.
+                if status.snapshot == merge_request::ReviewSnapshotState::Changed
+                    && status.subject_ref == current_subject_ref
+                {
+                    return Err(review_status::rejection(status));
+                }
+            }
             let decision = internal_review_decision(input.decision);
             let findings = input
                 .findings
@@ -22135,14 +22351,13 @@ async fn scoped_submit_merge_request_review(
                 findings,
                 now: Utc::now(),
             })?;
-            let publication = if event.decision == merge_request::ReviewDecision::Approve {
-                mr_publication::advance(&api, &merge_request_id)
-            } else {
-                Ok(())
-            };
-            drop(enqueue_ticket_notification_recovery(&api));
-            publication?;
-            Ok(Json(public_review_event(event)))
+            Ok(Json(review_status::submission_response(
+                &api,
+                &store,
+                &workspace_id,
+                &merge_request_id,
+                event,
+            )?))
         })
         .await
 }
@@ -35779,13 +35994,20 @@ async fn repository_detail(
                     "invalid Repository key: {error}"
                 )))
             })?;
+            let repositories =
+                load_configured_repositories_from_store(api.config_store.as_ref(), &api.config)?;
+            let registration_id = repositories
+                .iter()
+                .find(|repository| repository.repository_key == repository_key)
+                .map(|repository| repository.id.clone());
             let item = repository_lookup(
-                api.live_repository_reader()?
-                    .summary_by_key(&repository_key),
+                RepositoryRegistryReader::new(repositories).summary_by_key(&repository_key),
                 crate::repository_failure::RepositoryFailureOperation::SummaryByKey,
             )?;
             Ok(Json(RepositoryDetailResponse {
                 workspace_id: api.config.workspace_id.clone(),
+                registration_id: registration_id
+                    .expect("successful summary has its registration identity"),
                 item,
                 source: "workspace-control-plane".to_string(),
             }))
@@ -41710,6 +41932,10 @@ impl From<Error> for ApiError {
                     ticket::TicketError::NotFound(_) => "ticket_not_found",
                     ticket::TicketError::Ambiguous { .. } => "ticket_ambiguous",
                     ticket::TicketError::Locked { .. } => "ticket_locked",
+                    ticket::TicketError::AuthorizationDenied(_) => "host_authorization_denied",
+                    ticket::TicketError::AuthorizationUnconfirmed(_) => {
+                        "host_authorization_unconfirmed"
+                    }
                     ticket::TicketError::Conflict(_)
                     | ticket::TicketError::StaleWorkflowState { .. }
                     | ticket::TicketError::StaleClosureOperationKey { .. }
@@ -42003,7 +42229,13 @@ impl ApiError {
             .session_registration_cause
             .map(|cause| cause.to_string())
             .unwrap_or_else(|| api_error_response_message(&self.error));
-        let response = server_api::RepositoryApiError::new(
+        let review_attempt = match &self.error {
+            Error::MergeRequest(merge_request::MergeRequestError::ReviewAttemptRejected(
+                status,
+            )) => Some(status.as_ref().clone()),
+            _ => None,
+        };
+        let mut response = server_api::RepositoryApiError::new(
             status.as_u16(),
             match self.error {
                 Error::RestoreObservationConflict => "restore_observation_conflict",
@@ -42015,6 +42247,7 @@ impl ApiError {
             message,
             working_directory_diagnostics(self.diagnostics),
         );
+        response.review_attempt = review_attempt;
         let response = match control {
             Some(cause) => response.with_control(cause).with_command(command),
             None => response,
@@ -42138,6 +42371,10 @@ fn api_error_status(error: &Error) -> StatusCode {
         Error::InvalidInput(_) => StatusCode::BAD_REQUEST,
         Error::InvalidRuntimeIdentifier { .. } | Error::ReservedWorkerName(_) => {
             StatusCode::BAD_REQUEST
+        }
+        Error::Ticket(ticket::TicketError::AuthorizationDenied(_)) => StatusCode::FORBIDDEN,
+        Error::Ticket(ticket::TicketError::AuthorizationUnconfirmed(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE
         }
         Error::Ticket(ticket::TicketError::NotFound(_))
         | Error::MergeRequest(merge_request::MergeRequestError::NotFound) => StatusCode::NOT_FOUND,
@@ -42317,6 +42554,22 @@ impl IntoResponse for ApiError {
             )
             .with_control(cause);
             let mut response = runtime_api::server_support::http_error_response(status, error);
+            response.extensions_mut().insert(log);
+            return response;
+        }
+        if let Error::MergeRequest(merge_request::MergeRequestError::ReviewAttemptRejected(
+            attempt,
+        )) = &self.error
+        {
+            let mut response = (
+                status,
+                Json(serde_json::json!({
+                    "error": "Conflict", "message": response_message,
+                    "review_attempt": attempt,
+                    "diagnostics": self.diagnostics,
+                })),
+            )
+                .into_response();
             response.extensions_mut().insert(log);
             return response;
         }
@@ -42501,6 +42754,9 @@ mod tests {
     #[path = "../workdir_capacity_tests.rs"]
     mod workdir_capacity_tests;
 
+    mod ticket_conversation_tests {
+        include!("server/ticket_conversation_tests.rs");
+    }
     mod ticket_related_workers_tests {
         include!("server/ticket_related_workers_tests.rs");
     }
@@ -42961,6 +43217,7 @@ mod tests {
     mod subjektiv_journal_tests;
     mod subjektiv_memory_journal_tests;
     mod ticket_evidence_tests;
+    mod ticket_post_identity_tests;
     mod ticket_worker_claim_tests;
     mod ticket_worker_launch_tests;
     mod value_profiles_tests;
@@ -45280,6 +45537,8 @@ mod tests {
             workdir::BoundedReadLimits::EXTERNAL_DEFAULT,
             workdir::WorkdirSessionCapabilities::ALL,
         )
+        .unwrap()
+        .with_command_host(workdir::CommandHost::unconfined())
         .unwrap();
         let (third, _) = connect_async(provider_request()).await.unwrap();
         let registration = register(3);
@@ -46997,10 +47256,14 @@ mod tests {
             runtime_id: "runtime-command-session".to_string(),
             worker_id: "worker-command-session".to_string(),
         };
-        let source: WorkdirSessionHandle = Arc::new(workdir::LocalWorkdirSession::new(
-            manifest::Scope::writable(directory.path()).unwrap(),
-            directory.path().to_path_buf(),
-        ));
+        let source: WorkdirSessionHandle = Arc::new(
+            workdir::LocalWorkdirSession::new(
+                manifest::Scope::writable(directory.path()).unwrap(),
+                directory.path().to_path_buf(),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let provider_handle = source
             .start_command(workdir::CommandRequest {
                 start_id: uuid::Uuid::now_v7().to_string(),
@@ -47116,10 +47379,14 @@ mod tests {
         let right_directory = tempfile::tempdir().unwrap();
         let worker = RuntimeWorkerRef::new("runtime-command-alias", "worker-command-alias");
         let make_session = |path: &std::path::Path| -> WorkdirSessionHandle {
-            Arc::new(workdir::LocalWorkdirSession::new(
-                manifest::Scope::writable(path).unwrap(),
-                path.to_path_buf(),
-            ))
+            Arc::new(
+                workdir::LocalWorkdirSession::new(
+                    manifest::Scope::writable(path).unwrap(),
+                    path.to_path_buf(),
+                )
+                .with_command_host(workdir::CommandHost::unconfined())
+                .unwrap(),
+            )
         };
         let left = make_session(left_directory.path());
         let right = make_session(right_directory.path());
@@ -48028,6 +48295,29 @@ mod tests {
     }
 
     #[test]
+    fn ticket_authorization_codec_preserves_denied_and_unconfirmed() {
+        for (error, status, code) in [
+            (
+                ticket::TicketError::AuthorizationDenied("typed denial".into()),
+                StatusCode::FORBIDDEN,
+                "host_authorization_denied",
+            ),
+            (
+                ticket::TicketError::AuthorizationUnconfirmed("transport HTTP status 403".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_authorization_unconfirmed",
+            ),
+        ] {
+            let error = Error::Ticket(error);
+            assert_eq!(api_error_status(&error), status);
+            let wire = ApiError::from(error).into_repository_api_error();
+            assert_eq!(wire.diagnostics[0].code, code);
+            // Domain variants preserve classification, not a Host transport attestation.
+            assert!(wire.authorization.is_none());
+        }
+    }
+
+    #[test]
     fn ticket_api_errors_preserve_http_status() {
         let not_found = ApiError::from(Error::Ticket(ticket::TicketError::NotFound(
             "0000000000000".to_string(),
@@ -48794,7 +49084,7 @@ mod tests {
             resolved_core_execution_grant: None,
         };
         assert!(
-            api.validate_worker_spawn_repository_scope(&mut workdir_flow_launch)
+            api.validate_worker_spawn_repository_scope("runtime-1", &mut workdir_flow_launch)
                 .is_err()
         );
 
@@ -56191,6 +56481,63 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn repository_unregister_bootstrap_does_not_resurrect_or_overwrite_same_key_registration()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_server_config(temp.path());
+        let store = SqliteWorkspaceStore::in_memory_fixture().unwrap();
+        let workspace = test_workspace();
+        store.upsert_workspace(&workspace).await.unwrap();
+        import_configured_repositories(&store, &config).unwrap();
+        let key = "test-repository";
+        let original = store
+            .get_repository_by_key(&workspace.workspace_id, key)
+            .unwrap()
+            .unwrap();
+        let request = server_api::UnregisterWorkspaceRepositoryRequest {
+            expected_registration_id: original.repository_id.clone(),
+            operation_key: "unregister-bootstrap".into(),
+        };
+        assert_eq!(
+            store
+                .unregister_repository(
+                    &workspace.workspace_id,
+                    key,
+                    &workspace.owner_account_id,
+                    &request,
+                    "2"
+                )
+                .unwrap()
+                .outcome,
+            server_api::RepositoryUnregisterOutcome::Unregistered
+        );
+        import_configured_repositories(&store, &config).unwrap();
+        assert!(
+            store
+                .get_repository_by_key(&workspace.workspace_id, key)
+                .unwrap()
+                .is_none()
+        );
+        let mut replacement = original;
+        replacement.repository_id = Uuid::now_v7().to_string();
+        replacement.source.uri = temp
+            .path()
+            .join("explicit-replacement")
+            .display()
+            .to_string();
+        replacement.source_fingerprint =
+            crate::repository_source::repository_source_fingerprint(&replacement.source);
+        store.insert_repository(&replacement).unwrap();
+        import_configured_repositories(&store, &config).unwrap();
+        assert_eq!(
+            store
+                .get_repository_by_key(&workspace.workspace_id, key)
+                .unwrap(),
+            Some(replacement)
+        );
+    }
+
     fn seed_worker_session_for_cleanup(root: &Path, worker: &RuntimeWorkerRef) {
         let worker_root = root
             .join(".test-embedded-runtime-store/workers")
@@ -58572,10 +58919,116 @@ mod tests {
             .unwrap();
         assert!(!created.replayed);
         let replayed = generated
-            .repository_create(generated_workspace_id, generated_request)
+            .repository_create(generated_workspace_id.clone(), generated_request.clone())
             .await
             .unwrap();
         assert!(replayed.replayed);
+        let detail = generated
+            .repository_detail(generated_workspace_id.clone(), "generated-client".into())
+            .await
+            .unwrap();
+        let unregister_request = server_api::UnregisterWorkspaceRepositoryRequest {
+            expected_registration_id: detail.registration_id,
+            operation_key: "unregister-generated-client".into(),
+        };
+        let unregister_uri = format!("{repositories_uri}/generated-client/unregister");
+        for (token, expected) in [
+            (Some(non_owner_token.as_str()), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(&unregister_uri)
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder =
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    builder
+                        .body(Body::from(serde_json::to_vec(&unregister_request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let removed = generated
+            .repository_unregister(
+                generated_workspace_id.clone(),
+                "generated-client".into(),
+                unregister_request.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            removed.outcome,
+            server_api::RepositoryUnregisterOutcome::Unregistered
+        );
+        assert!(
+            store
+                .get_repository_by_key(&generated_workspace_id, "generated-client")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            generated
+                .repository_unregister(
+                    generated_workspace_id.clone(),
+                    "generated-client".into(),
+                    unregister_request.clone()
+                )
+                .await
+                .unwrap(),
+            removed
+        );
+        generated
+            .repository_create(generated_workspace_id.clone(), generated_request)
+            .await
+            .unwrap();
+        let current = generated
+            .repository_detail(generated_workspace_id.clone(), "generated-client".into())
+            .await
+            .unwrap();
+        assert_ne!(
+            current.registration_id,
+            unregister_request.expected_registration_id
+        );
+        let stale = generated
+            .repository_unregister(
+                generated_workspace_id.clone(),
+                "generated-client".into(),
+                server_api::UnregisterWorkspaceRepositoryRequest {
+                    operation_key: "stale-screen".into(),
+                    ..unregister_request.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale.outcome,
+            server_api::RepositoryUnregisterOutcome::Conflict
+        );
+        assert_eq!(
+            generated
+                .repository_unregister(
+                    generated_workspace_id.clone(),
+                    "generated-client".into(),
+                    unregister_request
+                )
+                .await
+                .unwrap(),
+            removed
+        );
+        assert_eq!(
+            generated
+                .repository_detail(generated_workspace_id, "generated-client".into())
+                .await
+                .unwrap(),
+            current
+        );
         server.abort();
 
         let identity_uri = format!(
@@ -61399,7 +61852,7 @@ mod tests {
             },
             TicketBackendOperation::AddEvent {
                 id: ticket_id,
-                event: NewTicketEvent::new(TicketEventKind::Decision, "review update"),
+                event: NewTicketEvent::new(TicketEventKind::Plan, "review update"),
             },
         ];
         for operation in operations {
@@ -63922,7 +64375,7 @@ mod tests {
         backend
             .add_event(
                 reference.id.clone().into(),
-                NewTicketEvent::new(TicketEventKind::Decision, "Immutable decision"),
+                NewTicketEvent::new(TicketEventKind::Plan, "Immutable decision"),
             )
             .unwrap();
         let original = backend.show(reference.id.clone().into()).unwrap();
@@ -67742,10 +68195,14 @@ mod tests {
             )
             .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let session: WorkdirSessionHandle = Arc::new(workdir::LocalWorkdirSession::new(
-            manifest::Scope::writable(root.path()).unwrap(),
-            root.path().to_path_buf(),
-        ));
+        let session: WorkdirSessionHandle = Arc::new(
+            workdir::LocalWorkdirSession::new(
+                manifest::Scope::writable(root.path()).unwrap(),
+                root.path().to_path_buf(),
+            )
+            .with_command_host(workdir::CommandHost::unconfined())
+            .unwrap(),
+        );
         let provider_handle = session
             .start_command(workdir::CommandRequest {
                 start_id: uuid::Uuid::now_v7().to_string(),

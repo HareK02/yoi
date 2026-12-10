@@ -21,7 +21,7 @@ function commentEvent(body: string, kind = "comment") {
     at: "2026-10-13T00:00:00Z", body, reason: kind === "close" ? body : null,
     from: kind === "close" ? "open" : null, to: kind === "close" ? "closed" : null, references: [],
     attributes: {}, event_ref: "event-1", is_initial: false, body_truncated: false,
-    body_digest: "d".repeat(64), editable: kind === "comment", edited_at: null, edited_by: null,
+    body_digest: "d".repeat(64), editable: kind === "comment", edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null,
   };
 }
 function closed(ticket: TicketDetail, body: string): TicketDetail {
@@ -37,6 +37,7 @@ function installFetch(handle: (path: string, init?: RequestInit) => Response | P
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (path.endsWith("/assignment-tracking/assignments?limit=20")) return Response.json({ items: [], next_assignment_id: null });
+    if (path.endsWith("/conversation-members")) return Response.json({ candidates: [], next_cursor: null });
     if (path.endsWith("/tags")) return Response.json([]);
     return await handle(path, init);
   });
@@ -53,24 +54,29 @@ async function typeComment(view: ReturnType<typeof mount>, body: string) {
 }
 
 test("canonical initial post and discussion share markup and editing while all metadata stays in the sidebar", async () => {
-  installFetch(() => { throw new Error("Unexpected request"); });
   const ticket = { ...initial(), body: "Compatibility body must not render", initial_post: fixturePost("Original user request"),
     events: [commentEvent("Later discussion"), { ...commentEvent("Immutable closure", "close"), event_ref: "close-2", sequence: 2 }], event_count: 2 };
+  installFetch((path) => {
+    if (path === `${detailPath}/posts/${ticket.initial_post.event_ref}`) return Response.json(ticket.initial_post);
+    throw new Error("Unexpected request");
+  });
   const view = mount(ticket);
   const main = view.getByRole("main", { name: "Ticket thread" });
   const rail = view.getByRole("complementary", { name: "Ticket details" });
   const timeline = main.querySelector(".ticket-timeline")!;
   const first = within(main).getByRole("article", { name: "Initial post" });
   const later = within(main).getByRole("article", { name: "Discussion post" });
-  expect(timeline.firstElementChild).toBe(first);
+  expect(timeline.firstElementChild?.getAttribute("aria-label")).toBe("Description");
+  expect(first.closest(".ticket-description")).toBe(timeline.firstElementChild);
   expect(first.className).toBe(later.className);
   expect(within(first).getByText("Original user request")).toBeTruthy();
   expect(view.queryByText("Compatibility body must not render")).toBeNull();
   expect(within(first).getByText("Mika")).toBeTruthy();
   expect(first.querySelector("time")?.dateTime).toBe(ticket.initial_post.at);
   expect(within(main).getAllByRole("button", { name: "Edit post" })).toHaveLength(2);
-  expect(Array.from(timeline.children).map((element) => element.matches(".bevel-line") ? "divider" : element.className))
-    .toEqual(["ticket-thread-event", "divider", "ticket-thread-event", "divider", "ticket-thread-event"]);
+  expect(later.closest(".ticket-discussion")).toBeTruthy();
+  expect(timeline.querySelectorAll(".ticket-activity")).toHaveLength(1);
+  expect(timeline.querySelector(".ticket-activity")?.hasAttribute("open")).toBe(false);
   expect(timeline.nextElementSibling).toBe(view.form);
   expect(view.form.firstElementChild?.matches(".bevel-line")).toBe(true);
   for (const selector of [".ticket-metadata", ".ticket-handling", ".ticket-tags", ".ticket-relations", ".ticket-related-workers", ".ticket-resources"]) {
@@ -86,6 +92,7 @@ test("canonical initial post and discussion share markup and editing while all m
   expect(within(rail).getByText("Created by")).toBeTruthy();
   expect(within(rail).getByText("Mika")).toBeTruthy();
   await fireEvent.click(within(first).getByRole("button", { name: "Edit post" }));
+  await waitFor(() => expect(within(first).getByRole("textbox", { name: "Post body" })).toBeTruthy());
   expect(within(first).getByRole("textbox", { name: "Post body" })).toHaveProperty("value", ticket.initial_post.body);
   expect(within(first).queryByRole("textbox", { name: "Title" })).toBeNull();
 });
@@ -112,14 +119,18 @@ test.each([true, false])("initial=%s edit uses the post identity and observed bo
   const ticket = { ...initial(), events: [commentEvent("Discussion")], event_count: 1 };
   const post = isInitial ? ticket.initial_post : ticket.events[0];
   const requests: unknown[] = [];
+  let saved = false;
+  const updated = { ...post, body: "Revised post", edited_by: "Rin", edited_at: "2026-10-13T12:00:00Z", body_digest: "e".repeat(64) };
   installFetch((path, init) => {
-    requests.push({ path, method: init?.method, body: JSON.parse(String(init?.body)) });
-    const updated = { ...post, body: "Revised post", edited_by: "Rin", edited_at: "2026-10-13T12:00:00Z", body_digest: "e".repeat(64) };
+    if (init?.method !== "PATCH") return Response.json(saved ? updated : post);
+    requests.push({ path, method: init.method, body: JSON.parse(String(init.body)) });
+    saved = true;
     return Response.json({ ...ticket, initial_post: isInitial ? updated : ticket.initial_post, events: isInitial ? ticket.events : [updated] });
   });
   const view = mount(ticket);
   const article = view.getByRole("article", { name: isInitial ? "Initial post" : "Discussion post" });
   await fireEvent.click(within(article).getByRole("button", { name: "Edit post" }));
+  await waitFor(() => expect(within(article).getByRole("textbox", { name: "Post body" })).toBeTruthy());
   await fireEvent.input(within(article).getByRole("textbox", { name: "Post body" }), { target: { value: "Revised post" } });
   await fireEvent.click(within(article).getByRole("button", { name: "Save post" }));
   await waitFor(() => expect(within(article).getByText("Revised post")).toBeTruthy());
@@ -156,13 +167,14 @@ test("HTTP conflict does not append an edit event, overwrite the displayed post,
   let writes = 0;
   installFetch((path, init) => {
     expect(path).toBe(`${detailPath}/posts/${ticket.initial_post.event_ref}`);
-    expect(init?.method).toBe("PATCH");
+    if (init?.method !== "PATCH") return Response.json(ticket.initial_post);
     writes++;
     return new Response("The body has changed", { status: 409 });
   });
   const view = mount(ticket);
   const article = within(view.getByRole("article", { name: "Initial post" }));
   await fireEvent.click(article.getByRole("button", { name: "Edit post" }));
+  await waitFor(() => expect(article.getByRole("textbox", { name: "Post body" })).toBeTruthy());
   await fireEvent.input(article.getByRole("textbox", { name: "Post body" }), { target: { value: "Keep my changes" } });
   await fireEvent.click(article.getByRole("button", { name: "Save post" }));
   await waitFor(() => expect(article.getByRole("alert").textContent).toContain("Post update conflict"));
@@ -176,9 +188,16 @@ test("comment composer follows the timeline, and Add comment does not close the 
   const posts: { path: string; body: unknown }[] = [];
   const ticket = initial();
   installFetch((path, init) => {
-    posts.push({ path, body: JSON.parse(String(init?.body)) });
-    expect(path).toBe(`${detailPath}/events`);
-    return Response.json({ ...ticket, events: [commentEvent("Still investigating")], event_count: 1 });
+    if (init?.method !== "POST") {
+      expect(path).toBe(detailPath);
+      return Response.json({ ...ticket, events: [commentEvent("Still investigating")], event_count: 1 });
+    }
+    const body = JSON.parse(String(init.body));
+    posts.push({ path, body });
+    expect(path).toBe(`${detailPath}/conversation-comments`);
+    return Response.json({ ticket_id: ticket.id, event_ref: "event-1", operation_key: body.operation_key,
+      author: { kind: "user", account_id: "current-user" }, body: body.body, mentions: body.mentions,
+      reply_to: body.reply_to, at: "2026-10-13T00:00:00Z" });
   });
   const view = mount(ticket);
   const timeline = view.container.querySelector(".ticket-timeline")!;
@@ -189,8 +208,10 @@ test("comment composer follows the timeline, and Add comment does not close the 
   expect(view.composer.getByRole("button", { name: "Comment and close" })).toHaveProperty("disabled", true);
   await typeComment(view, "Still investigating");
   await fireEvent.click(view.composer.getByRole("button", { name: "Add comment" }));
-  await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating")).toBeTruthy());
-  expect(posts).toEqual([{ path: `${detailPath}/events`, body: { role: "comment", body: "Still investigating" } }]);
+  await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating", { selector: ".rich-markdown p" })).toBeTruthy());
+  expect(posts).toEqual([{ path: `${detailPath}/conversation-comments`, body: {
+    operation_key: expect.any(String), body: "Still investigating", mentions: [], reply_to: null,
+  } }]);
   expect(view.getByText("Case: open")).toBeTruthy();
   expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "");
 });

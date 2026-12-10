@@ -53,6 +53,8 @@ const page = {
 function browseFixture(): TicketBrowseQueryResponse {
   return {
     record_authority: "sqlite",
+    state_totals: { open: 40, closed: 1000 },
+    pagination: null,
     page: { ...page, has_more: true, next_cursor: "opaque-cursor" },
     items: [{
       id: "ticket-id", resource_key: "T-1", title: "Minimal browse row",
@@ -62,10 +64,24 @@ function browseFixture(): TicketBrowseQueryResponse {
   };
 }
 
+Deno.test("Ticket sent input is optional-nullable and remains separate from the current edited body", () => {
+  const post = fixturePost("Current edited body");
+  for (const value of [undefined, null]) {
+    const parsed = parseTicketEvent({ ...post, sent_input: value });
+    assertEquals(parsed.sent_input, undefined);
+    assertEquals(parsed.body, "Current edited body");
+  }
+  const sent = { assignment_id: "assignment-original", body: "Original sent body", body_truncated: true };
+  const parsed = parseTicketEvent({ ...post, sent_input: sent });
+  assertEquals(parsed.sent_input, sent);
+  assertEquals(parsed.body, "Current edited body");
+  assertThrows(() => parseTicketEvent({ ...post, sent_input: { ...sent, body_truncated: "yes" } }), "body_truncated");
+});
+
 Deno.test("Ticket browse accepts the generated minimal row and preserves cursor metadata without enriched query fields", () => {
   const fixture = browseFixture();
   const parsed = parseTicketBrowseQueryResponse(fixture);
-  assertEquals(parsed, { page: fixture.page, record_authority: "sqlite", items: fixture.items });
+  assertEquals(parsed, { state_totals: fixture.state_totals, pagination: null, page: fixture.page, record_authority: "sqlite", items: fixture.items });
   for (const field of ["evidence", "merge_requests", "content_digest", "snippet", "blocker_count", "current_worker"]) {
     assertEquals(field in parsed.items[0], false);
     assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, items: [{ ...fixture.items[0], [field]: null }] }), "unknown field");
@@ -115,7 +131,7 @@ Deno.test("Ticket browse rejects missing required fields, legacy states and malf
 
 Deno.test("Ticket browse validates envelope, pagination and collection bounds", () => {
   const fixture = browseFixture();
-  for (const field of ["items", "page", "record_authority"]) {
+  for (const field of ["items", "page", "record_authority", "state_totals", "pagination"]) {
     const wire: Record<string, unknown> = { ...fixture };
     delete wire[field];
     assertThrows(() => parseTicketBrowseQueryResponse(wire), `response.${field}`);
@@ -154,8 +170,28 @@ Deno.test("Ticket post parser preserves author and edit metadata independently o
   assertEquals(parsed.events, []);
 });
 
+Deno.test("Ticket post parser keeps retained Worker keys separate from audit identities in all read shapes", () => {
+  const post = fixturePost("Worker post", {
+    author: "worker:runtime-a/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", author_worker_key: "W-1000",
+    edited_by: "worker:runtime-b/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", edited_by_worker_key: "W-1001",
+    edited_at: "2026-10-13T10:00:00Z",
+  });
+  const parsed = parseTicketEvent(JSON.parse(JSON.stringify(post)));
+  assertEquals(parsed.author, post.author);
+  assertEquals(parsed.author_worker_key, "W-1000");
+  assertEquals(parsed.edited_by, post.edited_by);
+  assertEquals(parsed.edited_by_worker_key, "W-1001");
+  const detail = parseTicketDetail({ ...ticketDetailFixture(), initial_post: post, events: [{ ...post, is_initial: false, author_worker_key: null }] });
+  assertEquals(detail.initial_post, parsed);
+  assertEquals(detail.events[0].author_worker_key, null);
+  assertEquals(detail.events[0].author, post.author);
+  for (const field of ["author_worker_key", "edited_by_worker_key"]) {
+    assertThrows(() => parseTicketEvent({ ...post, [field]: 1000 }), field);
+  }
+});
+
 Deno.test("Ticket post parser rejects absent safety fields and unknown wire fields", () => {
-  for (const field of ["is_initial", "body_digest", "body_truncated", "editable"]) {
+  for (const field of ["is_initial", "body_digest", "body_truncated", "editable", "author_worker_key", "edited_by_worker_key"]) {
     const wire: Record<string, unknown> = { ...fixturePost("Post") };
     delete wire[field];
     assertThrows(() => parseTicketEvent(wire), field);
@@ -1182,4 +1218,17 @@ Deno.test("Ticket query no longer accepts or returns a single current Worker", (
   const response = { items: [item], page, record_authority: "sqlite" };
   assertEquals("current_worker" in parseTicketQueryResponse(response).items[0], false);
   assertThrows(() => parseTicketQueryResponse({ ...response, items: [{ ...item, current_worker: null }] }), "unknown field");
+});
+
+Deno.test("Ticket browse rejects unknown totals and incoherent numbered positions rather than showing false zero", () => {
+  const fixture = browseFixture();
+  const pagination = { page_number: 2, page_size: 30, total_items: 40, total_pages: 2 };
+  assertEquals(parseTicketBrowseQueryResponse({ ...fixture, pagination }).pagination, pagination);
+  assertEquals(parseTicketBrowseQueryResponse({ ...fixture, state_totals: { open: Number.MAX_SAFE_INTEGER, closed: 0 } }).state_totals.open, Number.MAX_SAFE_INTEGER);
+  for (const state_totals of [null, {}, { open: -1, closed: 0 }, { open: 0, closed: "0" }, { open: Number.MAX_SAFE_INTEGER + 1, closed: 0 }]) {
+    assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, state_totals }), "state_totals");
+  }
+  for (const changed of [{ page_number: 0 }, { page_number: 3 }, { page_size: 0 }, { total_items: -1 }, { total_pages: 3 }]) {
+    assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, pagination: { ...pagination, ...changed } }), "pagination");
+  }
 });

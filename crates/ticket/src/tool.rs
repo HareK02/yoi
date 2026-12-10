@@ -36,7 +36,7 @@ const MAX_BODY_MAX_BYTES: usize = 64 * 1024;
 const DEFAULT_DIAGNOSTIC_LIMIT: usize = 100;
 const MAX_DIAGNOSTIC_LIMIT: usize = 500;
 
-pub const TICKET_BASE_TOOL_NAMES: [&str; 14] = [
+pub const TICKET_BASE_TOOL_NAMES: [&str; 13] = [
     "TicketCreate",
     "TicketEditItem",
     "TicketEditPost",
@@ -44,7 +44,6 @@ pub const TICKET_BASE_TOOL_NAMES: [&str; 14] = [
     "ShowTicket",
     "TicketComment",
     "TicketPlan",
-    "TicketDecision",
     "TicketImplementationReport",
     "TicketMarkReady",
     "TicketQueue",
@@ -68,7 +67,7 @@ pub const TICKET_ORCHESTRATION_TOOL_NAMES: [&str; 3] = [
 
 pub const TICKET_ORCHESTRATION_READ_ONLY_TOOL_NAMES: [&str; 1] = ["TicketRelationQuery"];
 
-pub const TICKET_TOOL_NAMES: [&str; 18] = [
+pub const TICKET_TOOL_NAMES: [&str; 17] = [
     "TicketCreate",
     "TicketEditItem",
     "TicketEditPost",
@@ -76,7 +75,6 @@ pub const TICKET_TOOL_NAMES: [&str; 18] = [
     "ShowTicket",
     "TicketComment",
     "TicketPlan",
-    "TicketDecision",
     "TicketImplementationReport",
     "TicketMarkReady",
     "TicketIntakeReady",
@@ -97,13 +95,12 @@ pub const TICKET_READ_ONLY_TOOL_NAMES: [&str; 5] = [
     "TicketRelationQuery",
 ];
 
-pub const TICKET_MUTATING_TOOL_NAMES: [&str; 13] = [
+pub const TICKET_MUTATING_TOOL_NAMES: [&str; 12] = [
     "TicketCreate",
     "TicketEditItem",
     "TicketEditPost",
     "TicketComment",
     "TicketPlan",
-    "TicketDecision",
     "TicketImplementationReport",
     "TicketMarkReady",
     "TicketIntakeReady",
@@ -125,9 +122,8 @@ const LIST_DESCRIPTION: &str = "Query Tickets from the configured typed Ticket b
 overview. Workspace-backed Workers replace this definition with the richer authoritative \
 text/event/evidence/relation/parent/time/attention query.";
 const SHOW_DESCRIPTION: &str = "Read one Ticket by id or exact query. Use view=summary for status/CAS without prose or history; detail (default) for canonical initial_post and bounded recent discussion; history with event_cursor for older thread pages; post with an observed event_ref for the exact full post. Never use truncated bodies for edit CAS or guess event identities. Workspace-backed Workers retain the same views with authoritative delegation and MR evidence.";
-const COMMENT_DESCRIPTION: &str = "Append a typed Ticket comment event. `body` is Markdown.";
+const COMMENT_DESCRIPTION: &str = "Append an ordinary Ticket comment. Body-only input without operation_key uses the existing comment path and does not establish a Subject identity or an exact-replay receipt. Optional stable User/Subject mentions or an observed reply_to post reference require operation_key; never generate a new key after an unknown outcome. The Host authenticates the conversation author. Mentions immediately add conversation members, not work obligations or permissions. With a key, retain the complete input for exact replay of the original post receipt, even after edits. A receipt does not attest delivery, processing or completion.";
 const PLAN_DESCRIPTION: &str = "Append a typed Ticket plan event. `body` is Markdown.";
-const DECISION_DESCRIPTION: &str = "Append a typed Ticket decision event. `body` is Markdown.";
 const IMPLEMENTATION_REPORT_DESCRIPTION: &str =
     "Append a typed Ticket implementation_report event. `body` is Markdown.";
 const MARK_READY_DESCRIPTION: &str = "Mark an open Ticket ready for routing through the typed Ticket backend. \
@@ -161,7 +157,6 @@ fn base_tool_description(name: &str) -> &'static str {
         "ShowTicket" => SHOW_DESCRIPTION,
         "TicketComment" => COMMENT_DESCRIPTION,
         "TicketPlan" => PLAN_DESCRIPTION,
-        "TicketDecision" => DECISION_DESCRIPTION,
         "TicketImplementationReport" => IMPLEMENTATION_REPORT_DESCRIPTION,
         "TicketMarkReady" => MARK_READY_DESCRIPTION,
         "TicketIntakeReady" => INTAKE_READY_DESCRIPTION,
@@ -316,6 +311,14 @@ impl TicketBackend for TicketToolBackend {
 
     fn dependency_check(&self, id: TicketIdOrSlug) -> TicketResult<crate::TicketDependencyCheck> {
         self.backend.dependency_check(id)
+    }
+
+    fn conversation_comment(
+        &self,
+        id: TicketIdOrSlug,
+        comment: crate::TicketConversationComment,
+    ) -> TicketResult<crate::TicketConversationCommentReceipt> {
+        self.backend.conversation_comment(id, comment)
     }
 
     fn add_event(&self, id: TicketIdOrSlug, event: NewTicketEvent) -> TicketResult<()> {
@@ -594,6 +597,24 @@ struct ShowTicketParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TicketCommentParams {
+    /// Ticket reference. Prefer T-*.
+    ticket: String,
+    /// Full original Markdown body, preserved in the creation receipt after edits.
+    body: String,
+    /// Optional exact-replay key; required for mentions or replies. Never generate one after an unknown outcome.
+    #[serde(default)]
+    operation_key: Option<String>,
+    /// Stable User account or Subject identities, not names or Worker identities.
+    #[serde(default)]
+    mentions: Vec<crate::TicketConversationPrincipal>,
+    /// Observed event_ref of a real comment post in this Ticket, including the initial post.
+    #[serde(default)]
+    reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TicketThreadEventParams {
     /// Ticket reference. Prefer `T-*`; canonical internal ids remain accepted for compatibility.
     ticket: String,
@@ -792,11 +813,6 @@ struct TicketCommentTool {
 
 #[derive(Clone)]
 struct TicketPlanTool {
-    backend: TicketToolBackend,
-}
-
-#[derive(Clone)]
-struct TicketDecisionTool {
     backend: TicketToolBackend,
 }
 
@@ -1141,6 +1157,47 @@ fn execute_show_ticket(
     Ok(command_result(summary, value))
 }
 
+fn execute_ticket_comment(
+    backend: &TicketToolBackend,
+    params: TicketCommentParams,
+) -> Result<TicketCommandResult, ToolError> {
+    let Some(operation_key) = params.operation_key else {
+        if !params.mentions.is_empty() || params.reply_to.is_some() {
+            return Err(ToolError::InvalidArgument(
+                "TicketComment mentions or reply_to require an explicit operation_key; retain the same key and full input after an unknown outcome".into(),
+            ));
+        }
+        return execute_ticket_thread_event(
+            backend,
+            "TicketComment",
+            TicketEventKind::Comment,
+            TicketThreadEventParams {
+                ticket: params.ticket,
+                body: params.body,
+            },
+        );
+    };
+    let receipt = backend
+        .conversation_comment(
+            TicketIdOrSlug::Query(params.ticket.clone()),
+            crate::TicketConversationComment {
+                operation_key,
+                body: params.body.into(),
+                mentions: params.mentions,
+                reply_to: params.reply_to,
+                author: None,
+            },
+        )
+        .map_err(|error| backend_error("TicketComment", error))?;
+    Ok(command_result(
+        format!(
+            "Recorded comment {} on ticket {}",
+            receipt.event_ref, params.ticket
+        ),
+        json!({"ticket": params.ticket, "receipt": receipt}),
+    ))
+}
+
 fn execute_ticket_thread_event(
     backend: &TicketToolBackend,
     tool_name: &str,
@@ -1167,13 +1224,8 @@ impl Tool for TicketCommentTool {
         input_json: &str,
         _ctx: agen::tool::ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
-        execute_ticket_thread_event(
-            &self.backend,
-            "TicketComment",
-            TicketEventKind::Comment,
-            parse_input("TicketComment", input_json)?,
-        )
-        .map(TicketCommandResult::into_tool_output)
+        execute_ticket_comment(&self.backend, parse_input("TicketComment", input_json)?)
+            .map(TicketCommandResult::into_tool_output)
     }
 }
 
@@ -1199,11 +1251,6 @@ macro_rules! impl_ticket_thread_event_tool {
 }
 
 impl_ticket_thread_event_tool!(TicketPlanTool, "TicketPlan", TicketEventKind::Plan);
-impl_ticket_thread_event_tool!(
-    TicketDecisionTool,
-    "TicketDecision",
-    TicketEventKind::Decision
-);
 impl_ticket_thread_event_tool!(
     TicketImplementationReportTool,
     "TicketImplementationReport",
@@ -1662,22 +1709,11 @@ fn execute_ticket_command_result(
             convert::<TicketDependencyCheckParams>(command)?,
             context,
         ),
-        "TicketComment" => execute_ticket_thread_event(
-            &backend,
-            operation,
-            TicketEventKind::Comment,
-            convert(command)?,
-        ),
+        "TicketComment" => execute_ticket_comment(&backend, convert(command)?),
         "TicketPlan" => execute_ticket_thread_event(
             &backend,
             operation,
             TicketEventKind::Plan,
-            convert(command)?,
-        ),
-        "TicketDecision" => execute_ticket_thread_event(
-            &backend,
-            operation,
-            TicketEventKind::Decision,
             convert(command)?,
         ),
         "TicketImplementationReport" => execute_ticket_thread_event(
@@ -1724,8 +1760,20 @@ fn parse_input<T: for<'de> Deserialize<'de>>(tool: &str, input_json: &str) -> Re
         .map_err(|error| ToolError::InvalidArgument(format!("invalid {tool} input: {error}")))
 }
 
-fn backend_error(tool: &str, error: TicketError) -> ToolError {
-    ToolError::ExecutionFailed(format!("{tool} failed: {error}"))
+/// Preserve Host preflight classification across domain adapters. General Backend errors
+/// retain their existing path; only the dedicated authorization variants use these codes.
+pub fn backend_error(tool: &str, error: TicketError) -> ToolError {
+    match error {
+        TicketError::AuthorizationDenied(message) => ToolError::StructuredConflict {
+            code: "host_authorization_denied".into(),
+            message,
+        },
+        TicketError::AuthorizationUnconfirmed(message) => ToolError::StructuredConflict {
+            code: "host_authorization_unconfirmed".into(),
+            message,
+        },
+        other => ToolError::ExecutionFailed(format!("{tool} failed: {other}")),
+    }
 }
 
 fn bounded(value: Option<usize>, default: usize, max: usize) -> usize {
@@ -1853,6 +1901,7 @@ fn ticket_status_json(ticket: &Ticket) -> Value {
         "readiness": ticket.meta.readiness,
         "updated_at": ticket.meta.updated_at,
         "latest_event_ref": ticket.events.last().map(|event| &event.event_ref),
+        "conversation_members": crate::ticket_conversation_members(ticket),
     })
 }
 
@@ -1898,8 +1947,23 @@ fn ticket_event_page(
 
 fn ticket_event_json(event: &crate::TicketEvent, body_max_bytes: usize) -> Value {
     use sha2::{Digest, Sha256};
+    // The immutable submission is storage/replay input, not an unbounded second
+    // copy of the body on the model-facing read surface.
+    let attributes: std::collections::BTreeMap<_, _> = event
+        .attributes
+        .iter()
+        .filter(|(key, _)| key.as_str() != crate::conversation::INPUT_ATTRIBUTE)
+        .collect();
     json!({
+        "conversation_author": crate::ticket_comment_author(event),
+        "mentions": crate::ticket_comment_mentions(event),
+        "reply_to": crate::ticket_comment_reply_to(event),
         "body_digest": Sha256::digest(event.body.as_str().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        "sent_input": event.sent_input.as_ref().map(|input| json!({
+            "assignment_id": input.assignment_id,
+            "body": truncate_text(&input.body, body_max_bytes),
+            "body_truncated": input.body.len() > body_max_bytes,
+        })),
         "editable": event.kind == TicketEventKind::Comment,
         "event_ref": event.event_ref,
         "is_initial": event.is_initial,
@@ -1913,7 +1977,7 @@ fn ticket_event_json(event: &crate::TicketEvent, body_max_bytes: usize) -> Value
         "to": event.to,
         "reason": event.reason,
         "state_field": event.state_field,
-        "attributes": event.attributes,
+        "attributes": attributes,
         "references": event.references,
         "heading": event.heading,
         "body": truncate_text(event.body.as_str(), body_max_bytes),
@@ -1956,6 +2020,7 @@ fn ticket_json(
         "current_closure": ticket.current_closure.as_ref().map(|j| json!({"operation_key": j.operation_key, "reason": j.reason, "author": j.author, "references": j.references, "at": j.at})),
         "case_history": { "count": ticket.case_history.len(), "items": ticket.case_history.iter().rev().take(event_limit).map(|j| json!({"operation_key": j.operation_key, "previous_closure_operation_key": j.previous_closure_operation_key, "action": j.action, "author": j.author, "references": j.references, "at": j.at})).collect::<Vec<_>>() },
         "legacy_workflow_snapshot": ticket.legacy_workflow_snapshot,
+        "conversation_members": crate::ticket_conversation_members(ticket),
         "initial_post": ticket.events.iter().find(|event| event.is_initial).map(|event| ticket_event_json(event, body_max_bytes)),
         "events": events,
         "event_page": event_page,
@@ -2119,7 +2184,8 @@ fn input_schema(name: &str) -> Value {
         "TicketEditPost" => serde_json::to_value(schemars::schema_for!(TicketEditPostParams)),
         "QueryTicket" => serde_json::to_value(schemars::schema_for!(QueryTicketParams)),
         "ShowTicket" => serde_json::to_value(schemars::schema_for!(ShowTicketParams)),
-        "TicketComment" | "TicketPlan" | "TicketDecision" | "TicketImplementationReport" => {
+        "TicketComment" => serde_json::to_value(schemars::schema_for!(TicketCommentParams)),
+        "TicketPlan" | "TicketImplementationReport" => {
             serde_json::to_value(schemars::schema_for!(TicketThreadEventParams))
         }
         "TicketMarkReady" => serde_json::to_value(schemars::schema_for!(TicketMarkReadyParams)),
@@ -2161,7 +2227,6 @@ impl_from_backend!(QueryTicketTool);
 impl_from_backend!(ShowTicketTool);
 impl_from_backend!(TicketCommentTool);
 impl_from_backend!(TicketPlanTool);
-impl_from_backend!(TicketDecisionTool);
 impl_from_backend!(TicketImplementationReportTool);
 impl_from_backend!(TicketMarkReadyTool);
 impl_from_backend!(TicketIntakeReadyTool);
@@ -2184,7 +2249,6 @@ pub fn ticket_tools(backend: impl Into<TicketToolBackend>) -> Vec<ToolDefinition
         tool_definition::<ShowTicketTool>("ShowTicket", backend.clone()),
         tool_definition::<TicketCommentTool>("TicketComment", backend.clone()),
         tool_definition::<TicketPlanTool>("TicketPlan", backend.clone()),
-        tool_definition::<TicketDecisionTool>("TicketDecision", backend.clone()),
         tool_definition::<TicketImplementationReportTool>(
             "TicketImplementationReport",
             backend.clone(),
@@ -2239,6 +2303,10 @@ mod tests {
     fn sqlite_backend(temp: &TempDir) -> crate::SqliteTicketBackend {
         crate::SqliteTicketBackend::open(temp.path().join("tickets.db"), "workspace")
             .unwrap()
+            .with_event_attributes(std::collections::BTreeMap::from([(
+                "source_account_id".into(),
+                "test-account".into(),
+            )]))
             .with_target_authority(Arc::new(TestTargetAuthority))
     }
 
@@ -2612,8 +2680,8 @@ mod tests {
             before.events[0].event_ref
         );
         assert_eq!(clipped["initial_post"]["author"], "creator");
-        let decision = tool_by_name(backend.clone(), "TicketDecision");
-        decision
+        let system_post = tool_by_name(backend.clone(), "TicketPlan");
+        system_post
             .execute(
                 &json!({"ticket": reference.id, "body": "Immutable judgment"}).to_string(),
                 Default::default(),
@@ -2636,6 +2704,218 @@ mod tests {
         );
         assert!(unknown_json["meta"]["created_by"].is_null());
         assert!(unknown_json["initial_post"]["author"].is_null());
+    }
+
+    #[tokio::test]
+    async fn conversation_comment_tool_replays_and_show_projects_members_without_original_body_leak()
+     {
+        let temp = TempDir::new().unwrap();
+        // The Store host context binds a stable actor. This does not exercise
+        // public authentication, which belongs to the server adapter tests.
+        let backend = backend(&temp);
+        let reference = backend.create(NewTicket::new("Tool conversation")).unwrap();
+        let before = backend.show(reference.id.clone().into()).unwrap();
+        let initial = before.events[0].event_ref.clone();
+        let input = json!({
+            "ticket":reference.id, "body":"Original submission only", "operation_key":"tool-conversation",
+            "mentions":[{"kind":"subject","subject_id":"producer"},{"kind":"user","account_id":"reader"}],
+            "reply_to":initial,
+        });
+        let tool = tool_by_name(backend.clone(), "TicketComment");
+        let output = tool
+            .execute(&input.to_string(), Default::default())
+            .await
+            .unwrap();
+        let first: Value = serde_json::from_str(&output.content.unwrap()).unwrap();
+        assert_eq!(first["receipt"]["body"], input["body"]);
+        assert_eq!(first["receipt"]["mentions"], input["mentions"]);
+        assert_eq!(first["receipt"]["reply_to"], initial);
+        assert_eq!(
+            first["receipt"]["author"],
+            json!({"kind":"user","account_id":"test-account"})
+        );
+        let replay = execute_ticket_command_value(
+            backend.clone().into(),
+            "TicketComment",
+            input.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            replay, first,
+            "Tool and native command share the same operation receipt"
+        );
+        let post_ref = first["receipt"]["event_ref"].as_str().unwrap();
+        backend
+            .edit_post(
+                reference.id.clone().into(),
+                crate::TicketPostEdit {
+                    event_ref: post_ref.into(),
+                    expected_body: "Original submission only".into(),
+                    body: "Current edited body ".repeat(100).into(),
+                    author: "user:test-account".into(),
+                },
+            )
+            .unwrap();
+        let shown = execute_ticket_command_value(
+            backend.clone().into(),
+            "ShowTicket",
+            json!({"id":reference.id,"body_max_bytes":128}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shown["conversation_members"],
+            json!([
+                {"kind":"user","account_id":"reader"},
+                {"kind":"user","account_id":"test-account"},
+                {"kind":"subject","subject_id":"producer"},
+            ])
+        );
+        let post = &shown["events"]["items"][0];
+        assert_eq!(post["mentions"], input["mentions"]);
+        assert_eq!(post["reply_to"], initial);
+        assert_eq!(post["conversation_author"], first["receipt"]["author"]);
+        assert_eq!(post["body_truncated"], true);
+        assert!(
+            post["attributes"]
+                .get("conversation_comment_input")
+                .is_none()
+        );
+        assert!(!shown.to_string().contains("Original submission only"));
+        let summary = execute_ticket_command_value(
+            backend.clone().into(),
+            "ShowTicket",
+            json!({"id":reference.id,"view":"summary"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            summary["conversation_members"],
+            shown["conversation_members"]
+        );
+        let full_post = execute_ticket_command_value(
+            backend.clone().into(),
+            "ShowTicket",
+            json!({"id":reference.id,"view":"post","event_ref":post_ref}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_post["post"]["body_truncated"], false);
+        assert!(
+            full_post["post"]["attributes"]
+                .get("conversation_comment_input")
+                .is_none()
+        );
+        let after_edit_replay = execute_ticket_command_value(
+            backend.clone().into(),
+            "TicketComment",
+            input.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_edit_replay, first);
+        let after = backend.show(reference.id.into()).unwrap();
+        assert_eq!(after.events.len(), 2);
+        assert_eq!(
+            crate::ticket_content_digest(&before),
+            crate::ticket_content_digest(&after)
+        );
+    }
+
+    #[tokio::test]
+    async fn body_only_comment_keeps_legacy_worker_path_without_conversation_identity() {
+        let temp = TempDir::new().unwrap();
+        let backend = backend(&temp).with_event_attributes(std::collections::BTreeMap::from([(
+            "source_worker_id".into(),
+            "background-worker".into(),
+        )]));
+        let reference = backend.create(NewTicket::new("Legacy comments")).unwrap();
+        let tool = tool_by_name(backend.clone(), "TicketComment");
+        let output = tool
+            .execute(
+                &json!({"ticket":reference.id,"body":"Body-only Worker comment"}).to_string(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&output.content.unwrap()).unwrap();
+        let expected = json!({"ticket":reference.id,"event":"comment","ok":true});
+        assert_eq!(value, expected);
+        for input in [
+            json!({"ticket":reference.id,"body":"Explicit empty extensions","mentions":[],"reply_to":null}),
+            json!({"ticket":reference.id,"body":"Explicit null key","operation_key":null}),
+        ] {
+            let value = execute_ticket_command_value(
+                backend.clone().into(),
+                "TicketComment",
+                input,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(value, expected);
+        }
+        let record = backend.show(reference.id.into()).unwrap();
+        assert_eq!(record.events.len(), 4);
+        assert!(crate::ticket_conversation_members(&record).is_empty());
+        for event in record.events.iter().filter(|event| !event.is_initial) {
+            assert_eq!(event.kind, TicketEventKind::Comment);
+            assert!(crate::ticket_comment_author(event).is_none());
+            assert!(event.attributes.get("operation_key").is_none());
+            assert!(event.attributes.get("conversation_comment_input").is_none());
+            assert_eq!(event.attributes["source_worker_id"], "background-worker");
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_comment_tool_rejects_spoofing_and_requires_key_only_for_extensions() {
+        let temp = TempDir::new().unwrap();
+        let backend = backend(&temp);
+        let reference = backend
+            .create(NewTicket::new("Comment input boundary"))
+            .unwrap();
+        let before = backend.show(reference.id.clone().into()).unwrap();
+        let tool = tool_by_name(backend.clone(), "TicketComment");
+        for input in [
+            json!({"ticket":reference.id,"body":"Text","mentions":[{"kind":"subject","subject_id":"producer"}]}),
+            json!({"ticket":reference.id,"body":"Text","reply_to":before.events[0].event_ref}),
+            json!({"ticket":reference.id,"body":"Text","operation_key":null,"mentions":[{"kind":"user","account_id":"reader"}]}),
+            json!({"ticket":reference.id,"body":"Text","operation_key":"key","author":{"kind":"subject","subject_id":"spoofed"}}),
+            json!({"ticket":reference.id,"body":"Text","operation_key":"key","mentions":[{"kind":"worker","worker_id":"worker"}]}),
+            json!({"ticket":reference.id,"body":"Text","operation_key":"key","assignment_id":"not-conversation"}),
+        ] {
+            assert!(
+                tool.execute(&input.to_string(), Default::default())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(backend.show(reference.id.into()).unwrap(), before);
+        let schema = input_schema("TicketComment");
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("operation_key"))
+        );
+        assert!(
+            !schema["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("author")
+        );
+        assert!(
+            input_schema("TicketPlan")["properties"]
+                .get("operation_key")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2670,7 +2950,6 @@ mod tests {
                 "TicketEditPost",
                 "TicketComment",
                 "TicketPlan",
-                "TicketDecision",
                 "TicketImplementationReport",
                 "TicketMarkReady",
                 "TicketIntakeReady",
@@ -3338,7 +3617,6 @@ mod tests {
             "TicketEditPost",
             "TicketComment",
             "TicketPlan",
-            "TicketDecision",
             "TicketImplementationReport",
             "TicketMarkReady",
             "TicketQueue",
@@ -3358,7 +3636,7 @@ mod tests {
             );
             if matches!(
                 name,
-                "TicketComment" | "TicketPlan" | "TicketDecision" | "TicketImplementationReport"
+                "TicketComment" | "TicketPlan" | "TicketImplementationReport"
             ) {
                 assert!(!properties.contains_key("role"), "{name} exposes role");
             }

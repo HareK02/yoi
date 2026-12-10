@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "ticket-pagination",
+  "title": "Ticket state totals and URL-bound numbered pages",
+  "baseUrl": "http://127.0.0.1:15290",
+  "colorScheme": "light",
+  "reducedMotion": "reduce",
+  "personas": [{ "id": "member", "label": "Synthetic Workspace member", "auth": { "kind": "anonymous" } }],
+  "viewports": [
+    { "label": "desktop", "width": 1440, "height": 900 },
+    { "label": "narrow", "width": 768, "height": 900 },
+    { "label": "mobile", "width": 390, "height": 844 }
+  ],
+  "routes": [
+    {
+      "id": "mixed", "label": "Both case states", "path": "/w/tickets/tickets?q=",
+      "goal": "See totals without conflating state with handling",
+      "dataState": "Three open and one closed Ticket",
+      "ready": { "kind": "selector", "selector": ".ticket-list-row" },
+      "capturePoints": [{ "id": "initial", "label": "Counts and single-page controls", "fullPage": true }]
+    },
+    {
+      "id": "paged", "label": "Bounded first page", "path": "/w/tickets-pages/tickets?q=state%3Aopen",
+      "goal": "Switch state or advance from the first numbered page",
+      "dataState": "39 open Tickets; first 30 displayed",
+      "ready": { "kind": "selector", "selector": ".ticket-list-row" },
+      "capturePoints": [{ "id": "initial", "label": "Counts and page controls", "fullPage": true }]
+    },
+    {
+      "id": "empty", "label": "Empty results", "path": "/w/tickets-empty/tickets?q=state%3Aopen",
+      "goal": "Distinguish known zero totals from unavailable totals",
+      "dataState": "No Tickets",
+      "ready": { "kind": "selector", "selector": ".ticket-list-empty" },
+      "capturePoints": [{ "id": "initial", "label": "Empty numbered page", "fullPage": true }]
+    },
+    {
+      "id": "failure", "label": "Unavailable totals", "path": "/w/tickets-error/tickets?q=state%3Aopen",
+      "goal": "Retry the same read without fabricating zero totals",
+      "dataState": "Intentional HTTP 503 from synthetic browse API",
+      "ready": { "kind": "selector", "selector": ".ticket-list-error" },
+      "capturePoints": [{ "id": "initial", "label": "Local failure with recovery", "fullPage": true }]
+    }
+  ],
+  "processes": [{
+    "id": "ticket-fixture", "command": "deno", "cwd": "..",
+    "args": ["run", "--allow-net", "--allow-read", "browser-tests/ticket_fixture_server.ts", "15290", "../../web/workspace/build"],
+    "readyUrl": "http://127.0.0.1:15290/health"
+  }]
+}

@@ -6,7 +6,7 @@ fn field(name: &str, required: bool, ty: TypeExpr) -> FieldDeclaration {
     FieldDeclaration {
         name: name.into(),
         required,
-        documentation: None,
+        documentation: Default::default(),
         r#type: ty,
     }
 }
@@ -94,7 +94,7 @@ pub(super) fn item(domain: Domain) -> TypeExpr {
                 .into_iter()
                 .map(|(name, summary)| EnumCase {
                     name: name.into(),
-                    documentation: Some(Documentation { summary:summary.into(), details:None }),
+                    documentation: Documentation { summary:summary.into(), details: String::new() },
                 })
                 .collect(),
             },
@@ -144,10 +144,10 @@ pub(super) fn attached() -> TypeExpr {
         field("workdir_path", true, TypeExpr::Entry),
         field("attachments_path", true, TypeExpr::Entry),
         field("attachment", true, TypeExpr::Union { cases: vec![
-            UnionCase { name:"available".into(), documentation:None, payload:Some(item(Domain::Attachment)) },
-            UnionCase { name:"unavailable".into(), documentation:Some(Documentation {
-                summary:"Attach succeeded; reference lookup unavailable. Rediscover attachments; do not repeat attach.".into(), details:None
-            }), payload:None },
+            UnionCase { name:"available".into(), documentation: Default::default(), payload:Some(item(Domain::Attachment)) },
+            UnionCase { name:"unavailable".into(), documentation:Documentation {
+                summary:"Attach succeeded; reference lookup unavailable. Rediscover attachments; do not repeat attach.".into(), details: String::new()
+            }, payload:None },
         ] }),
     ])
 }

@@ -118,6 +118,9 @@ pub struct RepositoryApiError {
     /// Closed Host proof diagnostics; no proof, raw claims or store causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
+    /// Non-secret status only for a verified bound review attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_attempt: Option<ReviewAttemptStatus>,
     #[serde(skip)]
     repository: Option<repository_failure::RepositoryFailureDetails>,
     #[serde(skip)]
@@ -220,6 +223,7 @@ impl RepositoryApiError {
             message: message.into(),
             diagnostics,
             authorization: None,
+            review_attempt: None,
             repository: None,
             repository_problem: None,
             failure: None,
@@ -528,6 +532,8 @@ impl_openapi_schema!(
     WorkspaceMemberMutationResponse,
     CreateWorkspaceRepositoryRequest,
     CreateWorkspaceRepositoryResponse,
+    UnregisterWorkspaceRepositoryRequest,
+    UnregisterWorkspaceRepositoryResponse,
     WorkdirOperationApiError,
     RepositoryListResponse,
     RepositoryDetailResponse,
@@ -658,6 +664,8 @@ impl_openapi_schema!(
     RegisterReviewerChildSessionRequest,
     RepairMergeRequestSelectorRequest,
     ReviewEvent,
+    ReviewSubmissionResponse,
+    ReviewRequestReceipt,
     ReviewRevokedEvent,
     RevokeMergeRequestReviewRequest,
     SetTicketRoleAssignmentRequest,
@@ -681,6 +689,9 @@ impl_openapi_schema!(
     TicketIntakeSummaryRequest,
     TicketListHttpQuery,
     TicketListResponse,
+    TicketMentionsQuery,
+    TicketMentionEntry,
+    TicketMentionsResponse,
     TicketMarkReadyRequest,
     TicketAssignmentsQuery,
     TicketAssignmentsPage,
@@ -710,6 +721,10 @@ impl_openapi_schema!(
     TicketShowRequest,
     TicketSummarySearchQuery,
     TicketThreadEventRequest,
+    TicketConversationCommentRequest,
+    TicketConversationCommentResponse,
+    TicketConversationDirectoryQuery,
+    TicketConversationDirectory,
     WorkspaceTicketTagListRequest,
     WorkspaceTicketTagMutationRequest,
     TicketTagsSetRequest,
@@ -3271,6 +3286,25 @@ pub trait ServerApi {
     ) -> Result<CreateWorkspaceRepositoryResponse, RepositoryApiError>;
 
     #[post(
+        "/api/w/{workspace_id}/repositories/{repository_key}/unregister",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500],
+        bearer_auth = true,
+        browser_auth = true,
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"],
+        normalize_body_errors = true
+    )]
+    async fn repository_unregister(
+        &self,
+        #[extension] actor: RequestActor,
+        #[path] workspace_id: String,
+        #[path] repository_key: String,
+        #[body] request: UnregisterWorkspaceRepositoryRequest,
+    ) -> Result<UnregisterWorkspaceRepositoryResponse, RepositoryApiError>;
+
+    #[post(
         "/api/w/{workspace_id}/repositories/{repository_key}/ssh-connection-test",
         status = 200,
         error_status = 400,
@@ -3950,6 +3984,14 @@ pub trait ServerApi {
         #[path] working_directory_id: String,
         #[body] request: WorkingDirectoryRemovalRequest,
     ) -> Result<WorkingDirectoryRemovalResponse, WorkdirManagementApiError>;
+    #[get("/api/w/{workspace_id}/ticket-mentions", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_mentions(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[query] query: TicketMentionsQuery,
+    ) -> Result<TicketMentionsResponse, RepositoryApiError>;
+
     #[get("/api/tickets", status = 200, error_status = 400, additional_error_statuses = [500], bearer_auth = true, browser_auth = true)]
     async fn ticket_list_alias(
         &self,
@@ -4107,6 +4149,29 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] id: String,
     ) -> Result<TicketDependencyCheckResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/tickets/{id}/conversation-comments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_comment(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketConversationCommentRequest,
+    ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/conversation-candidates", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_candidates(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[query] query: TicketConversationDirectoryQuery,
+    ) -> Result<TicketConversationDirectory, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/conversation-members", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_members(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+    ) -> Result<TicketConversationDirectory, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/tickets/{id}/thread-events", status = 204, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_thread_event_add(
         &self,
@@ -4184,21 +4249,21 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[body] request: RegisterReviewerChildSessionRequest,
     ) -> Result<(), RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/merge-requests/{id}/review-capabilities", status = 204, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
+    #[post("/api/w/{workspace_id}/merge-requests/{id}/review-capabilities", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
     async fn merge_request_review_capability_register(
         &self,
         #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] id: String,
         #[body] request: RegisterMergeRequestReviewCapabilityRequest,
-    ) -> Result<(), RepositoryApiError>;
+    ) -> Result<ReviewRequestReceipt, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/merge-requests/{id}/reviews", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
     async fn merge_request_review_submit(
         &self,
         #[path] workspace_id: String,
         #[path] id: String,
         #[body] request: SubmitMergeRequestReviewRequest,
-    ) -> Result<ReviewEvent, RepositoryApiError>;
+    ) -> Result<ReviewSubmissionResponse, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/merge-requests/{id}/reviews/revoke", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], openapi = false)]
     async fn merge_request_review_revoke(
         &self,
@@ -7724,8 +7789,50 @@ pub struct RepositoryListResponse {
 #[serde(deny_unknown_fields)]
 pub struct RepositoryDetailResponse {
     pub workspace_id: String,
+    pub registration_id: String,
     pub item: RepositorySummary,
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UnregisterWorkspaceRepositoryRequest {
+    pub expected_registration_id: String,
+    pub operation_key: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryUnregisterOutcome {
+    Unregistered,
+    Blocked,
+    Conflict,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryUnregisterBlocker {
+    TicketTarget,
+    MergeRequest,
+    Artifact,
+    Workdir,
+    ConfigurationBinding,
+    InProgressOperation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UnregisterWorkspaceRepositoryResponse {
+    pub workspace_id: String,
+    pub repository_key: String,
+    pub registration_id: String,
+    pub operation_key: String,
+    pub outcome: RepositoryUnregisterOutcome,
+    pub blockers: Vec<RepositoryUnregisterBlocker>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -8581,6 +8688,33 @@ pub struct TicketListItemSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct TicketMentionsQuery {
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionEntry {
+    pub ticket_ref: String,
+    pub event_ref: String,
+    pub at: Option<String>,
+}
+
+/// Retained mention sources, not unread state, human-read receipts or work obligations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionsResponse {
+    pub workspace_id: String,
+    pub items: Vec<TicketMentionEntry>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketListHttpQuery {
     pub states: Option<String>,
     #[schemars(range(min = 0, max = 1000))]
@@ -8605,10 +8739,26 @@ pub struct TicketListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
+pub struct TicketSentInputDetail {
+    pub assignment_id: String,
+    pub body: String,
+    pub body_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
 pub struct TicketEventDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
+    pub sent_input: Option<TicketSentInputDetail>,
     pub is_initial: bool,
     pub edited_at: Option<String>,
     pub edited_by: Option<String>,
+    /// Display-only retained Workspace reference; not Worker access or liveness evidence.
+    pub edited_by_worker_key: Option<String>,
+    /// The authenticated `author` identity remains unchanged for audit and edit checks.
+    pub author_worker_key: Option<String>,
     pub body_digest: String,
     pub body_truncated: bool,
     pub editable: bool,
@@ -9336,6 +9486,62 @@ transparent_ticket_dto!(CreateTicketRecordRequest, ticket::NewTicket);
 transparent_ticket_dto!(EditTicketRecordItemRequest, ticket::TicketItemEdit);
 transparent_ticket_dto!(EditTicketPostRequest, ticket::TicketPostEdit);
 transparent_ticket_dto!(TicketPostSnapshots, (ticket::Ticket, ticket::Ticket));
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationCommentRequest {
+    pub operation_key: String,
+    pub body: String,
+    #[serde(default)]
+    pub mentions: Vec<ticket::TicketConversationPrincipal>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationDirectoryQuery {
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TicketConversationCandidate {
+    User {
+        account_id: String,
+        display_name: String,
+    },
+    Subject {
+        subject_id: String,
+        display_name: String,
+    },
+}
+
+impl TicketConversationCandidate {
+    pub fn new(principal: ticket::TicketConversationPrincipal, display_name: String) -> Self {
+        match principal {
+            ticket::TicketConversationPrincipal::User { account_id } => Self::User {
+                account_id,
+                display_name,
+            },
+            ticket::TicketConversationPrincipal::Subject { subject_id } => Self::Subject {
+                subject_id,
+                display_name,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationDirectory {
+    pub candidates: Vec<TicketConversationCandidate>,
+    pub next_cursor: Option<String>,
+}
+
+transparent_ticket_dto!(
+    TicketConversationCommentResponse,
+    ticket::TicketConversationCommentReceipt
+);
 transparent_ticket_dto!(TicketThreadEventRequest, ticket::NewTicketEvent);
 transparent_ticket_dto!(TicketIntakeSummaryRequest, ticket::TicketIntakeSummary);
 transparent_ticket_dto!(CreateTicketRelationRequest, ticket::NewTicketRelation);
@@ -9492,7 +9698,6 @@ pub struct BrowserEditTicketRequest {
 pub enum BrowserTicketThreadRole {
     Comment,
     Plan,
-    Decision,
     ImplementationReport,
 }
 
@@ -9584,23 +9789,10 @@ impl From<merge_request::MergeRequestState> for MergeRequestState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewDecision {
-    Approve,
-    RequestChanges,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FindingSeverity {
-    Blocker,
-    Major,
-    Minor,
-    Note,
-}
+pub use merge_request::{
+    FindingSeverity, ReviewAttemptStatus, ReviewDecision, ReviewGrantState, ReviewNextAction,
+    ReviewSnapshotState, ReviewVerdictState,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -9668,6 +9860,37 @@ merge_request_event!(ReviewEvent {
     findings: Vec<ReviewFinding>,
     reviewer: MergeRequestWorkerIdentity,
 });
+/// Non-secret reference from a successful Host-bound request registration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRequestReceipt {
+    pub request_event_id: String,
+}
+
+/// A committed verdict and separate publication observation, not an exact-replay receipt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+pub struct ReviewSubmissionResponse {
+    #[serde(flatten)]
+    pub review: ReviewEvent,
+    pub review_attempt: ReviewAttemptStatus,
+    pub publication: ReviewPublicationState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReviewPublicationState {
+    NotRequested,
+    Completed {
+        merge_event_id: String,
+    },
+    /// No completion was confirmed here. Read the MR and its failure comments;
+    /// do not infer failure, retry publication, or submit the verdict again.
+    Unconfirmed,
+}
+
 merge_request_event!(ReviewRevokedEvent {
     review_event_id: String,
     subject_ref: String,
@@ -9917,6 +10140,8 @@ pub struct MergeRequestDetailResponse {
     pub linked_tickets: Vec<MergeRequestLinkedTicketResponse>,
     pub view: MergeRequestReadView,
     pub summary: MergeRequestStatusSummary,
+    /// Latest persisted request/grant/verdict observation, independent of publication.
+    pub review_attempt: Option<ReviewAttemptStatus>,
     /// Current assignment, including its CAS operation ID, independent of the thread page.
     /// Null means never assigned; a released assignment retains its operation ID and null Worker.
     pub worker_assignment: Option<MergeRequestWorkerAssignedEvent>,
@@ -15330,6 +15555,29 @@ mod tests {
             normalize(&expected),
             "regenerate legacy Server API TypeScript types and format the generated file",
         );
+    }
+
+    #[test]
+    fn review_submission_wire_preserves_verdict_and_separate_publication_observation() {
+        let response = serde_json::json!({
+            "event_id":"verdict", "sequence":2, "created_at":"2026-12-09T00:00:00Z",
+            "request_event_id":"request", "subject_ref":"source",
+            "ticket_content_digest":"digest", "ticket_merge_request_subjects":[],
+            "decision":"approve", "body":"independent judgment", "findings":[],
+            "reviewer":{"runtime_id":"runtime","worker_id":"reviewer"},
+            "review_attempt":{"request_event_id":"request", "subject_ref":"source",
+                "verdict":{"state":"saved","event_id":"verdict","decision":"approve"},
+                "grant":"consumed", "snapshot":"unknown", "next_action":"do_not_resubmit"},
+            "publication":{"state":"unconfirmed"}
+        });
+        let typed: ReviewSubmissionResponse = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&typed).unwrap(), response);
+        assert_eq!(typed.review.event_id, "verdict");
+        assert_eq!(typed.publication, ReviewPublicationState::Unconfirmed);
+        assert!(matches!(
+            typed.review_attempt.verdict,
+            ReviewVerdictState::Saved { .. }
+        ));
     }
 
     #[test]

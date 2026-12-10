@@ -4667,7 +4667,8 @@ impl ConnectedWorkerHarness {
         let runtime_root = dir.path().join("connected-runtime");
         let materializer = worker_runtime::working_directory::RuntimeGitMaterializer::new(
             dir.path().join("connected-workdirs"),
-        );
+        )
+        .with_command_host(workdir::CommandHost::unconfined());
 
         let mut config = test_server_config(dir.path());
         config.backend_base_url = Some(backend_url.clone());

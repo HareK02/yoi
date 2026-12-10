@@ -72,7 +72,7 @@ test("assignment save refreshes assignment history without diagnostics or delive
   expectNoDiagnostics(fetcher, view);
 });
 
-test("answer save keeps handling unchanged and refreshes history without diagnostics reads", async () => {
+test("comment to Subject save keeps handling unchanged and refreshes history without diagnostics reads", async () => {
   const fetcher = installFetch((path, init) => {
     expect(path).toBe(answerPath);
     expect(init?.method).toBe("POST");
@@ -80,8 +80,8 @@ test("answer save keeps handling unchanged and refreshes history without diagnos
     return Response.json({ assignment_id: "assignment-1", input_event_id: "input-1", event_index: 1 });
   });
   const view = mount();
-  await fireEvent.input(view.getByRole("textbox", { name: "Answer / continue this handling" }), { target: { value: "Use read-only comparison" } });
-  await fireEvent.click(view.getByRole("button", { name: "Send answer to this assignment" }));
+  await fireEvent.input(view.getByRole("textbox", { name: "Comment to Subject" }), { target: { value: "Use read-only comparison" } });
+  await fireEvent.click(view.getByRole("button", { name: "Send comment to Subject" }));
   await waitFor(() => {
     expect(fetcher).toHaveBeenCalledTimes(4);
     expect(view.queryByText("Loading assignment history…")).toBeNull();
@@ -118,7 +118,7 @@ function historicalDone(action: "replaced" | "unassigned" = "replaced"): TicketA
   } };
 }
 
-test("paged retained done history preserves its result and replacement while Answer uses only current waiting observation", async () => {
+test("paged retained done history preserves its result and replacement while comments to Subject use only the current waiting observation", async () => {
   const old = historicalDone();
   const current = { ...assigned().assignment_tracking[0], assignment_id: "assignment-2", last_event_id: "handling-2",
     assigned_at: "2026-10-13T10:00:00Z", tracking: { status: "waiting" as const, waiting_reason: "Choose the new policy" } };
@@ -161,9 +161,9 @@ test("paged retained done history preserves its result and replacement while Ans
   expect(view.getByText("Waiting reason: Old question")).toBeTruthy();
   expect(view.queryByRole("button", { name: "More handling history" })).toBeNull();
   expect(view.getByText("Self-reported handling: waiting")).toBeTruthy();
-  await fireEvent.input(view.getByRole("textbox", { name: "Answer / continue this handling" }), { target: { value: "Use the new policy" } });
-  await fireEvent.click(view.getByRole("button", { name: "Send answer to this assignment" }));
-  await waitFor(() => expect(view.getByText(/^Answer saved to assignment assignment-2/)).toBeTruthy());
+  await fireEvent.input(view.getByRole("textbox", { name: "Comment to Subject" }), { target: { value: "Use the new policy" } });
+  await fireEvent.click(view.getByRole("button", { name: "Send comment to Subject" }));
+  await waitFor(() => expect(view.getByText("Comment saved for the Subject. Handling status is unchanged.")).toBeTruthy());
   expect(view.refresh).toHaveBeenCalledTimes(1);
   await fireEvent.click(view.getByRole("button", { name: "Read replacement assignment" }));
   await waitFor(() => {
@@ -174,7 +174,7 @@ test("paged retained done history preserves its result and replacement while Ans
   expectNoDiagnostics(fetcher, view);
 });
 
-test("released done is retained as past result without current Answer or implicit request", async () => {
+test("released done is retained as past result without a current Subject comment action or implicit request", async () => {
   const old = historicalDone("unassigned");
   const ticket = { ...assigned(), assignment_tracking: [], assignments: [] };
   const fetcher = installFetch((path) => {
@@ -190,7 +190,7 @@ test("released done is retained as past result without current Answer or implici
   await waitFor(() => expect(view.getByText(/unassigned by Mika/)).toBeTruthy());
   expect(view.getByText("Previous result: Comparison delivered")).toBeTruthy();
   expect(view.getByText("No current Subject assignment.")).toBeTruthy();
-  expect(view.queryByRole("textbox", { name: "Answer / continue this handling" })).toBeNull();
+  expect(view.queryByRole("textbox", { name: "Comment to Subject" })).toBeNull();
   expect(view.queryByRole("button", { name: "Read replacement assignment" })).toBeNull();
   expect(view.getByRole("button", { name: "Assign Subject" })).toBeTruthy();
   expect(fetcher.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
@@ -206,7 +206,7 @@ test("case close and reopen keep done result non-actionable and require an expli
     await view.rerender({ workspaceId: "team", ticket: { ...ticket, state }, refresh: view.refresh });
     expect(view.getByText(`This handling was returned. Ticket ${state} is unchanged.`)).toBeTruthy();
     expect(view.getByText("Comparison delivered")).toBeTruthy();
-    expect(view.queryByRole("textbox", { name: "Answer / continue this handling" })).toBeNull();
+    expect(view.queryByRole("textbox", { name: "Comment to Subject" })).toBeNull();
     expect(view.getByRole("button", { name: "Request again (new assignment)" })).toBeTruthy();
   }
   expect(fetcher).toHaveBeenCalledTimes(2);
@@ -252,7 +252,7 @@ async function chooseSubject(view: ReturnType<typeof mount>) {
   // Current Subject is the observed reissue candidate; different-Subject native selection is covered in Playwright.
 }
 
-test("legacy principal is audit-only with no Answer or mandatory singleton observation", async () => {
+test("legacy principal is audit-only with no Subject comment action or mandatory singleton observation", async () => {
   const ticket = assigned();
   ticket.assignment_tracking[0].principal = { kind: "workspace_agent", agent_key: "workspace-orchestrator" };
   ticket.assignments[0].principal = ticket.assignment_tracking[0].principal;
@@ -261,7 +261,7 @@ test("legacy principal is audit-only with no Answer or mandatory singleton obser
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
   expect(view.getByText(/Legacy assignment retained for audit only/)).toBeTruthy();
   expect(view.getByText("Workspace agent: workspace-orchestrator")).toBeTruthy();
-  expect(view.queryByRole("textbox", { name: "Answer / continue this handling" })).toBeNull();
+  expect(view.queryByRole("textbox", { name: "Comment to Subject" })).toBeNull();
   expect(fetcher.mock.calls.some(([path]) => String(path).endsWith("/orchestrator"))).toBe(false);
   expect(view.queryByLabelText("Principal kind")).toBeNull();
 });

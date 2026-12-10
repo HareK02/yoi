@@ -1000,7 +1000,6 @@ fn parse_comment_role(value: &str) -> Result<TicketEventKind, TicketCliError> {
     match value {
         "comment" => Ok(TicketEventKind::Comment),
         "plan" => Ok(TicketEventKind::Plan),
-        "decision" => Ok(TicketEventKind::Decision),
         "implementation_report" => Ok(TicketEventKind::ImplementationReport),
         _ => Err(TicketCliError::new(format!(
             "invalid comment role: {value}"
@@ -1054,7 +1053,7 @@ Usage:
   yoi ticket create --title <title>
   yoi ticket list [--state active|all|open|closed[,..]] [--limit <n>]
   yoi ticket show <id>
-  yoi ticket comment <id> [--role comment|plan|decision|implementation_report] (--file <path>|--message <text>)
+  yoi ticket comment <id> [--role comment|plan|implementation_report] (--file <path>|--message <text>)
   yoi ticket close <id> --reason <reason> <case-options>
   yoi ticket reopen <id> <case-options>
   yoi ticket correct-closure <id> --reason <reason> <case-options>
@@ -1153,6 +1152,42 @@ mod tests {
     fn replace_value(argv: &mut [String], flag: &str, value: &str) {
         let index = argv.iter().position(|arg| arg == flag).unwrap();
         argv[index + 1] = value.into();
+    }
+
+    #[test]
+    fn comment_roles_reject_removed_classifications_and_keep_unrelated_kinds() {
+        for (raw, expected) in [
+            ("comment", TicketEventKind::Comment),
+            ("plan", TicketEventKind::Plan),
+            (
+                "implementation_report",
+                TicketEventKind::ImplementationReport,
+            ),
+        ] {
+            let TicketCommand::Comment(options) = command(&args(&[
+                "comment",
+                "example",
+                "--role",
+                raw,
+                "--message",
+                "New comment",
+            ])) else {
+                panic!()
+            };
+            assert_eq!(options.role, expected);
+        }
+        for role in ["decision", "assignment_answer"] {
+            let error = parse_ticket_args(&args(&[
+                "comment",
+                "example",
+                "--role",
+                role,
+                "--message",
+                "New comment",
+            ]))
+            .unwrap_err();
+            assert!(error.to_string().contains("invalid comment role"));
+        }
     }
 
     #[test]
@@ -1475,6 +1510,7 @@ mod tests {
             fn edit_item(&self, id: TicketIdOrSlug, edit: ticket::TicketItemEdit) -> ticket::Result<ticket::Ticket>;
             fn dependency_check(&self, id: TicketIdOrSlug) -> ticket::Result<ticket::TicketDependencyCheck>;
             fn add_event(&self, id: TicketIdOrSlug, event: NewTicketEvent) -> ticket::Result<()>;
+            fn conversation_comment(&self, id: TicketIdOrSlug, comment: ticket::TicketConversationComment) -> ticket::Result<ticket::TicketConversationCommentReceipt>;
             fn add_state_changed(&self, id: TicketIdOrSlug, change: ticket::TicketStateChange) -> ticket::Result<()>;
             fn add_intake_summary(&self, id: TicketIdOrSlug, summary: ticket::TicketIntakeSummary) -> ticket::Result<()>;
             fn mark_ready(&self, id: TicketIdOrSlug, request: ticket::TicketMarkReady) -> ticket::Result<ticket::Ticket>;

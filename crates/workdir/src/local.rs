@@ -2903,6 +2903,8 @@ mod tests {
             Scope::writable(dir.path()).unwrap(),
             dir.path().to_path_buf(),
         )
+        .with_command_host(crate::CommandHost::unconfined())
+        .unwrap()
     }
 
     fn make_logical_fs(dir: &TempDir) -> LocalWorkdirSession {
@@ -3075,7 +3077,9 @@ mod tests {
             dir.path().to_path_buf(),
             scope.clone(),
             WorkdirSessionCapabilities::ALL,
-        );
+        )
+        .with_command_host(crate::CommandHost::unconfined())
+        .unwrap();
         assert_eq!(session.workdir(), &workdir);
 
         let command = WorkdirSession::start_command(

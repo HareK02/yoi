@@ -20,7 +20,11 @@ mod systemd;
 mod systemd {
     use super::*;
     pub(super) struct Scope;
-    pub(super) async fn prepare(_: u64, _: &str, _: u64) -> std::io::Result<(Command, Scope)> {
+    pub(super) async fn prepare(
+        _: Option<u64>,
+        _: &str,
+        _: u64,
+    ) -> std::io::Result<(Command, Scope)> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
     impl Scope {
@@ -429,9 +433,9 @@ async fn execute(
         );
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(request.timeout_secs);
-    let (mut command, scope) = if let Some(memory) = host.memory_max {
+    let (mut command, scope) = if host.isolated {
         let prepared = tokio::select! {
-            result = systemd::prepare(memory, &request.command, request.timeout_secs) => result,
+            result = systemd::prepare(host.memory_max, &request.command, request.timeout_secs) => result,
             _ = tokio::time::sleep_until(deadline) => {
                 let mut terminal = ByteAccounting::default().terminal(CommandStatus::TimedOut, None, None, CommandOutputCollection::NotStarted);
                 terminal.resource_outcome = Some(crate::CommandResourceOutcome::SetupUnconfirmed { oom: crate::CommandOomObservation::Unknown, cleanup_confirmed: true });
@@ -482,7 +486,7 @@ async fn execute(
                 Some(CommandFailure::io(CommandFailureStage::Spawn, &error)),
                 CommandOutputCollection::NotStarted,
             );
-            if host.memory_max.is_some() {
+            if host.isolated {
                 terminal.resource_outcome = Some(crate::CommandResourceOutcome::SetupUnconfirmed {
                     oom: crate::CommandOomObservation::Unknown,
                     cleanup_confirmed: true,

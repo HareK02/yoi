@@ -215,7 +215,8 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
         "parent_link":{"ticket_id":"T-1","observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
-        "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[]});
+        "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[],
+        "related_workers":{"workspace_id":"workspace","ticket_id":"T-1","items":[],"next_cursor":null}});
         let page = json!({"merge_request_id":"MR-1", "ticket_ids":["T-1"], "linked_tickets":[{"ticket_id":"T-1","key":"T-1"}],
         "thread":[{"kind":"review_requested", "subject_ref":"sha-1", "ticket_merge_request_subjects":[
             {"merge_request_id":"MR-1","subject_ref":"sha-1"}, {"merge_request_id":"MR-2","subject_ref":"sha-2"}]}]});
@@ -232,9 +233,9 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
         let collection = model.inspect(&json!("/changes")).await;
         let definition = model.inspect(&collection["interfaces"][0]["path"]).await;
         let signature = definition["interface_signature"].as_str().unwrap();
-        assert!(signature.contains("`entry`: entry"), "{signature}");
+        assert!(signature.contains("\"entry\": entry"), "{signature}");
         assert!(signature.contains("data: json"), "{signature}");
-        assert!(signature.contains("`entry`?: entry"), "{signature}");
+        assert!(signature.contains("\"entry\"?: entry"), "{signature}");
         assert!(client.requests.lock().unwrap().is_empty());
         let before = runtime.metrics();
         let opened = model.invoke(&collection, "open", json!({"ticket":"/cases/T-1", "repository":{"key":"main","source":"work","target":"develop"}})).await.unwrap();
@@ -258,7 +259,7 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
             item_definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("`entry`: entry")
+                .contains("\"entry\": entry")
         );
         assert_eq!(
             client.requests.lock().unwrap().len(),
@@ -284,7 +285,7 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
             ticket_definition["interface_signature"]
                 .as_str()
                 .unwrap()
-                .contains("operation read(")
+                .contains("operation read\n")
         );
         let ticket_read = model.invoke(&ticket, "read", json!({})).await.unwrap();
         assert!(ticket_read.to_string().contains("Intent"));

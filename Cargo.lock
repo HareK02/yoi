@@ -3042,6 +3042,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "ticket",
+ "ts-rs",
  "uuid",
 ]
 
@@ -7162,9 +7163,9 @@ dependencies = [
 
 [[package]]
 name = "wip-client"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "def7dc8d056477bf8cb7c12f2dc70cabdb3eee3527cf95ba6131a8a44519ed7b"
+checksum = "f835a01fe1654a99d79cb436b7a15e91d949dcb545ac08ce98b387be88d71229"
 dependencies = [
  "wip-http",
  "wip-protocol",
@@ -7172,9 +7173,9 @@ dependencies = [
 
 [[package]]
 name = "wip-http"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da1f6a0023c0c599cbdc5571e9b131c8bb6b113ef04c20467d77634d66b44a5a"
+checksum = "d82841f66ba9000961f587f3296861a322cf4669bcb19f865f5f37f08fac9e82"
 dependencies = [
  "base64 0.22.1",
  "http",
@@ -7186,15 +7187,15 @@ dependencies = [
 
 [[package]]
 name = "wip-protocol"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a23ee0fe02badd2ef77847652cff241c6d868c8f162a911475500831ff348fe"
+checksum = "42045e744e8add9e06bb3556fe35854b8b7ce231c40136e27fde7db93e29fb2b"
 
 [[package]]
 name = "wip-text-view"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c95fd8e3fba673de44084c2f89c11b50d744c6db73726c50e04975c974d2759c"
+checksum = "bd25a84fe365ba674dafde8f888cf5b31e6f698bfe7c694f33208545bb898ed8"
 dependencies = [
  "wip-protocol",
 ]
@@ -7348,6 +7349,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml",
  "tracing",
  "uuid",
 ]
@@ -7707,6 +7709,7 @@ dependencies = [
  "workspace-drive",
  "yoi",
  "yoi-plugin-runtime",
+ "yoi-workspace-server",
  "zeroize",
 ]
 

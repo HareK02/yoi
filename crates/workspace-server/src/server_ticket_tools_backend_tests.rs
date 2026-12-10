@@ -71,7 +71,8 @@ impl WorkspaceClient for TicketRouterClient {
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let body = String::from_utf8(bytes.to_vec()).unwrap();
             let mutation = request.path.ends_with("/assignment-answer")
-                || request.path.ends_with("/implementation-results");
+                || request.path.ends_with("/implementation-results")
+                || request.path.ends_with("/conversation-comments");
             self.requests
                 .lock()
                 .unwrap()
@@ -222,10 +223,23 @@ impl TicketSurface {
                     page.insert(native_field.into(), value);
                 }
             }
+            let mut arguments = serde_json::Map::new();
+            for field in ["view", "event_ref"] {
+                if let Some(value) = input.as_object_mut().unwrap().remove(field) {
+                    arguments.insert(field.into(), value);
+                }
+            }
+            if !page.is_empty() {
+                arguments.insert("page".into(), page.into());
+            }
             assert!(input.as_object().unwrap().is_empty());
-            input = serde_json::json!({"page": page});
+            input = arguments.into();
             let output = execute_tool(self.tools["Invoke"].clone(), serde_json::json!({"path":path,"interface":inspected["interfaces"][0]["reference"],"operation":"read","arguments":input}), context).await?;
-            let canonical_path = format!("/tickets/{}", output["data"]["ticket"].as_str().unwrap());
+            let canonical_path = output["data"]["ticket"]
+                .as_str()
+                .map(|ticket| format!("/tickets/{ticket}"))
+                .unwrap_or_else(|| output["entry"].as_str().unwrap().to_owned());
+            assert!(canonical_path.starts_with("/tickets/"));
             return Ok(Self::native_data(output, &canonical_path));
         }
         execute_tool(self.tools["Invoke"].clone(), serde_json::json!({"path":path,"interface":inspected["interfaces"][0]["reference"],"operation":"read","arguments":{}}), ToolExecutionContext::direct()).await?;
@@ -388,7 +402,7 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
         let events: Vec<_> = saved
             .events
             .iter()
-            .filter(|e| e.kind.as_str() == "assignment_answer")
+            .filter(|e| e.kind == ticket::TicketEventKind::Comment && e.sent_input.is_some())
             .collect();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].body.as_str(), input["body"].as_str().unwrap());
@@ -396,6 +410,54 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
             events[0].author.as_deref(),
             Some(format!("worker:{}/{}", source.runtime_id, source.worker_id).as_str())
         );
+        let pending_before = api
+            .store
+            .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
+            .unwrap();
+        browser_ticket_backend(&api)
+            .unwrap()
+            .edit_post(
+                ticket.clone().into(),
+                ticket::TicketPostEdit {
+                    event_ref: events[0].event_ref.clone(),
+                    expected_body: events[0].body.clone(),
+                    body: ticket::MarkdownText::new("Edited conversation, not another input"),
+                    author: "fixture-editor".into(),
+                },
+            )
+            .unwrap();
+        for view in ["detail", "history", "post"] {
+            let mut read = serde_json::json!({"id": ticket, "view": view});
+            if view == "post" {
+                read["event_ref"] = events[0].event_ref.clone().into();
+            }
+            let result = surface
+                .call("ShowTicket", read, context("read-edited"))
+                .await
+                .unwrap();
+            let post = if view == "post" {
+                &result["post"]
+            } else {
+                result["thread"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|post| post["event_ref"] == events[0].event_ref)
+                    .unwrap()
+            };
+            assert_eq!(post["body"], "Edited conversation, not another input");
+            assert_eq!(post["sent_input"]["body"], input["body"]);
+            assert_eq!(post["sent_input"]["assignment_id"], current.assignment_id);
+            assert_eq!(post["sent_input"]["body_truncated"], false);
+        }
+        assert_eq!(
+            api.store
+                .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
+                .unwrap(),
+            pending_before,
+            "editing and model reads must not create another delivery"
+        );
+        assert_eq!(runtime.input_requests.lock().unwrap().len(), input_count);
         assert_eq!(
             api.store
                 .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id)
@@ -819,4 +881,33 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_witho
         let suppressed: i64 = conn.query_row("SELECT count(*) FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE s.kind='implementation_result' AND d.disposition='suppress' AND d.reason='no_recipient'", [], |r| r.get(0)).unwrap();
         assert_eq!(suppressed, 2);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_receipt_without_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (api, _, identity, source, ticket) = tracking_fixture(dir.path()).await;
+    let subject = current_assignment_subject_source(&api, &source).unwrap();
+    grant_test_ticket_operations(&api, &subject, &ticket, &["ticket.event.add", "ticket.read"]);
+    let backend = browser_ticket_backend(&api).unwrap();
+    let root = backend.conversation_comment(ticket.clone().into(), ticket::TicketConversationComment {
+        operation_key: "conversation-user-root".into(), body: "Original user question".into(),
+        mentions: vec![], reply_to: None,
+        author: Some(ticket::TicketConversationPrincipal::User { account_id: test_owner_actor().account_id.clone() }),
+    }).unwrap();
+    let client = ticket_client(&api, identity, &source);
+    let surface = TicketSurface::new(dir.path(), client.clone(), false).await;
+    let input = serde_json::json!({"ticket":ticket,"operation_key":"conversation-reply-tool","body":"Authenticated Subject reply","mentions":[{"kind":"user","account_id":test_owner_actor().account_id}],"reply_to":root.event_ref});
+    client.lose_next_response.store(true, Ordering::SeqCst);
+    let error = surface.call("TicketComment", input.clone(), context("conversation-lost")).await.unwrap_err();
+    assert!(error.to_string().contains("outcome unknown"), "{error}");
+    let replay = surface.call("TicketComment", input.clone(), context("conversation-replay")).await.unwrap();
+    assert_eq!(replay["receipt"]["author"], serde_json::json!({"kind":"subject","subject_id":subject}));
+    assert_eq!(replay["receipt"]["reply_to"], root.event_ref);
+    assert_eq!(surface.call("TicketComment",input.clone(),context("conversation-again")).await.unwrap(),replay);
+    let record = backend.show(ticket.clone().into()).unwrap();
+    assert_eq!(record.events.iter().filter(|post|ticket::ticket_comment_author(post).is_some()).count(),2);
+    assert!(api.store.get_current_ticket_role_assignment(TEST_WORKSPACE_ID,&ticket,TicketAssignmentRole::Orchestrator).unwrap().is_none());
+    let mut changed = input; changed["body"] = "Not the original input".into();
+    assert!(surface.call("TicketComment",changed,context("conversation-changed")).await.is_err());
 }

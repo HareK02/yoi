@@ -426,7 +426,6 @@
         "enum": [
           "comment",
           "plan",
-          "decision",
           "implementation_report"
         ],
         "type": "string"
@@ -4952,6 +4951,17 @@
           },
           "repository_key": {
             "type": "string"
+          },
+          "review_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewAttemptStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest persisted request/grant/verdict observation, independent of publication."
           },
           "selector_from": {
             "type": [
@@ -12222,6 +12232,17 @@
           },
           "message": {
             "type": "string"
+          },
+          "review_attempt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewAttemptStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Non-secret status only for a verified bound review attempt."
           }
         },
         "required": [
@@ -12236,6 +12257,9 @@
           "item": {
             "$ref": "#/components/schemas/RepositorySummary"
           },
+          "registration_id": {
+            "type": "string"
+          },
           "source": {
             "type": "string"
           },
@@ -12245,6 +12269,7 @@
         },
         "required": [
           "workspace_id",
+          "registration_id",
           "item",
           "source"
         ],
@@ -12443,6 +12468,7 @@
               "stop_terminated_persistence_outcome_unknown",
               "stop_terminated_cleanup_failed",
               "create_request_conflict",
+              "spawn_workdir_missing",
               "invalid_request",
               "workspace_binding_mismatch",
               "configuration_unavailable",
@@ -12937,6 +12963,25 @@
         ],
         "type": "object"
       },
+      "RepositoryUnregisterBlocker": {
+        "enum": [
+          "ticket_target",
+          "merge_request",
+          "artifact",
+          "workdir",
+          "configuration_binding",
+          "in_progress_operation"
+        ],
+        "type": "string"
+      },
+      "RepositoryUnregisterOutcome": {
+        "enum": [
+          "unregistered",
+          "blocked",
+          "conflict"
+        ],
+        "type": "string"
+      },
       "RequestActor": {
         "additionalProperties": false,
         "description": "Authenticated actor returned by `GET /api/auth/whoami`.",
@@ -13010,6 +13055,39 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "ReviewAttemptStatus": {
+        "additionalProperties": false,
+        "description": "A non-secret observation of one request, not a grant or submit replay receipt.\nPublication has its own evidence; a saved verdict never proves publication.",
+        "properties": {
+          "grant": {
+            "$ref": "#/components/schemas/ReviewGrantState"
+          },
+          "next_action": {
+            "$ref": "#/components/schemas/ReviewNextAction"
+          },
+          "request_event_id": {
+            "type": "string"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/ReviewSnapshotState"
+          },
+          "subject_ref": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ReviewVerdictState"
+          }
+        },
+        "required": [
+          "request_event_id",
+          "subject_ref",
+          "verdict",
+          "grant",
+          "snapshot",
+          "next_action"
+        ],
         "type": "object"
       },
       "ReviewDecision": {
@@ -13115,6 +13193,83 @@
           "body"
         ],
         "type": "object"
+      },
+      "ReviewGrantState": {
+        "enum": [
+          "issued",
+          "consumed",
+          "revoked",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ReviewNextAction": {
+        "enum": [
+          "correct_input_or_continue_review",
+          "request_fresh_review",
+          "do_not_resubmit",
+          "stop_and_diagnose"
+        ],
+        "type": "string"
+      },
+      "ReviewSnapshotState": {
+        "enum": [
+          "current",
+          "changed",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ReviewVerdictState": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "decision": {
+                "$ref": "#/components/schemas/ReviewDecision"
+              },
+              "event_id": {
+                "type": "string"
+              },
+              "state": {
+                "const": "saved",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "event_id",
+              "decision"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "not_saved",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "RevokeRuntimeTrustKeyRequest": {
         "additionalProperties": false,
@@ -13428,6 +13583,7 @@
           "stop_terminated_persistence_outcome_unknown",
           "stop_terminated_cleanup_failed",
           "create_request_conflict",
+          "spawn_workdir_missing",
           "invalid_request",
           "workspace_binding_mismatch",
           "configuration_unavailable",
@@ -15968,288 +16124,6 @@
         ],
         "type": "string"
       },
-      "StartupProblemDetails": {
-        "description": "Public generator/reader DTO. Deserialization does not grant disclosure authority.",
-        "properties": {
-          "detail": {
-            "maxLength": 2048,
-            "minLength": 1,
-            "type": "string"
-          },
-          "instance": {
-            "maxLength": 2048,
-            "type": "string"
-          },
-          "status": {
-            "format": "uint16",
-            "maximum": 599,
-            "minimum": 400,
-            "type": "integer"
-          },
-          "title": {
-            "maxLength": 2048,
-            "minLength": 1,
-            "type": "string"
-          },
-          "type": {
-            "maxLength": 2048,
-            "type": "string"
-          },
-          "yoi_failure": {
-            "oneOf": [
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/SessionRegistrationCause"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "session_registration",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/RuntimeStartupCause"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "worker_startup",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/WorkdirFailureDetails"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "workdir",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
-                "properties": {
-                  "category": {
-                    "$ref": "#/components/schemas/Category"
-                  },
-                  "context": {
-                    "$ref": "#/components/schemas/FailureContext"
-                  },
-                  "details": {
-                    "$ref": "#/components/schemas/StartupBoundaryCause"
-                  },
-                  "details_version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "domain": {
-                    "const": "startup_boundary",
-                    "type": "string"
-                  },
-                  "explanation": {
-                    "maxLength": 2048,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "reason": {
-                    "maxLength": 128,
-                    "minLength": 1,
-                    "type": "string"
-                  },
-                  "required_extensions": {
-                    "items": {
-                      "type": "string"
-                    },
-                    "maxItems": 8,
-                    "type": "array"
-                  },
-                  "version": {
-                    "format": "uint16",
-                    "maximum": 65535,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "version",
-                  "required_extensions",
-                  "domain",
-                  "reason",
-                  "category",
-                  "details_version",
-                  "details",
-                  "explanation",
-                  "context"
-                ],
-                "type": "object"
-              }
-            ]
-          },
-          "yoi_startup": {
-            "$ref": "#/components/schemas/StartupProblemFacts"
-          }
-        },
-        "required": [
-          "type",
-          "title",
-          "status",
-          "detail",
-          "instance",
-          "yoi_failure",
-          "yoi_startup"
-        ],
-        "type": "object"
-      },
       "StartupProblemFacts": {
         "additionalProperties": false,
         "description": "The extension contains only typed allowlisted observations; never the attachment.",
@@ -18734,6 +18608,42 @@
         ],
         "type": "object"
       },
+      "TicketBrowsePagination": {
+        "additionalProperties": false,
+        "properties": {
+          "page_number": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "uint",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_items": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "page_number",
+          "page_size",
+          "total_items",
+          "total_pages"
+        ],
+        "type": "object"
+      },
       "TicketBrowseQueryItem": {
         "additionalProperties": false,
         "properties": {
@@ -18838,6 +18748,16 @@
               "null"
             ]
           },
+          "page_number": {
+            "description": "Direct numbered lookup, mutually exclusive with cursor. Valid pages beyond\nthe result set clamp to the last page; an empty result is page 1 of 1.",
+            "format": "uint32",
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "parent": {
             "anyOf": [
               {
@@ -18891,14 +18811,52 @@
           "page": {
             "$ref": "#/components/schemas/QueryPage"
           },
+          "pagination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketBrowsePagination"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present only for numbered requests; counts and items share a read snapshot."
+          },
           "record_authority": {
             "type": "string"
+          },
+          "state_totals": {
+            "$ref": "#/components/schemas/TicketBrowseStateTotals",
+            "description": "Counts with every browse filter applied except states (and pagination)."
           }
         },
         "required": [
           "items",
           "page",
+          "state_totals",
           "record_authority"
+        ],
+        "type": "object"
+      },
+      "TicketBrowseStateTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "closed": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open": {
+            "format": "uint64",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "open",
+          "closed"
         ],
         "type": "object"
       },
@@ -19143,6 +19101,198 @@
             },
             "required": [
               "other"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TicketConversationCandidate": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "user",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "account_id",
+              "display_name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "display_name": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "subject",
+                "type": "string"
+              },
+              "subject_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "subject_id",
+              "display_name"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TicketConversationCommentReceipt": {
+        "description": "A historical post-creation receipt. The body is the original submitted body,\neven after editing. It does not attest delivery, model processing or work done.",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "author": {
+            "$ref": "#/components/schemas/TicketConversationPrincipal"
+          },
+          "body": {
+            "$ref": "#/components/schemas/MarkdownText"
+          },
+          "event_ref": {
+            "type": "string"
+          },
+          "mentions": {
+            "items": {
+              "$ref": "#/components/schemas/TicketConversationPrincipal"
+            },
+            "type": "array"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "event_ref",
+          "operation_key",
+          "author",
+          "body",
+          "mentions",
+          "at"
+        ],
+        "type": "object"
+      },
+      "TicketConversationCommentRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "mentions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TicketConversationPrincipal"
+            },
+            "type": "array"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "reply_to": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operation_key",
+          "body"
+        ],
+        "type": "object"
+      },
+      "TicketConversationDirectory": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/TicketConversationCandidate"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "TicketConversationDirectoryQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TicketConversationPrincipal": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "account_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "user",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "account_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "subject",
+                "type": "string"
+              },
+              "subject_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "subject_id"
             ],
             "type": "object"
           }
@@ -19740,6 +19890,16 @@
             },
             "type": "array"
           },
+          "sent_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketSentInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "state_field": {
             "type": [
               "string",
@@ -19788,6 +19948,13 @@
               "null"
             ]
           },
+          "author_worker_key": {
+            "description": "The authenticated `author` identity remains unchanged for audit and edit checks.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "body": {
             "type": [
               "string",
@@ -19810,6 +19977,13 @@
             ]
           },
           "edited_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edited_by_worker_key": {
+            "description": "Display-only retained Workspace reference; not Worker access or liveness evidence.",
             "type": [
               "string",
               "null"
@@ -19847,6 +20021,16 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "sent_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketSentInputDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sequence": {
             "format": "uint",
@@ -19893,7 +20077,6 @@
               "create",
               "comment",
               "plan",
-              "decision",
               "implementation_report",
               "state_changed",
               "tags_changed",
@@ -20443,6 +20626,75 @@
         },
         "required": [
           "operation_key"
+        ],
+        "type": "object"
+      },
+      "TicketMentionEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_ref": {
+            "type": "string"
+          },
+          "ticket_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_ref",
+          "event_ref"
+        ],
+        "type": "object"
+      },
+      "TicketMentionsQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint",
+            "maximum": 100,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TicketMentionsResponse": {
+        "additionalProperties": false,
+        "description": "Retained mention sources, not unread state, human-read receipts or work obligations.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TicketMentionEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "items"
         ],
         "type": "object"
       },
@@ -21701,6 +21953,43 @@
         ],
         "type": "object"
       },
+      "TicketSentInput": {
+        "additionalProperties": false,
+        "description": "Frozen continuing-input payload, independent of the editable comment body.\nAssignment is retained delivery context, never required for ordinary conversation.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "body"
+        ],
+        "type": "object"
+      },
+      "TicketSentInputDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "body_truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "body",
+          "body_truncated"
+        ],
+        "type": "object"
+      },
       "TicketShowRequest": {
         "additionalProperties": false,
         "properties": {
@@ -22066,6 +22355,57 @@
           }
         ],
         "type": "array"
+      },
+      "UnregisterWorkspaceRepositoryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_registration_id": {
+            "type": "string"
+          },
+          "operation_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_registration_id",
+          "operation_key"
+        ],
+        "type": "object"
+      },
+      "UnregisterWorkspaceRepositoryResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "blockers": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryUnregisterBlocker"
+            },
+            "type": "array"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RepositoryUnregisterOutcome"
+          },
+          "registration_id": {
+            "type": "string"
+          },
+          "repository_key": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "repository_key",
+          "registration_id",
+          "operation_key",
+          "outcome",
+          "blockers"
+        ],
+        "type": "object"
       },
       "UpdateRemoteRuntimeRequest": {
         "additionalProperties": false,
@@ -22666,6 +23006,7 @@
               "stop_terminated_persistence_outcome_unknown",
               "stop_terminated_cleanup_failed",
               "create_request_conflict",
+              "spawn_workdir_missing",
               "invalid_request",
               "workspace_binding_mismatch",
               "configuration_unavailable",
@@ -23304,6 +23645,333 @@
             "required": [
               "kind",
               "command"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkerCreateProblemDetails": {
+        "oneOf": [
+          {
+            "description": "Public generator/reader DTO. Deserialization does not grant disclosure authority.",
+            "properties": {
+              "detail": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "instance": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 599,
+                "minimum": 400,
+                "type": "integer"
+              },
+              "title": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "yoi_failure": {
+                "oneOf": [
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/SessionRegistrationCause"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "session_registration",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/RuntimeStartupCause"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "worker_startup",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/WorkdirFailureDetails"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "workdir",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "description": "DTO/schema source only. Deserialization does not produce a ProjectedFailure.",
+                    "properties": {
+                      "category": {
+                        "$ref": "#/components/schemas/Category"
+                      },
+                      "context": {
+                        "$ref": "#/components/schemas/FailureContext"
+                      },
+                      "details": {
+                        "$ref": "#/components/schemas/StartupBoundaryCause"
+                      },
+                      "details_version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "domain": {
+                        "const": "startup_boundary",
+                        "type": "string"
+                      },
+                      "explanation": {
+                        "maxLength": 2048,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reason": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "required_extensions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "maxItems": 8,
+                        "type": "array"
+                      },
+                      "version": {
+                        "format": "uint16",
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "required_extensions",
+                      "domain",
+                      "reason",
+                      "category",
+                      "details_version",
+                      "details",
+                      "explanation",
+                      "context"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "yoi_startup": {
+                "$ref": "#/components/schemas/StartupProblemFacts"
+              }
+            },
+            "required": [
+              "type",
+              "title",
+              "status",
+              "detail",
+              "instance",
+              "yoi_failure",
+              "yoi_startup"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "instance": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 599,
+                "minimum": 400,
+                "type": "integer"
+              },
+              "title": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              "yoi_failure": {
+                "$ref": "#/components/schemas/FailureEnvelope_RepositoryProblemCauseSchema"
+              }
+            },
+            "required": [
+              "type",
+              "title",
+              "status",
+              "detail",
+              "instance",
+              "yoi_failure"
             ],
             "type": "object"
           }
@@ -26695,7 +27363,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:7f9de4f1a7828c1a475a9483567f541fd85506529ccf4eaecda369a6cbc0baf3"
+    "x-yoi-source-digest": "sha256:1aa7827b1886c0c292a8952c97aef0e5b39c4f64871bc7c5beb43cd494a12b6c"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -39554,6 +40222,153 @@
         ]
       }
     },
+    "/api/w/{workspace_id}/repositories/{repository_key}/unregister": {
+      "post": {
+        "operationId": "repository_unregister",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "repository_key",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnregisterWorkspaceRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnregisterWorkspaceRepositoryResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
     "/api/w/{workspace_id}/runtime-config": {
       "get": {
         "operationId": "workspace_runtime_config",
@@ -50612,6 +51427,103 @@
         ]
       }
     },
+    "/api/w/{workspace_id}/ticket-mentions": {
+      "get": {
+        "operationId": "ticket_mentions",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": true,
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketMentionsQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketMentionsResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
     "/api/w/{workspace_id}/ticket-tags": {
       "get": {
         "operationId": "workspace_ticket_tag_list",
@@ -52333,6 +53245,327 @@
             "description": "Error response"
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/tickets/{id}/conversation-candidates": {
+      "get": {
+        "operationId": "ticket_conversation_candidates",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": true,
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TicketConversationDirectoryQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketConversationDirectory"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/tickets/{id}/conversation-comments": {
+      "post": {
+        "operationId": "ticket_conversation_comment",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TicketConversationCommentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketConversationCommentReceipt"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/tickets/{id}/conversation-members": {
+      "get": {
+        "operationId": "ticket_conversation_members",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketConversationDirectory"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -55724,7 +56957,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55739,7 +56972,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55754,7 +56987,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55769,7 +57002,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55784,7 +57017,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55799,7 +57032,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55814,7 +57047,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55829,7 +57062,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -55844,7 +57077,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57518,7 +58751,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57533,7 +58766,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57548,7 +58781,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57563,7 +58796,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57578,7 +58811,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57593,7 +58826,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57608,7 +58841,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57623,7 +58856,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },
@@ -57638,7 +58871,7 @@
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartupProblemDetails"
+                  "$ref": "#/components/schemas/WorkerCreateProblemDetails"
                 }
               }
             },

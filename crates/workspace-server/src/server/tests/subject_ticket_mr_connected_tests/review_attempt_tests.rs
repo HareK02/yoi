@@ -1,0 +1,910 @@
+//! Connected review-attempt regressions. Only model choices are scripted; Subject
+//! delegation, public Tools, signed Host/Runtime transport, trusted child binding,
+//! router, SQLite and isolated Git publication use the existing production harness.
+//! The shared harness explicitly chooses a portable unconfined command Host for
+//! its materializer; both Runtime provider paths retain that policy. These tests
+//! exercise review authority, not required-isolation enforcement or OOM containment.
+//! These normal library tests require the shared restore-test environment. HTTP
+//! response replacement and snapshot races are isolated in the boundary child;
+//! a real rejecting Git hook separates publication failure from a saved approval.
+use super::*;
+use merge_request::{
+    ReviewAttemptStatus, ReviewDecision, ReviewGrantState, ReviewNextAction, ReviewSnapshotState,
+    ReviewVerdictState,
+};
+
+#[path = "review_boundary_tests.rs"]
+mod review_boundary_tests;
+
+const ATTEMPT_BODY: &str = "review-attempt-body:";
+const ATTEMPT_CODER: &str = "review-attempt-coder:";
+const ATTEMPT_REVIEWER: &str = "review-attempt-reviewer:";
+const FIRST_CHILD: &str = "changes-attempt";
+const SECOND_CHILD: &str = "fresh-approval-attempt";
+
+fn events_of<'a>(mr: &'a Value, kind: &str) -> Vec<&'a Value> {
+    mr["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == kind)
+        .collect()
+}
+
+fn attempt(value: &Value) -> ReviewAttemptStatus {
+    serde_json::from_value(value["review_attempt"].clone())
+        .expect("public response contains a typed, non-secret attempt observation")
+}
+
+fn assert_known_source(value: &Value) {
+    assert_eq!(
+        value["source"]["status"], "known",
+        "public source observation (including its diagnostic): {}",
+        value["source"]
+    );
+    assert!(value["source"]["ref"].as_str().is_some());
+}
+
+fn assert_issued(value: &Value, requested: &Value) {
+    assert_known_source(value);
+    assert_eq!(
+        attempt(value),
+        ReviewAttemptStatus {
+            request_event_id: requested["event_id"].as_str().unwrap().to_owned(),
+            subject_ref: requested["subject_ref"].as_str().unwrap().to_owned(),
+            verdict: ReviewVerdictState::NotSaved,
+            grant: ReviewGrantState::Issued,
+            snapshot: ReviewSnapshotState::Current,
+            next_action: ReviewNextAction::CorrectInputOrContinueReview,
+        }
+    );
+}
+
+fn assert_saved(
+    value: &Value,
+    review: &Value,
+    decision: ReviewDecision,
+    snapshot: ReviewSnapshotState,
+) {
+    assert_eq!(
+        attempt(value),
+        ReviewAttemptStatus {
+            request_event_id: review["request_event_id"].as_str().unwrap().to_owned(),
+            subject_ref: review["subject_ref"].as_str().unwrap().to_owned(),
+            verdict: ReviewVerdictState::Saved {
+                event_id: review["event_id"].as_str().unwrap().to_owned(),
+                decision,
+            },
+            grant: ReviewGrantState::Consumed,
+            snapshot,
+            next_action: match decision {
+                ReviewDecision::RequestChanges => ReviewNextAction::RequestFreshReview,
+                ReviewDecision::Approve => ReviewNextAction::DoNotResubmit,
+            },
+        }
+    );
+}
+
+fn rejected_attempt(request: &agen::llm_client::Request, id: &str) -> Option<Value> {
+    tool_result(request, id).map(|(is_error, output)| {
+        assert!(
+            is_error,
+            "invalid review attempt must never accept a verdict"
+        );
+        let (_, body) = output
+            .split_once("HTTP 409: ")
+            .expect("the real Review adapter preserves the HTTP conflict status");
+        serde_json::Deserializer::from_str(body)
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .expect("structured conflict body")
+    })
+}
+
+#[derive(Clone)]
+struct AttemptModel {
+    reject_publication: bool,
+    finished: tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
+    emitted: Arc<Mutex<bool>>,
+}
+
+impl AttemptModel {
+    fn body(&self, request: &agen::llm_client::Request, input: &Value) -> Vec<Event> {
+        let ticket = input["ticket"].as_str().unwrap();
+        let Some(tracking) = success(request, "attempt-body-assignment") else {
+            return call(
+                request,
+                "attempt-body-assignment",
+                "TicketAssignmentTrackingQuery",
+                json!({"ticket":ticket}),
+            );
+        };
+        let row = tracking.as_array().unwrap().first().unwrap();
+        assert_eq!(row["principal"]["subject_id"], input["subject"]);
+        let Some(spawned) = success(request, "attempt-body-spawn") else {
+            return call(
+                request,
+                "attempt-body-spawn",
+                "WorkerSpawn",
+                input["spawn"].clone(),
+            );
+        };
+        if let Some(events) = record_and_submit(
+            request,
+            "attempt-body",
+            ticket,
+            row,
+            &spawned,
+            &input["spawn"],
+            json!([{"kind":"text","content":format!("{ATTEMPT_CODER}{}", json!({"ticket":ticket}))}]),
+        ) {
+            return events;
+        }
+        done()
+    }
+
+    async fn coder(&self, request: &agen::llm_client::Request, input: &Value) -> Vec<Event> {
+        let ticket = input["ticket"].as_str().unwrap();
+        let Some(requirements) = success(request, "attempt-requirements") else {
+            return call(
+                request,
+                "attempt-requirements",
+                "ShowTicket",
+                json!({"id":ticket}),
+            );
+        };
+        let Some(opened) = success(request, "attempt-open") else {
+            return call(
+                request,
+                "attempt-open",
+                "OpenMergeRequest",
+                json!({
+                "ticket":ticket,"repository_key":"test-repository",
+                "selector_from":FULL_SOURCE,"selector_to":FULL_TARGET,
+                "summary":"Single-use review attempts with unchanged source and requirements"}),
+            );
+        };
+        let mr_id = opened["merge_request_id"].as_str().unwrap();
+        if let Some(final_mr) = success(request, "attempt-final") {
+            assert_known_source(&final_mr);
+            let requests = events_of(&final_mr, "review_requested");
+            let reviews = events_of(&final_mr, "review");
+            assert_eq!(requests.len(), 2);
+            assert_eq!(reviews.len(), 2);
+            assert_ne!(requests[0]["event_id"], requests[1]["event_id"]);
+            assert_ne!(reviews[0]["event_id"], reviews[1]["event_id"]);
+            for index in 0..2 {
+                assert_eq!(requests[index]["subject_ref"], final_mr["source"]["ref"]);
+                assert_eq!(
+                    requests[index]["ticket_content_digest"],
+                    requirements["content_digest"]
+                );
+                assert_eq!(
+                    reviews[index]["request_event_id"],
+                    requests[index]["event_id"]
+                );
+                assert_eq!(
+                    reviews[index]["subject_ref"],
+                    requests[index]["subject_ref"]
+                );
+                assert_eq!(
+                    reviews[index]["ticket_content_digest"],
+                    requirements["content_digest"]
+                );
+                assert_eq!(
+                    reviews[index]["ticket_merge_request_subjects"],
+                    requests[index]["ticket_merge_request_subjects"]
+                );
+                assert_eq!(reviews[index]["reviewer"], requests[index]["reviewer"]);
+                assert_ne!(
+                    reviews[index]["reviewer"]["worker_id"],
+                    requests[index]["requested_by"]["worker_id"]
+                );
+            }
+            assert_eq!(
+                requests[0]["ticket_merge_request_subjects"],
+                requests[1]["ticket_merge_request_subjects"]
+            );
+            assert_eq!(reviews[0]["decision"], "request_changes");
+            assert_eq!(reviews[1]["decision"], "approve");
+            assert_saved(
+                &final_mr,
+                reviews[1],
+                ReviewDecision::Approve,
+                ReviewSnapshotState::Current,
+            );
+            let emit = {
+                let mut emitted = self.emitted.lock().unwrap();
+                let emit = !*emitted;
+                *emitted = true;
+                emit
+            };
+            if emit {
+                self.finished.send(Ok(final_mr)).await.unwrap();
+            }
+            return done();
+        }
+        if summary_ok(request, "attempt-second-spawn") {
+            if !text(request).contains(&format!("SubWorker `{SECOND_CHILD}` lifecycle RunFinished"))
+            {
+                return done();
+            }
+            return call(
+                request,
+                "attempt-final",
+                "ShowMergeRequest",
+                json!({"merge_request_id":mr_id,"view":"detail","limit":50}),
+            );
+        }
+        if summary_ok(request, "attempt-first-stop") {
+            // A real MR-bound launch, not ordinary WorkerSendInput, creates the
+            // second formal request even though no source/digest changed.
+            return call(
+                request,
+                "attempt-second-spawn",
+                "SubWorkerSpawn",
+                json!({
+                "name":SECOND_CHILD,"profile":"builtin:reviewer","command":true,
+                "scope":[{"target_workdir":"checkout","target":".","permission":"write"}],
+                "review":{"ticket_id":ticket,"merge_request_id":mr_id},
+                "task":format!("{ATTEMPT_REVIEWER}{}", json!({"merge_request_id":mr_id,"first":false}))}),
+            );
+        }
+        if let Some(children) = success(request, "attempt-first-list") {
+            let child = children["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item["target"]["kind"] == "sub_worker" && item["target"]["name"] == FIRST_CHILD
+                })
+                .expect("the actual first Reviewer remains observable");
+            return call(
+                request,
+                "attempt-first-stop",
+                "WorkerStop",
+                json!({"target":child["target"],"reason":"Saved request_changes and consumed capability reconciled"}),
+            );
+        }
+        if let Some(changes) = success(request, "attempt-changes") {
+            let requests = events_of(&changes, "review_requested");
+            let reviews = events_of(&changes, "review");
+            assert_eq!(requests.len(), 1);
+            assert_eq!(reviews.len(), 1);
+            assert_saved(
+                &changes,
+                reviews[0],
+                ReviewDecision::RequestChanges,
+                ReviewSnapshotState::Current,
+            );
+            return call(request, "attempt-first-list", "WorkerList", json!({}));
+        }
+        if summary_ok(request, "attempt-first-spawn") {
+            if !text(request).contains(&format!("SubWorker `{FIRST_CHILD}` lifecycle RunFinished"))
+            {
+                return done();
+            }
+            return call(
+                request,
+                "attempt-changes",
+                "ShowMergeRequest",
+                json!({"merge_request_id":mr_id,"view":"detail","limit":50}),
+            );
+        }
+        call(
+            request,
+            "attempt-first-spawn",
+            "SubWorkerSpawn",
+            json!({
+            "name":FIRST_CHILD,"profile":"builtin:reviewer","command":true,
+            "scope":[{"target_workdir":"checkout","target":".","permission":"write"}],
+            "review":{"ticket_id":ticket,"merge_request_id":mr_id},
+            "task":format!("{ATTEMPT_REVIEWER}{}", json!({"merge_request_id":mr_id,"first":true}))}),
+        )
+    }
+
+    fn reviewer(&self, request: &agen::llm_client::Request, input: &Value) -> Vec<Event> {
+        let mr_id = input["merge_request_id"].as_str().unwrap();
+        let first = input["first"] == true;
+        let decision = if first {
+            ReviewDecision::RequestChanges
+        } else {
+            ReviewDecision::Approve
+        };
+        let Some(before) = success(request, "attempt-review-before") else {
+            return call(
+                request,
+                "attempt-review-before",
+                "ShowMergeRequest",
+                json!({"merge_request_id":mr_id,"view":"detail","limit":50}),
+            );
+        };
+        let requests = events_of(&before, "review_requested");
+        assert_eq!(requests.len(), if first { 1 } else { 2 });
+        let requested = *requests.last().unwrap();
+        assert_issued(&before, requested);
+        if let Some(after) = success(request, "attempt-review-after") {
+            let saved = success(request, "attempt-review-save").unwrap();
+            let reviews = events_of(&after, "review");
+            assert_eq!(reviews.len(), if first { 1 } else { 2 });
+            let persisted = *reviews.last().unwrap();
+            // Success keeps the existing ReviewEvent flattened; compare every
+            // event field with the canonical persisted event, not prose output.
+            let mut canonical = persisted.clone();
+            canonical.as_object_mut().unwrap().remove("kind");
+            let returned: server_api::ReviewSubmissionResponse =
+                serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&returned.review).unwrap(), canonical);
+            assert_saved(&saved, persisted, decision, ReviewSnapshotState::Unknown);
+            assert_saved(&after, persisted, decision, ReviewSnapshotState::Current);
+            assert_eq!(
+                attempt(&saved),
+                attempt(&rejected_attempt(request, "attempt-review-duplicate").unwrap())
+            );
+            let publication: server_api::ReviewPublicationState =
+                serde_json::from_value(saved["publication"].clone()).unwrap();
+            if first {
+                assert_eq!(
+                    publication,
+                    server_api::ReviewPublicationState::NotRequested
+                );
+                assert!(events_of(&after, "merge").is_empty());
+            } else if self.reject_publication {
+                assert_eq!(publication, server_api::ReviewPublicationState::Unconfirmed);
+                assert_ne!(after["state"]["kind"], "completed");
+                assert!(events_of(&after, "merge").is_empty());
+            } else {
+                let merges = events_of(&after, "merge");
+                assert_eq!(merges.len(), 1);
+                assert_eq!(
+                    publication,
+                    server_api::ReviewPublicationState::Completed {
+                        merge_event_id: merges[0]["event_id"].as_str().unwrap().to_owned(),
+                    }
+                );
+            }
+            assert_eq!(
+                persisted["findings"],
+                if first {
+                    json!([{"severity":"major","body":"Additional evidence is required"}])
+                } else {
+                    json!([])
+                }
+            );
+            assert_eq!(
+                persisted["body"],
+                if first {
+                    "Additional evidence is required; source need not change"
+                } else {
+                    "Additional evidence resolves the finding without source or requirements changes"
+                }
+            );
+            return done();
+        }
+        if rejected_attempt(request, "attempt-review-duplicate").is_some() {
+            return call(
+                request,
+                "attempt-review-after",
+                "ShowMergeRequest",
+                json!({"merge_request_id":mr_id,"view":"detail","limit":50}),
+            );
+        }
+        if let Some(saved) = success(request, "attempt-review-save") {
+            assert_eq!(saved["request_event_id"], requested["event_id"]);
+            assert_saved(&saved, &saved, decision, ReviewSnapshotState::Unknown);
+            // Explicit negative control: Review submit has no replay contract.
+            // This second call must be refused, not return the previous success.
+            return call(
+                request,
+                "attempt-review-duplicate",
+                "ReviewMergeRequest",
+                json!({
+                "decision":"approve","body":"Must not overwrite the single saved verdict","findings":[]}),
+            );
+        }
+        if first {
+            let Some((is_error, _)) = tool_result(request, "attempt-review-invalid-severity")
+            else {
+                return call(
+                    request,
+                    "attempt-review-invalid-severity",
+                    "ReviewMergeRequest",
+                    json!({
+                    "decision":"request_changes","body":"Invalid input must not consume this attempt",
+                    "findings":[{"severity":"not-a-severity","body":"Must be rejected before saving"}]}),
+                );
+            };
+            assert!(is_error, "invalid enum input must be rejected");
+            let Some(reconciled) = success(request, "attempt-review-reconciled") else {
+                return call(
+                    request,
+                    "attempt-review-reconciled",
+                    "ShowMergeRequest",
+                    json!({"merge_request_id":mr_id,"view":"summary"}),
+                );
+            };
+            // Never infer NotSaved/Issued from an error or HTTP 422 alone.
+            assert_issued(&reconciled, requested);
+            assert_eq!(attempt(&before), attempt(&reconciled));
+        }
+        call(
+            request,
+            "attempt-review-save",
+            "ReviewMergeRequest",
+            json!({
+            "decision":if first {"request_changes"} else {"approve"},
+            "body":if first {"Additional evidence is required; source need not change"} else {"Additional evidence resolves the finding without source or requirements changes"},
+            "findings":if first { json!([{"severity":"major","body":"Additional evidence is required"}]) } else { json!([]) }}),
+        )
+    }
+}
+
+// Relay a scripted-model assertion to the owning test before preserving the
+// original unwind. Runtime/server Drop cleanup remains the existing harness path.
+async fn report_model_panic(
+    finished: &tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
+    run: impl std::future::Future<Output = Vec<Event>>,
+) -> Vec<Event> {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(events) => events,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    panic
+                        .downcast_ref::<&str>()
+                        .map(|value| (*value).to_owned())
+                })
+                .unwrap_or_else(|| "non-string scripted-model panic".to_owned());
+            let _ = finished.try_send(Err(message));
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+#[tokio::test]
+async fn scripted_model_panic_reaches_owner_and_preserves_task_failure() {
+    let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        report_model_panic(&finished, async { panic!("scripted assertion failed") }).await
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    assert_eq!(
+        completion.try_recv().unwrap().unwrap_err(),
+        "scripted assertion failed"
+    );
+}
+
+#[async_trait::async_trait]
+impl agen::llm_client::LlmClient for AttemptModel {
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+        Box::new(self.clone())
+    }
+
+    async fn stream(
+        &self,
+        request: agen::llm_client::Request,
+    ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
+    {
+        let events = report_model_panic(&self.finished, async {
+            if let Some(input) = marker(&request, ATTEMPT_REVIEWER) {
+                self.reviewer(&request, &input)
+            } else if let Some(input) = marker(&request, ATTEMPT_CODER) {
+                self.coder(&request, &input).await
+            } else if let Some(input) = marker(&request, ATTEMPT_BODY) {
+                self.body(&request, &input)
+            } else {
+                done()
+            }
+        })
+        .await;
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn unchanged_snapshot_new_formal_request_saves_approval_after_changes_and_input_correction() {
+    run_attempts(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn publication_rejection_keeps_saved_approval_and_refuses_duplicate_verdict() {
+    run_attempts(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn target_only_movement_preserves_saved_approval_and_current_attempt_snapshot() {
+    run_attempts(true, true).await;
+}
+
+struct AttemptFixture {
+    ticket: String,
+    root: PathBuf,
+    source: String,
+    baseline: String,
+    historical: Vec<String>,
+}
+
+fn historical_publications(h: &ConnectedWorkerHarness) -> Vec<String> {
+    let connection = rusqlite::Connection::open(&h.api.config.database_path).unwrap();
+    let mut query = connection.prepare(
+        "SELECT payload_json FROM merge_request_publications WHERE workspace_id=?1 ORDER BY operation_id",
+    ).unwrap();
+    let rows = query
+        .query_map([TEST_WORKSPACE_ID], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<Vec<String>, _>>()
+        .unwrap();
+    rows
+}
+
+async fn launch_fixture(
+    h: &ConnectedWorkerHarness,
+    reject_publication: bool,
+    linked_ticket: Option<&Arc<Mutex<Option<String>>>>,
+) -> AttemptFixture {
+    h.runtime.bind_runtime_identity(CONNECTED_RUNTIME).unwrap();
+    h.api
+        .runtime
+        .unregister_if_idle(EMBEDDED_WORKER_RUNTIME_ID, 100)
+        .unwrap();
+    let _ = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
+    let historical = historical_publications(h);
+    let baseline = git(h._dir.path(), &["rev-parse", "HEAD"]);
+    git(h._dir.path(), &["branch", FULL_TARGET]);
+    let (workdir, root) = temp_workdir(h, "attempt-coder-workdir").await;
+    git(&root, &["switch", "-c", FULL_SOURCE]);
+    fs::write(root.join("README.md"), "review attempt fixture candidate\n").unwrap();
+    git(&root, &["add", "README.md"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "feat: reviewed candidate",
+        ],
+    );
+    git(
+        &root,
+        &["push", "origin", &format!("HEAD:refs/heads/{FULL_SOURCE}")],
+    );
+    let source = git(&root, &["rev-parse", "HEAD"]);
+    let linked_workdir = if linked_ticket.is_some() {
+        let (id, linked_root) = temp_workdir(h, "attempt-linked-workdir").await;
+        git(&linked_root, &["switch", "-c", "work/review-linked-source"]);
+        git(
+            &linked_root,
+            &[
+                "push",
+                "origin",
+                "HEAD:refs/heads/work/review-linked-source",
+            ],
+        );
+        Some(id)
+    } else {
+        None
+    };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = h._dir.path().join(".git/hooks/update");
+        let count = h._dir.path().join(".git/attempt-target-push-count");
+        let finish = if reject_publication {
+            "echo deliberate-publication-rejection >&2; exit 1"
+        } else {
+            "exit 0"
+        };
+        fs::write(&hook, format!("#!/bin/sh\nif [ \"$1\" = refs/heads/{FULL_TARGET} ]; then printf 'attempt\\n' >> '{}'; {finish}; fi\nexit 0\n", count.display())).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (subject, _) = normal_subject(h, "attempt-owner", FULL_EXECUTION, FULL_DELEGATION).await;
+    let backend = browser_ticket_backend(&h.api).unwrap();
+    let mut ticket = NewTicket::new("Review evidence without source changes");
+    ticket.body = "Review the committed fixture source. Request changes for additional evidence, then use a fresh formal request to save approval without changing source or requirements. Keep saved verdict and Git publication independent.".into();
+    set_test_ticket_target(&mut ticket, "test-repository", FULL_TARGET);
+    let ticket = backend.create(ticket).unwrap().id;
+    ok(
+        h,
+        "PUT",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
+        json!({
+        "operation_id":"attempt-assign","expected_assignment_id":null,
+        "principal":{"kind":"subject","subject_id":subject}}),
+    )
+    .await;
+    if let Some(destination) = linked_ticket {
+        let mut linked = NewTicket::new("Independent linked review fixture");
+        linked.body = "Publish only the independent source for linked-snapshot validation.".into();
+        set_test_ticket_target(&mut linked, "test-repository", FULL_TARGET);
+        let linked = backend.create(linked).unwrap().id;
+        ok(
+            h,
+            "PUT",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{linked}/assignments/orchestrator"),
+            json!({
+            "operation_id":"attempt-linked-assign","expected_assignment_id":null,
+            "principal":{"kind":"subject","subject_id":subject}}),
+        )
+        .await;
+        *destination.lock().unwrap() = Some(linked);
+    }
+    let conversation = ok(
+        h,
+        "POST",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations"),
+        json!({"operation_id":"attempt-chat","subject_id":subject}),
+    )
+    .await;
+    let assignment = standalone_assignment(
+        r#"{ namespaces = [
+        { namespace = "filesystem"; keys = ["filesystem.read", "filesystem.write"]; },
+        { namespace = "bash"; keys = ["bash.execute"]; },
+        { namespace = "ticket"; keys = ["ticket.read", "ticket.relation.read"]; },
+        { namespace = "merge_request"; keys = ["merge_request.open", "merge_request.read", "merge_request.readiness", "merge_request.review", "merge_request.publish"]; },
+        { namespace = "worker"; keys = ["worker.list"]; }
+    ]; }"#,
+    );
+    let mut attachments = vec![json!({"alias":"checkout","working_directory_id":workdir})];
+    if let Some(linked_workdir) = linked_workdir {
+        attachments.push(json!({"alias":"linked_checkout","working_directory_id":linked_workdir}));
+    }
+    let spawn = json!({"runtime_id":CONNECTED_RUNTIME,"profile":"builtin:coder",
+        "operation_id":"attempt-spawn-coder","initial_submit":[],
+        "workdir_attachments":attachments,
+        "authorization":{"kind":"assignment","assignment":assignment}});
+    let input = json!({"subject":subject,"ticket":ticket,"spawn":spawn});
+    let sent = ok(
+        h,
+        "POST",
+        &format!(
+            "/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",
+            conversation["id"].as_str().unwrap()
+        ),
+        json!({
+        "operation_id":"attempt-request","text":format!("{ATTEMPT_BODY}{input}")}),
+    )
+    .await;
+    assert_eq!(sent["delivery"]["state"], "accepted");
+    AttemptFixture {
+        ticket,
+        root,
+        source,
+        baseline,
+        historical,
+    }
+}
+
+async fn run_attempts(reject_publication: bool, move_target: bool) {
+    crate::restore_test_environment::require_restore_test_environment();
+    let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+    let h = ConnectedWorkerHarness::start(AttemptModel {
+        reject_publication,
+        finished,
+        emitted: Default::default(),
+    })
+    .await;
+    let AttemptFixture {
+        ticket,
+        root,
+        source,
+        baseline,
+        historical,
+    } = launch_fixture(&h, reject_publication, None).await;
+    let retained_assignment = serde_json::to_value(
+        h.api
+            .store
+            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retained_assignment.as_array().unwrap().len(), 1);
+    let final_mr = tokio::time::timeout(LIMIT, completion.recv())
+        .await
+        .expect("real child review attempts finish within the existing fixture bound")
+        .expect("scripted Coder reconciles canonical review records")
+        .unwrap_or_else(|message| panic!("scripted model failed: {message}"));
+    let mr_id = final_mr["merge_request_id"].as_str().unwrap();
+    let store = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
+    let settled = tokio::time::timeout(LIMIT, async {
+        let mut ticks = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            ticks.tick().await;
+            let mr = store.get_by_id(TEST_WORKSPACE_ID, mr_id).unwrap();
+            if reject_publication {
+                if mr.thread.iter().any(|event| {
+                    matches!(event,
+                    merge_request::MergeRequestThreadEvent::Comment(comment)
+                        if comment.body.contains("Automatic Git publication did not complete"))
+                }) {
+                    break mr;
+                }
+            } else if mr.state.is_completed() {
+                break mr;
+            }
+        }
+    })
+    .await
+    .expect("the real publication settles within the unchanged fixture bound");
+    let saved = serde_json::to_value(&settled).unwrap();
+    let requests = events_of(&saved, "review_requested");
+    let reviews = events_of(&saved, "review");
+    assert_eq!(
+        requests.len(),
+        2,
+        "duplicate submit cannot issue a fresh request"
+    );
+    assert_eq!(
+        reviews.len(),
+        2,
+        "only one verdict per formal request persists"
+    );
+    assert_eq!(reviews[0]["decision"], "request_changes");
+    assert_eq!(reviews[1]["decision"], "approve");
+    assert_eq!(reviews[1]["subject_ref"], source);
+    let publications = store.publications(TEST_WORKSPACE_ID, mr_id).unwrap();
+    assert_eq!(historical_publications(&h), historical);
+    assert_eq!(
+        fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
+        "attempt\n"
+    );
+    if reject_publication {
+        // Historical publication rows are read-only; inspect the actual target,
+        // hook invocations and canonical completion instead of expecting a row.
+        assert!(!settled.state.is_completed());
+        assert_eq!(
+            git(
+                h._dir.path(),
+                &["rev-parse", &format!("refs/heads/{FULL_TARGET}")]
+            ),
+            baseline
+        );
+        assert!(events_of(&saved, "merge").is_empty());
+    } else {
+        let merges = events_of(&saved, "merge");
+        assert_eq!(
+            merges.len(),
+            1,
+            "one canonical completion, not a second publication"
+        );
+        assert_eq!(merges[0]["approval_event_id"], reviews[1]["event_id"]);
+        assert_eq!(merges[0]["approved_source_ref"], source);
+        assert_eq!(merges[0]["target_ref_before"], baseline);
+        assert_eq!(merges[0]["target_ref_after"], source);
+        assert!(settled.state.is_completed());
+        assert_eq!(
+            git(
+                h._dir.path(),
+                &["rev-parse", &format!("refs/heads/{FULL_TARGET}")]
+            ),
+            source
+        );
+    }
+    if !reject_publication {
+        // Negative API controls use a capability issued by the real child launch.
+        // It stays local to this fixture and is never printed or reported.
+        let connection = rusqlite::Connection::open(&h.api.config.database_path).unwrap();
+        let capability: String = connection.query_row(
+            "SELECT capability_token FROM merge_request_review_grants WHERE workspace_id=?1 AND merge_request_id=?2 LIMIT 1",
+            rusqlite::params![TEST_WORKSPACE_ID, mr_id], |row| row.get(0),
+        ).unwrap();
+        let owner = &final_mr["worker_assignment"]["worker"];
+        let coder = RuntimeWorkerRef::new(
+            owner["runtime_id"].as_str().unwrap(),
+            owner["worker_id"].as_str().unwrap(),
+        );
+        let unknown_input = json!({"capability_token":"unknown-fixture-credential","decision":"approve","body":"Must not save","findings":[]});
+        let foreign_input = json!({"capability_token":capability,"decision":"approve","body":"Must not save","findings":[]});
+        let (unknown_status, unknown_body) = connected_authorization_post(
+            &h.backend_url,
+            &h.identity,
+            &coder,
+            &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{mr_id}/reviews"),
+            &unknown_input,
+        )
+        .await;
+        let (foreign_status, foreign_body) = connected_authorization_post(
+            &h.backend_url,
+            &h.identity,
+            &coder,
+            &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/foreign-fixture-mr/reviews"),
+            &foreign_input,
+        )
+        .await;
+        assert_eq!(unknown_status, StatusCode::CONFLICT);
+        assert_eq!(foreign_status, StatusCode::CONFLICT);
+        assert!(
+            unknown_body
+                .get("review_attempt")
+                .is_none_or(Value::is_null)
+        );
+        assert!(
+            foreign_body
+                .get("review_attempt")
+                .is_none_or(Value::is_null)
+        );
+        assert!(!foreign_body.to_string().contains(&capability));
+        // Compare generic diagnostics without formatting a capability-bearing
+        // request into an assertion failure or a retained test artifact.
+        assert!(unknown_body == foreign_body);
+        assert_eq!(store.get_by_id(TEST_WORKSPACE_ID, mr_id).unwrap(), settled);
+        assert_eq!(
+            store.publications(TEST_WORKSPACE_ID, mr_id).unwrap(),
+            publications
+        );
+    }
+    if move_target {
+        // Publication has already settled as rejected. This independent target
+        // edit does not race an in-flight attempt and never republishes source.
+        assert!(reject_publication);
+        let (_, target_root) = temp_workdir(&h, "attempt-independent-target").await;
+        fs::write(
+            target_root.join("TARGET_ONLY.txt"),
+            "independent target work\n",
+        )
+        .unwrap();
+        git(&target_root, &["add", "TARGET_ONLY.txt"]);
+        git(
+            &target_root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "feat: target-only work",
+            ],
+        );
+        fs::remove_file(h._dir.path().join(".git/hooks/update")).unwrap();
+        git(
+            &target_root,
+            &["push", "origin", &format!("HEAD:refs/heads/{FULL_TARGET}")],
+        );
+        let target_after = git(&target_root, &["rev-parse", "HEAD"]);
+        assert_ne!(target_after, baseline);
+        assert_ne!(target_after, source);
+        let observed = ok(
+            &h,
+            "GET",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{mr_id}?view=summary"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(observed["source"]["ref"], source);
+        assert_eq!(observed["target"]["ref"], target_after);
+        assert_eq!(observed["summary"]["review_status"], "approved");
+        assert_saved(
+            &observed,
+            reviews[1],
+            ReviewDecision::Approve,
+            ReviewSnapshotState::Current,
+        );
+        let unchanged =
+            serde_json::to_value(store.get_by_id(TEST_WORKSPACE_ID, mr_id).unwrap()).unwrap();
+        assert_eq!(events_of(&unchanged, "review_requested"), requests);
+        assert_eq!(events_of(&unchanged, "review"), reviews);
+        assert!(events_of(&unchanged, "merge").is_empty());
+        assert_eq!(
+            store.publications(TEST_WORKSPACE_ID, mr_id).unwrap(),
+            publications
+        );
+    }
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), source);
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+    let current = serde_json::to_value(
+        h.api
+            .store
+            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
+            .unwrap(),
+    )
+    .unwrap();
+    // MR review/integration must not replace the Subject's Ticket delegation.
+    assert_eq!(current, retained_assignment);
+    assert_eq!(historical_publications(&h), historical);
+}

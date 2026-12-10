@@ -419,7 +419,22 @@ Deno.test("Repository settings consume the validated shared wire shape", async (
       new URL("../src/lib/workspace/api/workspace-model.ts", import.meta.url),
     ),
   ]);
-  const targetSources = `${loadSource}\n${pageSource}\n${apiSource}`;
+  const detailSource = await Deno.readTextFile(
+    new URL(
+      "../src/routes/w/[workspaceId]/repositories/[repositoryKey]/PageContent.svelte",
+      import.meta.url,
+    ),
+  );
+  const targetSources =
+    `${loadSource}\n${pageSource}\n${apiSource}\n${detailSource}`;
+  if (
+    pageSource.includes("RepositoryUnregister") ||
+    !detailSource.includes("data.workspace.permissions.manage_repositories")
+  ) {
+    throw new Error(
+      "Unregister belongs only to permission-projected Repository detail",
+    );
+  }
 
   for (
     const token of [
@@ -431,7 +446,10 @@ Deno.test("Repository settings consume the validated shared wire shape", async (
       "repository.repository_key",
       "repository.observed_status",
       "sourceLabel(repository.source.kind)",
-      "supportsRepositoryAccess(repository.source.kind)",
+      "data.workspace.permissions.manage_repositories",
+      "data.workspace.permissions.manage_secrets",
+      "Shared Repository Access",
+      "RepositoryUnregister",
     ]
   ) {
     if (!targetSources.includes(token) && !modelSource.includes(token)) {
@@ -447,10 +465,13 @@ Deno.test("Repository settings consume the validated shared wire shape", async (
       "Repository create UI must use the generated contract and strict API client",
     );
   }
-  for (const kind of ["ssh", "https"]) {
-    if (!pageSource.includes(`kind === '${kind}'`)) {
-      throw new Error(`Repository Access should support ${kind}`);
-    }
+  if (
+    pageSource.includes("Configure access") ||
+    pageSource.includes("<th>Access</th>")
+  ) {
+    throw new Error(
+      "Repositories must not repeat the shared access setting per row",
+    );
   }
   if (pageSource.includes("kind === 'http'")) {
     throw new Error("Repository Access must not support plain HTTP sources");

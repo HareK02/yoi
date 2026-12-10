@@ -1,5 +1,9 @@
 # WorkdirコマンドOOMの隔離調査（2026-11-24）
 
+この文書の環境変数によるopt-in・既定無効という設定説明は調査当時の履歴であり、現行の起動契約ではない。T-892では環境変数依存を廃止し、未指定を隔離要求へ変更した。現行のhost所有policyと容量不明時のfail-closed条件は [`CommandHost`](../../crates/workdir/src/command_host.rs) が所有する。稼働環境への更新・設定適用成功は、このコード変更や以下の過去検証だけからは判断しない。
+
+子の通常のcrashだけで親が通常終了するわけではない。host全体のkernel OOMによる被害、同一cgroupやsystemd policyによる停止波及、メモリ上限による圧力制御は別の問題である。必要なのは実行／停止境界とそのpolicyであり、環境変数や起動時一度の読込み自体が巻き添え防止の必要条件ではない。
+
 ## 観測と実装上の境界
 
 T-879の調査では、Runtime管理WorkdirとExternal共有CLIが共通のLocal providerへコマンド実行を委譲していた。既存のprocess group回収だけでは、メモリ消費を制限できず、別sessionへ移った子孫の回収も保証できなかった。

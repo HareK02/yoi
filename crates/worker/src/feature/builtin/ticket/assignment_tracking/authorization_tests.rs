@@ -4,6 +4,18 @@ use server_api::authorization::{
     OperationAuthorizationRequest, PermissionResource, ScopedPermission,
 };
 
+pub(in crate::feature::builtin::ticket) fn denial_body(message: &str) -> String {
+    use workdir::authorization::{
+        HostAuthorizationClassification, HostAuthorizationFailure, HostAuthorizationReason,
+    };
+    let mut error = server_api::RepositoryApiError::new(403, "Forbidden", message, vec![]);
+    error.authorization = Some(HostAuthorizationFailure::local(
+        HostAuthorizationClassification::Denied,
+        HostAuthorizationReason::HostDenied,
+    ));
+    serde_json::to_string(&error).unwrap()
+}
+
 // Component connection: real Tools/native WIP and WorkspaceClient authorization
 // forwarding; the Host HTTP boundary evaluates exact operation/resource grants.
 #[derive(Debug)]
@@ -58,14 +70,13 @@ impl WorkspaceClient for AuthorizedClient {
                 .any(|grant| grant.covers(&requested));
             self.authorizations.lock().unwrap().push(auth);
             return Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: if allowed { 200 } else { 403 },
                 body: if allowed {
-                    json!({"scope": requested.resource})
+                    json!({"scope": requested.resource}).to_string()
                 } else {
-                    json!({"message":"not granted"})
-                }
-                .to_string(),
+                    denial_body("not granted")
+                },
             });
         }
         self.requests.lock().unwrap().push(request);
@@ -109,7 +120,7 @@ async fn tracking_operations_authorize_exact_ticket_before_dispatch_and_recheck_
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("HTTP status 403")
+                .contains("host_authorization_denied")
         );
         assert!(client.requests.lock().unwrap().is_empty());
         client.grant(operation, ticket("T-1"));

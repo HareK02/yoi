@@ -143,6 +143,7 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
       sort: "updated_desc",
       limit: 30,
       cursor: null,
+      page_number: 1,
     });
     await ticketKey(page, "T-35").waitFor();
     assertEquals(await page.locator(".ticket-list-row").count(), 2);
@@ -152,9 +153,9 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
         encodeURIComponent("state:open assignee:subject:subject-fixture tag:tag-investigation")
       }`,
     );
-    await page.getByRole("button", { name: "Load more tickets", exact: true }).waitFor();
-    const next = queryResponse(page, (body) => body.cursor === "30");
-    await page.getByRole("button", { name: "Load more tickets", exact: true }).click();
+    await page.getByRole("link", { name: "Next page", exact: true }).waitFor();
+    const next = queryResponse(page, (body) => body.page_number === 2);
+    await page.getByRole("link", { name: "Next page", exact: true }).click();
     const nextRequest = (await next).request().postDataJSON();
     assertEquals(nextRequest.tag_ids, ["tag-investigation"]);
     assertEquals(nextRequest.states, ["open"]);
@@ -163,8 +164,8 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
       subject_id: "subject-fixture",
     });
     await ticketKey(page, "T-40").waitFor();
-    assertEquals(await page.locator(".ticket-list-row").count(), 39);
-    assertEquals(new Set(await page.locator(".ticket-list-key").allTextContents()).size, 39);
+    assertEquals(await page.locator(".ticket-list-row").count(), 9);
+    assertEquals(new Set(await page.locator(".ticket-list-key").allTextContents()).size, 9);
     const finalRow = page.locator("a.ticket-list-row").filter({ has: ticketKey(page, "T-40") });
     const href = await finalRow.getAttribute("href");
     assert(href);
@@ -211,7 +212,7 @@ Deno.test("Orchestrator retains handling filters and assignment pagination indep
   });
 });
 
-Deno.test("query URL and back-forward restore text, states and a fresh first page", async () => {
+Deno.test("query URL and back-forward restore text, states and the selected numbered page", async () => {
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
     await page.goto(`${base}/w/tickets-pages/tickets`);
@@ -221,8 +222,8 @@ Deno.test("query URL and back-forward restore text, states and a fresh first pag
     assertEquals((await all).request().postDataJSON().query, null);
     assertEquals(new URL(page.url()).searchParams.get("q"), "");
     await ticketKey(page, "T-4").waitFor();
-    const more = queryResponse(page, (body) => body.cursor === "30");
-    await page.getByRole("button", { name: "Load more tickets", exact: true }).click();
+    const more = queryResponse(page, (body) => body.page_number === 2);
+    await page.getByRole("link", { name: "Next page", exact: true }).click();
     await more;
     await ticketKey(page, "T-40").waitFor();
     const closed = queryResponse(page, (body) => (body.states as string[])?.[0] === "closed");
@@ -233,13 +234,14 @@ Deno.test("query URL and back-forward restore text, states and a fresh first pag
     assertEquals(new URL(page.url()).searchParams.get("q"), "state:closed");
     const back = queryResponse(
       page,
-      (body) => (body.states as string[])?.length === 0 && body.cursor === null,
+      (body) => (body.states as string[])?.length === 0 && body.page_number === 2,
     );
     await page.goBack();
     await back;
-    await ticketKey(page, "T-1").waitFor();
+    await ticketKey(page, "T-40").waitFor();
+    assertEquals(new URL(page.url()).searchParams.get("page"), "2");
     assertEquals(await page.getByRole("searchbox", { name: "Search tickets" }).inputValue(), "");
-    assertEquals(await page.locator(".ticket-list-row").count(), 30);
+    assertEquals(await page.locator(".ticket-list-row").count(), 10);
     const forward = queryResponse(
       page,
       (body) => (body.states as string[])?.[0] === "closed" && body.cursor === null,
@@ -319,7 +321,7 @@ Deno.test("recognized invalid qualifiers show an error without issuing a broad T
       await page.getByRole("alert").first().waitFor();
       assertEquals((await queryRequests(base)).length, before);
       assertEquals(
-        await page.getByRole("button", { name: "Load more tickets", exact: true }).count(),
+        await page.getByRole("link", { name: "Next page", exact: true }).count(),
         0,
       );
     }
@@ -449,7 +451,7 @@ async function assertThreadDividers(page: Page) {
 }
 
 async function boundedGate(promise: Promise<void>) {
-  let timer: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       promise,
@@ -466,12 +468,12 @@ Deno.test("late old-query pagination cannot append rows after query navigation",
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
     await page.goto(`${base}/w/tickets-pages/tickets`);
-    await page.getByRole("button", { name: "Load more tickets", exact: true }).waitFor();
+    await page.getByRole("link", { name: "Next page", exact: true }).waitFor();
     const held = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const finished = Promise.withResolvers<void>();
     await page.route("**/tickets/browse", async (route) => {
-      if (route.request().postDataJSON().cursor !== "30") return await route.continue();
+      if (route.request().postDataJSON().page_number !== 2) return await route.continue();
       const response = await route.fetch();
       held.resolve();
       await release.promise;
@@ -479,13 +481,15 @@ Deno.test("late old-query pagination cannot append rows after query navigation",
       finished.resolve();
     });
     try {
-      await page.getByRole("button", { name: "Load more tickets", exact: true }).click();
+      await page.getByRole("link", { name: "Next page", exact: true }).click();
       await boundedGate(held.promise);
       const changed = queryResponse(
         page,
         (body) => (body.states as string[])?.[0] === "closed" && body.cursor === null,
       );
-      await search(page, "state:closed");
+      await page.goBack();
+      await ticketKey(page, "T-1").waitFor();
+      await page.getByRole("link", { name: "Closed: 1", exact: true }).click();
       await changed;
       await ticketKey(page, "T-4").waitFor();
       release.resolve();
@@ -495,7 +499,7 @@ Deno.test("late old-query pagination cannot append rows after query navigation",
       );
       assertEquals(await page.locator(".ticket-list-key").allTextContents(), ["T-4"]);
       assertEquals(
-        await page.getByRole("button", { name: "Load more tickets", exact: true }).count(),
+        await page.getByRole("link", { name: "Next page", exact: true }).count(),
         0,
       );
     } finally {
@@ -1034,7 +1038,7 @@ Deno.test("canonical thread renders long initial post and chronological multilin
       `Initial post paragraph ${index + 1}: ` + "The requested investigation preserves context before any discussion. ".repeat(5)
     );
     const events = ["Initial findings", "Follow-up decision", "Final investigation result"].map((heading, index) => ({
-      is_initial: false, edited_at: null, edited_by: null, body_digest: "d".repeat(64), body_truncated: false, editable: index !== 1,
+      is_initial: false, edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_digest: "d".repeat(64), body_truncated: false, editable: index !== 1,
       sequence: index + 1,
       kind: index === 1 ? "decision" : "comment",
       heading,
@@ -1350,5 +1354,108 @@ Deno.test("case and handling matrix renders without overflow in both themes and 
         }
       }
     }
+  });
+});
+
+Deno.test("numbered Ticket navigation updates URL, restores history, facets other filters, and retries failed totals honestly", async () => {
+  await withFixture(async (browser, base) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(10000);
+    const query = 'state:open tag:tag-investigation';
+    await page.goto(`${base}/w/tickets-numbered/tickets?q=${encodeURIComponent(query)}&sort=updated_desc&extra=keep`);
+    await page.getByRole("link", { name: "Open: 199", exact: true }).waitFor();
+    assertEquals(await page.getByRole("link", { name: "Closed: 1", exact: true }).count(), 1);
+    assertEquals(await page.locator(".ticket-page-ellipsis").count(), 1);
+    assertEquals(await page.getByRole("link", { name: "Previous page", exact: true }).count(), 0);
+    await page.getByRole("link", { name: "Page 4", exact: true }).click();
+    await page.waitForURL((url) => url.searchParams.get("page") === "4");
+    await page.locator('[aria-label="Page 4"][aria-current="page"]').waitFor();
+    assertEquals(await page.locator(".ticket-list-row").count(), 30);
+    assertEquals(await ticketKey(page, "T-1").count(), 0);
+    await page.getByRole("link", { name: "Next page", exact: true }).click();
+    await page.locator('[aria-label="Page 5"][aria-current="page"]').waitFor();
+    await page.getByRole("link", { name: "Previous page", exact: true }).click();
+    await page.locator('[aria-label="Page 4"][aria-current="page"]').waitFor();
+    await page.getByRole("spinbutton", { name: "Page number" }).fill("6");
+    await page.getByRole("button", { name: "Go", exact: true }).click();
+    await page.locator('[aria-label="Page 6"][aria-current="page"]').waitFor();
+    await page.getByRole("link", { name: "Page 7", exact: true }).click();
+    await page.locator('[aria-label="Page 7"][aria-current="page"]').waitFor();
+    assertEquals(await page.locator(".ticket-list-row").count(), 19);
+    assertEquals(await page.getByRole("link", { name: "Next page", exact: true }).count(), 0);
+    await page.getByRole("link", { name: "Closed: 1", exact: true }).click();
+    await ticketKey(page, "T-4").waitFor();
+    const closed = new URL(page.url());
+    assertEquals(closed.searchParams.get("page"), null);
+    assertEquals(closed.searchParams.get("sort"), "updated_desc");
+    assertEquals(closed.searchParams.get("extra"), "keep");
+    assertEquals(closed.searchParams.get("q"), "tag:tag-investigation state:closed");
+    assertEquals(await page.getByRole("link", { name: "Closed: 1", exact: true }).getAttribute("aria-current"), "page");
+    await page.goBack();
+    await page.locator('[aria-label="Page 7"][aria-current="page"]').waitFor();
+    await page.reload();
+    await page.locator('[aria-label="Page 7"][aria-current="page"]').waitFor();
+    let fail = true;
+    await page.route("**/tickets/browse", async (route) => {
+      if (fail) await route.fulfill({ status: 503, json: { message: "Unavailable" } });
+      else await route.continue();
+    });
+    await page.getByRole("link", { name: "Page 1", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "503" }).waitFor();
+    assertEquals(await page.getByRole("link", { name: "Open: —", exact: true }).count(), 1);
+    assertEquals(await page.locator(".ticket-list-row").count(), 0);
+    fail = false;
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await page.getByRole("link", { name: "Open: 199", exact: true }).waitFor();
+    assertEquals(new URL(page.url()).searchParams.get("page"), null);
+    assertEquals(await page.getByRole("alert").count(), 0);
+    // The fixture may hold all its synthetic records; production must return only
+    // summaries. The browser must never fetch rich Ticket detail or query evidence.
+    const reads = await (await fetch(`${base}/fixture-state`)).json();
+    assertEquals(reads.filter((row: { path: string }) => row.path === "/tickets/query" || /^\/tickets\/T-/.test(row.path)).length, 0);
+    await page.close();
+  });
+});
+
+Deno.test("invalid and out-of-range Ticket page URLs canonicalize without losing other filters", async () => {
+  await withFixture(async (browser, base) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(10000);
+    for (const [raw, effective] of [["0", "1"], ["nope", "1"], ["-2", "1"], ["1.5", "1"], ["999999", "7"]]) {
+      await page.goto(`${base}/w/tickets-numbered/tickets?q=state%3Aopen&page=${raw}&extra=keep`);
+      await page.locator(`[aria-label="Page ${effective}"][aria-current="page"]`).waitFor();
+      assertEquals(new URL(page.url()).searchParams.get("page"), effective === "1" ? null : effective);
+      assertEquals(new URL(page.url()).searchParams.get("extra"), "keep");
+      assertEquals(new URL(page.url()).searchParams.get("q"), "state:open");
+    }
+    await page.close();
+  });
+});
+
+Deno.test("Ticket state totals and numbered controls remain usable at desktop, narrow and mobile widths in both themes", async () => {
+  await withFixture(async (browser, base) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(10000);
+    const directory = artifactPath("pagination");
+    await Deno.mkdir(directory, { recursive: true });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      for (const width of [1440, 768, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(`${base}/w/tickets-numbered/tickets?q=state%3Aopen&page=4`);
+        await page.locator('[aria-label="Page 4"][aria-current="page"]').waitFor();
+        assertEquals(await page.evaluate("document.documentElement.scrollWidth > window.innerWidth"), false);
+        assert(await page.getByRole("link", { name: "Open: 199", exact: true }).isVisible());
+        const counts = await page.locator(".ticket-state-counts").screenshot({ path: join(directory, `${colorScheme}-${width}-counts.png`) });
+        const controls = await page.locator(".ticket-pagination").screenshot({ path: join(directory, `${colorScheme}-${width}-pages.png`) });
+        assert(counts.length > 0 && controls.length > 0);
+        // Real keyboard focus on the actual navigation, not a screenshot-only shell.
+        await page.getByRole("link", { name: "Page 4", exact: true }).focus();
+        assertEquals(await page.evaluate(`document.activeElement?.getAttribute("aria-label") === "Page 4"`), true);
+        await page.getByRole("link", { name: "Next page", exact: true }).click();
+        await page.locator('[aria-label="Page 5"][aria-current="page"]').waitFor();
+      }
+    }
+    await page.close();
   });
 });

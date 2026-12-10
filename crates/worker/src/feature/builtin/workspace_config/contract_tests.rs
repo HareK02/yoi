@@ -76,7 +76,7 @@ fn config_batch_declaration_exposes_structure_and_result_not_json() {
     let declaration = contract::declaration();
     let descriptor = InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: None,
+        documentation: Default::default(),
         types: vec![],
         operations: vec![declaration.clone()],
     };

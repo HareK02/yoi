@@ -728,6 +728,38 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/ticket-mentions",
+            method: "get",
+            operation_id: "ticket_mentions",
+            request: None,
+            successes: &[("200", "TicketMentionsResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/conversation-comments",
+            method: "post",
+            operation_id: "ticket_conversation_comment",
+            request: Some("TicketConversationCommentRequest"),
+            successes: &[("200", "TicketConversationCommentReceipt")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/conversation-candidates",
+            method: "get",
+            operation_id: "ticket_conversation_candidates",
+            request: None,
+            successes: &[("200", "TicketConversationDirectory")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/tickets/{id}/conversation-members",
+            method: "get",
+            operation_id: "ticket_conversation_members",
+            request: None,
+            successes: &[("200", "TicketConversationDirectory")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/tickets/{id}/events",
             method: "post",
             operation_id: "ticket_event_append",
@@ -808,6 +840,14 @@ fn validate_repository_operations(
             operation_id: "repository_detail",
             request: None,
             successes: &[("200", "RepositoryDetailResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/repositories/{repository_key}/unregister",
+            method: "post",
+            operation_id: "repository_unregister",
+            request: Some("UnregisterWorkspaceRepositoryRequest"),
+            successes: &[("200", "UnregisterWorkspaceRepositoryResponse")],
         },
         OperationContract {
             error: "RepositoryApiError",
@@ -1463,8 +1503,8 @@ fn validate_operation_contracts(
                 let schema = problem.get("schema").ok_or_else(|| {
                     GenerationError::invalid("missing startup Problem Details schema")
                 })?;
-                require_schema_ref(schema, "StartupProblemDetails", operation.operation_id)?;
-                roots.insert("StartupProblemDetails".to_owned());
+                require_schema_ref(schema, "WorkerCreateProblemDetails", operation.operation_id)?;
+                roots.insert("WorkerCreateProblemDetails".to_owned());
             } else if !successes.contains_key(status.as_str()) {
                 collect_problem_error_schema(response, operation.operation_id, &mut roots)?;
             }

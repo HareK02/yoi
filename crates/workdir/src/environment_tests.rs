@@ -51,10 +51,14 @@ async fn remote_environment_matches_scoped_readonly_operations_without_rebasing_
     std::fs::create_dir(root.path().join("nested")).unwrap();
     std::fs::write(root.path().join("nested/file.txt"), "nested marker").unwrap();
     std::fs::write(root.path().join("file.txt"), "root decoy").unwrap();
-    let broker = WorkdirToolBroker::new(Arc::new(LocalWorkdirSession::new(
-        manifest::Scope::writable(root.path()).unwrap(),
-        root.path().to_path_buf(),
-    )));
+    let broker = WorkdirToolBroker::new(Arc::new(
+        LocalWorkdirSession::new(
+            manifest::Scope::writable(root.path()).unwrap(),
+            root.path().to_path_buf(),
+        )
+        .with_command_host(CommandHost::unconfined())
+        .unwrap(),
+    ));
     let lease = broker
         .scope(WorkdirToolScope {
             cwd: WorkdirPath::new("nested").unwrap(),

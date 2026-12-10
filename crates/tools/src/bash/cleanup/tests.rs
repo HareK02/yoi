@@ -165,7 +165,9 @@ impl Fixture {
             local: LocalWorkdirSession::new(
                 manifest::Scope::writable(root.path()).unwrap(),
                 root.path().into(),
-            ),
+            )
+            .with_command_host(CommandHost::unconfined())
+            .unwrap(),
             fault,
             cancelling: Default::default(),
             allow_drain: AtomicBool::new(false),

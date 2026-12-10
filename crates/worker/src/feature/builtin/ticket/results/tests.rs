@@ -100,13 +100,13 @@ fn creation_receipt_is_not_reinterpreted_as_a_complete_item_observation() {
 fn declared_ticket_results_validate_navigation_and_do_not_type_domain_strings_as_entries() {
     let descriptor = InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: None,
+        documentation: Default::default(),
         types: vec![],
         operations: ["query", "create", "read"]
             .into_iter()
             .map(|op| OperationDeclaration {
                 name: op.into(),
-                documentation: None,
+                documentation: Default::default(),
                 parameters: vec![],
                 returns: declaration(op, op == "read").unwrap(),
             })
@@ -224,11 +224,11 @@ fn lookup_and_record_results_publish_only_their_explicit_domain_reference_fields
         .unwrap_or_else(|_| panic!("{operation}"));
         let descriptor = InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
-            documentation: None,
+            documentation: Default::default(),
             types: vec![],
             operations: vec![OperationDeclaration {
                 name: operation.into(),
-                documentation: None,
+                documentation: Default::default(),
                 parameters: vec![],
                 returns: declaration(operation, !notification).unwrap(),
             }],
@@ -300,11 +300,11 @@ fn diagnostics_mr_origin_references_are_independent_of_capture_and_item_page() {
             assert!(output.get("entry").is_none());
             let descriptor = InterfaceDescriptor {
                 format: INTERFACE_FORMAT_V1.into(),
-                documentation: None,
+                documentation: Default::default(),
                 types: vec![],
                 operations: vec![OperationDeclaration {
                     name: "notification_diagnostics".into(),
-                    documentation: None,
+                    documentation: Default::default(),
                     parameters: vec![],
                     returns: declaration("notification_diagnostics", false).unwrap(),
                 }],

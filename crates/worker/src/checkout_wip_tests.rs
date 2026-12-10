@@ -892,7 +892,7 @@ async fn checkout_model_list_glob_grep_entries_are_lazy_and_never_become_tree_ed
         .unwrap();
     assert_eq!(
         entrance["object_signature"],
-        wip_text_view::render_object(&projection.object).unwrap()
+        wip_text_view::render_object_at(&projection.object, "/checkouts/main").unwrap()
     );
     assert!(entrance["interfaces"][0].get("signature").is_none());
     let definition = model_inspect(
@@ -1291,7 +1291,7 @@ impl ReadonlyBytes {
             kind: WipProjectionKind::Native,
             object: Object {
                 name: "virtual".into(),
-                description: None,
+                documentation: Default::default(),
                 interfaces: vec![contract.reference()],
                 r#ref: None,
                 validator: Some(self.captured.to_be_bytes().to_vec()),
@@ -1549,7 +1549,7 @@ fn common_contract_registration_rejects_descriptor_redefinition_and_domain_opera
         .push(ParameterDeclaration {
             name: "target_override".into(),
             required: false,
-            documentation: None,
+            documentation: Default::default(),
             r#type: TypeExpr::String,
         });
     assert!(matches!(

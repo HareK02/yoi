@@ -167,11 +167,15 @@ fn native_contract_exposes_records_enums_nullable_and_entry_without_tool_schema(
         TypeExpr::Union { .. }
     ));
     assert!(!fields.iter().find(|f| f.name == "line").unwrap().required);
-    // Tool mode intentionally accepts any severity string for Backend validation. Native has its
-    // own enum contract; equality with the Tool schema is not the acceptance criterion.
+    // Both surfaces reject unknown severities; the Tool schema references the shared enum.
+    let schema = Kind::Review.schema();
     assert_eq!(
-        Kind::Review.schema()["$defs"]["ReviewFindingInput"]["properties"]["severity"]["type"],
-        "string"
+        schema["$defs"]["ReviewFindingInput"]["properties"]["severity"]["$ref"],
+        "#/$defs/FindingSeverity"
+    );
+    assert_eq!(
+        schema["$defs"]["FindingSeverity"]["enum"],
+        json!(["blocker", "major", "minor", "note"])
     );
     assert!(
         convert(
@@ -286,7 +290,7 @@ async fn inspect_then_invoke_native_open_and_read_reaches_shared_domain() {
     runtime.invoke("/changes".into(), crate::wip::root_reference(MERGE_REQUEST_COLLECTION_INTERFACE), "open".into(),
         json!({"ticket":"/cases/T-797","repository":{"key":"main","source":"work","target":"develop"}}), ToolExecutionContext::direct()).await.unwrap();
     let item = inspect_interface(&runtime, "/changes/MR-1").await;
-    assert!(item.contains("operation read("));
+    assert!(item.contains("operation read\n"));
     assert!(item.contains("findings?:"));
     assert!(!item.contains("merge_request_id:"));
     for (operation, input) in [(

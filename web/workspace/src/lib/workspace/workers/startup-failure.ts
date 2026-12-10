@@ -12,9 +12,9 @@ import type {
   StartupFailurePhase,
   StartupIoKind,
   StartupPersistenceOutcome,
-  StartupProblemDetails,
   StartupProblemFacts,
   StartupStage,
+  WorkerCreateProblemDetails,
 } from "#lib/generated/worker-launch-api.ts";
 import { readBoundedJson } from "#lib/workspace/api/http.ts";
 import { parseBrowserCreateWorkerResponse } from "#lib/workspace/api/workers.ts";
@@ -32,7 +32,10 @@ import type {
   FailureReceipt,
 } from "#lib/workspace/failure/receive.ts";
 
-type StartupCause = StartupProblemDetails["yoi_failure"]["details"];
+type StartupCause = Extract<
+  WorkerCreateProblemDetails,
+  { yoi_startup: StartupProblemFacts }
+>["yoi_failure"]["details"];
 export type StartupReceipt = FailureReceipt<StartupCause, StartupProblemFacts>;
 class UnsupportedContract extends Error {}
 const unsupported = (): never => {

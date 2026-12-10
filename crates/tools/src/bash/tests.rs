@@ -140,7 +140,9 @@ fn fixture_with_output(
         local: LocalWorkdirSession::new(
             manifest::Scope::writable(dir.path()).unwrap(),
             dir.path().into(),
-        ),
+        )
+        .with_command_host(CommandHost::unconfined())
+        .unwrap(),
         ends_at: tokio::time::Instant::now() + std::time::Duration::from_secs(duration),
         timeout: AtomicU64::new(0),
         starts: AtomicUsize::new(0),

@@ -651,10 +651,14 @@ mod tests {
 
     fn session(root: &TempDir, client: Arc<dyn WorkspaceClient>) -> WorkdirSessionHandle {
         authorized_workdir_session(
-            Arc::new(LocalWorkdirSession::new(
-                manifest::Scope::writable(root.path()).unwrap(),
-                root.path().to_path_buf(),
-            )),
+            Arc::new(
+                LocalWorkdirSession::new(
+                    manifest::Scope::writable(root.path()).unwrap(),
+                    root.path().to_path_buf(),
+                )
+                .with_command_host(workdir::CommandHost::unconfined())
+                .unwrap(),
+            ),
             client,
             "attachment-id".into(),
         )

@@ -214,10 +214,19 @@ impl WorkspaceClient for Router {
                 }
             });
             return Ok(if status != 200 {
+                use workdir::authorization::{
+                    HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                    HostAuthorizationReason as R,
+                };
+                let diagnostic = match status {
+                    401 | 403 => F::local(C::Denied, R::HostDenied),
+                    503 => F::local(C::Unavailable, R::HostUnavailable),
+                    _ => F::local(C::RequestFailed, R::RequestFailed),
+                };
                 WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status,
-                    body: "{}".into(),
+                    body: serde_json::json!({"error":"authorization", "message":"Host authorization failed", "authorization":diagnostic}).to_string(),
                 }
             } else {
                 let resource = scope
@@ -775,8 +784,8 @@ async fn workspace_config_production_revocation_ro_cross_workspace_and_cache_iso
         .unwrap();
     let descriptor: Json = serde_json::from_str(&descriptor).unwrap();
     let signature = descriptor["interface_signature"].as_str().unwrap();
-    assert!(signature.contains("operation read("));
-    assert!(!signature.contains("operation write("));
+    assert!(signature.contains("operation read\n"));
+    assert!(!signature.contains("operation write\n"));
     assert!(
         call(&runtime, path, "write", json!({"content":"DENIED"}))
             .await

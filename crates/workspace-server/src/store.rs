@@ -182,7 +182,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 152;
+const LATEST_SCHEMA_VERSION: i64 = 154;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -197,10 +197,14 @@ pub(crate) mod managed_workdirs;
 mod memory_retirement;
 #[path = "store/objective_retirement.rs"]
 mod objective_retirement;
+#[path = "store/repository_unregistration.rs"]
+mod repository_unregistration;
 #[path = "runtime_enrollment_store.rs"]
 mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
+#[path = "store/ticket_comment_inputs.rs"]
+mod ticket_comment_inputs;
 #[path = "store/ticket_worker_separation.rs"]
 mod ticket_worker_separation;
 pub(crate) use feature_worker_launch::SavedFeatureWorkerLaunch;
@@ -438,6 +442,16 @@ const MIGRATIONS: &[Migration] = &[
         version: 152,
         name: external_workdir_retirement::MIGRATION_NAME,
         apply: external_workdir_retirement::migrate,
+    },
+    Migration {
+        version: 153,
+        name: ticket_comment_inputs::MIGRATION_NAME,
+        apply: ticket_comment_inputs::migrate,
+    },
+    Migration {
+        version: 154,
+        name: repository_unregistration::MIGRATION_NAME,
+        apply: repository_unregistration::migrate,
     },
 ];
 
@@ -1352,6 +1366,11 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         worker: &RuntimeWorkerRef,
     ) -> Result<Option<String>>;
+    fn worker_resource_keys(
+        &self,
+        workspace_id: &str,
+        workers: &std::collections::BTreeSet<RuntimeWorkerRef>,
+    ) -> Result<std::collections::BTreeMap<RuntimeWorkerRef, String>>;
     fn resolve_worker_resource_reference(
         &self,
         workspace_id: &str,
@@ -1737,6 +1756,16 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
             .find(|repository| repository.repository_key == repository_key))
     }
     fn list_repositories(&self, workspace_id: &str) -> Result<Vec<RepositoryRecord>>;
+    fn repository_was_unregistered(&self, workspace_id: &str, repository_key: &str)
+    -> Result<bool>;
+    fn unregister_repository(
+        &self,
+        workspace_id: &str,
+        repository_key: &str,
+        actor_account_id: &str,
+        request: &server_api::UnregisterWorkspaceRepositoryRequest,
+        now: &str,
+    ) -> Result<server_api::UnregisterWorkspaceRepositoryResponse>;
 
     fn put_flow_source_for_kind(
         &self,
@@ -5515,6 +5544,38 @@ fn insert_workspace_runtime_binding_audit(
 
 #[async_trait]
 impl ControlPlaneStore for SqliteWorkspaceStore {
+    /// Batch display lookup against retained keys only; registry and Runtime access are unrelated.
+    fn worker_resource_keys(
+        &self,
+        workspace_id: &str,
+        workers: &std::collections::BTreeSet<RuntimeWorkerRef>,
+    ) -> Result<std::collections::BTreeMap<RuntimeWorkerRef, String>> {
+        if workers.is_empty() {
+            return Ok(Default::default());
+        }
+        let ids =
+            serde_json::to_string(&workers.iter().map(worker_resource_id).collect::<Vec<_>>())
+                .map_err(|error| Error::Store(error.to_string()))?;
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT resource_id, resource_key FROM workspace_resource_keys
+                 WHERE workspace_id = ?1 AND resource_kind = 'worker'
+                 AND resource_id IN (SELECT value FROM json_each(?2))",
+            )?;
+            let rows = statement.query_map(params![workspace_id, ids], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.map(|row| {
+                let (id, key) = row?;
+                let worker = parse_worker_resource_id(&id).ok_or_else(|| {
+                    Error::Store("Invalid retained Worker resource identity".into())
+                })?;
+                Ok((worker, key))
+            })
+            .collect()
+        })
+    }
+
     fn workspace_account_has_access(&self, workspace: &str, account: &str) -> Result<bool> {
         self.with_conn(|conn| workspace_members::access(conn, workspace, account))
     }
@@ -7253,6 +7314,31 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         repository_key: &str,
     ) -> Result<Option<RepositoryRecord>> {
         self.with_conn(|conn| read_repository_by_key(conn, workspace_id, repository_key))
+    }
+
+    fn repository_was_unregistered(
+        &self,
+        workspace_id: &str,
+        repository_key: &str,
+    ) -> Result<bool> {
+        self.repository_was_unregistered_impl(workspace_id, repository_key)
+    }
+
+    fn unregister_repository(
+        &self,
+        workspace_id: &str,
+        repository_key: &str,
+        actor_account_id: &str,
+        request: &server_api::UnregisterWorkspaceRepositoryRequest,
+        now: &str,
+    ) -> Result<server_api::UnregisterWorkspaceRepositoryResponse> {
+        self.unregister_repository_impl(
+            workspace_id,
+            repository_key,
+            actor_account_id,
+            request,
+            now,
+        )
     }
 
     fn list_repositories(&self, workspace_id: &str) -> Result<Vec<RepositoryRecord>> {
@@ -15479,6 +15565,10 @@ fn create_workspace_schema_structure_from_sql(
                 ticket::TICKET_ASSIGNMENT_SCHEMA_SQL,
             )
             .replace(
+                "-- Repository registration removal schema is composed by store.rs.",
+                repository_unregistration::SCHEMA,
+            )
+            .replace(
                 "-- Subject deletion schema is composed by store.rs.",
                 include_str!("subject_deletion_schema.sql"),
             ),
@@ -18342,6 +18432,7 @@ mod tests {
                 (150, runtime_enrollment_store::MIGRATION_NAME),
                 (151, ticket_worker_separation::MIGRATION_NAME),
                 (152, external_workdir_retirement::MIGRATION_NAME),
+                (153, ticket_comment_inputs::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18756,6 +18847,12 @@ mod tests {
         }
         if version >= 151 {
             ticket_worker_separation::migrate(&conn).unwrap();
+        }
+        if version >= 152 {
+            external_workdir_retirement::migrate(&conn).unwrap();
+        }
+        if version >= 153 {
+            ticket_comment_inputs::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

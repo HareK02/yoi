@@ -69,25 +69,25 @@ pub(super) fn attach_projection(feature: &WorkspaceConfigFeature) -> WipProjecti
     let interface = "yoi.workspace-config/attachment/v1";
     let descriptor = InterfaceDescriptor {
         format: INTERFACE_FORMAT_V1.into(),
-        documentation: Some(Documentation {
+        documentation: Documentation {
             summary: "Attach this Workspace's logical configuration".into(),
-            details: Some("Uses the same Backend ledger operation as /workspace-config. Default access is the effective grant; explicit read_write is never downgraded. No host path, Workdir session or Bash capability is created.".into()),
-        }),
+            details: "Uses the same Backend ledger operation as /workspace-config. Default access is the effective grant; explicit read_write is never downgraded. No host path, Workdir session or Bash capability is created.".into(),
+        },
         types: Vec::new(),
         operations: vec![OperationDeclaration {
             name: "attach".into(),
-            documentation: Some(Documentation {
+            documentation: Documentation {
                 summary: "Attach or resolve the existing workspace-config connection".into(),
-                details: None,
-            }),
+                details: String::new(),
+            },
             parameters: vec![ParameterDeclaration {
                 name: "access".into(),
                 required: false,
-                documentation: None,
+                documentation: Default::default(),
                 r#type: TypeExpr::String,
             }],
             returns: ReturnDeclaration {
-                documentation: None,
+                documentation: Default::default(),
                 r#type: TypeExpr::Json,
             },
         }],
@@ -99,7 +99,10 @@ pub(super) fn attach_projection(feature: &WorkspaceConfigFeature) -> WipProjecti
         kind: WipProjectionKind::Native,
         object: Object {
             name: ATTACHMENT_ALIAS.into(),
-            description: Some("Logical Workspace configuration attachment entrance".into()),
+            documentation: wip_protocol::Documentation {
+                summary: "Logical Workspace configuration attachment entrance".into(),
+                details: String::new(),
+            },
             interfaces: vec![crate::wip::root_reference(interface)],
             r#ref: None,
             // Attaching does not modify config content. The content subtree will

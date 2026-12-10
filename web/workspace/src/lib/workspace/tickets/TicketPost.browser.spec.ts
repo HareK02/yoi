@@ -3,17 +3,18 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import type { TicketEventDetail } from "#lib/generated/ticket-api.ts";
 import TicketPost from "./TicketPost.svelte";
+import { parseTicketEvent } from "#lib/workspace/api/ticket-browser.ts";
 
 afterEach(cleanup);
 function post(overrides: Partial<TicketEventDetail> = {}): TicketEventDetail {
   return { sequence: 0, event_ref: "post-1", kind: "comment", is_initial: true,
     author: "Mika", at: "2026-10-12T09:00:00Z", body: "Original request",
-    editable: true, body_truncated: false, body_digest: "a".repeat(64), edited_at: null, edited_by: null,
+    editable: true, body_truncated: false, body_digest: "a".repeat(64), edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null,
     attributes: {}, references: [], ...overrides };
 }
 
 test.each([true, false])("initial=%s has the same author, timestamp and body-only edit action", async (is_initial) => {
-  const value = post({ is_initial });
+  const value = post({ is_initial, attributes: is_initial ? {} : { assignment_id: "assignment-1", input_event_id: "input-1" } });
   const save = vi.fn(async () => {});
   const load = vi.fn(async () => value);
   const view = render(TicketPost, { post: value, busy: false, load, save });
@@ -21,11 +22,43 @@ test.each([true, false])("initial=%s has the same author, timestamp and body-onl
   expect(view.container.querySelector("time")?.dateTime).toBe(value.at);
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", value.body);
+  expect(view.getByText("Editing a comment does not resend it. Send additional content as a new comment.")).toBeTruthy();
   expect(view.queryByRole("textbox", { name: "Title" })).toBeNull();
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), { target: { value: "Revised request" } });
   await fireEvent.click(view.getByRole("button", { name: "Save post" }));
   await waitFor(() => expect(save).toHaveBeenCalledWith(value, "Revised request"));
-  expect(load).not.toHaveBeenCalled();
+  expect(load).toHaveBeenCalledWith(value);
+});
+
+test.each([true, false])("initial=%s renders distinct retained Worker references without identity leaks or links", (is_initial) => {
+  const value = post({ is_initial, editable: false,
+    author: "worker:runtime-a/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", author_worker_key: "W-1000",
+    edited_by: "worker:runtime-b/01a20e6d-0ec3-7ef3-933c-ccc80d10f03a", edited_by_worker_key: "W-1001",
+    edited_at: "2026-10-13T11:30:00Z" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getByText("W-1000")).toBeTruthy();
+  expect(view.container.querySelector(".ticket-post-edited")?.textContent).toContain("by W-1001");
+  expect(view.container.textContent).not.toContain("01a20e6d");
+  expect(view.container.textContent).not.toContain("runtime-");
+  expect(view.queryByRole("link")).toBeNull();
+  expect(view.queryByRole("button", { name: "Edit post" })).toBeNull();
+});
+
+test.each([null, "not-a-formal-key"])("unresolved or inaccessible Worker reference %s has a safe fallback", (author_worker_key) => {
+  const value = post({ author: "worker:private-runtime/secret-worker-id", author_worker_key,
+    edited_by: "worker:missing-runtime/secret-editor-id", edited_by_worker_key: null, edited_at: "2026-10-13T11:30:00Z" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getAllByText(/Worker \(reference unavailable\)/)).toHaveLength(2);
+  expect(view.container.textContent).not.toContain("secret-");
+  expect(view.container.textContent).not.toContain("runtime");
+  expect(view.queryByRole("link")).toBeNull();
+});
+
+test("a User display value is not inferred from a key alone", () => {
+  const value = post({ author: "Mika", author_worker_key: "W-1000" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getByText("Mika")).toBeTruthy();
+  expect(view.queryByText("W-1000")).toBeNull();
 });
 
 test("non-editable and unknown-author posts do not infer authorship or editing permission", () => {
@@ -44,10 +77,56 @@ test("edited metadata is separate from the preserved original author and time", 
   expect(Array.from(view.container.querySelectorAll("time")).map((time) => time.dateTime)).toEqual([value.at, value.edited_at]);
 });
 
-test.each(["close", "state_changed", "assignment_answer", "plan", "decision", "implementation_report"])("immutable %s records never offer post editing", (kind) => {
+test.each(["close", "state_changed", "plan", "implementation_report"])("immutable %s records never offer post editing", (kind) => {
   const value = post({ kind, is_initial: false });
   const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
   expect(view.queryByRole("button", { name: "Edit post" })).toBeNull();
+});
+
+test.each([false, true])("edited comment discloses its frozen sent text (shortened=%s), while ordinary and unchanged comments do not", async (body_truncated) => {
+  const ordinary = parseTicketEvent(post({ is_initial: false, body: "Ordinary comment" }));
+  expect(ordinary).not.toHaveProperty("sent_input");
+  const view = render(TicketPost, { post: ordinary, busy: false, load: async () => ordinary, save: async () => {} });
+  expect(view.getByText("Ordinary comment")).toBeTruthy();
+  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
+  expect(view.getByRole("button", { name: "Edit post" })).toBeTruthy();
+
+  const sent_input = { assignment_id: "assignment-1", body: "Original submitted text", body_truncated };
+  const edited = parseTicketEvent(post({ is_initial: false, body: "Edited comment text", sent_input, edited_at: "2026-10-13T11:30:00Z", edited_by: "Rin" }));
+  expect(edited.sent_input).toEqual(sent_input);
+  await view.rerender({ post: edited });
+  expect(view.getByText("Edited comment text")).toBeTruthy();
+  const disclosure = view.container.querySelector<HTMLDetailsElement>(".ticket-sent-input")!;
+  expect(disclosure.open).toBe(false);
+  expect(disclosure.querySelector("summary")?.textContent).toBe("Original text sent to Subject");
+  expect(disclosure.textContent).toContain("Original submitted text");
+  expect(disclosure.textContent?.includes("This sent text is shortened.")).toBe(body_truncated);
+  expect(view.getByRole("button", { name: "Edit post" })).toBeTruthy();
+
+  await view.rerender({ post: parseTicketEvent({ ...edited, body: sent_input.body, body_truncated }) });
+  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
+});
+
+test("null sent input is absent under the optional-nullable API contract and never replaces current text", () => {
+  const value = parseTicketEvent(post({ body: "Current text", sent_input: null }));
+  expect(value).not.toHaveProperty("sent_input");
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
+  expect(view.getByText("Current text")).toBeTruthy();
+  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
+});
+
+test.each([
+  ["extra private request field", { assignment_id: "assignment-1", body: "Sent text", body_truncated: false, runtime_request: {} }],
+  ["missing assignment", { body: "Sent text", body_truncated: false }],
+  ["missing body", { assignment_id: "assignment-1", body_truncated: false }],
+  ["missing truncation flag", { assignment_id: "assignment-1", body: "Sent text" }],
+  ["non-string assignment", { assignment_id: 1, body: "Sent text", body_truncated: false }],
+  ["non-string body", { assignment_id: "assignment-1", body: 1, body_truncated: false }],
+  ["non-boolean truncation flag", { assignment_id: "assignment-1", body: "Sent text", body_truncated: "false" }],
+  ["oversized assignment", { assignment_id: "a".repeat(262_145), body: "Sent text", body_truncated: false }],
+  ["oversized body", { assignment_id: "assignment-1", body: "a".repeat(262_145), body_truncated: false }],
+])("sent input parser rejects %s", (_label, sent_input) => {
+  expect(() => parseTicketEvent({ ...post(), sent_input })).toThrow();
 });
 
 test("truncated post fetches the full body and its observation before editing", async () => {
@@ -78,7 +157,7 @@ test("conflicts retain the draft and stale digest until explicit discard and rel
   const value = post();
   const current = post({ body: "Another editor's update", body_digest: "c".repeat(64) });
   const save = vi.fn(async () => { throw new Error("HTTP (409)"); });
-  const load = vi.fn(async () => current);
+  const load = vi.fn(async () => current).mockResolvedValueOnce(value);
   const view = render(TicketPost, { post: value, busy: false, load, save });
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), { target: { value: "My draft" } });
@@ -87,7 +166,7 @@ test("conflicts retain the draft and stale digest until explicit discard and rel
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", "My draft");
   expect(view.getByRole("button", { name: "Save post" })).toHaveProperty("disabled", true);
   expect(save).toHaveBeenCalledWith(value, "My draft");
-  expect(load).not.toHaveBeenCalled();
+  expect(load).toHaveBeenCalledWith(value);
   await fireEvent.click(view.getByRole("button", { name: "Discard draft and load current post" }));
   await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", current.body));
   expect(view.getByRole("button", { name: "Save post" })).toHaveProperty("disabled", false);

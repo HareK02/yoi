@@ -30,7 +30,7 @@ fn projection(path: &str, scope: &str, name: &str, calls: Arc<AtomicUsize>) -> W
         kind: WipProjectionKind::Native,
         object: Object {
             name: path.rsplit('/').next().unwrap().into(),
-            description: None,
+            documentation: Default::default(),
             interfaces: vec![interface.clone()],
             r#ref: Some(format!("object:{path}")),
             validator: None,
@@ -38,14 +38,14 @@ fn projection(path: &str, scope: &str, name: &str, calls: Arc<AtomicUsize>) -> W
         interface,
         descriptor: InterfaceDescriptor {
             format: INTERFACE_FORMAT_V1.into(),
-            documentation: None,
+            documentation: Default::default(),
             types: vec![],
             operations: vec![OperationDeclaration {
                 name: "read".into(),
-                documentation: None,
+                documentation: Default::default(),
                 parameters: vec![],
                 returns: ReturnDeclaration {
-                    documentation: None,
+                    documentation: Default::default(),
                     r#type: TypeExpr::String,
                 },
             }],

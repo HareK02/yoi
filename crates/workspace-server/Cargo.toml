@@ -74,6 +74,7 @@ webauthn-rs = { workspace = true, features = ["conditional-ui"] }
 webauthn-rs-proto = "0.5.5"
 
 [dev-dependencies]
+yoi-workspace-server = { path = ".", features = ["test-support"] }
 client.workspace = true
 worker-runtime = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true, features = ["hooks"] }

@@ -956,7 +956,7 @@ async fn run_typed(
         return Ok(());
     };
     let command_host = if options.permissions.command {
-        workdir::CommandHost::from_environment()?
+        workdir::CommandHost::from_config_dir(manifest::paths::config_dir().as_deref())?
     } else {
         Arc::new(workdir::CommandHost::default())
     };
@@ -1761,6 +1761,8 @@ mod tests {
             BoundedReadLimits::EXTERNAL_DEFAULT,
             workdir::WorkdirSessionCapabilities::ALL,
         )
+        .unwrap()
+        .with_command_host(workdir::CommandHost::unconfined())
         .unwrap();
         let request = workdir::CommandRequest {
             start_id: "01900000-0000-7000-8000-000000000001".into(),

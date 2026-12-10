@@ -1058,7 +1058,7 @@ async fn assignment_answer_replay_returns_saved_event_without_new_assignment_or_
         .with_conn(|conn| {
             assert_eq!(
                 conn.query_row(
-                    "SELECT count(*) FROM typed_ticket_events WHERE kind='assignment_answer'",
+                    "SELECT count(*) FROM typed_ticket_events WHERE kind='comment' AND event_index>=0",
                     [],
                     |r| r.get::<_, i64>(0)
                 )?,
@@ -1109,7 +1109,7 @@ async fn assignment_answer_receipt_failure_rolls_back_body_audit_and_ticket_touc
         .with_conn(|conn| {
             assert_eq!(
                 conn.query_row(
-                    "SELECT count(*) FROM typed_ticket_events WHERE kind='assignment_answer'",
+                    "SELECT count(*) FROM typed_ticket_events WHERE kind='comment' AND event_index>=0",
                     [],
                     |r| r.get::<_, i64>(0)
                 )?,
@@ -1304,7 +1304,7 @@ async fn assignment_answer_concurrent_exact_retry_on_two_connections_creates_one
     });
     assert_eq!(results.0, results.1);
     store.with_conn(|conn| {
-        assert_eq!(conn.query_row("SELECT count(*) FROM typed_ticket_events WHERE kind='assignment_answer'",[],|r| r.get::<_,i64>(0))?,1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM typed_ticket_events WHERE kind='comment' AND event_index>=0",[],|r| r.get::<_,i64>(0))?,1);
         assert_eq!(conn.query_row("SELECT count(*) FROM typed_ticket_assignment_tracking_operations WHERE operation_key='concurrent-answer'",[],|r| r.get::<_,i64>(0))?,1);
         Ok(())
     }).unwrap();

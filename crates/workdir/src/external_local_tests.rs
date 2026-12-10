@@ -481,6 +481,8 @@ async fn source_policy_siblings_share_command_handles_and_keep_pinned_cwd() {
         BoundedReadLimits::EXTERNAL_DEFAULT,
         WorkdirSessionCapabilities::ALL,
     )
+    .unwrap()
+    .with_command_host(crate::CommandHost::unconfined())
     .unwrap();
     let mut policy = source_policy();
     policy
@@ -703,6 +705,8 @@ async fn external_command_permission_is_explicit_and_independent_from_file_acces
         BoundedReadLimits::new(4096, 1024).unwrap(),
         WorkdirSessionCapabilities::COMMAND_ONLY,
     )
+    .unwrap()
+    .with_command_host(crate::CommandHost::unconfined())
     .unwrap();
 
     assert_eq!(
