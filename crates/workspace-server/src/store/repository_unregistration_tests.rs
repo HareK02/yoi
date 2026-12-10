@@ -119,7 +119,7 @@ fn repository_unregister_references_are_typed_blockers_not_cascades() {
         ),
         (
             Blocker::MergeRequest,
-            "INSERT INTO merge_requests(workspace_id,merge_request_id,repository_id,state,selector_from,selector_to,created_at,updated_at) VALUES('ws','mr','registration-one','{\"kind\":\"canceled\"}','source','develop','1','1')",
+            "INSERT INTO merge_requests(workspace_id,merge_request_id,repository_id,state,selector_from,selector_to,created_at,updated_at) VALUES('ws','mr','registration-one','{\"kind\":\"canceled\",\"from\":{\"kind\":\"implementation\"}}','source','develop','1','1')",
         ),
         (
             Blocker::Workdir,
