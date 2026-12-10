@@ -908,8 +908,34 @@ async fn journal_receiver_storage_failures_preserve_common_outcome_and_reopen_sa
         )
         .await
         .expect("failed domain receiver must wake recovery shutdown");
-        let reopened = f.reopened_api();
         let child = &dispatched.job.request.job_id;
+        assert!(job_result_consumers::consume(api, child, &dispatched.attempt.attempt_id).is_err());
+        // Reopen must validate the real catalog shape, not accept our persistent
+        // fault trigger as a product schema. Reapply the fault after reopening.
+        if cut == "input_retirement" {
+            api.config_store
+                .with_conn(|conn| {
+                    conn.execute_batch("DROP TRIGGER injected_input_retirement")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let reopened = f.reopened_api();
+        assert_eq!(
+            reopened
+                .config_store
+                .job_result_handling(api.workspace_id(), child, &dispatched.attempt.attempt_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        if cut == "input_retirement" {
+            reopened.config_store.with_conn(|conn| {
+                conn.execute_batch("CREATE TRIGGER injected_input_retirement BEFORE UPDATE OF input_disposition ON backend_jobs WHEN NEW.input_disposition='reclaimed' BEGIN SELECT RAISE(ABORT,'injected retirement failure'); END")?;
+                Ok(())
+            }).unwrap();
+        }
         let outcome = reopened
             .store
             .get_backend_job(api.workspace_id(), child)
