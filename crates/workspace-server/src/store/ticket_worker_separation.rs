@@ -24,32 +24,53 @@ pub(super) fn legacy_worker_veto_schema() -> Result<&'static str> {
 }
 
 pub(super) fn verify_ticket_boundary(conn: &Connection, current_ticket: bool) -> Result<()> {
-    let component_error = |error| {
-        Error::Store(format!(
-            "Workspace Ticket schema boundary verification failed: {error}"
-        ))
-    };
-    if current_ticket {
-        ticket::verify_sqlite_ticket_schema(conn).map_err(component_error)?;
+    if !current_ticket {
+        return verify_workspace_ticket_boundary(conn, 150);
+    }
+    let workspace_version = current_schema_version(conn)?;
+    if workspace_version != 0 {
+        return verify_workspace_ticket_boundary(conn, workspace_version);
+    }
+    // Shared Host composition runs before its receipt exists. Both the frozen
+    // Ticket18 reference and the fresh current schema have related Workers;
+    // owning Workspace history verification below pins their exact boundary.
+    ticket::verify_historical_sqlite_ticket_schema(
+        conn,
+        ticket::HistoricalTicketSchemaTarget::RelatedWorkers18,
+    )
+    .map_err(component_error)
+}
+
+fn component_error(error: ticket::TicketError) -> Error {
+    Error::Store(format!(
+        "Workspace Ticket schema boundary verification failed: {error}"
+    ))
+}
+
+pub(super) fn verify_workspace_ticket_boundary(
+    conn: &Connection,
+    workspace_version: i64,
+) -> Result<()> {
+    if workspace_version >= 153 {
+        return ticket::verify_sqlite_ticket_schema(conn).map_err(component_error);
+    }
+    let (target, expected) = if workspace_version >= 151 {
+        (ticket::HistoricalTicketSchemaTarget::RelatedWorkers18, 18)
     } else {
-        // The component historical API verifies the actual supported version at
-        // or above its boundary. Published Workspace146..150 specifically carried
-        // Ticket17, so also reject a premature component upgrade, without repair.
-        ticket::verify_historical_sqlite_ticket_schema(
-            conn,
-            ticket::HistoricalTicketSchemaTarget::PlanRetired17,
-        )
-        .map_err(component_error)?;
-        let version: i64 = conn.query_row(
-            "SELECT MAX(version) FROM ticket_schema_migrations",
-            [],
-            |row| row.get(0),
-        )?;
-        if version != 17 {
-            return Err(Error::Store(
-                "retained Workspace schema requires the published Ticket17 boundary".into(),
-            ));
-        }
+        (ticket::HistoricalTicketSchemaTarget::PlanRetired17, 17)
+    };
+    ticket::verify_historical_sqlite_ticket_schema(conn, target).map_err(component_error)?;
+    // The historical component API also accepts supported later versions. A
+    // retained Workspace must carry exactly its published component generation.
+    let version: i64 = conn.query_row(
+        "SELECT MAX(version) FROM ticket_schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version != expected {
+        return Err(Error::Store(format!(
+            "retained Workspace schema requires the published Ticket{expected} boundary"
+        )));
     }
     Ok(())
 }
@@ -154,9 +175,11 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     storage_formats::verify_history(&tx, 150)?;
     // The component owns relation DDL and legacy provenance conversion. In
     // particular, pending assignment-operation claims are not success evidence.
-    ticket::migrate_sqlite_ticket_schema_in_transaction(&tx).map_err(|error| {
-        Error::Store(format!("Ticket Worker relation migration failed: {error}"))
-    })?;
+    ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
+        &tx,
+        ticket::HistoricalTicketSchemaTarget::RelatedWorkers18,
+    )
+    .map_err(|error| Error::Store(format!("Ticket Worker relation migration failed: {error}")))?;
     tx.execute_batch(REMOVE_WORKER_VETOES)?;
     managed_workdirs::migrate_managed_workdir_operations(&tx)?;
     migrate_spawn_workdir_connections(&tx)?;
@@ -422,7 +445,10 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
             let before = snapshot(&conn);
             let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
             assert_eq!(plan.current_schema_version, version);
-            assert_eq!(plan.migrations.last().unwrap().version, 151);
+            assert_eq!(
+                plan.migrations.last().unwrap().version,
+                LATEST_SCHEMA_VERSION
+            );
             assert_eq!(
                 snapshot(&conn),
                 before,
@@ -490,7 +516,7 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
         drop(conn);
         drop(SqliteWorkspaceStore::open_for_test(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
-        storage_formats::verify_history(&conn, 151).unwrap();
+        storage_formats::verify_history(&conn, LATEST_SCHEMA_VERSION).unwrap();
     }
 
     #[test]
@@ -515,16 +541,16 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
         let latest = storage_formats::current_reference().unwrap();
         latest
             .execute(
-                "INSERT INTO __yoi_schema_migrations(version,name) VALUES(151,?1)",
-                [SCHEMA_BASELINE_NAME],
+                "INSERT INTO __yoi_schema_migrations(version,name) VALUES(?1,?2)",
+                params![LATEST_SCHEMA_VERSION, SCHEMA_BASELINE_NAME],
             )
             .unwrap();
-        storage_formats::verify_history(&latest, 151).unwrap();
+        storage_formats::verify_history(&latest, LATEST_SCHEMA_VERSION).unwrap();
         latest
             .execute_batch(legacy_worker_veto_schema().unwrap())
             .unwrap();
         let before = snapshot(&latest);
-        assert!(storage_formats::verify_history(&latest, 151).is_err());
+        assert!(storage_formats::verify_history(&latest, LATEST_SCHEMA_VERSION).is_err());
         assert_eq!(snapshot(&latest), before);
     }
 }

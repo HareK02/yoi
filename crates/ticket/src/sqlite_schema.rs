@@ -12,8 +12,11 @@ use crate::{Result, TicketError, sqlite_err};
 
 const MIGRATION_TABLE: &str = "ticket_schema_migrations";
 const MAX_SCHEMA_DIAGNOSTICS: usize = 32;
-const LATEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 18;
-const OLDEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 16;
+const LATEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 19;
+const OLDEST_SQLITE_TICKET_SCHEMA_VERSION: i64 = 17;
+// Frozen Host composition may still encounter 16 before advancing its own schema.
+// It is not a supported standalone/startup preimage.
+const OLDEST_HISTORICAL_HOST_TICKET_SCHEMA_VERSION: i64 = 16;
 const BASELINE_MIGRATION_NAME: &str = "ticket schema baseline";
 
 #[derive(Clone, Copy)]
@@ -317,20 +320,25 @@ pub fn migrate_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
 
 /// Startup-only historical composition targets retained by Workspace migrations.
 /// These are frozen component boundaries, not selectable request schemas or a
-/// way to restore legacy execution authority. Current stores must use the latest
-/// composer and request paths must use read-only verification instead.
+/// way to restore legacy execution authority. The frozen Host preimage includes
+/// component 16; standalone startup accepts only the current three generations.
+/// Current stores must use the latest composer and request paths must use read-only
+/// verification instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoricalTicketSchemaTarget {
     /// Work decomposition, before retiring historical orchestration records.
     ParentLinks16,
     /// Retired orchestration records, before related Worker evidence.
     PlanRetired17,
+    /// Related Worker evidence, before consolidating user posts into comments.
+    RelatedWorkers18,
 }
 impl HistoricalTicketSchemaTarget {
     fn shape(self) -> TicketSchemaShape {
         match self {
             Self::ParentLinks16 => TicketSchemaShape::ParentLinks16,
             Self::PlanRetired17 => TicketSchemaShape::PlanRetired17,
+            Self::RelatedWorkers18 => TicketSchemaShape::RelatedWorkers18,
         }
     }
 }
@@ -356,7 +364,7 @@ pub fn migrate_historical_sqlite_ticket_schema_in_transaction(
 /// A savepoint rolls back this component on failure without committing host work.
 /// Already-current schemas are verified, never repaired or backfilled.
 pub fn migrate_sqlite_ticket_schema_in_transaction(connection: &Connection) -> Result<()> {
-    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::RelatedWorkers18)
+    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::Comments19)
 }
 
 fn migrate_ticket_schema_to_in_transaction(
@@ -394,8 +402,11 @@ fn migrate_ticket_schema_to_in_transaction(
                 )
                 .map_err(sqlite_err)?;
         } else {
-            let version =
-                recognized_schema_version_through(&applied, target.recognition_ceiling())?;
+            let version = recognized_schema_version_between(
+                &applied,
+                target.recognition_floor(),
+                target.recognition_ceiling(),
+            )?;
             verify_ticket_schema_shape(connection, TicketSchemaShape::from_version(version))?;
             if version >= target.version() {
                 return Ok(());
@@ -425,8 +436,9 @@ enum TicketSchemaShape {
     ParentLinks16,
     PlanRetired17,
     RelatedWorkers18,
+    Comments19,
     #[cfg(test)]
-    TestNext19,
+    TestNext20,
 }
 impl TicketSchemaShape {
     fn from_version(version: i64) -> Self {
@@ -434,8 +446,9 @@ impl TicketSchemaShape {
             16 => Self::ParentLinks16,
             17 => Self::PlanRetired17,
             18 => Self::RelatedWorkers18,
+            19 => Self::Comments19,
             #[cfg(test)]
-            19 => Self::TestNext19,
+            20 => Self::TestNext20,
             _ => unreachable!(),
         }
     }
@@ -444,8 +457,18 @@ impl TicketSchemaShape {
             Self::ParentLinks16 => 16,
             Self::PlanRetired17 => 17,
             Self::RelatedWorkers18 => 18,
+            Self::Comments19 => 19,
             #[cfg(test)]
-            Self::TestNext19 => 19,
+            Self::TestNext20 => 20,
+        }
+    }
+
+    fn recognition_floor(self) -> i64 {
+        match self {
+            Self::ParentLinks16 | Self::PlanRetired17 => {
+                OLDEST_HISTORICAL_HOST_TICKET_SCHEMA_VERSION
+            }
+            _ => OLDEST_SQLITE_TICKET_SCHEMA_VERSION,
         }
     }
 
@@ -463,7 +486,11 @@ pub fn verify_historical_sqlite_ticket_schema(
     connection: &Connection,
     target: HistoricalTicketSchemaTarget,
 ) -> Result<()> {
-    let version = recognized_schema_version(&load_applied_migrations(connection)?)?;
+    let version = recognized_schema_version_between(
+        &load_applied_migrations(connection)?,
+        OLDEST_HISTORICAL_HOST_TICKET_SCHEMA_VERSION,
+        LATEST_SQLITE_TICKET_SCHEMA_VERSION,
+    )?;
     if version < target.shape().version() {
         return Err(TicketError::Sqlite(
             "Ticket schema precedes the required Host composition boundary".into(),
@@ -474,7 +501,7 @@ pub fn verify_historical_sqlite_ticket_schema(
 
 /// Verifies the current Ticket-owned SQLite schema without executing DDL.
 pub fn verify_sqlite_ticket_schema(connection: &Connection) -> Result<()> {
-    verify_ticket_schema_shape(connection, TicketSchemaShape::RelatedWorkers18)
+    verify_ticket_schema_shape(connection, TicketSchemaShape::Comments19)
 }
 
 fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape) -> Result<()> {
@@ -490,17 +517,21 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
 
     match load_applied_migrations(connection) {
         Ok(applied) => {
-            let history = recognized_schema_version_through(&applied, shape.recognition_ceiling())
-                .and_then(|version| {
-                    if version == shape.version() {
-                        Ok(())
-                    } else {
-                        Err(TicketError::Sqlite(format!(
-                            "Ticket schema migration history must match version {}",
-                            shape.version()
-                        )))
-                    }
-                });
+            let history = recognized_schema_version_between(
+                &applied,
+                shape.recognition_floor(),
+                shape.recognition_ceiling(),
+            )
+            .and_then(|version| {
+                if version == shape.version() {
+                    Ok(())
+                } else {
+                    Err(TicketError::Sqlite(format!(
+                        "Ticket schema migration history must match version {}",
+                        shape.version()
+                    )))
+                }
+            });
             if let Err(error) = history {
                 push_diagnostic(&mut diagnostics, error.to_string());
             }
@@ -802,8 +833,11 @@ fn verify_ticket_schema_shape(connection: &Connection, shape: TicketSchemaShape)
     if shape.version() >= 18 {
         collect_related_worker_diagnostics(connection, &mut diagnostics)?;
     }
+    if shape.version() >= 19 {
+        collect_comment_input_diagnostics(connection, &mut diagnostics)?;
+    }
     #[cfg(test)]
-    if matches!(shape, TicketSchemaShape::TestNext19) {
+    if matches!(shape, TicketSchemaShape::TestNext20) {
         future_tests::collect_extension_diagnostics(connection, &mut diagnostics)?;
     }
     if diagnostics.is_empty() {
@@ -845,13 +879,18 @@ fn install_schema(connection: &Connection, shape: TicketSchemaShape) -> Result<(
             .execute_batch(crate::related_workers::SCHEMA_SQL)
             .map_err(sqlite_err)?;
     }
+    if shape.version() >= 19 {
+        connection
+            .execute_batch(crate::comment_inputs::SCHEMA_SQL)
+            .map_err(sqlite_err)?;
+    }
     if shape.version() < 17 {
         connection
             .execute_batch(include_str!("retained_orchestration_schema.sql"))
             .map_err(sqlite_err)?;
     }
     #[cfg(test)]
-    if matches!(shape, TicketSchemaShape::TestNext19) {
+    if matches!(shape, TicketSchemaShape::TestNext20) {
         future_tests::apply_extension(connection)?;
     }
     Ok(())
@@ -861,8 +900,9 @@ fn apply_component_migration(connection: &Connection, version: i64) -> Result<()
     match version {
         17 => crate::retire_orchestration_plans::migrate(connection),
         18 => crate::related_workers::migrate(connection),
+        19 => crate::comment_inputs::migrate(connection),
         #[cfg(test)]
-        19 => future_tests::apply_extension(connection),
+        20 => future_tests::apply_extension(connection),
         _ => unreachable!("bounded component migration"),
     }
 }
@@ -880,8 +920,9 @@ fn component_migration_name(version: i64) -> &'static str {
         16 => "Ticket work-decomposition parent links",
         17 => "Retire Ticket orchestration plans into historical comments",
         18 => "Ticket related Worker evidence",
+        19 => "Consolidate Ticket user posts into comments",
         #[cfg(test)]
-        19 => future_tests::EXTENSION_NAME,
+        20 => future_tests::EXTENSION_NAME,
         _ => unreachable!("bounded component receipt"),
     }
 }
@@ -1047,6 +1088,47 @@ fn collect_related_worker_diagnostics(
     Ok(())
 }
 
+fn collect_comment_input_diagnostics(
+    connection: &Connection,
+    diagnostics: &mut Vec<String>,
+) -> Result<()> {
+    // The complete owned DDL binds sent input to the same immutable event identity
+    // and protects it independently of later comment edits. Trigger bodies contain
+    // semicolons; use CREATE boundaries as for related Worker evidence.
+    for ddl in crate::comment_inputs::SCHEMA_SQL.split("CREATE ").skip(1) {
+        let expected = format!("CREATE {}", ddl.trim().trim_end_matches(';'));
+        let words: Vec<_> = expected.split_whitespace().collect();
+        let kind = words[1].to_ascii_lowercase();
+        let name = words[2];
+        let actual: Option<String> = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2",
+                params![kind, name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let normalize = |sql: &str| {
+            sql.trim()
+                .trim_end_matches(';')
+                .split_whitespace()
+                .collect::<String>()
+        };
+        if actual.as_deref().map(normalize) != Some(normalize(&expected)) {
+            push_diagnostic(
+                diagnostics,
+                format!("invalid Ticket assignment comment input {kind} {name}"),
+            );
+        }
+    }
+    collect_foreign_key_check_diagnostics(
+        connection,
+        "typed_ticket_assignment_comment_inputs",
+        diagnostics,
+    );
+    Ok(())
+}
+
 fn collect_service_outbox_diagnostics(
     connection: &Connection,
     diagnostics: &mut Vec<String>,
@@ -1101,16 +1183,16 @@ fn load_applied_migrations(connection: &Connection) -> Result<BTreeMap<i64, Stri
     Ok(applied)
 }
 
-fn recognized_schema_version(applied: &BTreeMap<i64, String>) -> Result<i64> {
-    recognized_schema_version_through(applied, LATEST_SQLITE_TICKET_SCHEMA_VERSION)
-}
-
-fn recognized_schema_version_through(applied: &BTreeMap<i64, String>, latest: i64) -> Result<i64> {
+fn recognized_schema_version_between(
+    applied: &BTreeMap<i64, String>,
+    oldest: i64,
+    latest: i64,
+) -> Result<i64> {
     if let Some((&baseline, name)) = applied.first_key_value() {
         if (6..=latest).contains(&baseline) && name == BASELINE_MIGRATION_NAME {
             let mut expected = BTreeMap::from([(baseline, name.clone())]);
             if applied == &expected {
-                return supported_schema_version(baseline, latest);
+                return supported_schema_version(baseline, oldest, latest);
             }
             // Versions 8 and 9 were independent baseline generations, not
             // ordered upgrades. Both compose at10; v6 additionally needs v7.
@@ -1120,7 +1202,7 @@ fn recognized_schema_version_through(applied: &BTreeMap<i64, String>, latest: i6
                 }
                 expected.insert(version, component_migration_name(version).to_owned());
                 if applied == &expected {
-                    return supported_schema_version(version, latest);
+                    return supported_schema_version(version, oldest, latest);
                 }
             }
         }
@@ -1130,12 +1212,12 @@ fn recognized_schema_version_through(applied: &BTreeMap<i64, String>, latest: i6
     )))
 }
 
-fn supported_schema_version(version: i64, latest: i64) -> Result<i64> {
-    if (OLDEST_SQLITE_TICKET_SCHEMA_VERSION..=latest).contains(&version) {
+fn supported_schema_version(version: i64, oldest: i64, latest: i64) -> Result<i64> {
+    if (oldest..=latest).contains(&version) {
         Ok(version)
     } else {
         Err(TicketError::Sqlite(format!(
-            "unsupported Ticket schema {version}; supported versions are {OLDEST_SQLITE_TICKET_SCHEMA_VERSION}..={latest}"
+            "unsupported Ticket schema {version}; supported versions are {oldest}..={latest}"
         )))
     }
 }
@@ -1520,6 +1602,43 @@ mod tests {
     }
 
     #[test]
+    fn schema16_is_frozen_host_only_until_host_composes_supported_boundary() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        migrate_historical_sqlite_ticket_schema_in_transaction(
+            &connection,
+            HistoricalTicketSchemaTarget::ParentLinks16,
+        )
+        .unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        let retained = load_applied_migrations(&connection).unwrap();
+        verify_historical_sqlite_ticket_schema(
+            &connection,
+            HistoricalTicketSchemaTarget::ParentLinks16,
+        )
+        .unwrap();
+        let error = migrate_sqlite_ticket_schema(&connection).unwrap_err();
+        assert!(error.to_string().contains("supported versions are 17..=19"));
+        assert_eq!(load_applied_migrations(&connection).unwrap(), retained);
+        assert!(table_exists(&connection, "typed_ticket_orchestration_plans").unwrap());
+        assert!(!table_exists(&connection, "typed_ticket_assignment_comment_inputs").unwrap());
+
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        migrate_historical_sqlite_ticket_schema_in_transaction(
+            &connection,
+            HistoricalTicketSchemaTarget::PlanRetired17,
+        )
+        .unwrap();
+        connection.execute_batch("COMMIT").unwrap();
+        migrate_sqlite_ticket_schema(&connection).unwrap();
+        verify_sqlite_ticket_schema(&connection).unwrap();
+        let applied = load_applied_migrations(&connection).unwrap();
+        for (version, name) in retained {
+            assert_eq!(applied.get(&version), Some(&name));
+        }
+    }
+
+    #[test]
     fn tag_schema_verification_detects_drift_without_repair() {
         for (drift, expected) in [
             ("DROP TABLE typed_ticket_tags", "typed_ticket_tags"),
@@ -1610,7 +1729,7 @@ mod tests {
 
         let error = migrate_sqlite_ticket_schema(&connection).unwrap_err();
         assert!(error.to_string().contains(
-            "migration history must contain a canonical baseline and ordered migrations through 18"
+            "migration history must contain a canonical baseline and ordered migrations through 19"
         ));
         assert_eq!(load_applied_migrations(&connection).unwrap().len(), 2);
     }
@@ -1632,7 +1751,7 @@ mod tests {
 
         let error = migrate_sqlite_ticket_schema(&connection).unwrap_err();
         assert!(error.to_string().contains(
-            "migration history must contain a canonical baseline and ordered migrations through 18"
+            "migration history must contain a canonical baseline and ordered migrations through 19"
         ));
         assert!(!table_exists(&connection, "typed_tickets").unwrap());
     }

@@ -394,6 +394,7 @@ impl SqliteTicketBackend {
                     params![self.workspace_id, ticket_id, observation.parent_ticket_id, request.operation_key],
                 ).map_err(sqlite_err)?;
                 self.insert_event(conn, &ticket_id, &TicketEvent {
+                    sent_input: None,
                     event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                     kind: TicketEventKind::ParentChanged,
                     author: Some(default_author()), at: Some(at.clone()), status: None,

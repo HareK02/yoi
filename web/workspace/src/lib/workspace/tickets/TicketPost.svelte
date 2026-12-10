@@ -109,6 +109,7 @@
   {#if editing}
     <form class="ticket-editor" aria-label="Edit post" onsubmit={savePost}>
       <label>Post body<textarea bind:value={draft} rows="8" disabled={saving}></textarea></label>
+      <p class="workspace-empty-copy">Editing a comment does not resend it. Send additional content as a new comment.</p>
       <div class="ticket-comment-actions">
         <button class="workspace-primary-button" type="submit" disabled={busy || saving || reconcile}>{saving ? "Saving…" : "Save post"}</button>
         <button class="workspace-secondary-button" type="button" disabled={saving} onclick={() => { editing = false; error = null; }}>Cancel post edit</button>
@@ -119,6 +120,13 @@
     {#if displayed.from || displayed.to}<p>{displayed.from ?? "—"} → {displayed.to ?? "—"}</p>{/if}
     {#if displayed.reason && displayed.reason !== displayed.body}<RichMarkdown text={displayed.reason} />{/if}
     {#if displayed.body}<RichMarkdown text={displayed.body} />{:else if displayed.kind === "comment"}<p class="workspace-empty-copy">Empty post.</p>{/if}
+    {#if displayed.kind === "comment" && displayed.sent_input && displayed.sent_input.body !== (displayed.body ?? "")}
+      <details class="ticket-sent-input">
+        <summary>Original text sent to Subject</summary>
+        <RichMarkdown text={displayed.sent_input.body} />
+        {#if displayed.sent_input.body_truncated}<p class="workspace-empty-copy">This sent text is shortened.</p>{/if}
+      </details>
+    {/if}
     {#each displayed.references.filter((reference: string) => !/^(mention_user|mention_subject|reply_to):/.test(reference)) as reference}<p>{reference}</p>{/each}
     {#if displayed.body_truncated}
       <p class="workspace-empty-copy">This post is shortened.</p>

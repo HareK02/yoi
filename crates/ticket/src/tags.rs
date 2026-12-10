@@ -201,6 +201,7 @@ impl SqliteTicketBackend {
             conn,
             ticket_id,
             &TicketEvent {
+                sent_input: None,
                 event_ref: String::new(),
                 is_initial: false,
                 edited_at: None,
