@@ -12,6 +12,7 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             C::WorkerMissing | C::RuntimeMissing => S::NotFound,
             C::InvalidWorkerIdentifier
             | C::InvalidRequest
+            | C::SpawnWorkdirMissing
             | C::RequestEncodingFailed
             | C::UnsupportedOperation => S::BadRequest,
             C::AuthorizationFailed | C::WorkspaceBindingMismatch => S::Forbidden,

@@ -7709,6 +7709,7 @@ dependencies = [
  "workspace-drive",
  "yoi",
  "yoi-plugin-runtime",
+ "yoi-workspace-server",
  "zeroize",
 ]
 

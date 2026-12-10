@@ -72,6 +72,7 @@ control_causes! {
     StopTerminatedPersistenceOutcomeUnknown => ("stop_terminated_persistence_outcome_unknown", Unknown, "The execution scope terminated, but saving its stopped result is unconfirmed. Reconcile storage without stopping or joining that execution again."),
     StopTerminatedCleanupFailed => ("stop_terminated_cleanup_failed", Dependency, "The execution scope terminated, but resource-owner cleanup failed. Remaining resources require cleanup, not another execution shutdown."),
     CreateRequestConflict => ("create_request_conflict", Conflict, "The Worker create identity is already bound to different request input; reconcile the original request."),
+    SpawnWorkdirMissing => ("spawn_workdir_missing", InvalidInput, "A requested Workdir is not registered in this Workspace. This attempt was rejected before Worker/attachment reservation and before a Runtime create request. This does not establish the outcome of earlier attempts; do not guess a replacement Workdir or retry as a fresh operation."),
     InvalidRequest => ("invalid_request", InvalidInput, "The Runtime request does not satisfy its input contract."),
     WorkspaceBindingMismatch => ("workspace_binding_mismatch", Authorization, "The Workspace binding does not match the Runtime owner."),
     ConfigurationUnavailable => ("configuration_unavailable", Dependency, "The required Runtime configuration is missing, invalid, or unsupported."),

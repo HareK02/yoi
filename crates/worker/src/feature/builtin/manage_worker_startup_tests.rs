@@ -126,6 +126,76 @@ fn spawn_startup_receiver_rejects_wrong_media_status_unknown_and_corrupt_without
 }
 
 #[test]
+fn spawn_control_rejection_requires_supported_typed_evidence_not_status_or_prose() {
+    use protocol::control_failure::RuntimeControlCause as C;
+    let problem = server_api::control_failure::control_problem(C::SpawnWorkdirMissing).unwrap();
+    let base: serde_json::Value = serde_json::from_slice(&problem.body).unwrap();
+    let mut unsupported = base.clone();
+    unsupported["yoi_failure"]["details_version"] = 999.into();
+    let mut malformed = base.clone();
+    malformed["yoi_failure"]["details"] = serde_json::json!({"unexpected":"private-canary"});
+    for (body, status, media) in [
+        // The original producer's legacy rejection is intentionally still unproven.
+        (
+            r#"{"error":"Bad Request","message":"unknown Workdir in this Workspace"}"#.to_string(),
+            400,
+            Some("application/json"),
+        ),
+        (base.to_string(), 400, None),
+        (base.to_string(), 503, Some("application/problem+json")),
+        (
+            unsupported.to_string(),
+            400,
+            Some("application/problem+json"),
+        ),
+        (malformed.to_string(), 400, Some("application/problem+json")),
+        (
+            "private-canary".repeat(17000),
+            400,
+            Some("application/problem+json"),
+        ),
+    ] {
+        let error = tool_output(
+            WorkerOperation::Spawn,
+            WorkspaceResponse {
+                status,
+                content_type: media.map(str::to_string),
+                body,
+            },
+        )
+        .unwrap_err();
+        let ToolError::ExecutionFailure(output) = error else {
+            panic!("structured failure")
+        };
+        let report: serde_json::Value =
+            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(report["boundary"], "observation");
+        assert_eq!(report["failure"]["reason"], "result_unavailable");
+        assert!(!format!("{output:?}").contains("private-canary"));
+    }
+    let mut poisoned = base;
+    poisoned["detail"] = "private-canary /private/path".into();
+    poisoned["yoi_failure"]["explanation"] = poisoned["detail"].clone();
+    let error = tool_output(
+        WorkerOperation::Spawn,
+        WorkspaceResponse {
+            status: 400,
+            content_type: Some("application/problem+json".into()),
+            body: poisoned.to_string(),
+        },
+    )
+    .unwrap_err();
+    let ToolError::ExecutionFailure(output) = error else {
+        panic!("typed rejection")
+    };
+    let report: serde_json::Value =
+        serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+    assert_eq!(report["failure"]["reason"], "spawn_workdir_missing");
+    assert_eq!(report["boundary"], "execution");
+    assert!(!format!("{output:?}").contains("private-canary"));
+}
+
+#[test]
 fn startup_tool_projection_uses_domain_visibility_and_handles_runtime_and_boundary_causes() {
     use error_contract::{FailureFacts, Tool, project_failure};
     use protocol::session_failure::{
