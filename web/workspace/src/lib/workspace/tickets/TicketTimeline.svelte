@@ -2,20 +2,23 @@
   import { onDestroy, tick, untrack } from "svelte";
   import type { TicketDetail, TicketEventDetail } from "#lib/generated/ticket-api.ts";
   import TicketPost from "./TicketPost.svelte";
+  import TicketActivityReader from "./TicketActivityReader.svelte";
   import { relationLabel } from "./ticket-panel.ts";
   import { historyGaps, historyRefreshCursors, mergeHistory, readHistoryPage, refreshHistory, replacePost } from "./ticket-timeline.ts";
 
-  const { ticket, path, postRef = null, busy, load, save, onreply } = $props<{
+  const { ticket, path, postRef = null, busy, load, save, onrefresh, onreply } = $props<{
     ticket: TicketDetail;
     path: string;
     postRef?: string | null;
     busy: boolean;
     load: (post: TicketEventDetail) => Promise<TicketEventDetail>;
     save: (post: TicketEventDetail, body: string) => Promise<void>;
+    onrefresh?: (latest: TicketDetail) => void;
     onreply?: (post: TicketEventDetail) => void;
   }>();
   const initial = untrack(() => ticket);
   let events = $state(initial.events);
+  let evidenceTicket = $state(initial);
   let initialPost = $state(initial.initial_post);
   let reading = $state(false);
   let error = $state<string | null>(null);
@@ -27,7 +30,7 @@
   let currentRead: { path: string } | null = null;
   let seenTicket = initial;
   const gaps = $derived(historyGaps(events));
-  const conversation = new Set(["comment", "plan", "implementation_report"]);
+  const conversationKinds = new Set(["comment", "plan", "implementation_report"]);
   const link = (ref: string) => `?post=${encodeURIComponent(ref)}`;
   const anchor = (ref: string) => `ticket-post-${encodeURIComponent(ref)}`;
   onDestroy(() => { active = false; currentRead = null; });
@@ -37,6 +40,7 @@
     untrack(() => {
       if (incoming === seenTicket) return;
       seenTicket = incoming;
+      evidenceTicket = incoming;
       currentRead = null;
       reading = false;
       initialPost = incoming.initial_post;
@@ -113,7 +117,11 @@
       if (pages.some(page => page.id !== ticket.id)) throw new Error("History belongs to a different Ticket.");
       events = pages.reduce((retained, page) => mergeHistory(retained, page.events), events);
       initialPost = pages.at(-1)!.initial_post;
+      evidenceTicket = pages.at(-1)!;
       referenced = currentReferences;
+      // 同じ認可済みreadの最新detailで、会話と申告等のaffected viewを一緒に更新する。
+      // T519は将来この更新入口へ接続する。ここで独自の購読やpollを開始しない。
+      onrefresh?.(pages.at(-1)!);
     } catch (cause) {
       if (active && request === currentRead) error = `Thread refresh failed; previously loaded history is retained. ${String(cause)}`;
     } finally {
@@ -141,6 +149,7 @@
       <TicketPost post={initialPost} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(initialPost.event_ref)} />
     </div>
   </section>
+  <TicketActivityReader ticket={evidenceTicket} posts={[...events, ...referenced]} {path} busy={busy || reading} openPost={openPost} />
   <section class="ticket-discussion" aria-label="Conversation and activity">
     <header class="ticket-thread-heading"><h2>Conversation and activity</h2>
       <button type="button" class="workspace-secondary-button" disabled={reading || busy} onclick={() => void refresh()}>{reading ? "Loading history…" : "Refresh history"}</button>
@@ -169,7 +178,7 @@
         {/if}
         {#if referenced.some(reference => reference.event_ref === post.event_ref)}
           <p class="ticket-history-reference"><a href={link(post.event_ref)} onclick={event => { event.preventDefault(); void reveal(post.event_ref); }}>Referenced post shown above</a></p>
-        {:else if conversation.has(post.kind)}
+        {:else if conversationKinds.has(post.kind)}
           <div class="ticket-conversation-post" id={anchor(post.event_ref)} tabindex="-1" data-selected={focusRef === post.event_ref}>
             <TicketPost {post} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(post.event_ref)} />
           </div>
