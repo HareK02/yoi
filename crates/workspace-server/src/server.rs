@@ -8136,6 +8136,11 @@ fn import_configured_repositories(
     }
     let now = crate::auth::now_rfc3339();
     for repository in &config.repositories {
+        // Bootstrap configuration cannot resurrect a removed registration or
+        // overwrite a later explicit registration under the same key.
+        if store.repository_was_unregistered(&config.workspace_id, &repository.repository_key)? {
+            continue;
+        }
         let repository_id = store
             .get_repository_by_key(&config.workspace_id, &repository.repository_key)?
             .map(|record| record.repository_id)
@@ -8731,6 +8736,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::repository_create(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::repository_unregister(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::repository_ssh_connection_probe(service.clone()))
@@ -13570,6 +13578,37 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map(|(_status, Json(response))| response)
         .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn repository_unregister(
+        &self,
+        actor: RequestActor,
+        workspace_id: String,
+        repository_key: String,
+        request: server_api::UnregisterWorkspaceRepositoryRequest,
+    ) -> std::result::Result<
+        server_api::UnregisterWorkspaceRepositoryResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?.clone();
+        require_workspace_owner(&api, &workspace_id, &actor, "ManageRepositories")
+            .await
+            .map_err(ApiError::into_repository_api_error)?;
+        api.store
+            .db_executor()
+            .run(move || {
+                api.config_store
+                    .unregister_repository(
+                        &workspace_id,
+                        &repository_key,
+                        &actor.account_id,
+                        &request,
+                        &Utc::now().to_rfc3339(),
+                    )
+                    .map_err(ApiError::from)
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn ticket_list_alias(
@@ -35907,13 +35946,20 @@ async fn repository_detail(
                     "invalid Repository key: {error}"
                 )))
             })?;
+            let repositories =
+                load_configured_repositories_from_store(api.config_store.as_ref(), &api.config)?;
+            let registration_id = repositories
+                .iter()
+                .find(|repository| repository.repository_key == repository_key)
+                .map(|repository| repository.id.clone());
             let item = repository_lookup(
-                api.live_repository_reader()?
-                    .summary_by_key(&repository_key),
+                RepositoryRegistryReader::new(repositories).summary_by_key(&repository_key),
                 crate::repository_failure::RepositoryFailureOperation::SummaryByKey,
             )?;
             Ok(Json(RepositoryDetailResponse {
                 workspace_id: api.config.workspace_id.clone(),
+                registration_id: registration_id
+                    .expect("successful summary has its registration identity"),
                 item,
                 source: "workspace-control-plane".to_string(),
             }))
@@ -56356,6 +56402,63 @@ mod tests {
         config
     }
 
+    #[tokio::test]
+    async fn repository_unregister_bootstrap_does_not_resurrect_or_overwrite_same_key_registration()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_server_config(temp.path());
+        let store = SqliteWorkspaceStore::in_memory_fixture().unwrap();
+        let workspace = test_workspace();
+        store.upsert_workspace(&workspace).await.unwrap();
+        import_configured_repositories(&store, &config).unwrap();
+        let key = "test-repository";
+        let original = store
+            .get_repository_by_key(&workspace.workspace_id, key)
+            .unwrap()
+            .unwrap();
+        let request = server_api::UnregisterWorkspaceRepositoryRequest {
+            expected_registration_id: original.repository_id.clone(),
+            operation_key: "unregister-bootstrap".into(),
+        };
+        assert_eq!(
+            store
+                .unregister_repository(
+                    &workspace.workspace_id,
+                    key,
+                    &workspace.owner_account_id,
+                    &request,
+                    "2"
+                )
+                .unwrap()
+                .outcome,
+            server_api::RepositoryUnregisterOutcome::Unregistered
+        );
+        import_configured_repositories(&store, &config).unwrap();
+        assert!(
+            store
+                .get_repository_by_key(&workspace.workspace_id, key)
+                .unwrap()
+                .is_none()
+        );
+        let mut replacement = original;
+        replacement.repository_id = Uuid::now_v7().to_string();
+        replacement.source.uri = temp
+            .path()
+            .join("explicit-replacement")
+            .display()
+            .to_string();
+        replacement.source_fingerprint =
+            crate::repository_source::repository_source_fingerprint(&replacement.source);
+        store.insert_repository(&replacement).unwrap();
+        import_configured_repositories(&store, &config).unwrap();
+        assert_eq!(
+            store
+                .get_repository_by_key(&workspace.workspace_id, key)
+                .unwrap(),
+            Some(replacement)
+        );
+    }
+
     fn seed_worker_session_for_cleanup(root: &Path, worker: &RuntimeWorkerRef) {
         let worker_root = root
             .join(".test-embedded-runtime-store/workers")
@@ -58737,10 +58840,116 @@ mod tests {
             .unwrap();
         assert!(!created.replayed);
         let replayed = generated
-            .repository_create(generated_workspace_id, generated_request)
+            .repository_create(generated_workspace_id.clone(), generated_request.clone())
             .await
             .unwrap();
         assert!(replayed.replayed);
+        let detail = generated
+            .repository_detail(generated_workspace_id.clone(), "generated-client".into())
+            .await
+            .unwrap();
+        let unregister_request = server_api::UnregisterWorkspaceRepositoryRequest {
+            expected_registration_id: detail.registration_id,
+            operation_key: "unregister-generated-client".into(),
+        };
+        let unregister_uri = format!("{repositories_uri}/generated-client/unregister");
+        for (token, expected) in [
+            (Some(non_owner_token.as_str()), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(&unregister_uri)
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder =
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    builder
+                        .body(Body::from(serde_json::to_vec(&unregister_request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let removed = generated
+            .repository_unregister(
+                generated_workspace_id.clone(),
+                "generated-client".into(),
+                unregister_request.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            removed.outcome,
+            server_api::RepositoryUnregisterOutcome::Unregistered
+        );
+        assert!(
+            store
+                .get_repository_by_key(&generated_workspace_id, "generated-client")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            generated
+                .repository_unregister(
+                    generated_workspace_id.clone(),
+                    "generated-client".into(),
+                    unregister_request.clone()
+                )
+                .await
+                .unwrap(),
+            removed
+        );
+        generated
+            .repository_create(generated_workspace_id.clone(), generated_request)
+            .await
+            .unwrap();
+        let current = generated
+            .repository_detail(generated_workspace_id.clone(), "generated-client".into())
+            .await
+            .unwrap();
+        assert_ne!(
+            current.registration_id,
+            unregister_request.expected_registration_id
+        );
+        let stale = generated
+            .repository_unregister(
+                generated_workspace_id.clone(),
+                "generated-client".into(),
+                server_api::UnregisterWorkspaceRepositoryRequest {
+                    operation_key: "stale-screen".into(),
+                    ..unregister_request.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale.outcome,
+            server_api::RepositoryUnregisterOutcome::Conflict
+        );
+        assert_eq!(
+            generated
+                .repository_unregister(
+                    generated_workspace_id.clone(),
+                    "generated-client".into(),
+                    unregister_request
+                )
+                .await
+                .unwrap(),
+            removed
+        );
+        assert_eq!(
+            generated
+                .repository_detail(generated_workspace_id, "generated-client".into())
+                .await
+                .unwrap(),
+            current
+        );
         server.abort();
 
         let identity_uri = format!(
