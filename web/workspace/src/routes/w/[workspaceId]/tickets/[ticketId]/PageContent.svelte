@@ -511,7 +511,7 @@
           {#if members.length > 5}<details><summary>{members.length - 5} more</summary><ul>{#each members.slice(5) as member (conversationIdentityKey(member))}<li title={mentionIdentityLabel(member)}>{member.display_name} <small>{member.kind === "user" ? "User" : "Subject"}</small></li>{/each}</ul></details>{/if}
         {:else if !membersLoading && !membersError}<span class="workspace-empty-copy">None yet</span>{/if}
         {#if membersLoading}<span role="status">Loading participants…</span>{/if}
-        {#if membersError}<span role="alert">Participants unavailable.</span><button type="button" class="workspace-secondary-button" onclick={() => void loadMembers()}>Retry participants</button>{/if}
+        {#if membersError}<span role="alert">Participants unavailable: {membersError}</span><button type="button" class="workspace-secondary-button" onclick={() => void loadMembers()}>Retry participants</button>{/if}
       </div>
     </div>
   </header>

@@ -240,9 +240,9 @@ test("searchable multiselect keeps selections visible across filtering, cancels 
   const search = view.getByRole("searchbox", { name: "Search tags" });
   expect(document.activeElement).toBe(search);
   expect(view.getByRole("button", { name: "Remove Alpha from selection" })).toBeTruthy();
-  await fireEvent.click(view.getByRole("checkbox", { name: "Beta" }));
   await fireEvent.input(search, { target: { value: "bE" } });
   expect(view.queryByRole("checkbox", { name: "Alpha" })).toBeNull();
+  await fireEvent.click(view.getByRole("checkbox", { name: "Beta" }));
   expect(view.getByRole("button", { name: "Remove Alpha from selection" })).toBeTruthy();
   expect(view.getByRole("button", { name: "Remove Beta from selection" })).toBeTruthy();
   await fireEvent.input(search, { target: { value: "nothing matches" } });
@@ -284,8 +284,8 @@ test("tag permission rejection preserves the unsaved selection and exact retry w
   const view = render(TicketTags, { workspaceId: "team", ticket: { ...detail(), tags: [alpha] }, refresh });
   await editTags(view);
   expect(view.getByRole("button", { name: "Remove Alpha from selection" })).toBeTruthy();
-  await fireEvent.click(view.getByRole("checkbox", { name: "Beta" }));
   await fireEvent.input(view.getByRole("searchbox", { name: "Search tags" }), { target: { value: "beta" } });
+  await fireEvent.click(view.getByRole("checkbox", { name: "Beta" }));
   await fireEvent.click(view.getByRole("button", { name: "Save classification" }));
   await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Permission denied"));
   expect(view.queryByText("Tag operation saved.")).toBeNull();
@@ -353,8 +353,9 @@ test("Workspace dictionary is explicit and separate from Ticket selection, with 
   expect((view.getByRole("textbox", { name: "Rename tag" }) as HTMLInputElement).value).toBe("Beta");
   await fireEvent.input(view.getByRole("textbox", { name: "Rename tag" }), { target: { value: "Renamed Beta" } });
   await fireEvent.click(view.getByRole("button", { name: "Rename tag" }));
-  await waitFor(() => expect(view.queryByText("Loading tag catalog…")).toBeNull());
   await waitFor(() => expect(view.getByRole("button", { name: "Remove Renamed Beta from selection" })).toBeTruthy());
+  // chip更新はbusy解除より先なので、次の操作が可能になるまで待つ。
+  await waitFor(() => expect((view.getByRole("combobox", { name: "Existing tag" }) as HTMLSelectElement).disabled).toBe(false));
   expect(requests[0]).toEqual({ operation_key: expect.any(String), action: { kind: "rename", tag_id: beta.id, expected_last_operation_key: beta.last_operation_key, name: "Renamed Beta" } });
   // Catalog refresh must not discard the unsaved Ticket selection.
   expect(view.getByRole("button", { name: "Remove Alpha from selection" })).toBeTruthy();
@@ -389,6 +390,42 @@ test("dictionary response loss retries the same create operation without resetti
   await waitFor(() => expect(view.getByText("Tag operation saved.")).toBeTruthy());
   expect(view.getByRole("button", { name: "Remove Beta from selection" })).toBeTruthy();
   expect((view.getByRole("checkbox", { name: "Beta" }) as HTMLInputElement).checked).toBe(true);
+});
+
+test("filtered candidate changes retain UI and Investigation selections when all candidates become hidden", async () => {
+  const ui = classificationTag("tag-ui", "UI");
+  const investigation = classificationTag("tag-investigation", "Investigation");
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") { requests.push(String(init.body)); return Response.json([investigation, ui]); }
+    return Response.json([investigation, ui]);
+  }));
+  const view = render(TicketTags, { workspaceId: "team", ticket: { ...detail(), tags: [investigation] }, refresh: vi.fn(async () => {}) });
+  await editTags(view);
+  const search = view.getByRole("searchbox", { name: "Search tags" });
+  await fireEvent.input(search, { target: { value: "UI" } });
+  await fireEvent.click(view.getByRole("checkbox", { name: "UI" }));
+  expect(view.getByRole("button", { name: "Remove UI from selection" })).toBeTruthy();
+  expect(view.getByRole("button", { name: "Remove Investigation from selection" })).toBeTruthy();
+  await fireEvent.input(search, { target: { value: "Investigation" } });
+  const checkbox = view.getByRole("checkbox", { name: "Investigation" }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(true);
+  // happy-dom does not implement native Space activation. Exercise the two native
+  // checkbox changes here; ticket_detail_ux_test.ts covers actual Space presses.
+  await fireEvent.click(checkbox);
+  expect(checkbox.checked).toBe(false);
+  expect(view.queryByRole("button", { name: "Remove Investigation from selection" })).toBeNull();
+  expect(view.getByRole("button", { name: "Remove UI from selection" })).toBeTruthy();
+  await fireEvent.click(checkbox);
+  expect(checkbox.checked).toBe(true);
+  await fireEvent.input(search, { target: { value: "no such tag" } });
+  expect(view.getByText("No matching tags.")).toBeTruthy();
+  expect(view.queryAllByRole("checkbox")).toHaveLength(0);
+  expect(view.getByRole("button", { name: "Remove UI from selection" })).toBeTruthy();
+  expect(view.getByRole("button", { name: "Remove Investigation from selection" })).toBeTruthy();
+  await fireEvent.click(view.getByRole("button", { name: "Save classification" }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(JSON.parse(requests[0])).toMatchObject({ expected_tag_ids: [investigation.id], tag_ids: [ui.id, investigation.id] });
 });
 
 test("a full catalog page does not masquerade as complete search or mark selected tags on later pages unavailable", async () => {

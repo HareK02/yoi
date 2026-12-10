@@ -18,7 +18,7 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
   scenario.processes![0].readyUrl = `${base}/health`;
   const processes = await startOwnedProcesses(scenario.processes!, scenarioPath, output + "logs", []);
   const captures: unknown[] = [];
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: Deno.env.get("WEB_UX_CHROMIUM_EXECUTABLE") });
   const started = performance.now();
   async function capture(page: Page, width: number, theme: string, state: string, errors: object, documentStatus: number | null) {
     const image = `${theme}-${width}-${state}.png`;
@@ -48,7 +48,8 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
             const refreshed = !more && ++childrenReads > 1;
             return route.fulfill({ json: { parent_ticket_id: "internal-T-2", items: [{ id: more ? "child-2" : refreshed ? "child-3" : "child-1", resource_key: more ? "T-12" : refreshed ? "T-13" : "T-11", title: more ? "Next child" : refreshed ? "Updated child" : "First child", state: "open", closure_reason: null }], has_more: !more && !refreshed, next_cursor: !more && !refreshed ? "more" : null } });
           }
-          if (route.request().method() === "GET" && /\/tickets\/(T-2|internal-T-2)$/.test(url.pathname)) {
+          // 共通refreshのPOST showも同一のfixture権限を返す。実Backend認可の証明ではない。
+          if ((route.request().method() === "GET" && /^\/api\/w\/tickets\/tickets\/[^/]+$/.test(url.pathname)) || (route.request().method() === "POST" && url.pathname.endsWith("/show"))) {
             const response = await route.fetch();
             const wire = await response.json();
             wire.action_eligibility.can_set_parent = true;
@@ -59,7 +60,7 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
         try {
           await fetch(`${base}/fixture-control`, { method: "POST", body: JSON.stringify({ reset: true }) });
           await page.goto(`${base}/w/tickets/tickets/T-2`);
-          await page.locator(".ticket-participants").getByText("Mika", { exact: true }).first().waitFor();
+          await page.locator(".ticket-participants").locator("li").filter({ hasText: "Mika" }).first().waitFor();
           assert(await page.locator(".ticket-participants").evaluate((element) => element.getBoundingClientRect().top < 900));
           assertEquals(await page.locator(".ticket-thread-composer .ticket-participants").count(), 0);
           assertEquals(await page.getByText("Evidence at a glance", { exact: true }).count(), 0);
@@ -152,7 +153,9 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           await hierarchy.getByRole("textbox", { name: "Search existing Tickets", exact: true }).fill("Keep relation draft");
           await input.fill("Keep comment draft");
           const priorReads = childrenReads;
+          const hierarchyRefreshed = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/children"));
           await page.getByRole("button", { name: "Refresh history", exact: true }).click();
+          await hierarchyRefreshed;
           await hierarchy.getByRole("link", { name: /T-13 Updated child/ }).waitFor();
           assert(childrenReads > priorReads);
           assertEquals(await input.inputValue(), "Keep comment draft");
@@ -160,6 +163,9 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           await hierarchy.getByRole("button", { name: "Cancel", exact: true }).click();
           await capture(page, width, theme, "refreshed", errors, documentStatus);
           assertEquals(errors, { pageErrors: [], consoleErrors: [], httpErrors: [], requestFailures: [] });
+        } catch (error) {
+          await capture(page, width, theme, "failure", errors, documentStatus);
+          throw error;
         } finally { await context.close(); }
       }
     }

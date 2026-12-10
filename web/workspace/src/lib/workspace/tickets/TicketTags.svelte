@@ -72,6 +72,11 @@
     editing = true; saved = false;
     await tick(); searchInput?.focus();
   }
+  function setTagSelected(id: string, checked: boolean) {
+    if (busy || loading || pending || !editing) return;
+    // 検索で候補の描画が変わっても、非表示の選択済みtagを下書きから落とさない。
+    selected = checked ? selected.includes(id) ? selected : [...selected, id] : selected.filter((selectedId) => selectedId !== id);
+  }
   async function removeTag(id: string) {
     if (busy || pending) return;
     selected = selected.filter((selectedId) => selectedId !== id);
@@ -156,7 +161,7 @@
       <label>Search tags<input bind:this={searchInput} type="search" bind:value={query} placeholder="Find a tag…" disabled={busy || pending !== null} onkeydown={(event) => { if (event.isComposing) return; if (event.key === "Enter") event.preventDefault(); if (event.key === "Escape" && !query) { event.preventDefault(); void cancelEditing(); } }} /></label>
       <fieldset class="tag-candidates" disabled={busy || loading || pending !== null}>
         <legend>Matching tags</legend>
-        {#each matchingTags as tag (tag.id)}<label><input type="checkbox" bind:group={selected} value={tag.id} />{tag.name}</label>{/each}
+        {#each matchingTags as tag (tag.id)}<label><input type="checkbox" checked={selected.includes(tag.id)} value={tag.id} onchange={(event) => setTagSelected(tag.id, event.currentTarget.checked)} />{tag.name}</label>{/each}
         {#if !matchingTags.length}<p>{query.trim() ? catalogCursor ? "No matches in loaded tags." : "No matching tags." : "No tags in the Workspace dictionary."}</p>{/if}
       </fieldset>
       {#if catalogCursor}<p class="workspace-empty-copy">More tags are available. Load them to include them in your search.</p><button type="button" class="workspace-secondary-button" disabled={busy || loading || pending !== null} onclick={() => void load(true)}>Load more tags</button>{/if}

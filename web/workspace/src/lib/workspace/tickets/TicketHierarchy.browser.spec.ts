@@ -278,6 +278,68 @@ test.each(["ticket", "refreshToken"] as const)(
   },
 );
 
+test("same-ticket refresh losing parent permission hides the editor without discarding drafts when permission returns", async () => {
+  const base = fixtureDetail("T-2");
+  const ticket = {
+    ...base,
+    action_eligibility: { ...base.action_eligibility, can_set_parent: true },
+  };
+  const loadedChild = { ...child, id: "child-3", resource_key: "T-13", title: "Updated child" };
+  let childrenReads = 0;
+  const writes: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (init?.method === "PUT") writes.push(String(init.body));
+    if (path.includes("/children?")) {
+      ++childrenReads;
+      return Response.json(children(ticket, [loadedChild]));
+    }
+    return reads(ticket, path);
+  }));
+  const view = mount({
+    workspaceId: "ws", routeTicketId: ticket.id, ticket, refreshToken: 0,
+  });
+  await waitFor(() => {
+    expect(view.getByRole("link", { name: /T-13 Updated child/ })).toBeTruthy();
+    expect(view.getByRole("button", { name: "Set parent" }).hasAttribute("disabled"))
+      .toBe(false);
+  });
+  await fireEvent.click(view.getByRole("button", { name: "Set parent" }));
+  await fireEvent.input(view.getByLabelText("Search existing Tickets"), {
+    target: { value: "Keep relation draft" },
+  });
+  await fireEvent.input(view.getByLabelText("Ticket reference"), {
+    target: { value: "T-42" },
+  });
+  await view.rerender({
+    workspaceId: "ws",
+    routeTicketId: ticket.id,
+    ticket: {
+      ...ticket,
+      action_eligibility: { ...ticket.action_eligibility, can_set_parent: false },
+    },
+    refreshToken: 1,
+  });
+  await waitFor(() => {
+    expect(childrenReads).toBe(2);
+    expect(view.queryByRole("group", { name: "Edit parent" })).toBeNull();
+  });
+  expect(view.queryByRole("button", { name: "Set parent" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Edit parent" })).toBeNull();
+  expect(view.getByRole("link", { name: /T-13 Updated child/ })).toBeTruthy();
+  await view.rerender({
+    workspaceId: "ws", routeTicketId: ticket.id, ticket: { ...ticket }, refreshToken: 2,
+  });
+  await waitFor(() => {
+    expect(childrenReads).toBe(3);
+    expect((view.getByLabelText("Search existing Tickets") as HTMLInputElement).value)
+      .toBe("Keep relation draft");
+    expect((view.getByLabelText("Ticket reference") as HTMLInputElement).value)
+      .toBe("T-42");
+  });
+  expect(writes).toEqual([]);
+});
+
 test("unlink saves the observed parent and automatically shows the separately reread result", async () => {
   const ticket = detail(true);
   let observed = ticket.parent_link;

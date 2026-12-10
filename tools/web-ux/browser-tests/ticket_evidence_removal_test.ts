@@ -93,7 +93,8 @@ Deno.test("Evidence removal retains conversation, reply/mention, history, report
       await navigate(`${base}/w/tickets/tickets/T-960`);
       await page.locator(".ticket-thread-composer").waitFor();
       await absent(page);
-      assertEquals(requests.filter((path) => path.endsWith("/conversation-members")).length, 0);
+      await page.locator(".ticket-participants li").first().waitFor();
+      assertEquals(requests.filter((path) => path.endsWith("/conversation-members")).length, 1);
       await capture("thread");
       await page.getByRole("textbox", { name: "Post reference", exact: true }).fill("post:20");
       await page.getByRole("button", { name: "Open post", exact: true }).click();
@@ -112,12 +113,9 @@ Deno.test("Evidence removal retains conversation, reply/mention, history, report
       await page.getByRole("button", { name: "Refresh history" }).waitFor();
       assertEquals(await comment.inputValue(), "Local draft survives refresh");
       await page.getByText("Earlier conversation 0", { exact: true }).waitFor();
-      await page.locator(".ticket-conversation-members > summary").click();
-      await page.locator(".ticket-conversation-members").getByText("Designer · Subject", {
-        exact: true,
-      }).waitFor();
-      await page.locator(".ticket-mention-picker > summary").click();
-      await page.getByRole("checkbox", { name: "Producer · Subject", exact: true }).check();
+      await page.locator(".ticket-participants li").filter({ hasText: "Designer" }).waitFor();
+      await comment.fill("Local draft survives refresh @Pro");
+      await page.getByRole("option", { name: "Producer Subject · s-1", exact: true }).click();
       const source = page.getByRole("article", { name: "Discussion post", exact: true }).filter({
         hasText: "Can you check the frontend?",
       });
@@ -154,9 +152,9 @@ Deno.test("Evidence removal retains conversation, reply/mention, history, report
         "**/conversation-members",
         (route) => route.fulfill({ status: 403, body: "PRIVATE_DETAIL" }),
       );
-      await page.locator(".ticket-conversation-members > summary").click();
-      await page.locator(".ticket-conversation-members [role=alert]").waitFor();
-      assert((await page.locator(".ticket-conversation-members").textContent())!.includes("403"));
+      await navigate(`${base}/w/tickets/tickets/T-960`);
+      await page.locator(".ticket-participants [role=alert]").waitFor();
+      assert((await page.locator(".ticket-participants").textContent())!.includes("403"));
       assert(!(await page.locator("body").textContent())!.includes("PRIVATE_DETAIL"));
       await capture("member-denied");
       await page.close();

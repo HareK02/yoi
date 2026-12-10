@@ -53,19 +53,15 @@ test.each([false, true])(
       "Description",
       "Conversation and activity",
     ]);
-    expect(rosterReads).toBe(0);
+    await waitFor(() => expect(rosterReads).toBe(1));
     if (!empty) {
       expect(view.getByRole("article", { name: "implementation report" }).textContent).toContain(
         ticket.events[2].body,
       );
       expect(view.getByRole("button", { name: "Load earlier history" })).toBeTruthy();
     }
-    const roster = view.container.querySelector(
-      ".ticket-conversation-members",
-    ) as HTMLDetailsElement;
-    roster.open = true;
-    await fireEvent(roster, new Event("toggle"));
-    await waitFor(() => expect(within(roster).getByText("Designer · Subject")).toBeTruthy());
+    const roster = view.container.querySelector<HTMLElement>(".ticket-participants")!;
+    await waitFor(() => expect(within(roster).getByText("Designer")).toBeTruthy());
     expect(rosterReads).toBeGreaterThan(0);
   },
 );
@@ -99,30 +95,24 @@ test("member rejection stays visible and reply with typed mention still posts th
     }),
   );
   const view = render(PageContent, { data });
-  const roster = view.container.querySelector(".ticket-conversation-members") as HTMLDetailsElement;
-  roster.open = true;
-  await fireEvent(roster, new Event("toggle"));
+  const roster = view.container.querySelector<HTMLElement>(".ticket-participants")!;
   await waitFor(() => expect(within(roster).getByRole("alert").textContent).toContain("403"));
   expect(roster.textContent).not.toContain("PRIVATE_DETAIL");
   const post = view.getAllByRole("article", { name: "Discussion post" })[0];
   await fireEvent.click(within(post).getByRole("button", { name: "Reply" }));
   await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
-    target: { value: "Please inspect this reply" },
+    target: { value: "Please inspect this reply @Pro", selectionStart: 30, selectionEnd: 30 },
   });
-  const picker = view.container.querySelector(".ticket-mention-picker") as HTMLDetailsElement;
-  picker.open = true;
-  await fireEvent(picker, new Event("toggle"));
-  await waitFor(() =>
-    expect(view.getByRole("checkbox", { name: "Producer · Subject" })).toBeTruthy()
-  );
-  await fireEvent.click(view.getByRole("checkbox", { name: "Producer · Subject" }));
+  await fireEvent.focus(view.getByRole("textbox", { name: "Comment" }));
+  await waitFor(() => expect(view.getByRole("option", { name: "Producer Subject · s-1" })).toBeTruthy());
+  await fireEvent.click(view.getByRole("option", { name: "Producer Subject · s-1" }));
   await fireEvent.click(view.getByRole("button", { name: "Add comment" }));
   await waitFor(() =>
     expect(view.getByText("Comment saved. Notification delivery and replies are separate."))
       .toBeTruthy()
   );
   expect(submitted).toMatchObject({
-    body: "Please inspect this reply",
+    body: "Please inspect this reply @Producer ",
     reply_to: "post:100",
     mentions: [{ kind: "subject", subject_id: "s-1" }],
   });
