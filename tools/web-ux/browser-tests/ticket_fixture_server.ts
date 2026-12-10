@@ -654,15 +654,11 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       }
       const keys = id === "tickets-empty"
         ? []
-        : id === "tickets-pages"
-        ? Array.from({ length: 40 }, (_, index) => `T-${index + 1}`)
+        : id === "tickets-pages" || id === "tickets-numbered"
+        ? Array.from({ length: id === "tickets-numbered" ? 200 : 40 }, (_, index) => `T-${index + 1}`)
         : ["T-1", "T-2", "T-3", "T-4"];
-      if (id !== "tickets-empty" && tickets.has("T-41")) keys.push("T-41");
-      const items = keys.map((key) => projectedTicket(key, id)).filter((t) => {
-        if (
-          body.states?.length &&
-          !body.states.includes(t.state as "open" | "closed")
-        ) return false;
+      if (id !== "tickets-empty" && tickets.has("T-41") && !keys.includes("T-41")) keys.push("T-41");
+      const candidates = keys.map((key) => projectedTicket(key, id)).filter((t) => {
         if (
           body.closure_reason &&
           (t.state !== "closed" ||
@@ -699,7 +695,24 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
           !rows.some((row) => row.tracking?.status === body.handling_status)
         ) return false;
         return true;
-      }).map((ticket) => path === "/tickets/browse" ? browseItem(ticket) : queryItem(ticket));
+      });
+      const state_totals = {
+        open: candidates.filter((ticket) => ticket.state === "open").length,
+        closed: candidates.filter((ticket) => ticket.state === "closed").length,
+      };
+      const items = candidates.filter((ticket) => !body.states?.length || body.states.includes(ticket.state)).map((ticket) => path === "/tickets/browse" ? browseItem(ticket) : queryItem(ticket));
+      if (path === "/tickets/browse") {
+        const page_size = Math.max(1, Math.min(body.limit ?? 30, 100));
+        const total_pages = Math.max(1, Math.ceil(items.length / page_size));
+        const page_number = Math.min(body.page_number ?? 1, total_pages);
+        const offset = body.page_number ? String((page_number - 1) * page_size) : body.cursor ?? null;
+        const sliced = pageSlice(items, offset, page_size);
+        if (body.page_number) sliced.page.next_cursor = null;
+        return Response.json({ ...sliced, state_totals,
+          pagination: body.page_number ? { page_number, page_size, total_items: items.length, total_pages } : null,
+          record_authority: "fixture",
+        });
+      }
       return Response.json({
         ...pageSlice(items, body.cursor ?? null, body.limit ?? 30),
         record_authority: "fixture",

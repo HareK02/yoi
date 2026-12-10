@@ -1,25 +1,21 @@
 <script lang="ts">
   // 検索条件とページ順序はBackendのqueryに任せ、取得済みの一部を並べ替えない。
   // 案件状態と担当の自己申告は、同じ行でも別の情報として表示する。
-  import { goto } from "$app/navigation";
+  import { goto, invalidateAll } from "$app/navigation";
   import { untrack } from "svelte";
   import type { ApiResult } from "#lib/workspace/api/http.ts";
   import {
-    loadJson,
     workspaceApiJsonWithBody,
     workspaceApiPath,
   } from "#lib/workspace/api/http.ts";
   import { loadWorkspaceRepositoryList } from "#lib/workspace/api/repositories.ts";
   import type { RepositoryListResponse } from "#lib/generated/repository-api.ts";
   import {
-    TICKET_BROWSER_API_LOAD_POLICY,
     TICKET_BROWSER_API_MAX_RESPONSE_BYTES,
-    parseTicketBrowseQueryResponse,
     parseTicketRecordRef,
   } from "#lib/workspace/api/ticket-browser.ts";
   import type {
     NewTicket,
-    TicketBrowseQueryItem as TicketSummary,
     TicketTarget,
     TicketTargetAccess,
   } from "#lib/generated/ticket-api.ts";
@@ -30,6 +26,8 @@
   import type { PageData as RouteData } from "./$types";
   import type { ResolvedPageData } from "#lib/workspace/navigation/deferred.ts";
 
+  import { ticketListHref, ticketSearchWithState, ticketPageWindow } from "#lib/workspace/tickets/ticket-search.ts";
+
   type PageData = ResolvedPageData<RouteData>;
 
   type EditableTicketTarget = {
@@ -39,20 +37,24 @@
   };
 
   let { data }: { data: PageData } = $props();
-  let response = $state(untrack(() => data.tickets));
+  const response = $derived(data.tickets);
+  const pagination = $derived(response.data?.pagination);
+  function pageHref(page: number): string {
+    return ticketListHref(data.workspaceId, data.queryString, data.search, page);
+  }
+  function stateHref(state: "open" | "closed"): string {
+    return ticketListHref(data.workspaceId, data.queryString, ticketSearchWithState(data.search, state));
+  }
   let searchText = $state(untrack(() => data.search));
   let searchBusy = $state(false);
-  let pageBusy = $state(false);
   let navigationError = $state<string | null>(null);
   let routeGeneration = 0;
   $effect(() => {
     const currentData = data;
-    const generation = ++routeGeneration;
+    ++routeGeneration;
     untrack(() => {
-      response = currentData.tickets;
       searchText = currentData.search;
       searchBusy = false;
-      pageBusy = false;
       navigationError = null;
       repositoryResponse = { data: null, error: null };
       repositoriesLoading = false;
@@ -110,14 +112,17 @@
 
   async function searchTickets(event?: SubmitEvent) {
     event?.preventDefault();
+    await navigateTickets(ticketListHref(data.workspaceId, data.queryString, searchText.trim()));
+  }
+
+  async function navigateTickets(href: string): Promise<void> {
     if (searchBusy) return;
     const observedData = data;
     const generation = routeGeneration;
     searchBusy = true;
     navigationError = null;
     try {
-      const query = new URLSearchParams({ q: searchText.trim() });
-      await goto(`/w/${encodeURIComponent(data.workspaceId)}/tickets?${query}`, {
+      await goto(href, {
         reset: false, refreshAll: true,
       });
     } catch (error) {
@@ -129,38 +134,16 @@
     }
   }
 
-  function mergeTickets(
-    current: TicketSummary[],
-    incoming: TicketSummary[],
-  ): TicketSummary[] {
-    const byId = new Map(current.map((ticket) => [ticket.id, ticket]));
-    for (const ticket of incoming) byId.set(ticket.id, ticket);
-    return [...byId.values()];
-  }
-
-  async function loadMore(): Promise<void> {
-    if (pageBusy || searchBusy || !data.queryRequest || (response.data && !response.data.page.has_more)) return;
+  async function retryTickets(): Promise<void> {
     const observedData = data;
     const generation = routeGeneration;
-    const previous = response.data;
-    pageBusy = true;
-    response = { data: previous, error: null };
-    const result = await loadJson(
-      fetch,
-      workspaceApiPath(observedData.workspaceId, "/tickets/browse"),
-      {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...observedData.queryRequest, cursor: previous?.page.next_cursor ?? null }),
-      },
-      parseTicketBrowseQueryResponse,
-      TICKET_BROWSER_API_LOAD_POLICY,
-    );
-    // 旧query/Workspaceの遅延応答で、現在の一覧やページ状態を上書きしない。
-    if (!isCurrent(observedData, generation)) return;
-    response = result.data
-      ? { data: { ...result.data, items: mergeTickets(previous?.items ?? [], result.data.items) }, error: null }
-      : { data: previous, error: result.error };
-    pageBusy = false;
+    searchBusy = true;
+    try { await invalidateAll(); }
+    catch (error) {
+      if (isCurrent(observedData, generation)) navigationError = String(error);
+    } finally {
+      if (isCurrent(observedData, generation)) searchBusy = false;
+    }
   }
 
   function addCreateTarget(): void {
@@ -320,9 +303,16 @@
   </div>
   {#if navigationError}<p class="workspace-callout is-error" role="alert">{navigationError}</p>{/if}
 
-  <section class="ticket-list" aria-label="Tickets" aria-busy={searchBusy || pageBusy}>
-    {#if response.data}
-      <p class="ticket-list-count" aria-live="polite">{response.data.items.length} tickets loaded</p>
+  <section class="ticket-list" aria-label="Tickets" aria-busy={searchBusy}>
+    {#if data.queryRequest}
+      <nav class="ticket-state-counts" aria-label="Ticket state">
+        {#each ["open", "closed"] as state}
+          {@const value = state as "open" | "closed"}
+          <a href={stateHref(value)} aria-current={data.queryRequest.states?.length === 1 && data.queryRequest.states[0] === state ? "page" : undefined}>
+            {state === "open" ? "Open" : "Closed"}: {response.data ? response.data.state_totals[value].toLocaleString("en-US") : "—"}
+          </a>
+        {/each}
+      </nav>
     {/if}
     <ul class="ticket-list-rows">
       {#each response.data?.items ?? [] as ticket (ticket.id)}
@@ -347,16 +337,41 @@
     {#if response.error}
       <div class="ticket-list-error" role="alert">
         <span>{response.error}</span>
-        <button class="workspace-secondary-button" type="button" disabled={pageBusy || searchBusy}
-          onclick={() => data.queryRequest ? loadMore() : searchTickets()}>Retry</button>
+        <button class="workspace-secondary-button" type="button" disabled={searchBusy}
+          onclick={retryTickets}>Retry</button>
       </div>
     {:else if !response.data?.items.length && !searchBusy}
       <p class="ticket-list-empty">No tickets match this query.</p>
     {/if}
-    {#if pageBusy}
-      <p class="ticket-list-page-state" aria-live="polite">Loading…</p>
-    {:else if response.data?.page.has_more && !response.error}
-      <button class="workspace-secondary-button ticket-load-more" type="button" disabled={searchBusy} onclick={loadMore}>Load more tickets</button>
+    {#if pagination && !response.error}
+      <nav class="ticket-pagination" aria-label="Ticket pages">
+        {#if pagination.page_number > 1}
+          <a href={pageHref(pagination.page_number - 1)} aria-label="Previous page">&lt;</a>
+        {:else}
+          <span aria-disabled="true" aria-label="Previous page">&lt;</span>
+        {/if}
+        {#each ticketPageWindow(pagination.page_number, pagination.total_pages) as page}
+          {#if page === "ellipsis"}
+            <span class="ticket-page-ellipsis" aria-hidden="true">…</span>
+          {:else}
+            <a href={pageHref(page)} aria-label={"Page " + page} aria-current={page === pagination.page_number ? "page" : undefined}>{page}</a>
+          {/if}
+        {/each}
+        {#if pagination.page_number < pagination.total_pages}
+          <a href={pageHref(pagination.page_number + 1)} aria-label="Next page">&gt;</a>
+        {:else}
+          <span aria-disabled="true" aria-label="Next page">&gt;</span>
+        {/if}
+        <form class="ticket-page-jump" aria-label="Go to ticket page" onsubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          void navigateTickets(pageHref(Number(form.get("page"))));
+        }}>
+          <label>Page <input name="page" type="number" min="1" max={pagination.total_pages} value={pagination.page_number} required aria-label="Page number" /></label>
+          <span>of {pagination.total_pages.toLocaleString("en-US")}</span>
+          <button class="workspace-secondary-button" type="submit">Go</button>
+        </form>
+      </nav>
     {/if}
   </section>
 </div>
@@ -372,7 +387,16 @@
   .ticket-search-help p { margin-block: var(--space-2); overflow-wrap: anywhere; }
   .ticket-search-help code { font-size: inherit; }
   .ticket-list { min-width: 0; }
-  .ticket-list-count { margin: 0; padding-block: var(--space-2); color: var(--text-muted); font-size: var(--font-size-compact); }
+  .ticket-state-counts, .ticket-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-block: var(--space-3); font-size: var(--font-size-compact); }
+  .ticket-state-counts a, .ticket-pagination > a, .ticket-pagination > span { min-width: 2rem; padding: var(--space-2); text-align: center; color: var(--text); border-radius: var(--radius-soft); text-decoration: none; }
+  .ticket-state-counts a:hover, .ticket-pagination > a:hover { background: var(--interactive-hover); }
+  .ticket-state-counts a:focus-visible, .ticket-pagination > a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .ticket-state-counts a[aria-current], .ticket-pagination > a[aria-current] { background: var(--interactive-selected); color: var(--accent); font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
+  .ticket-pagination > span[aria-disabled] { color: var(--text-faint); }
+  .ticket-page-jump { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+  .ticket-page-jump label { display: flex; align-items: center; gap: var(--space-2); }
+  .ticket-page-jump input { width: 5rem; padding: var(--space-2); border: 1px solid var(--line); border-radius: var(--radius-soft); color: var(--text); background: var(--bg); font: inherit; }
+  .ticket-page-jump input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .ticket-list-rows { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
   .ticket-list-row { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); align-items: start; gap: var(--space-2); padding-block: var(--space-3); border-bottom: 1px solid var(--line); color: var(--text); text-decoration: none; }
   .ticket-list-row:hover { background: var(--interactive-hover); }
@@ -384,8 +408,7 @@
   .ticket-list-meta { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin-top: var(--space-1); font-size: var(--font-size-compact); color: var(--text-muted); overflow-wrap: anywhere; }
   .ticket-list-key { font-family: var(--font-mono); }
   .ticket-list-tag { color: var(--text); }
-  .ticket-list-empty, .ticket-list-page-state { padding-block: var(--space-4); margin: 0; color: var(--text-muted); }
+  .ticket-list-empty { padding-block: var(--space-4); margin: 0; color: var(--text-muted); }
   .ticket-list-error { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding-block: var(--space-4); color: var(--danger); overflow-wrap: anywhere; }
-  .ticket-load-more { margin-block: var(--space-4); }
   @media (max-width: 480px) { .ticket-list-row { grid-template-columns: 3.5rem minmax(0, 1fr); } }
 </style>

@@ -1510,6 +1510,7 @@ mod tests {
             fn edit_item(&self, id: TicketIdOrSlug, edit: ticket::TicketItemEdit) -> ticket::Result<ticket::Ticket>;
             fn dependency_check(&self, id: TicketIdOrSlug) -> ticket::Result<ticket::TicketDependencyCheck>;
             fn add_event(&self, id: TicketIdOrSlug, event: NewTicketEvent) -> ticket::Result<()>;
+            fn conversation_comment(&self, id: TicketIdOrSlug, comment: ticket::TicketConversationComment) -> ticket::Result<ticket::TicketConversationCommentReceipt>;
             fn add_state_changed(&self, id: TicketIdOrSlug, change: ticket::TicketStateChange) -> ticket::Result<()>;
             fn add_intake_summary(&self, id: TicketIdOrSlug, summary: ticket::TicketIntakeSummary) -> ticket::Result<()>;
             fn mark_ready(&self, id: TicketIdOrSlug, request: ticket::TicketMarkReady) -> ticket::Result<ticket::Ticket>;
