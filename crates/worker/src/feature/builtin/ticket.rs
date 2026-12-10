@@ -568,7 +568,7 @@ impl WorkspaceTicketDecisionTool {
                 serde_json::from_value(body)
                     .map_err(|error| ToolError::InvalidArgument(error.to_string()))?,
             )
-            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            .map_err(|error| ticket::tool::backend_error("TicketCaseUpdate", error))?;
         serde_json::to_value(ticket).map_err(|error| ToolError::Internal(error.to_string()))
     }
 }
