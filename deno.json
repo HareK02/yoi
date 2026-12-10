@@ -1,7 +1,7 @@
 {
   "tasks": {
     "test": "deno run --allow-read --allow-write=target --allow-run --allow-env --allow-sys=uid tools/test.ts",
-    "test:ticket:real-api": "cargo test -p yoi-workspace-server --lib ticket_web_roundtrip_tests -- --ignored",
+    "test:ticket:real-api": "cargo test -p yoi-workspace-server --lib ticket_web_roundtrip_tests -- --ignored && mkdir -p target/ticket-conversation-real-api && cargo test -p yoi-workspace-server --lib server::tests::ticket_conversation_tests:: -- --test-threads=1 --nocapture > target/ticket-conversation-real-api/http.log && deno run --cached-only --config web/workspace/test/ticket-real-api/deno.json web/workspace/test/ticket-real-api/conversation.ts < target/ticket-conversation-real-api/http.log",
     "test:workdir:systemd": "cargo test -p workdir --features http-client --lib systemd_scope -- --ignored && cargo test -p tools --test integration systemd:: -- --ignored",
     "test:runner": "deno test --allow-read --allow-write --allow-run --allow-env --allow-sys=uid tools/test.test.ts"
   },

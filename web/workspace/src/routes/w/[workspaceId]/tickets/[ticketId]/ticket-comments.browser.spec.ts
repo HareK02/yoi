@@ -21,7 +21,7 @@ function commentEvent(body: string, kind = "comment") {
     at: "2026-10-13T00:00:00Z", body, reason: kind === "close" ? body : null,
     from: kind === "close" ? "open" : null, to: kind === "close" ? "closed" : null, references: [],
     attributes: {}, event_ref: "event-1", is_initial: false, body_truncated: false,
-    body_digest: "d".repeat(64), editable: kind === "comment", edited_at: null, edited_by: null,
+    body_digest: "d".repeat(64), editable: kind === "comment", edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null,
   };
 }
 function closed(ticket: TicketDetail, body: string): TicketDetail {
@@ -187,9 +187,16 @@ test("comment composer follows the timeline, and Add comment does not close the 
   const posts: { path: string; body: unknown }[] = [];
   const ticket = initial();
   installFetch((path, init) => {
-    posts.push({ path, body: JSON.parse(String(init?.body)) });
-    expect(path).toBe(`${detailPath}/events`);
-    return Response.json({ ...ticket, events: [commentEvent("Still investigating")], event_count: 1 });
+    if (init?.method !== "POST") {
+      expect(path).toBe(detailPath);
+      return Response.json({ ...ticket, events: [commentEvent("Still investigating")], event_count: 1 });
+    }
+    const body = JSON.parse(String(init.body));
+    posts.push({ path, body });
+    expect(path).toBe(`${detailPath}/conversation-comments`);
+    return Response.json({ ticket_id: ticket.id, event_ref: "event-1", operation_key: body.operation_key,
+      author: { kind: "user", account_id: "current-user" }, body: body.body, mentions: body.mentions,
+      reply_to: body.reply_to, at: "2026-10-13T00:00:00Z" });
   });
   const view = mount(ticket);
   const timeline = view.container.querySelector(".ticket-timeline")!;
@@ -201,7 +208,9 @@ test("comment composer follows the timeline, and Add comment does not close the 
   await typeComment(view, "Still investigating");
   await fireEvent.click(view.composer.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(within(timeline as HTMLElement).getByText("Still investigating")).toBeTruthy());
-  expect(posts).toEqual([{ path: `${detailPath}/events`, body: { role: "comment", body: "Still investigating" } }]);
+  expect(posts).toEqual([{ path: `${detailPath}/conversation-comments`, body: {
+    operation_key: expect.any(String), body: "Still investigating", mentions: [], reply_to: null,
+  } }]);
   expect(view.getByText("Case: open")).toBeTruthy();
   expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "");
 });

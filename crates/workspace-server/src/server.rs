@@ -51,7 +51,11 @@ mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
+mod ticket_conversation;
+#[path = "ticket_conversation_delivery.rs"]
+mod ticket_conversation_delivery;
 mod ticket_related_workers;
+mod ticket_user_mentions;
 mod worker_lifecycle_notifications;
 mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
@@ -8803,6 +8807,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_list_alias(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::ticket_mentions(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_list(service.clone()))
         .merge(server_api::server_api_axum::ticket_create_record(
             service.clone(),
@@ -8830,6 +8837,15 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_dependency_check(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_conversation_comment(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_conversation_candidates(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_conversation_members(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_thread_event_add(
@@ -10381,6 +10397,18 @@ impl server_api::ServerApi for ServerApiContractService {
                 Vec::new(),
             )
         })
+    }
+
+    async fn ticket_mentions(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        query: server_api::TicketMentionsQuery,
+    ) -> std::result::Result<server_api::TicketMentionsResponse, server_api::RepositoryApiError>
+    {
+        ticket_user_mentions::read(self.workspace_api()?, context, workspace_id, query)
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn workspace_members_list(
@@ -13806,6 +13834,97 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(server_api::TicketDependencyCheckResponse(response))
+    }
+
+    async fn ticket_conversation_comment(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+        request: server_api::TicketConversationCommentRequest,
+    ) -> std::result::Result<
+        server_api::TicketConversationCommentResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::append_on_host(
+                    &api,
+                    &context,
+                    &workspace_id,
+                    &id,
+                    ticket::TicketConversationComment {
+                        operation_key: request.operation_key,
+                        body: MarkdownText::new(request.body),
+                        mentions: request.mentions,
+                        reply_to: request.reply_to,
+                        author: None,
+                    },
+                )
+                .map(server_api::TicketConversationCommentResponse)
+                .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
+    async fn ticket_conversation_candidates(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+        query: server_api::TicketConversationDirectoryQuery,
+    ) -> std::result::Result<server_api::TicketConversationDirectory, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::directory_on_host(
+                    &api,
+                    &context,
+                    &workspace_id,
+                    &id,
+                    query,
+                    false,
+                )
+                .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
+    async fn ticket_conversation_members(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+    ) -> std::result::Result<server_api::TicketConversationDirectory, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::directory_on_host(
+                    &api,
+                    &context,
+                    &workspace_id,
+                    &id,
+                    Default::default(),
+                    true,
+                )
+                .map_err(ApiError::into_repository_api_error)
+            })
+            .await
     }
 
     async fn ticket_thread_event_add(
@@ -17988,9 +18107,11 @@ async fn scoped_show_ticket(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             let backend = browser_ticket_backend(&api)?;
-            Ok(Json(api.authority.read_ticket_detail_with_backend(
-                &path.id, query, &backend,
-            )?))
+            let mut detail = api
+                .authority
+                .read_ticket_detail_with_backend(&path.id, query, &backend)?;
+            ticket_conversation::project_detail(&api, &mut detail);
+            Ok(Json(detail))
         })
         .await
 }
@@ -19518,11 +19639,13 @@ fn browser_ticket_backend(api: &WorkspaceApi) -> Result<SqliteTicketBackend> {
 
 fn browser_ticket_detail(api: &WorkspaceApi, ticket_id: &str) -> ApiResult<Json<TicketDetail>> {
     let backend = browser_ticket_backend(api)?;
-    Ok(Json(api.authority.read_ticket_detail_with_backend(
+    let mut detail = api.authority.read_ticket_detail_with_backend(
         ticket_id,
         TicketShowRequest::default(),
         &backend,
-    )?))
+    )?;
+    ticket_conversation::project_detail(api, &mut detail);
+    Ok(Json(detail))
 }
 
 async fn scoped_edit_ticket_item(
@@ -19659,6 +19782,12 @@ async fn scoped_get_ticket_post(
             let mut detail = crate::authority::ticket_event_detail(sequence, post);
             detail.body = Some(post.body.as_str().to_string());
             detail.body_truncated = false;
+            ticket_conversation::project_post(&api, &mut detail);
+            crate::authority::project_ticket_post_worker_keys(
+                api.store.as_ref(),
+                &workspace_id,
+                std::iter::once(&mut detail),
+            )?;
             Ok(detail)
         })
         .await
@@ -19990,6 +20119,24 @@ fn execute_ticket_rest_operation_on_host(
     context: Option<&server_api::ServerRequestContext>,
     mut operation: TicketBackendOperation,
 ) -> ApiResult<TicketBackendOperationResult> {
+    if let TicketBackendOperation::ConversationComment { id, comment } = operation {
+        let context = context.ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "Conversation requires verified request context".into(),
+            )
+        })?;
+        let reference = match id {
+            TicketIdOrSlug::Id(id) | TicketIdOrSlug::Slug(id) | TicketIdOrSlug::Query(id) => id,
+        };
+        return ticket_conversation::append_on_host(
+            api,
+            context,
+            workspace_id,
+            &reference,
+            comment,
+        )
+        .map(TicketBackendOperationResult::ConversationComment);
+    }
     validate_ticket_operation_repository_keys(api, workspace_id, &operation)?;
     let mut backend = SqliteTicketBackend::open_verified(
         api.config.database_path.clone(),
@@ -42499,6 +42646,9 @@ mod tests {
     #[path = "../workdir_capacity_tests.rs"]
     mod workdir_capacity_tests;
 
+    mod ticket_conversation_tests {
+        include!("server/ticket_conversation_tests.rs");
+    }
     mod ticket_related_workers_tests {
         include!("server/ticket_related_workers_tests.rs");
     }
@@ -42959,6 +43109,7 @@ mod tests {
     mod subjektiv_journal_tests;
     mod subjektiv_memory_journal_tests;
     mod ticket_evidence_tests;
+    mod ticket_post_identity_tests;
     mod ticket_worker_claim_tests;
     mod ticket_worker_launch_tests;
     mod value_profiles_tests;
